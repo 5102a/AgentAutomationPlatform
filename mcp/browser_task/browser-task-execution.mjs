@@ -81,7 +81,7 @@ export async function runBrowserTaskWithinDeadline(root, run, args, signal, budg
     else deadline.addEventListener('abort', onAbort, { once: true });
   });
 
-  runPromise = runCheckedBrowserTask(root, (trace, guard) => run(trace, guard, deadline), args, deadline, status, stateOptions);
+  runPromise = runCheckedBrowserTask(root, (trace, guard, authContext) => run(trace, guard, deadline, authContext), args, deadline, status, stateOptions);
   try {
     return await Promise.race([runPromise, cancelled]);
   } finally {
@@ -124,6 +124,7 @@ export async function runCheckedBrowserTask(root, run, args, signal, status = {}
     }
     const isUnlockedReadOnly = (args.mode === 'readonly' || args.guideMode === 'copilot') && !operation;
     const isDryRunPreview = args.dryRun === true;
+    let authContext = null;
     if (!isUnlockedReadOnly && !args.dryRun && stateOptions.enforcePolicy) {
       const stateEnv = stateOptions.env ?? { AAP_DATA_DIR: root };
       const dbPath = stateOptions.dbPath ?? resolveStateDbPath(stateEnv);
@@ -145,6 +146,7 @@ export async function runCheckedBrowserTask(root, run, args, signal, status = {}
           code: gate.approvalRequired ? 'APPROVAL_REQUIRED' : gate.code,
           operationId: gate.operationId,
           approvalId: gate.approvalId,
+          ...(gate.grantScope ? { hasGrantScope: true } : {}),
         }).catch(() => {});
         if (gate.approvalRequired) {
           const payload = {
@@ -153,6 +155,8 @@ export async function runCheckedBrowserTask(root, run, args, signal, status = {}
             operationId: gate.operationId,
             approvalId: gate.approvalId,
             actionHash: gate.actionHash,
+            ...(gate.grantScope ? { grantScope: gate.grantScope } : {}),
+            ...(gate.grantScopeSummary ? { grantScopeSummary: gate.grantScopeSummary } : {}),
             riskLevel: gate.riskLevel,
             requiresHumanChannel: gate.requiresHumanChannel,
             matchedRule: gate.matchedRule,
@@ -168,6 +172,22 @@ export async function runCheckedBrowserTask(root, run, args, signal, status = {}
           'human',
           'Obtain a fresh approval via aap_resume or local CLI and retry with the new approvalId.',
         ));
+      }
+      if (gate.approvalId || gate.grantScope) {
+        authContext = {
+          operationId: gate.operationId,
+          approvalId: gate.approvalId,
+          approvalKind: gate.approvalKind || '',
+          grantScope: gate.grantScope ?? null,
+        };
+        await trace.record('policy_gate_authorized', {
+          operationId: gate.operationId,
+          approvalId: gate.approvalId,
+          approvalKind: gate.approvalKind || '',
+          hasWriteGate: Boolean(gate.grantScope?.allowedWrites?.length),
+          hasActionGate: Boolean(gate.grantScope?.allowedActions?.length),
+          extraOriginsCount: gate.grantScope?.allowExtraOrigins?.length ?? 0,
+        }).catch(() => {});
       }
     }
     signal.throwIfAborted();
@@ -290,7 +310,7 @@ export async function runCheckedBrowserTask(root, run, args, signal, status = {}
       }
     }
     guard = guardBrowserTools(trace, ledger, operation, signal, statusHeaders, { readOnlyMode: args.mode === 'readonly' || args.guideMode === 'copilot' });
-    const result = await run(trace, guard);
+    const result = await run(trace, guard, authContext);
     finalResult = result;
     await guard.settled();
     const deliveryError = ['DOWNLOAD_ARTIFACT_UNVERIFIED', 'DOWNLOAD_REDIRECT_BLOCKED'].includes(result.structuredContent?.error?.code)

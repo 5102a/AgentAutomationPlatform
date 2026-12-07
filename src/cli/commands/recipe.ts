@@ -19,8 +19,10 @@ const RECIPE_ALLOWED_FLAGS: Readonly<Record<string, readonly string[]>> = {
   prune: ['dry-run'],
   approve: ['reject'],
   'policy-mode': [],
+  'policy-set': ['domain', 'pattern', 'action', 'risk', 'description', 'disable', 'remove'],
+  reconcile: ['effect'],
   remove: [],
-  policies: ['domain'],
+  policies: ['domain', 'all'],
 };
 
 export async function runRecipeCommand(
@@ -32,7 +34,7 @@ export async function runRecipeCommand(
   const sub = action ?? 'list';
   const allowed = RECIPE_ALLOWED_FLAGS[sub];
   if (!allowed) {
-    throw new CliUsageError(`未知 recipe 子命令：${sub}。可用：list | show | save | compile-from-trace | prune | remove | policies | approve | policy-mode`);
+    throw new CliUsageError(`未知 recipe 子命令：${sub}。可用：list | show | save | compile-from-trace | prune | remove | policies | policy-set | approve | reconcile | policy-mode`);
   }
   assertAllowedFlags(args, allowed, `aap recipe ${sub}`);
   const mod = await loadSharedModule<StateKernelModule>('state-kernel.mjs', ctx.env);
@@ -171,8 +173,45 @@ export async function runRecipeCommand(
       const reject = flagBool(args, 'reject', false);
       const res = kernel.decideApproval(approvalId, reject ? 'reject' : 'approve_once', { actor: 'human_cli', env: ctx.env });
       if (!res.ok) throw new CliUsageError(`审批处理失败（${res.code ?? 'ERROR'}）：${res.message ?? approvalId}`);
-      emitResult(ctx, res, `已由人类终端${reject ? '拒绝' : '批准'}审批票据：${approvalId}`);
+      const scopeSummary = typeof res.approval?.grantScopeSummary === 'string' && res.approval.grantScopeSummary
+        ? `\n授权点位范围：\n${res.approval.grantScopeSummary}` : '';
+      emitResult(ctx, res, `已由人类终端${reject ? '拒绝' : '批准'}审批票据：${approvalId}${scopeSummary}`);
       return EXIT_OK;
+    }
+
+    if (sub === 'policy-set') {
+      const ruleId = rest[0]?.trim();
+      if (!ruleId) throw new CliUsageError('用法：aap recipe policy-set <ruleId> --pattern <正则> --action <allow|require_approval|require_human_approval|deny> [--domain all|browser|desktop] [--risk low|medium|high|critical] [--description <说明>] [--disable|--remove]');
+      if (flagBool(args, 'remove', false)) {
+        const deleted = kernel.deletePolicyRule(ruleId);
+        emitResult(ctx, { ok: true, ruleId, deleted }, deleted ? `已删除策略规则：${ruleId}` : `策略规则不存在：${ruleId}`);
+        return EXIT_OK;
+      }
+      const existing = kernel.listPolicyRules({ includeDisabled: true }).find(r => r.ruleId === ruleId);
+      const matchPattern = flagString(args, 'pattern') ?? existing?.matchPattern;
+      if (!matchPattern) throw new CliUsageError('新增策略规则必须提供 --pattern <正则>');
+      const domain = flagEnum(args, 'domain', ['all', 'browser', 'desktop'] as const) ?? (existing?.domain as 'all' | 'browser' | 'desktop' | undefined) ?? 'all';
+      const actionVal = flagEnum(args, 'action', ['allow', 'require_approval', 'require_human_approval', 'deny'] as const) ?? (existing?.action as 'allow' | 'require_approval' | 'require_human_approval' | 'deny' | undefined) ?? 'require_approval';
+      const riskLevel = flagEnum(args, 'risk', ['low', 'medium', 'high', 'critical'] as const) ?? (existing?.riskLevel as 'low' | 'medium' | 'high' | 'critical' | undefined) ?? 'high';
+      const description = flagString(args, 'description') ?? existing?.description ?? '';
+      const enabled = !flagBool(args, 'disable', false);
+      kernel.upsertPolicyRule({ ruleId, domain, matchPattern, action: actionVal, riskLevel, description, enabled });
+      emitResult(ctx, { ok: true, rule: { ruleId, domain, matchPattern, action: actionVal, riskLevel, description, enabled } }, `已更新策略规则：${ruleId} (${domain}/${actionVal}/${riskLevel}${enabled ? '' : '/已禁用'})`);
+      return EXIT_OK;
+    }
+
+    if (sub === 'reconcile') {
+      const operationId = rest[0]?.trim();
+      const effect = flagEnum(args, 'effect', ['applied', 'not_dispatched'] as const);
+      if (!operationId || !effect) throw new CliUsageError('用法：aap recipe reconcile <operationId> --effect <applied|not_dispatched>');
+      try {
+        const operation = kernel.transitionOperation(operationId, { state: effect, effect });
+        emitResult(ctx, { ok: true, actor: 'human_cli', operation }, `已由人类终端确认操作 ${operationId} 终态：${effect}`);
+        return EXIT_OK;
+      } catch (err) {
+        if ((err as { code?: string })?.code === 'OPERATION_NOT_FOUND') throw new CliUsageError(`操作记录不存在：${operationId}`);
+        throw err;
+      }
     }
 
     if (sub === 'policy-mode') {
@@ -200,16 +239,17 @@ export async function runRecipeCommand(
 
     if (sub === 'policies') {
       const domain = flagEnum(args, 'domain', ['browser', 'desktop'] as const);
-      const policies = kernel.listPolicyRules(domain ? { domain } : {});
+      const includeDisabled = flagBool(args, 'all', false);
+      const policies = kernel.listPolicyRules({ ...(domain ? { domain } : {}), includeDisabled });
       const table = renderTable(
-        ['规则 ID', '域', '动作', '风险', '说明'],
-        policies.map(p => [p.ruleId, p.domain, p.action, p.riskLevel, p.description]),
+        ['规则 ID', '域', '动作', '风险', '状态', '说明'],
+        policies.map(p => [p.ruleId, p.domain, p.action, p.riskLevel, p.enabled === false ? '禁用' : '启用', p.description]),
       );
       emitResult(ctx, { ok: true, policies }, table);
       return EXIT_OK;
     }
 
-    throw new CliUsageError(`未知 recipe 子命令：${sub}。可用：list | show | save | compile-from-trace | prune | remove | policies | approve | policy-mode`);
+    throw new CliUsageError(`未知 recipe 子命令：${sub}。可用：list | show | save | compile-from-trace | prune | remove | policies | policy-set | approve | reconcile | policy-mode`);
   } finally {
     kernel.close();
   }

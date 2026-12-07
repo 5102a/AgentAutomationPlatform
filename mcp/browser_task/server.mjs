@@ -27,8 +27,9 @@ import { probeNativeProvider } from './stagehand-native-client.mjs';
 import { pairedStagehandVersion } from './stagehand-profile.mjs';
 import { createCachedProviderProbe, extractGoalOrigins, selectReachableSession, selectSession } from './session-routing.mjs';
 import { laneHeadersEnv, resolveLaneHeaders } from './lane-headers.mjs';
+import { normalizeHumanize } from './humanize.mjs';
 import { normalizeMockRoutes } from './mock-routes.mjs';
-import { normalizeRecordVideo } from './screencast-recorder.mjs';
+import { applyRecordingViewportDpr, normalizeRecordVideo } from './screencast-recorder.mjs';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
@@ -44,10 +45,16 @@ import {
   resolveSharedGatewayAuthToken,
 } from '../shared/gateway-auth.mjs';
 import { destroySharedMessageAgents } from '../shared/messages-client.mjs';
-import { computeActionFingerprint, openStateKernel } from '../shared/state-kernel.mjs';
+import { buildGrantScopeSummary, computeActionFingerprint, openStateKernel } from '../shared/state-kernel.mjs';
 import { buildDefaultGcTargets, pruneExpiredArtifacts, rotateJsonlIfOversized } from '../shared/artifact-gc.mjs';
 import { extractTraceContextFromMeta, VALID_TRACE_ID } from '../shared/trace-engine.mjs';
-import { buildDryRunMockRoutes, extractSideEffectSummary } from './web-dry-run.mjs';
+import {
+  buildAuthorizedWriteGateRoutes,
+  buildDryRunMockRoutes,
+  buildGrantScopeFromSideEffects,
+  extractScopeViolations,
+  extractSideEffectSummary,
+} from './web-dry-run.mjs';
 
 const root = path.dirname(fileURLToPath(import.meta.url));
 const configFile = resolveBrowserConfigPath(process.env);
@@ -183,6 +190,43 @@ const clipRectSchema = z.strictObject({
 
 const colorSchemeSchema = z.enum(['light', 'dark']);
 
+const recordVideoSchema = z.union([
+  z.boolean(),
+  z.strictObject({
+    enabled: z.boolean().optional(),
+    mode: z.enum(['auto', 'manual']).optional().describe('auto (default): record from task start to completion; manual: start/stop at exact action points via recording tool.'),
+    maxDurationMs: z.number().int().min(5_000).max(300_000).optional().describe('Maximum recording duration in ms (default 120000). Recording stops automatically when the task ends or this limit is reached.'),
+    dir: z.string().max(512).optional().describe('Optional absolute directory where the recorded video file is saved.'),
+    format: z.enum(['auto', 'mp4', 'webm', 'html']).optional().describe('Output format: auto (mp4 if ffmpeg available, else html), mp4, webm, or html.'),
+    quality: z.enum(['standard', 'high', 'ultra']).optional().describe('Recording video quality preset: standard (720p compact), high (default, 1080p HiDPI crisp text), or ultra (2K 1440p near-lossless).'),
+    speed: z.union([z.literal('auto'), z.number().min(0.25).max(8)]).optional().describe('Uniform playback speed for the entire video: "auto" (default; automatically 1x when humanize is enabled) or a fixed multiplier 0.25..8.'),
+    showCursor: z.boolean().optional().describe('Show virtual cursor and click highlight ring in the recording (default true).'),
+    showActionHud: z.boolean().optional().describe('Show current action HUD: left/right click indicator and pressed keyboard keys (default true).'),
+    aspectRatio: z.string().trim().min(1).max(20).optional().describe('Recording aspect ratio: "auto" (match page), "16:9", "16:10", "4:3", "1:1", "9:16", or custom "W:H".'),
+    resolution: z.strictObject({
+      width: z.number().int().min(320).max(2560),
+      height: z.number().int().min(320).max(1440),
+    }).optional().describe('Explicit recording viewport resolution {width, height} so the page renders cleanly to fit.'),
+    clip: clipRectSchema.optional().describe('Optional custom viewport pixel region {x, y, width, height} to record.'),
+    clipSelector: z.string().trim().min(1).max(300).optional().describe('Optional CSS selector to crop the recorded video to that element region.'),
+  }),
+]);
+
+const humanizeSchema = z.union([
+  z.boolean(),
+  z.enum(['off', 'demo', 'natural', 'slow']),
+  z.strictObject({
+    enabled: z.boolean().optional(),
+    preset: z.enum(['off', 'demo', 'natural', 'slow']).optional().describe('Human-like motion preset for demo recordings: demo (default, smooth showcase pacing), natural (faster everyday pace), slow (teaching/walkthrough pace), or off.'),
+    cursor: z.boolean().optional().describe('Animate curved Bezier mouse trajectories with synchronized virtual cursor & click ripple (default true).'),
+    typing: z.boolean().optional().describe('Convert fill/type into per-character human typing cadence (default true).'),
+    scrolling: z.boolean().optional().describe('Use smooth eased multi-step scrolling instead of instant jumps (default true).'),
+    pacing: z.boolean().optional().describe('Add brief natural hover and post-action pauses for transitions/toasts (default true).'),
+    speed: z.number().min(0.25).max(4).optional().describe('Overall humanize speed multiplier 0.25..4 (default 1; >1 faster, <1 slower).'),
+    seed: z.number().int().optional().describe('Optional deterministic RNG seed for reproducible demo trajectories.'),
+  }),
+]);
+
 function compactDiagnostics(diag) {
   if (!diag) return undefined;
   const out = {};
@@ -219,26 +263,8 @@ server.registerTool('browser_task', {
     mockRoutes: z.array(mockRouteSchema).min(1).max(20).optional().describe('Task-scoped API mocks & response rewriters via CDP Fetch + host Node.js VM sandbox (supports URL + method + requestHeaders + requestBody* composite matching, stage: "request"|"response"|"both", JS handler code without browser CSP limits, delayMs, and failReason).'),
     keepOpen: z.boolean().optional().describe('Keep the tabs opened for this task after it ends. Defaults to false.'),
     screenshotDir: z.string().max(512).optional().describe('Optional absolute directory where lossless PNG screenshots and annotated bug captures are saved.'),
-    recordVideo: z.union([
-      z.boolean(),
-      z.strictObject({
-        enabled: z.boolean().optional(),
-        mode: z.enum(['auto', 'manual']).optional().describe('auto (default): record from task start to completion; manual: start/stop at exact action points via recording tool.'),
-        maxDurationMs: z.number().int().min(5_000).max(300_000).optional().describe('Maximum recording duration in ms (default 120000). Recording stops automatically when the task ends or this limit is reached.'),
-        dir: z.string().max(512).optional().describe('Optional absolute directory where the recorded video file is saved.'),
-        format: z.enum(['auto', 'mp4', 'webm', 'html']).optional().describe('Output format: auto (mp4 if ffmpeg available, else html), mp4, webm, or html.'),
-        speed: z.union([z.literal('auto'), z.number().min(0.25).max(8)]).optional().describe('Uniform playback speed for the entire video: "auto" (default, chooses a constant 1x-2.5x multiplier preserving exact animation proportions) or a fixed multiplier 0.25..8.'),
-        showCursor: z.boolean().optional().describe('Show virtual cursor and click highlight ring in the recording (default true).'),
-        showActionHud: z.boolean().optional().describe('Show current action HUD: left/right click indicator and pressed keyboard keys (default true).'),
-        aspectRatio: z.string().trim().min(1).max(20).optional().describe('Recording aspect ratio: "auto" (match page), "16:9", "16:10", "4:3", "1:1", "9:16", or custom "W:H".'),
-        resolution: z.strictObject({
-          width: z.number().int().min(320).max(1920),
-          height: z.number().int().min(320).max(1200),
-        }).optional().describe('Explicit recording viewport resolution {width, height} so the page renders cleanly to fit.'),
-        clip: clipRectSchema.optional().describe('Optional custom viewport pixel region {x, y, width, height} to record.'),
-        clipSelector: z.string().trim().min(1).max(300).optional().describe('Optional CSS selector to crop the recorded video to that element region.'),
-      }),
-    ]).optional().describe('Record an in-viewport video (excluding browser top chrome/address bar) with virtual cursor & click ripple animations.'),
+    recordVideo: recordVideoSchema.optional().describe('Record an in-viewport video (excluding browser top chrome/address bar) with virtual cursor & click ripple animations.'),
+    humanize: humanizeSchema.optional().describe('Optional human-like interaction mode for smooth demo/walkthrough recordings: curved Bezier mouse movement synced with virtual cursor & click ripple, natural typing cadence, eased smooth scrolling, and brief pacing pauses. Defaults to false (zero overhead).'),
     returnImages: z.boolean().optional().describe('Include saved PNG screenshots as MCP image content blocks. Defaults to true.'),
     visualFidelity: z.enum(['standard', 'high']).optional().describe('Visual capture clarity for the internal browser agent: standard (default, fast low-token JPEG) or high (high-resolution PNG/high-quality JPEG inline previews and more retained images for UI/aesthetic/design QA).'),
     referenceImages: z.array(z.string().trim().min(1).max(512)).min(1).max(4).optional().describe('Optional local absolute image paths (e.g., Figma mockup PNGs) injected into the agent initial prompt for visual diff or aesthetic comparison.'),
@@ -307,7 +333,7 @@ function checkedTask(args, extra, options) {
   const traceMeta = extractTraceContextFromMeta(extra?._meta);
   return runBrowserTaskWithinDeadline(
     recoveryRoot,
-    (trace, guard, signal) => runBrowserTask(args, { ...extra, signal }, { ...options, trace, guard, traceMeta }),
+    (trace, guard, signal, authContext) => runBrowserTask(args, { ...extra, signal }, { ...options, trace, guard, traceMeta, authContext }),
     options?.laneHeaders || options?.mockRoutes ? { ...args, laneHeaders: options.laneHeaders, laneUrlPrefixes: options.laneUrlPrefixes, selectedSession: options.selected } : args,
     AbortSignal.any([extra.signal, tasks.signal]),
     budget,
@@ -483,7 +509,7 @@ function profileUnavailable(traceId) {
     'agent', 'Call browser_profiles; choose an authorized paired profile, or use an isolated session if login is unnecessary.'), traceId);
 }
 
-async function runBrowserTask({ goal, startUrl, mode = 'auto', guideMode = 'off', operation, recoveryHint, foreground = false, dialogPolicy, viewport, colorScheme, downloadDir, recordVideo, session = 'auto', provider, keepOpen = false, screenshotDir, returnImages = true, visualFidelity, referenceImages, dryRun = false, timeoutMs }, extra, { readOnly = false, preparation, progress, trace, guard, traceMeta = {}, laneHeaders, laneUrlPrefixes, mockRoutes, selected, failoverFrom } = {}) {
+async function runBrowserTask({ goal, startUrl, mode = 'auto', guideMode = 'off', operation, recoveryHint, foreground = false, dialogPolicy, viewport, colorScheme, downloadDir, recordVideo, humanize, session = 'auto', provider, keepOpen = false, screenshotDir, returnImages = true, visualFidelity, referenceImages, dryRun = false, timeoutMs }, extra, { readOnly = false, preparation, progress, trace, guard, traceMeta = {}, authContext = null, laneHeaders, laneUrlPrefixes, mockRoutes, selected, failoverFrom } = {}) {
   const started = performance.now();
   const startedAt = Date.now();
   const latestConfig = (await readState(configFile).catch(() => null)) ?? config;
@@ -524,11 +550,19 @@ async function runBrowserTask({ goal, startUrl, mode = 'auto', guideMode = 'off'
     return profileUnavailable(trace?.id);
   }
 
+  let resolvedHumanize;
+  try {
+    resolvedHumanize = normalizeHumanize(humanize);
+  } catch (err) {
+    return failedBrowserTask(browserFailure('INVALID_EXECUTION_SCOPE', 'input', String(err?.message || err), 'agent', 'Check humanize parameters.'), trace?.id);
+  }
+
   if (!selected) {
     const pairedOnlyFeatures = [];
     if (dryRun) pairedOnlyFeatures.push('dryRun');
     if (Array.isArray(mockRoutes) && mockRoutes.length > 0) pairedOnlyFeatures.push('mockRoutes');
     if (recordVideo) pairedOnlyFeatures.push('recordVideo');
+    if (resolvedHumanize) pairedOnlyFeatures.push('humanize');
     if (guideMode && guideMode !== 'off') pairedOnlyFeatures.push(`guideMode=${guideMode}`);
     if (pairedOnlyFeatures.length > 0) {
       const scopeMsg = `INVALID_EXECUTION_SCOPE: ${pairedOnlyFeatures.join(', ')} require a paired Chrome profile (not supported in isolated headless fallback).`;
@@ -584,15 +618,22 @@ async function runBrowserTask({ goal, startUrl, mode = 'auto', guideMode = 'off'
   } catch (err) {
     return failedBrowserTask(browserFailure('INVALID_EXECUTION_SCOPE', 'input', String(err?.message || err), 'agent', 'Check recordVideo parameters.'), trace?.id);
   }
+  // 开启拟人演示模式且未显式指定录屏倍速时，默认 1x 原速播放以完整保留自然动画节奏
+  if (resolvedHumanize && resolvedRecordVideo && (recordVideo === true || (typeof recordVideo === 'object' && recordVideo?.speed === undefined))) {
+    resolvedRecordVideo = { ...resolvedRecordVideo, speed: 1 };
+  }
 
   const allowBatch = Boolean(selected && !operation && !readOnly && mode !== 'readonly' && guideMode === 'off');
   const allowedTools = allowBatch ? [...tools, 'mcp__stagehand__batch'] : readOnly ? readTools : tools;
-  const budget = estimateTaskBudget({
+  const baseBudget = estimateTaskBudget({
     goal,
     timeoutMs,
     visualFidelity: effectiveVisualFidelity,
     referenceImagesCount: Array.isArray(referenceImages) ? referenceImages.length : 0,
   });
+  const budget = resolvedHumanize && timeoutMs === undefined
+    ? { ...baseBudget, budgetMs: Math.min(300_000, baseBudget.budgetMs + 25_000) }
+    : baseBudget;
   const controller = new AbortController();
   const idleController = new AbortController();
   const signal = AbortSignal.any([
@@ -657,6 +698,7 @@ async function runBrowserTask({ goal, startUrl, mode = 'auto', guideMode = 'off'
     const interceptedRequests = sideEffectSummary.httpWrites;
     const opId = operation?.id || `op_${Date.now()}`;
     const actionHash = computeActionFingerprint({ domain: 'browser', target: startUrl, goal });
+    const dryRunGrantScope = buildGrantScopeFromSideEffects(sideEffectSummary);
     const kernel = openStateKernel({ env: process.env });
     let ticket;
     let requiresHumanChannel = false;
@@ -667,6 +709,7 @@ async function runBrowserTask({ goal, startUrl, mode = 'auto', guideMode = 'off'
         kind: 'dry_run_guard',
         actionSummary: `Web Dry-Run 拦截 ${interceptedRequests.length} 个写请求${sideEffectSummary.wsMutations.length ? ` + ${sideEffectSummary.wsMutations.length} 个 WS 写帧` : ''}: ${interceptedRequests.map(r => `${r.method} ${r.pathname || r.url}${r.operationName ? `#${r.operationName}` : ''}`).join(', ')}`,
         actionHash,
+        grantScope: dryRunGrantScope,
         riskLevel: 'high',
         requireHumanChannel: requiresHumanChannel,
       });
@@ -681,6 +724,7 @@ async function runBrowserTask({ goal, startUrl, mode = 'auto', guideMode = 'off'
       approvalId: ticket.approvalId,
       actionHash,
       sideEffectHash: sideEffectSummary.sideEffectHash,
+      ...(ticket.grantScope ? { grantScope: ticket.grantScope, grantScopeSummary: ticket.grantScopeSummary } : {}),
       requiresHumanChannel,
       interceptedRequests,
       ...(sideEffectSummary.wsMutations.length > 0 ? { wsMutations: sideEffectSummary.wsMutations } : {}),
@@ -689,7 +733,7 @@ async function runBrowserTask({ goal, startUrl, mode = 'auto', guideMode = 'off'
       sources: [...browserSources],
       tabCleanup,
       elapsedMs: Math.round(performance.now() - started),
-      message: 'Web Dry-Run intercepted real backend mutation(s) before they reached the server. Review interceptedRequests with the user, confirm, then retry without dryRun passing operation.id and approvalId.',
+      message: 'Web Dry-Run intercepted real backend mutation(s) before they reached the server. Review interceptedRequests and grantScope with the user, confirm, then retry without dryRun passing operation.id and approvalId (execution will enforce an Authorized Write-Gate locked strictly to grantScope).',
     };
     await trace?.record('task_completed', { browserActions: actions, dryRun: true, interceptedCount: interceptedRequests.length, elapsedMs: dryRunPayload.elapsedMs, tabCleanup: tabCleanup?.status }).catch(() => {});
     if (trace) {
@@ -718,13 +762,20 @@ async function runBrowserTask({ goal, startUrl, mode = 'auto', guideMode = 'off'
       ? explicitDownloadDir
       : (workspace ? path.join(workspace, 'downloads') : undefined);
     if (resolvedDownloadDir) await mkdir(resolvedDownloadDir, { recursive: true });
-    const effectiveViewport = viewport || resolvedRecordVideo?.targetViewport;
+    const effectiveViewport = applyRecordingViewportDpr(viewport || resolvedRecordVideo?.targetViewport, resolvedRecordVideo);
     const effectiveForeground = foreground || guideMode === 'copilot';
+    const grantScope = authContext?.grantScope ?? null;
+    const hasWriteGate = Boolean(!dryRun && selected && grantScope?.allowedWrites?.length > 0);
+    const effectiveOrigins = selected
+      ? [...new Set([...(selected.origins ?? []), ...(grantScope?.allowExtraOrigins ?? [])])]
+      : [];
     const effectiveMockRoutes = dryRun && selected
       ? buildDryRunMockRoutes({ existingMockRoutes: mockRoutes })
-      : mockRoutes;
+      : hasWriteGate
+        ? buildAuthorizedWriteGateRoutes({ grantScope, existingMockRoutes: mockRoutes })
+        : mockRoutes;
     const existing = selected ? {
-      name: selected.name, profileDirectoryName: selected.profileDirectoryName, origins: selected.origins, startUrl,
+      name: selected.name, profileDirectoryName: selected.profileDirectoryName, origins: effectiveOrigins, startUrl,
       configFile, keepOpen, guard, trace, allowBatch,
       deadlineAt: startedAt + budget.budgetMs,
       budgetMs: budget.budgetMs,
@@ -733,7 +784,14 @@ async function runBrowserTask({ goal, startUrl, mode = 'auto', guideMode = 'off'
       downloadDir: resolvedDownloadDir,
       exportDownloadLinks: Boolean(explicitDownloadDir),
       guideMode,
+      goal,
+      operationId: operation?.id || authContext?.operationId,
+      dryRun: Boolean(dryRun),
+      grantScope,
+      enforcePointPolicy: !readOnly && !dryRun && mode !== 'readonly' && guideMode === 'off',
+      ...(grantScope?.allowDownloadRedirectOrigins?.length > 0 && { allowedDownloadRedirectOrigins: grantScope.allowDownloadRedirectOrigins }),
       ...(resolvedRecordVideo && { recordVideo: resolvedRecordVideo }),
+      ...(resolvedHumanize && { humanize: resolvedHumanize }),
       ...(effectiveForeground && { foreground: true }),
       ...(dialogPolicy && { dialogPolicy }),
       ...(effectiveViewport && { viewport: effectiveViewport }),
@@ -888,6 +946,26 @@ async function runBrowserTask({ goal, startUrl, mode = 'auto', guideMode = 'off'
         }
       }
     }
+    const earlyPointApproval = browser.pendingPointApproval?.();
+    if (earlyPointApproval) {
+      const tabCleanupPoint = await browser.finish();
+      const pointPayload = {
+        ...earlyPointApproval,
+        ...(trace && { traceId: trace.id }),
+        sources: [...browserSources],
+        tabCleanup: tabCleanupPoint,
+        elapsedMs: Math.round(performance.now() - started),
+      };
+      await trace?.record('policy_gate', {
+        blocked: true,
+        decision: 'require_approval',
+        code: 'POINT_APPROVAL_REQUIRED',
+        operationId: pointPayload.operationId,
+        approvalId: pointPayload.approvalId,
+        hasGrantScope: Boolean(pointPayload.grantScope),
+      }).catch(() => {});
+      return { content: [{ type: 'text', text: JSON.stringify(pointPayload) }], structuredContent: pointPayload };
+    }
     // dryRun=true 时若写请求已被 428 拦下，页面必然未完成写入导致 Agent 返回 completed=false；
     // 必须在 strictIncomplete 抛错之前优先检查副作用并签发 approval_required 票据！
     const rawDiagnosticsNow = dryRun ? await browser.diagnostics?.().catch(() => null) : null;
@@ -925,6 +1003,10 @@ async function runBrowserTask({ goal, startUrl, mode = 'auto', guideMode = 'off'
     const downloadArtifacts = browser.downloadArtifacts?.() ?? [];
     const liveDiagnostics = rawDiagnosticsNow ?? await browser.diagnostics?.();
     const diagnostics = compactDiagnostics(liveDiagnostics);
+    const scopeViolations = extractScopeViolations(liveDiagnostics);
+    if (scopeViolations.length > 0) {
+      await trace?.record('scope_violation_blocked', { count: scopeViolations.length, violations: scopeViolations.slice(0, 5) }).catch(() => {});
+    }
     if (existing && explicitDownloadDir && diagnostics?.downloads?.length
         && !await verifyDownloadArtifacts(resolvedDownloadDir, diagnostics.downloads, startedAt, signal)) {
       throw Object.assign(new Error('An observed browser download could not be verified in the requested directory.'), {
@@ -950,8 +1032,11 @@ async function runBrowserTask({ goal, startUrl, mode = 'auto', guideMode = 'off'
       ...(screenshots.length > 0 && { screenshots }),
       ...(downloadArtifacts.length > 0 && { downloadArtifacts }),
       ...(recording && { recording }),
+      ...(resolvedHumanize && { humanize: { preset: resolvedHumanize.preset, speed: resolvedHumanize.speed } }),
       ...(findings && findings.length > 0 && { findings }),
       ...(diagnostics && { diagnostics }),
+      ...(scopeViolations.length > 0 && { scopeViolations }),
+      ...(hasWriteGate && { authorizedWriteGate: { enforced: true, grantScopeSummary: buildGrantScopeSummary(grantScope) } }),
       ...(readOnly && { completed: readOnlyCompleted }),
       answer, sources: [...browserSources], model, browserActions: actions,
       ...(effectiveVisualFidelity === 'high' ? { visualFidelity: 'high' } : {}),
@@ -1040,6 +1125,80 @@ async function runBrowserTask({ goal, startUrl, mode = 'auto', guideMode = 'off'
       }
     }
     const tabCleanup = await browser?.finish(signal.aborted).catch(() => ({ status: 'unverified' }));
+    const pendingPointApproval = !isCallerCancel ? browser?.pendingPointApproval?.() : null;
+    if (pendingPointApproval) {
+      const pointPayload = {
+        ...pendingPointApproval,
+        ...(trace && { traceId: trace.id }),
+        sources: [...browserSources],
+        tabCleanup,
+        elapsedMs: Math.round(performance.now() - started),
+      };
+      await trace?.record('policy_gate', {
+        blocked: true,
+        decision: 'require_approval',
+        code: 'POINT_APPROVAL_REQUIRED',
+        operationId: pointPayload.operationId,
+        approvalId: pointPayload.approvalId,
+        hasGrantScope: Boolean(pointPayload.grantScope),
+      }).catch(() => {});
+      return { content: [{ type: 'text', text: JSON.stringify(pointPayload) }], structuredContent: pointPayload };
+    }
+    const originBoundaryMatch = !readOnly && !isCallerCancel && !guard?.dispatched?.()
+      ? (error?.code === 'ORIGIN_OUTSIDE_SCOPE' && error?.targetOrigin
+          ? error.targetOrigin
+          : /Browser went outside the site registered for this session \(actual=(https?:\/\/[^,\s)]+)/i.exec(message)?.[1]
+            ?? (guard?.lastError?.()?.code === 'ORIGIN_OUTSIDE_SCOPE' ? guard.lastError().targetOrigin : null))
+      : null;
+    if (originBoundaryMatch) {
+      const opId = operation?.id || `op_${Date.now()}`;
+      const actionHash = computeActionFingerprint({ domain: 'browser', target: startUrl, goal });
+      const extraOriginScope = { allowExtraOrigins: [originBoundaryMatch] };
+      const kernel = openStateKernel({ env: process.env });
+      let ticket;
+      let requiresHumanChannel = false;
+      try {
+        requiresHumanChannel = kernel.getApprovalPolicyMode(process.env) === 'strict';
+        ticket = kernel.issueApproval({
+          operationId: opId,
+          kind: 'origin_boundary_guard',
+          actionSummary: `单次跨源边界放行: 允许本次任务访问 ${originBoundaryMatch}`,
+          actionHash,
+          grantScope: extraOriginScope,
+          riskLevel: 'high',
+          requireHumanChannel: requiresHumanChannel,
+        });
+      } finally {
+        kernel.close();
+      }
+      const originPayload = {
+        status: 'approval_required',
+        ...(trace && { traceId: trace.id }),
+        operationId: opId,
+        approvalId: ticket.approvalId,
+        actionHash,
+        grantScope: ticket.grantScope,
+        grantScopeSummary: ticket.grantScopeSummary,
+        requiresHumanChannel,
+        targetOrigin: originBoundaryMatch,
+        tabCleanup,
+        elapsedMs: Math.round(performance.now() - started),
+        message: `Navigation crossed registered origin boundary to ${originBoundaryMatch}. Confirm to grant a single-task origin allowance (does not modify local.json), then retry with operation.id ("${opId}") and approvalId ("${ticket.approvalId}").`,
+      };
+      await trace?.record('policy_gate', {
+        blocked: true,
+        decision: 'require_approval',
+        code: 'ORIGIN_OUTSIDE_SCOPE',
+        targetOrigin: originBoundaryMatch,
+        operationId: opId,
+        approvalId: ticket.approvalId,
+      }).catch(() => {});
+      return { content: [{ type: 'text', text: JSON.stringify(originPayload) }], structuredContent: originPayload };
+    }
+    const catchScopeViolations = diagSnap ? extractScopeViolations(diagSnap) : [];
+    if (catchScopeViolations.length > 0) {
+      await trace?.record('scope_violation_blocked', { count: catchScopeViolations.length, violations: catchScopeViolations.slice(0, 5) }).catch(() => {});
+    }
     if (dryRun && !isCallerCancel && diagSnap) {
       const catchApproval = await tryIssueDryRunApproval({
         rawDiagnostics: diagSnap,
@@ -1071,6 +1230,17 @@ async function runBrowserTask({ goal, startUrl, mode = 'auto', guideMode = 'off'
       : blocked
         ? browserFailure('USER_ACCESS_REQUIRED', 'access', 'The browser agent observed an access gate.',
           'human', gateMessages[blocked] || gateMessages.login)
+      : !signal.aborted && catchScopeViolations.length > 0
+        ? browserFailure(
+          'SCOPE_VIOLATION_BLOCKED',
+          'policy',
+          `Blocked ${catchScopeViolations.length} outgoing mutation(s) outside the user-authorized point scope (${catchScopeViolations.map(v => `${v.method} ${v.url} [${v.reason}]`).join('; ')}).`,
+          'human',
+          'The Authorized Write-Gate stopped an unauthorized, tampered, or repeated mutation. Run dryRun again if a new write endpoint should be authorized.',
+          'not_dispatched',
+        )
+      : !signal.aborted && actionError?.code === 'POINT_POLICY_DENIED'
+        ? actionError
       : !signal.aborted && (actionError?.stage === 'target' || ['WRITE_BATCH_REQUIRES_SINGLE_ACTION', 'DOWNLOAD_REDIRECT_BLOCKED', 'USER_ACCESS_REQUIRED'].includes(actionError?.code)) ? actionError
       : infrastructureError
         ? infrastructureError
@@ -1136,6 +1306,7 @@ async function runBrowserTask({ goal, startUrl, mode = 'auto', guideMode = 'off'
       tabCleanup,
       budget,
       ...(artifacts.length > 0 && { downloadArtifacts: artifacts }),
+      ...(catchScopeViolations.length > 0 && { scopeViolations: catchScopeViolations }),
       ...(networkWriteProof && { networkWriteProof }),
     });
   } finally {
@@ -1171,7 +1342,7 @@ registerDirectBrowserTools({
   configFile,
   recoveryRoot,
   tasks,
-  schemas: { startUrl, mockRouteSchema, viewportSchema, clipRectSchema, colorSchemeSchema },
+  schemas: { startUrl, mockRouteSchema, viewportSchema, clipRectSchema, colorSchemeSchema, recordVideoSchema, humanizeSchema },
   compactDiagnostics,
   summarizeDiagnosticsCounts,
 });

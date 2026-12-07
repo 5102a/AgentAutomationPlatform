@@ -1628,12 +1628,21 @@ test('hub & hub-stdio P0/P1: fast-path guards, query-aware goto remap, desktop_i
   assert.equal(calls.length, 1);
   assert.equal(calls[0].toolName, 'browser_task');
 
-  // 4d. Unsupported advanced params (mockRoutes / recordVideo) skip fast path
+  // 4d. Unsupported advanced params (mockRoutes / manual recordVideo) skip fast path
   calls.length = 0;
   await hub.callTool('browser_task', {
     goal: 'Search customer orders',
     startUrl: 'https://portal.test/orders?tab=active',
     advanced: { recipe: 'search-orders', recipeParams: { q: '123' }, mockRoutes: [{ urlPattern: '**/api/*' }] },
+  });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].toolName, 'browser_task');
+
+  calls.length = 0;
+  await hub.callTool('browser_task', {
+    goal: 'Search customer orders',
+    startUrl: 'https://portal.test/orders?tab=active',
+    advanced: { recipe: 'search-orders', recipeParams: { q: '123' }, recordVideo: { mode: 'manual' } },
   });
   assert.equal(calls.length, 1);
   assert.equal(calls[0].toolName, 'browser_task');
@@ -1666,6 +1675,19 @@ test('hub & hub-stdio P0/P1: fast-path guards, query-aware goto remap, desktop_i
   });
   assert.equal(sameQueryRes.isError, undefined);
   assert.equal(calls[0].args.steps.length, 2, 'identical origin+path+search strips leading goto and remaps assertions -1');
+
+  // 4e2. humanize + auto recordVideo pass through recipe fast path to browser_batch
+  calls.length = 0;
+  const demoFastRes = await hub.callTool('browser_task', {
+    goal: 'Search customer orders',
+    startUrl: 'https://portal.test/orders?tab=active',
+    advanced: { recipe: 'search-orders', recipeParams: { q: '123' }, humanize: true, recordVideo: true },
+  });
+  assert.equal(demoFastRes.isError, undefined);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].toolName, 'browser_batch');
+  assert.equal(calls[0].args.humanize, true);
+  assert.equal(calls[0].args.recordVideo, true);
 
   // 4f. Post-execution assertion failure on mutating recipe must NOT fall back to L2
   calls.length = 0;
@@ -1917,4 +1939,226 @@ test('Corner-case audit Wave 1: dry_run_guard enforcement, desktop compile_from_
     () => errAcc.processLine('data: {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}'),
     err => err.retryable === true && err.code === 'overloaded_error',
   );
+});
+
+test('Bounded delegated execution: grantScope validation, noise-invariant digest, VM Authorized Write-Gate, and Elicitation scope summary', async t => {
+  const { createHash } = await import('node:crypto');
+  const { normalizeGrantScope, buildGrantScopeSummary } = await import('./state-kernel.mjs');
+  const {
+    sha256HexPure,
+    extractBusinessPayloadProfile,
+    buildGrantScopeFromSideEffects,
+    buildAuthorizedWriteGateRoutes,
+    extractScopeViolations,
+  } = await import('../browser_task/web-dry-run.mjs');
+  const { createMockRouteEvaluator } = await import('../browser_task/mock-routes.mjs');
+  const { runCheckedBrowserTask } = await import('../browser_task/browser-task-execution.mjs');
+
+  const dir = await mkdtemp(path.join(tmpdir(), 'aap-point-grant-'));
+  const env = { ...process.env, AAP_DATA_DIR: dir };
+  let kernelToClose = null;
+  let hubToClose = null;
+  t.after(async () => {
+    await hubToClose?.close?.().catch(() => {});
+    kernelToClose?.close?.();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  // 1. 纯 JS SHA-256 与 node:crypto 逐比特一致
+  for (const sample of ['', 'hello', '确认支付 ¥199', '{"a":1,"b":[true,"中文"]}']) {
+    assert.equal(sha256HexPure(sample), createHash('sha256').update(sample, 'utf8').digest('hex'));
+  }
+
+  // 2. 去动态噪声键业务摘要：动态 timestamp/nonce/requestId/_t 变化不影响摘要，但金额/目标变更立即失配
+  const p1 = extractBusinessPayloadProfile(
+    JSON.stringify({ orderId: 'ORD-101', amount: 199, meta: { note: 'ok', _t: 111 }, timestamp: 1700001, nonce: 'abc' }),
+    'application/json',
+  );
+  const p2 = extractBusinessPayloadProfile(
+    JSON.stringify({ amount: 199, orderId: 'ORD-101', meta: { note: 'ok', requestId: 'r-2' }, csrfToken: 'tok-9', timestamp: 1700999 }),
+    'application/json',
+  );
+  const pTampered = extractBusinessPayloadProfile(
+    JSON.stringify({ orderId: 'ORD-101', amount: 9999, meta: { note: 'ok' }, timestamp: 1700999 }),
+    'application/json',
+  );
+  assert.deepEqual(p1.bodyKeys, ['amount', 'meta', 'orderId']);
+  assert.equal(p1.businessValueDigest, p2.businessValueDigest);
+  assert.notEqual(p1.businessValueDigest, pTampered.businessValueDigest);
+
+  // multipart 忽略随机 boundary，只锚定字段名和文件名
+  const mp1 = extractBusinessPayloadProfile('------BoundaryA\r\nContent-Disposition: form-data; name="file"; filename="doc.pdf"\r\n\r\nPDF\r\n------BoundaryA--', 'multipart/form-data; boundary=----BoundaryA');
+  const mp2 = extractBusinessPayloadProfile('------BoundaryZ\r\nContent-Disposition: form-data; name="file"; filename="doc.pdf"\r\n\r\nPDF\r\n------BoundaryZ--', 'multipart/form-data; boundary=----BoundaryZ');
+  assert.equal(mp1.businessValueDigest, mp2.businessValueDigest);
+
+  // 3. normalizeGrantScope 拒绝宽泛通配符与越界配额
+  assert.throws(() => normalizeGrantScope({ allowedWrites: [{ method: 'POST', origin: '*', pathname: '/api/pay' }] }), { code: 'INVALID_GRANT_SCOPE' });
+  assert.throws(() => normalizeGrantScope({ allowedWrites: [{ method: 'POST', origin: 'https://shop.test', pathname: '/api/*' }] }), { code: 'INVALID_GRANT_SCOPE' });
+  assert.throws(() => normalizeGrantScope({ allowedWrites: [{ method: 'POST', origin: 'https://shop.test', pathname: '/api/pay', maxCount: 99 }] }), { code: 'INVALID_GRANT_SCOPE' });
+  assert.throws(() => normalizeGrantScope({ allowedActions: [{ op: 'click', origin: 'https://shop.test' }] }), { code: 'INVALID_GRANT_SCOPE' });
+  assert.throws(() => normalizeGrantScope({ allowExtraOrigins: ['https://*.evil.test'] }), { code: 'INVALID_GRANT_SCOPE' });
+
+  // 4. Dry-Run 截获 -> 构建精确 grantScope -> 真实 VM 沙箱点位白名单写锁端到端验证
+  const summary = extractSideEffectSummary({
+    capturedRequests: [{
+      method: 'POST',
+      url: 'https://shop.test/api/orders/101/pay',
+      status: 428,
+      headers: { 'content-type': 'application/json' },
+      responseHeaders: { 'x-aap-dry-run': '1' },
+      postData: JSON.stringify({ orderId: 'ORD-101', amount: 199, timestamp: 1700001 }),
+    }],
+  });
+  const grantScope = buildGrantScopeFromSideEffects(summary);
+  assert.equal(grantScope.allowedWrites.length, 1);
+  assert.equal(grantScope.allowedWrites[0].maxCount, 1);
+  assert.match(buildGrantScopeSummary(grantScope), /POST https:\/\/shop\.test\/api\/orders\/101\/pay/);
+
+  const gateRoutes = buildAuthorizedWriteGateRoutes({ grantScope });
+  const evaluator = createMockRouteEvaluator(gateRoutes);
+
+  // 只读 GraphQL Query 不消耗写配额直接放行
+  const gqlQuery = evaluator.evaluate({
+    request: {
+      url: 'https://shop.test/graphql',
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      postData: JSON.stringify({ query: 'query GetOrder { order { id } }', operationName: 'GetOrder' }),
+    },
+  });
+  assert.equal(gqlQuery.action, 'continue');
+
+  // 篡改金额 -> payload_mismatch 403 物理阻断（且不消耗配额）
+  const badAmount = evaluator.evaluate({
+    request: {
+      url: 'https://shop.test/api/orders/101/pay',
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      postData: JSON.stringify({ orderId: 'ORD-101', amount: 9999, timestamp: 1700002 }),
+    },
+  });
+  assert.equal(badAmount.action, 'fulfill');
+  assert.equal(badAmount.status, 403);
+  assert.equal(badAmount.headers['x-aap-scope-reason'], 'payload_mismatch');
+
+  // 越界 DELETE -> unauthorized_mutation 403 物理阻断
+  const unauthDelete = evaluator.evaluate({
+    request: { url: 'https://shop.test/api/account', method: 'DELETE', headers: {} },
+  });
+  assert.equal(unauthDelete.status, 403);
+  assert.equal(unauthDelete.headers['x-aap-scope-reason'], 'unauthorized_mutation');
+
+  // 精确匹配授权点位（更换动态 timestamp/nonce）-> 第 1 次真实放行
+  const firstValid = evaluator.evaluate({
+    request: {
+      url: 'https://shop.test/api/orders/101/pay',
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      postData: JSON.stringify({ amount: 199, orderId: 'ORD-101', nonce: 'fresh-nonce', timestamp: 1799999 }),
+    },
+  });
+  assert.equal(firstValid.action, 'continue');
+
+  // 第 2 次重放同一笔支付 -> quota_exceeded 403 物理阻断
+  const secondReplay = evaluator.evaluate({
+    request: {
+      url: 'https://shop.test/api/orders/101/pay',
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      postData: JSON.stringify({ amount: 199, orderId: 'ORD-101', timestamp: 1800000 }),
+    },
+  });
+  assert.equal(secondReplay.status, 403);
+  assert.equal(secondReplay.headers['x-aap-scope-reason'], 'quota_exceeded');
+
+  // extractScopeViolations 准确解析越权拦截日志
+  const violations = extractScopeViolations({
+    capturedRequests: [
+      { method: 'POST', url: 'https://shop.test/api/orders/101/pay', responseHeaders: badAmount.headers, postData: '{"amount":9999}' },
+      { method: 'DELETE', url: 'https://shop.test/api/account', responseHeaders: unauthDelete.headers },
+    ],
+  });
+  assert.equal(violations.length, 2);
+  assert.equal(violations[0].reason, 'payload_mismatch');
+  assert.equal(violations[1].reason, 'unauthorized_mutation');
+
+  // 5. SQLite 持久化 grantScope + runCheckedBrowserTask 核销后透传 authContext.grantScope
+  const kernel = openStateKernel({ env });
+  kernelToClose = kernel;
+  assert.equal(kernel.inspectHealth().tableCount, 5, 'must preserve <= 5 tables harness invariant');
+  const actionHash = computeActionFingerprint({ domain: 'browser', target: 'https://shop.test/checkout', goal: '提交订单' });
+  const ticket = kernel.issueApproval({
+    operationId: 'op-grant-e2e',
+    kind: 'dry_run_guard',
+    actionSummary: 'Pay ORD-101',
+    actionHash,
+    grantScope,
+  });
+  assert.equal(ticket.grantScope.allowedWrites[0].pathname, '/api/orders/101/pay');
+  assert.equal(kernel.decideApproval(ticket.approvalId, 'approve_once', { actor: 'human_cli' }).ok, true);
+
+  let receivedAuthCtx = null;
+  const taskRes = await runCheckedBrowserTask(
+    dir,
+    async (_trace, guard, authContext) => {
+      receivedAuthCtx = authContext;
+      await guard.callTool('run', { actions: [{ op: 'click', id: '0-1' }] }, async () => ({
+        content: [{ type: 'text', text: 'Executed 1/1 action(s).' }],
+      }));
+      return { content: [{ type: 'text', text: '{"answer":"done"}' }], structuredContent: { answer: 'done' } };
+    },
+    { goal: '提交订单', startUrl: 'https://shop.test/checkout', operation: { id: 'op-grant-e2e' }, approvalId: ticket.approvalId },
+    new AbortController().signal,
+    {},
+    { env, enforcePolicy: true },
+  );
+  assert.equal(taskRes.isError, undefined);
+  assert.equal(receivedAuthCtx?.grantScope?.allowedWrites?.[0]?.pathname, '/api/orders/101/pay');
+
+  // 6. Hub Elicitation 弹窗文案清晰展示精确授权点位范围
+  const elicitedMessages = [];
+  const hub = createAapHub({
+    kernel,
+    env,
+    sendToClient: msg => {
+      if (msg.method === 'elicitation/create') {
+        elicitedMessages.push(msg.params.message);
+        void hub.handleJsonRpc({ jsonrpc: '2.0', id: msg.id, result: { action: 'accept', content: { confirm: true } } });
+      }
+    },
+    callDownstream: async (_kind, _tool, args) => {
+      if (!args.approvalId) {
+        const t2 = kernel.issueApproval({
+          operationId: 'op-elicit-grant',
+          kind: 'dry_run_guard',
+          actionSummary: 'Dry-run pay',
+          grantScope,
+          requireHumanChannel: true,
+        });
+        const sc = {
+          status: 'approval_required',
+          dryRun: true,
+          operationId: 'op-elicit-grant',
+          approvalId: t2.approvalId,
+          grantScope: t2.grantScope,
+          grantScopeSummary: t2.grantScopeSummary,
+          interceptedRequests: summary.httpWrites,
+        };
+        return { content: [{ type: 'text', text: JSON.stringify(sc) }], structuredContent: sc };
+      }
+      return { content: [{ type: 'text', text: '{"ok":true}' }], structuredContent: { ok: true, approvalId: args.approvalId } };
+    },
+    probeGateway: async () => ({ available: true }),
+  });
+  hubToClose = hub;
+  await hub.handleJsonRpc({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { capabilities: { elicitation: {} } } });
+  const elicitCall = (await hub.handleJsonRpc({
+    jsonrpc: '2.0',
+    id: 2,
+    method: 'tools/call',
+    params: { name: 'browser_task', arguments: { goal: '提交订单', startUrl: 'https://shop.test/checkout', dryRun: true } },
+  })).result;
+  assert.equal(elicitCall.isError, undefined);
+  assert.match(elicitedMessages[0], /精确点位/);
+  assert.match(elicitedMessages[0], /POST https:\/\/shop\.test\/api\/orders\/101\/pay/);
 });

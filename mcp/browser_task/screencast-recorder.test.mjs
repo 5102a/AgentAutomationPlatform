@@ -3,7 +3,8 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
-import { encodeRecordingFrames, normalizeRecordVideo, resolveFfmpeg } from './screencast-recorder.mjs';
+import { applyRecordingViewportDpr, encodeRecordingFrames, normalizeRecordVideo, resolveFfmpeg, resolveRecordingQuality } from './screencast-recorder.mjs';
+import { createPairedRecordingController } from './paired-recording.mjs';
 
 test('normalizeRecordVideo validates boolean, object, bounds, and absolute dir', () => {
   const def = path.resolve(tmpdir(), 'aap-rec-default');
@@ -13,13 +14,30 @@ test('normalizeRecordVideo validates boolean, object, bounds, and absolute dir',
   assert.equal(basic.enabled, true);
   assert.equal(basic.maxDurationMs, 120_000);
   assert.equal(basic.format, 'auto');
+  assert.equal(basic.quality, 'high');
   assert.equal(basic.dir, def);
 
-  const custom = normalizeRecordVideo({ maxDurationMs: 45_000, format: 'mp4', aspectRatio: '16:9', speed: 2 }, def);
+  const custom = normalizeRecordVideo({ maxDurationMs: 45_000, format: 'mp4', quality: 'ultra', aspectRatio: '16:9', speed: 2 }, def);
   assert.equal(custom.maxDurationMs, 45_000);
   assert.equal(custom.format, 'mp4');
+  assert.equal(custom.quality, 'ultra');
   assert.equal(custom.speed, 2);
   assert.deepEqual(custom.targetViewport, { width: 1280, height: 720 });
+
+  assert.equal(resolveRecordingQuality('standard').maxWidth, 1280);
+  assert.equal(resolveRecordingQuality('high').maxWidth, 1920);
+  assert.equal(resolveRecordingQuality('ultra').maxWidth, 2560);
+  assert.throws(() => resolveRecordingQuality('bad'), /quality/);
+
+  assert.deepEqual(applyRecordingViewportDpr({ width: 1280, height: 720 }, basic), { width: 1280, height: 720, deviceScaleFactor: 2 });
+  assert.deepEqual(
+    applyRecordingViewportDpr({ width: 1280, height: 720 }, normalizeRecordVideo({ quality: 'standard' }, def)),
+    { width: 1280, height: 720, deviceScaleFactor: 1 },
+  );
+  assert.deepEqual(
+    applyRecordingViewportDpr({ width: 1280, height: 720, deviceScaleFactor: 1 }, basic),
+    { width: 1280, height: 720, deviceScaleFactor: 1 },
+  );
 
   const customRes = normalizeRecordVideo({ resolution: { width: 1441, height: 901 } }, def);
   assert.deepEqual(customRes.targetViewport, { width: 1440, height: 900 });
@@ -27,6 +45,7 @@ test('normalizeRecordVideo validates boolean, object, bounds, and absolute dir',
   assert.throws(() => normalizeRecordVideo({ maxDurationMs: 1000 }, def), /maxDurationMs/);
   assert.throws(() => normalizeRecordVideo({ dir: 'relative/path' }, def), /absolute/);
   assert.throws(() => normalizeRecordVideo({ aspectRatio: 'bad' }, def), /aspectRatio/);
+  assert.throws(() => normalizeRecordVideo({ quality: '4k' }, def), /quality/);
 });
 
 test('encodeRecordingFrames generates html replay without external tools and mp4 when ffmpeg is available', async () => {
@@ -83,6 +102,103 @@ test('encodeRecordingFrames generates html replay without external tools and mp4
       assert.deepEqual(mp4Res.clip, { x: 8, y: 8, width: 32, height: 32 });
       assert.ok(mp4Res.bytes > 200);
     }
+  } finally {
+    await rm(work, { recursive: true, force: true });
+  }
+});
+
+test('paired recording controller keeps action markers without mixing captureScreenshot into screencast frames', async () => {
+  const work = await mkdtemp(path.join(tmpdir(), 'aap-paired-rec-test-'));
+  try {
+    const tinyJpegBase64 = '/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAP//////////////////////////////////////////////////////////////////////////////////////wgALCAABAAEBAREA/8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQABPxA=';
+    const tinyJpeg = Buffer.from(tinyJpegBase64, 'base64');
+    const outDir = path.join(work, 'out');
+    let screenshotCalls = 0;
+    let capturedFramesDir = null;
+    let startRecordingArgs = null;
+    const page = {
+      async evaluate(fn) {
+        return await fn();
+      },
+      async sendCDP(method) {
+        if (method === 'Page.captureScreenshot') {
+          screenshotCalls += 1;
+          return { data: tinyJpegBase64 };
+        }
+        return {};
+      },
+    };
+    const activeSession = {
+      page,
+      async startRecording(args) {
+        startRecordingArgs = args;
+        capturedFramesDir = args.framesDir;
+      },
+      async stopRecording() {
+        const f1 = path.join(capturedFramesDir, 'frame-00001.jpg');
+        const f2 = path.join(capturedFramesDir, 'frame-00002.jpg');
+        const f3 = path.join(capturedFramesDir, 'frame-00003.jpg');
+        await writeFile(f1, tinyJpeg);
+        await writeFile(f2, tinyJpeg);
+        await writeFile(f3, tinyJpeg);
+        return {
+          frames: [
+            { file: f1, timestampMs: 2000 },
+            { file: f2, timestampMs: 2100 },
+            { file: f3, timestampMs: 2200 },
+          ],
+          truncatedByLimit: false,
+        };
+      },
+    };
+    const ctrl = createPairedRecordingController({
+      config: {
+        configFile: path.join(work, 'local.json'),
+        recordVideo: { enabled: true, mode: 'auto', maxDurationMs: 30_000, dir: outDir, format: 'html', speed: 1, showCursor: true, showActionHud: true },
+      },
+      getActiveSession: () => activeSession,
+    });
+
+    await ctrl.start(page);
+    assert.equal(screenshotCalls, 1, 'start captures one fallback anchor screenshot');
+    assert.equal(startRecordingArgs?.quality, 92, 'default high quality passes JPEG quality 92');
+    assert.equal(startRecordingArgs?.maxWidth, 1920, 'default high quality caps capture at 1920x1080');
+    assert.equal(startRecordingArgs?.maxHeight, 1080);
+    await ctrl.captureKeyframe(page, 'pre', { op: 'click' });
+    await ctrl.captureKeyframe(page, 'post', { op: 'click' });
+    await ctrl.captureKeyframe(page, 'pre', { op: 'fill' });
+    await ctrl.captureKeyframe(page, 'post', { op: 'fill' });
+    assert.equal(screenshotCalls, 1, 'intermediate pre/post markers must not trigger Page.captureScreenshot');
+
+    const saved = await ctrl.finalize();
+    assert.ok(saved, 'finalize must produce recording output');
+    assert.equal(saved.quality, 'high');
+    assert.equal(screenshotCalls, 1, 'finalize must not capture redundant end screenshot when screencast has frames');
+    assert.equal(saved.frames, 3, 'encoded output must exclusively use the 3 homogeneous screencast frames without mixing start anchor');
+    assert.equal(saved.actionMarkerCount, 4, 'timeline markers for all pre/post actions are still preserved');
+
+    // Static page fallback: when screencast returns 0 frames, fall back cleanly to the anchor screenshot
+    screenshotCalls = 0;
+    const staticSession = {
+      page,
+      async startRecording({ framesDir }) {
+        capturedFramesDir = framesDir;
+      },
+      async stopRecording() {
+        return { frames: [], truncatedByLimit: false };
+      },
+    };
+    const staticCtrl = createPairedRecordingController({
+      config: {
+        configFile: path.join(work, 'local.json'),
+        recordVideo: { enabled: true, mode: 'auto', maxDurationMs: 30_000, dir: outDir, format: 'html', speed: 1, showCursor: true, showActionHud: true },
+      },
+      getActiveSession: () => staticSession,
+    });
+    await staticCtrl.start(page);
+    const staticSaved = await staticCtrl.finalize();
+    assert.ok(staticSaved, 'static page fallback must still produce a valid recording');
+    assert.equal(staticSaved.frames, 1, 'static fallback uses the homogeneous start anchor screenshot');
   } finally {
     await rm(work, { recursive: true, force: true });
   }

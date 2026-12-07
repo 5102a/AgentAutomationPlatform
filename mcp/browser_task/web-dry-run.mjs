@@ -3,10 +3,149 @@ import { sanitizeReplayUrl } from '../shared/recipe-compiler.mjs';
 
 export const DRY_RUN_INTERCEPT_STATUS = 428;
 export const READ_ONLY_SHIELD_STATUS = 403;
+export const SCOPE_VIOLATION_STATUS = 403;
+export const SCOPE_VIOLATION_HEADER = 'x-aap-scope-violation';
 export const DRY_RUN_METHODS = ['POST', 'PUT', 'PATCH', 'DELETE'];
+
+/**
+ * 动态噪声键名正则：用于计算业务载荷摘要时自动剔除前端每次请求自动变化的时间戳/Nonce/追踪 ID 等字段，
+ * 避免误杀合法重入，同时严格锁死业务字段（如订单号、金额、收款人、目标 ID）。
+ */
+export const DYNAMIC_NOISE_KEY_RE = /^(?:timestamp|ts|_ts|_t|time|nonce|requestid|request_id|reqid|req_id|traceid|trace_id|correlationid|correlation_id|clientid|client_id|sessionnonce|csrf_?token|xsrf_?token|_csrf|idempotency_?key|event_?id|sent_?at|created_?at|client_?time|random|rand|cache_?bust|cb)$/i;
 
 const SENSITIVE_FIELD_RE = /(?:pass(?:word|wd)?|pwd|secret|token|cookie|auth|api[_-]?key|card|cvv|cvc|ssn|pin|credential)/i;
 const JWT_RE = /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{8,}\b/g;
+
+/**
+ * 零外部依赖纯 JS SHA-256（与 node:crypto 结果逐比特一致），供宿主与 Native Host node:vm 沙箱共享单一事实源。
+ */
+export function sha256HexPure(input) {
+  const bytes = new TextEncoder().encode(String(input ?? ''));
+  const K = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+  ];
+  let h0 = 0x6a09e667, h1 = 0xbb67ae85, h2 = 0x3c6ef372, h3 = 0xa54ff53a;
+  let h4 = 0x510e527f, h5 = 0x9b05688c, h6 = 0x1f83d9ab, h7 = 0x5be0cd19;
+  const bitLen = bytes.length * 8;
+  const paddedLen = Math.ceil((bytes.length + 9) / 64) * 64;
+  const padded = new Uint8Array(paddedLen);
+  padded.set(bytes);
+  padded[bytes.length] = 0x80;
+  const dv = new DataView(padded.buffer);
+  dv.setUint32(paddedLen - 8, Math.floor(bitLen / 0x100000000), false);
+  dv.setUint32(paddedLen - 4, bitLen >>> 0, false);
+  const w = new Uint32Array(64);
+  for (let off = 0; off < paddedLen; off += 64) {
+    for (let i = 0; i < 16; i += 1) w[i] = dv.getUint32(off + i * 4, false);
+    for (let i = 16; i < 64; i += 1) {
+      const s0 = ((w[i - 15] >>> 7) | (w[i - 15] << 25)) ^ ((w[i - 15] >>> 18) | (w[i - 15] << 14)) ^ (w[i - 15] >>> 3);
+      const s1 = ((w[i - 2] >>> 17) | (w[i - 2] << 15)) ^ ((w[i - 2] >>> 19) | (w[i - 2] << 13)) ^ (w[i - 2] >>> 10);
+      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+    }
+    let a = h0, b = h1, c = h2, d = h3, e = h4, f = h5, g = h6, h = h7;
+    for (let i = 0; i < 64; i += 1) {
+      const S1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
+      const ch = (e & f) ^ ((~e) & g);
+      const t1 = (h + S1 + ch + K[i] + w[i]) >>> 0;
+      const S0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const t2 = (S0 + maj) >>> 0;
+      h = g; g = f; f = e; e = (d + t1) >>> 0; d = c; c = b; b = a; a = (t1 + t2) >>> 0;
+    }
+    h0 = (h0 + a) >>> 0; h1 = (h1 + b) >>> 0; h2 = (h2 + c) >>> 0; h3 = (h3 + d) >>> 0;
+    h4 = (h4 + e) >>> 0; h5 = (h5 + f) >>> 0; h6 = (h6 + g) >>> 0; h7 = (h7 + h) >>> 0;
+  }
+  return [h0, h1, h2, h3, h4, h5, h6, h7].map(n => n.toString(16).padStart(8, '0')).join('');
+}
+
+/**
+ * 纯函数业务载荷特征提取器（单一事实源，同时供宿主与 VM 沙箱复用）：
+ * 自动剔除动态噪声键（timestamp/nonce/requestId/_t 等）、规范化排序并生成脱敏 SHA-256 业务值摘要。
+ */
+export function extractBusinessPayloadProfile(rawPostData, contentType = '', hashFn = sha256HexPure) {
+  const noiseRe = /^(?:timestamp|ts|_ts|_t|time|nonce|requestid|request_id|reqid|req_id|traceid|trace_id|correlationid|correlation_id|clientid|client_id|sessionnonce|csrf_?token|xsrf_?token|_csrf|idempotency_?key|event_?id|sent_?at|created_?at|client_?time|random|rand|cache_?bust|cb)$/i;
+  const raw = typeof rawPostData === 'string' ? rawPostData : '';
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { bodyKeys: [], businessValueDigest: 'bv_empty' };
+  }
+  const ct = String(contentType || '').toLowerCase();
+  const cleanJson = (val, depth = 0) => {
+    if (depth > 8 || val === null || val === undefined) return val;
+    if (Array.isArray(val)) return val.map(v => cleanJson(v, depth + 1));
+    if (typeof val === 'object') {
+      const out = {};
+      for (const k of Object.keys(val).sort()) {
+        if (noiseRe.test(k)) continue;
+        out[k] = cleanJson(val[k], depth + 1);
+      }
+      return out;
+    }
+    return val;
+  };
+  if (ct.includes('multipart/form-data')) {
+    const fields = [];
+    const keySet = new Set();
+    const re = /content-disposition\s*:[^\r\n]*\bname="([^"]+)"(?:[^\r\n]*\bfilename="([^"]*)")?/gi;
+    let m;
+    while ((m = re.exec(raw)) !== null) {
+      const name = String(m[1] || '').trim();
+      if (!name || noiseRe.test(name)) continue;
+      keySet.add(name);
+      fields.push(`${name}=${m[2] !== undefined ? `file:${m[2]}` : 'field'}`);
+    }
+    fields.sort();
+    const keys = [...keySet].sort().slice(0, 40);
+    const canonical = fields.length > 0 ? `multipart:${fields.join('&')}` : 'multipart:opaque';
+    return { bodyKeys: keys, businessValueDigest: `bv_${hashFn(canonical).slice(0, 24)}` };
+  }
+  if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      const isGqlObj = parsed && typeof parsed === 'object' && !Array.isArray(parsed) && typeof parsed.query === 'string';
+      const cleaned = isGqlObj
+        ? {
+            operationName: typeof parsed.operationName === 'string' ? parsed.operationName.trim() : '',
+            query: parsed.query.replace(/\s+/g, ' ').trim(),
+            ...(parsed.variables !== undefined ? { variables: cleanJson(parsed.variables, 1) } : {}),
+          }
+        : cleanJson(parsed, 0);
+      const bodyKeys = parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+        ? Object.keys(parsed).filter(k => !noiseRe.test(k)).sort().slice(0, 40)
+        : [];
+      return { bodyKeys, businessValueDigest: `bv_${hashFn(`json:${JSON.stringify(cleaned)}`).slice(0, 24)}` };
+    } catch {}
+  }
+  const isFormUrlEncoded = ct.includes('application/x-www-form-urlencoded') || (
+    !trimmed.startsWith('<')
+    && !trimmed.includes('\n')
+    && !trimmed.includes('\r')
+    && /^[A-Za-z0-9_.~%\-[\]+]+=[A-Za-z0-9_.~%\-+/:@,!$'()*;]*(?:&[A-Za-z0-9_.~%\-[\]+]+=[A-Za-z0-9_.~%\-+/:@,!$'()*;]*)*$/.test(trimmed)
+  );
+  if (isFormUrlEncoded) {
+    try {
+      const params = new URLSearchParams(trimmed);
+      const pairs = [];
+      const keySet = new Set();
+      for (const [k, v] of params.entries()) {
+        if (noiseRe.test(k)) continue;
+        keySet.add(k);
+        pairs.push([k, v]);
+      }
+      pairs.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : (a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0)));
+      const keys = [...keySet].sort().slice(0, 40);
+      return { bodyKeys: keys, businessValueDigest: `bv_${hashFn(`form:${JSON.stringify(pairs)}`).slice(0, 24)}` };
+    } catch {}
+  }
+  return { bodyKeys: [], businessValueDigest: `bv_${hashFn(`text:${trimmed}`).slice(0, 24)}` };
+}
 
 function matchSimpleWildcard(pattern, value) {
   const escaped = String(pattern ?? '').replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*');
@@ -470,6 +609,8 @@ function extractRequestsByStatus(diagnostics, targetStatus, targetHeader) {
       allowReadOnlyQueries: false,
     });
     const { bodyKeys, preview } = redactDryRunBody(item?.postData || '');
+    const lowerItemHeaders = toLowerHeaders(item?.headers);
+    const payloadProfile = extractBusinessPayloadProfile(item?.postData || '', lowerItemHeaders['content-type'] || '');
     out.push({
       method,
       url: cleanUrl,
@@ -477,6 +618,8 @@ function extractRequestsByStatus(diagnostics, targetStatus, targetHeader) {
       classification: classified.classification,
       ...(classified.operationName ? { operationName: classified.operationName } : {}),
       bodyKeys,
+      businessBodyKeys: payloadProfile.bodyKeys,
+      businessValueDigest: payloadProfile.businessValueDigest,
       ...(preview ? { preview } : {}),
     });
   }
@@ -495,6 +638,222 @@ export function extractDryRunIntercepts(diagnostics) {
  */
 export function extractReadOnlyBlockedWrites(diagnostics) {
   return extractRequestsByStatus(diagnostics, READ_ONLY_SHIELD_STATUS, 'x-aap-readonly-shield');
+}
+
+/**
+ * 提取授权点位写锁（Authorized Write-Gate, 403）物理拦截到的越权或超次写请求。
+ */
+export function extractScopeViolations(diagnostics) {
+  const captured = Array.isArray(diagnostics?.capturedRequests) ? diagnostics.capturedRequests : [];
+  const out = [];
+  for (const item of captured) {
+    if (!item || typeof item !== 'object') continue;
+    const respHeaders = toLowerHeaders(item.responseHeaders ?? item.response?.headers);
+    if (!isTruthyHeaderFlag(respHeaders[SCOPE_VIOLATION_HEADER])) continue;
+    const method = String(item.method || '').toUpperCase();
+    const cleanUrl = sanitizeReplayUrl(item.url || '') || String(item.url || '').slice(0, 300);
+    const reason = respHeaders['x-aap-scope-reason'] || 'unauthorized_mutation';
+    const { bodyKeys, preview } = redactDryRunBody(item.postData || '');
+    out.push({
+      method,
+      url: cleanUrl,
+      reason,
+      bodyKeys,
+      ...(preview ? { preview } : {}),
+    });
+  }
+  return out;
+}
+
+/**
+ * 从 Dry-Run 截获的副作用全景构建精确点位授权范围（grantScope）。
+ * 同一（method, origin, pathname, operationName, bodyKeys, businessValueDigest）合并累加 maxCount（默认 1，上限 5）。
+ */
+export function buildGrantScopeFromSideEffects(sideEffectSummary, { allowExtraOrigins = [], allowDownloadRedirectOrigins = [] } = {}) {
+  const httpWrites = Array.isArray(sideEffectSummary?.httpWrites) ? sideEffectSummary.httpWrites : [];
+  const wsMutations = Array.isArray(sideEffectSummary?.wsMutations) ? sideEffectSummary.wsMutations : [];
+  const buckets = new Map();
+  for (const item of httpWrites) {
+    if (!item || !item.method || !item.origin || !item.pathname) continue;
+    const method = String(item.method).toUpperCase();
+    if (!DRY_RUN_METHODS.includes(method)) continue;
+    const bodyKeys = Array.isArray(item.businessBodyKeys)
+      ? [...item.businessBodyKeys].sort()
+      : (Array.isArray(item.bodyKeys) ? item.bodyKeys.filter(k => !DYNAMIC_NOISE_KEY_RE.test(k)).sort() : []);
+    const operationName = item.operationName || '';
+    const businessValueDigest = item.businessValueDigest || '';
+    const dedupeKey = JSON.stringify([method, item.origin, item.pathname, operationName, bodyKeys, businessValueDigest]);
+    const existing = buckets.get(dedupeKey);
+    if (existing) {
+      existing.maxCount = Math.min(5, existing.maxCount + 1);
+    } else if (buckets.size < 10) {
+      buckets.set(dedupeKey, {
+        method,
+        origin: item.origin,
+        pathname: item.pathname,
+        ...(operationName ? { operationName } : {}),
+        ...(item.classification ? { classification: item.classification } : {}),
+        bodyKeys,
+        ...(businessValueDigest ? { businessValueDigest } : {}),
+        maxCount: 1,
+      });
+    }
+  }
+  const allowedWrites = [...buckets.values()];
+  const allowWsMutations = Math.min(5, wsMutations.length);
+  const hasAny = allowedWrites.length > 0
+    || allowWsMutations > 0
+    || allowExtraOrigins.length > 0
+    || allowDownloadRedirectOrigins.length > 0;
+  if (!hasAny) return null;
+  return {
+    version: 1,
+    ...(allowedWrites.length > 0 ? { allowedWrites } : {}),
+    ...(allowWsMutations > 0 ? { allowWsMutations } : {}),
+    ...(allowExtraOrigins.length > 0 ? { allowExtraOrigins } : {}),
+    ...(allowDownloadRedirectOrigins.length > 0 ? { allowDownloadRedirectOrigins } : {}),
+  };
+}
+
+function compactFnSource(fn) {
+  return fn.toString()
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .replace(/^\s*\/\/.*$/gm, '')
+    .replace(/^\s+/gm, '')
+    .replace(/\n{2,}/g, '\n')
+    .trim();
+}
+
+function buildAuthorizedWriteGateHandler({ method, allowedWrites, allowReadOnlyQueries, readOnlyUrlPatterns }) {
+  const rulesJson = JSON.stringify(
+    (Array.isArray(allowedWrites) ? allowedWrites : [])
+      .filter(r => String(r?.method || '').toUpperCase() === method)
+      .map((r, idx) => ({
+        id: `${method}_${idx}`,
+        origin: r.origin,
+        pathname: r.pathname,
+        operationName: r.operationName || '',
+        bodyKeys: Array.isArray(r.bodyKeys) ? [...r.bodyKeys].sort() : [],
+        businessValueDigest: r.businessValueDigest || '',
+        maxCount: Number.isInteger(r.maxCount) && r.maxCount >= 1 ? r.maxCount : 1,
+      })),
+  );
+  const patternsJson = JSON.stringify(
+    Array.isArray(readOnlyUrlPatterns) ? readOnlyUrlPatterns.filter(p => typeof p === 'string' && p.trim()).slice(0, 16) : [],
+  );
+  const isPost = method === 'POST';
+  const postGuardBlock = isPost ? `
+    const allowReadOnly = ${Boolean(allowReadOnlyQueries)};
+    const readOnlyPatterns = ${patternsJson};
+    const inspectGraphqlPayload = ${compactFnSource(inspectGraphqlPayload)};
+    if (!ct.includes('multipart/form-data') && resType !== 'ping' && request.json && typeof request.json === 'object') {
+      const gql = inspectGraphqlPayload(request.json);
+      if (gql) {
+        if (gql.operationName) operationName = gql.operationName;
+        if (gql.kind === 'query' && allowReadOnly) return { action: 'continue' };
+      }
+    }
+    if (readOnlyPatterns.length > 0 && !ct.includes('multipart/form-data') && resType !== 'ping') {
+      for (const pat of readOnlyPatterns) {
+        const re = new RegExp('^' + pat.replace(/[.+?^\${}()|[\\]\\\\]/g, '\\\\$&').replace(/\\*/g, '.*') + '$', 'i');
+        if (re.test(urlStr)) return { action: 'continue' };
+      }
+    }` : '';
+  return `({ request, state }) => {
+    const rules = ${rulesJson};
+    const sha256HexPure = ${compactFnSource(sha256HexPure)};
+    const extractBusinessPayloadProfile = ${compactFnSource(extractBusinessPayloadProfile)};
+    const urlStr = String(request.url || '');
+    const ct = String(request.headers?.['content-type'] || '').toLowerCase();
+    const resType = String(request.resourceType || '').toLowerCase();
+    let operationName = '';${postGuardBlock}
+    let origin = '';
+    let pathname = '';
+    try {
+      const parsedUrl = new URL(urlStr);
+      origin = parsedUrl.origin;
+      pathname = parsedUrl.pathname;
+    } catch {}
+    const profile = extractBusinessPayloadProfile(request.postData || '', ct, sha256HexPure);
+    const reqKeysJson = JSON.stringify(profile.bodyKeys);
+    if (!state.__aapGrantUsage) state.__aapGrantUsage = {};
+    let endpointMatched = false;
+    let exhausted = false;
+    for (let i = 0; i < rules.length; i += 1) {
+      const r = rules[i];
+      if (r.origin !== origin || r.pathname !== pathname || r.operationName !== operationName) continue;
+      endpointMatched = true;
+      if (JSON.stringify(r.bodyKeys) !== reqKeysJson) continue;
+      if (r.businessValueDigest && r.businessValueDigest !== profile.businessValueDigest) continue;
+      const used = Number(state.__aapGrantUsage[r.id] || 0);
+      if (used < r.maxCount) {
+        state.__aapGrantUsage[r.id] = used + 1;
+        return { action: 'continue' };
+      }
+      exhausted = true;
+    }
+    const reason = exhausted ? 'quota_exceeded' : (endpointMatched ? 'payload_mismatch' : 'unauthorized_mutation');
+    return {
+      action: 'fulfill',
+      status: ${SCOPE_VIOLATION_STATUS},
+      headers: {
+        'content-type': 'application/json',
+        '${SCOPE_VIOLATION_HEADER}': '1',
+        'x-aap-scope-reason': reason,
+      },
+      body: {
+        aapScopeViolationBlocked: true,
+        reason,
+        method: ${JSON.stringify(method)},
+        origin,
+        pathname,
+        operationName,
+        bodyKeys: profile.bodyKeys,
+        businessValueDigest: profile.businessValueDigest,
+        message: reason === 'quota_exceeded'
+          ? 'Blocked by AAP Authorized Write-Gate: authorized write quota already exhausted.'
+          : reason === 'payload_mismatch'
+            ? 'Blocked by AAP Authorized Write-Gate: request payload deviated from the user-authorized point.'
+            : 'Blocked by AAP Authorized Write-Gate: outgoing mutation is outside the user-authorized scope.',
+      },
+    };
+  }`;
+}
+
+/**
+ * 构造授权执行期的 CDP 协议层“点位白名单写锁”（Authorized Write-Gate）：
+ * - 放行 GET/HEAD/OPTIONS、GraphQL Query 与白名单只读查询；
+ * - 仅精准放行 grantScope.allowedWrites 中授权的写点位（校验 method + origin + pathname + operationName + 业务键 + 去噪声业务值摘要 + maxCount）；
+ * - 任何越界写、篡改载荷或超次重放均在发出后端前以 403 (x-aap-scope-violation) 物理阻断。
+ */
+export function buildAuthorizedWriteGateRoutes({
+  grantScope,
+  urlPattern = '*',
+  existingMockRoutes = [],
+  allowReadOnlyQueries = true,
+  readOnlyUrlPatterns = [],
+} = {}) {
+  const allowedWrites = Array.isArray(grantScope?.allowedWrites) ? grantScope.allowedWrites : [];
+  const userRoutes = Array.isArray(existingMockRoutes) ? existingMockRoutes : [];
+  const gateRoutes = DRY_RUN_METHODS.map(method => ({
+    urlPattern,
+    method,
+    stage: 'request',
+    status: SCOPE_VIOLATION_STATUS,
+    headers: {
+      'content-type': 'application/json',
+      [SCOPE_VIOLATION_HEADER]: '1',
+    },
+    autoCors: true,
+    handler: buildAuthorizedWriteGateHandler({
+      method,
+      allowedWrites,
+      allowReadOnlyQueries,
+      readOnlyUrlPatterns,
+    }),
+  }));
+  const maxUserRoutes = Math.max(0, MAX_COMBINED_MOCK_ROUTES - gateRoutes.length);
+  return [...gateRoutes, ...userRoutes.slice(0, maxUserRoutes)];
 }
 
 /**

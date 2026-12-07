@@ -22,12 +22,61 @@ const ASPECT_PRESETS = {
   '9:16': { width: 406, height: 720 },
 };
 
+export const RECORDING_QUALITY_PRESETS = Object.freeze({
+  standard: Object.freeze({
+    name: 'standard',
+    deviceScaleFactor: 1,
+    jpegQuality: 82,
+    maxWidth: 1280,
+    maxHeight: 720,
+    crfH264: '23',
+    presetH264: 'veryfast',
+    crfVp9: '32',
+  }),
+  high: Object.freeze({
+    name: 'high',
+    deviceScaleFactor: 2,
+    jpegQuality: 92,
+    maxWidth: 1920,
+    maxHeight: 1080,
+    crfH264: '17',
+    presetH264: 'fast',
+    crfVp9: '24',
+  }),
+  ultra: Object.freeze({
+    name: 'ultra',
+    deviceScaleFactor: 2,
+    jpegQuality: 96,
+    maxWidth: 2560,
+    maxHeight: 1440,
+    crfH264: '14',
+    presetH264: 'medium',
+    crfVp9: '18',
+  }),
+});
+
+export function resolveRecordingQuality(input = 'high') {
+  const key = input === undefined || input === null || input === '' ? 'high' : String(input).trim().toLowerCase();
+  const preset = RECORDING_QUALITY_PRESETS[key];
+  if (!preset) {
+    throw new Error(`Unsupported recordVideo.quality: ${input}. Expected "standard", "high", or "ultra".`);
+  }
+  return preset;
+}
+
+export function applyRecordingViewportDpr(viewport, recordVideo) {
+  if (!viewport) return undefined;
+  if (viewport.deviceScaleFactor !== undefined || !recordVideo?.enabled) return viewport;
+  const preset = resolveRecordingQuality(recordVideo.quality);
+  return { ...viewport, deviceScaleFactor: preset.deviceScaleFactor };
+}
+
 export function resolveRecordingDimensions({ aspectRatio = 'auto', resolution } = {}) {
   if (resolution) {
     const w = Math.round(Number(resolution.width));
     const h = Math.round(Number(resolution.height));
-    if (!Number.isFinite(w) || !Number.isFinite(h) || w < 320 || w > 1920 || h < 320 || h > 1200) {
-      throw new Error('recordVideo.resolution requires width in 320..1920 and height in 320..1200.');
+    if (!Number.isFinite(w) || !Number.isFinite(h) || w < 320 || w > 2560 || h < 320 || h > 1440) {
+      throw new Error('recordVideo.resolution requires width in 320..2560 and height in 320..1440.');
     }
     return { width: w - (w % 2), height: h - (h % 2) };
   }
@@ -68,6 +117,7 @@ export function normalizeRecordVideo(input, defaultDir) {
       maxDurationMs: DEFAULT_MAX_RECORDING_MS,
       dir: defaultDir,
       format: 'auto',
+      quality: 'high',
       speed: 'auto',
       showCursor: true,
       showActionHud: true,
@@ -89,6 +139,7 @@ export function normalizeRecordVideo(input, defaultDir) {
   if (!['auto', 'mp4', 'webm', 'html'].includes(format)) {
     throw new Error(`Unsupported recordVideo.format: ${format}`);
   }
+  const quality = resolveRecordingQuality(input.quality).name;
   const rawSpeed = input.speed === undefined ? 'auto' : input.speed;
   if (rawSpeed !== 'auto') {
     const num = Number(rawSpeed);
@@ -109,6 +160,7 @@ export function normalizeRecordVideo(input, defaultDir) {
     maxDurationMs,
     dir,
     format,
+    quality,
     speed,
     showCursor,
     showActionHud,
@@ -119,7 +171,8 @@ export function normalizeRecordVideo(input, defaultDir) {
   };
 }
 
-export async function encodeRecordingFrames({ frames, framesDir, outDir, format = 'auto', speed = 'auto', maxDurationMs, truncatedByLimit = false, clip, viewport, markers }) {
+export async function encodeRecordingFrames({ frames, framesDir, outDir, format = 'auto', quality = 'high', speed = 'auto', maxDurationMs, truncatedByLimit = false, clip, viewport, markers }) {
+  const qualityPreset = resolveRecordingQuality(quality);
   let vfFilter = 'pad=ceil(iw/2)*2:ceil(ih/2)*2';
   if (clip && viewport?.width > 0 && viewport?.height > 0) {
     const rx = Math.max(0, Math.min(0.95, clip.x / viewport.width));
@@ -143,8 +196,10 @@ export async function encodeRecordingFrames({ frames, framesDir, outDir, format 
     speed,
     minFrameMs: 20,
     fallbackMs: 200,
-    crfH264: '24',
-    crfVp9: '34',
+    crfH264: qualityPreset.crfH264,
+    presetH264: qualityPreset.presetH264,
+    crfVp9: qualityPreset.crfVp9,
+    colorSpace: 'bt709',
     timeoutMs: 60_000,
   });
   if (!encoded) return null;
@@ -180,6 +235,7 @@ export async function encodeRecordingFrames({ frames, framesDir, outDir, format 
   return {
     path: encoded.path,
     format: encoded.format,
+    quality: qualityPreset.name,
     frames: encoded.frameCount,
     durationMs: encoded.durationMs,
     speed: encoded.speed,

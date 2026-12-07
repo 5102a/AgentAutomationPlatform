@@ -14,7 +14,7 @@ export function isCoordinatePointerOp(op) {
  * 经 CDP Input.dispatchMouseEvent 派发真实坐标级鼠标点击、拖拽或滚轮事件，
  * 专为 Canvas / SVG / 流程图连线 / 表格列宽调整 / 富文本划词等弱 DOM 交互场景设计。
  */
-export async function dispatchPointerAction(page, action, { signal } = {}) {
+export async function dispatchPointerAction(page, action, { signal, humanize } = {}) {
   if (typeof page?.sendCDP !== 'function') {
     throw new Error(`POINTER_ACTION_UNSUPPORTED: "${action?.op}" requires CDP sendCDP support.`);
   }
@@ -32,6 +32,12 @@ export async function dispatchPointerAction(page, action, { signal } = {}) {
     const button = action.button || 'left';
     const buttons = BUTTON_MASK[button] ?? 1;
     const clickCount = Math.max(1, Math.min(3, Number(action.clickCount) || 1));
+    if (humanize?.config?.enabled) {
+      const visualOp = button === 'right' ? 'right_click' : clickCount >= 2 ? 'dblclick' : 'click';
+      await humanize.clickAt(x, y, { op: visualOp, button, clickCount });
+      await humanize.postActionPause();
+      return { op: 'pointer_click', x, y, button, clickCount };
+    }
     await send('mouseMoved', { x, y, button: 'none', buttons: 0 });
     for (let c = 1; c <= clickCount; c += 1) {
       signal?.throwIfAborted();
@@ -51,6 +57,14 @@ export async function dispatchPointerAction(page, action, { signal } = {}) {
     const button = action.button || 'left';
     const buttons = BUTTON_MASK[button] ?? 1;
     const steps = Math.max(2, Math.min(40, Number(action.steps) || 10));
+    if (humanize?.config?.enabled) {
+      await humanize.dragPath({ x: fromX, y: fromY }, { x: toX, y: toY }, {
+        button,
+        ...(action.steps !== undefined ? { steps } : {}),
+      });
+      await humanize.postActionPause();
+      return { op: 'pointer_drag', fromX, fromY, toX, toY, steps, button };
+    }
 
     await send('mouseMoved', { x: fromX, y: fromY, button: 'none', buttons: 0 });
     await send('mousePressed', { x: fromX, y: fromY, button, buttons, clickCount: 1 });
@@ -85,6 +99,11 @@ export async function dispatchPointerAction(page, action, { signal } = {}) {
     const y = Math.round(Number(action.y));
     const deltaX = Math.round(Number(action.deltaX ?? 0));
     const deltaY = Math.round(Number(action.deltaY ?? 0));
+    if (humanize?.config?.enabled) {
+      await humanize.wheelAt(x, y, deltaX, deltaY);
+      await humanize.postActionPause(0.7);
+      return { op: 'pointer_wheel', x, y, deltaX, deltaY };
+    }
     await send('mouseMoved', { x, y, button: 'none', buttons: 0 });
     await send('mouseWheel', { x, y, deltaX, deltaY });
     return { op: 'pointer_wheel', x, y, deltaX, deltaY };

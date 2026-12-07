@@ -199,6 +199,33 @@ test('a refused redirect leaves no downloaded file or temporary output', async (
   }
 });
 
+test('fetchPairedDownload forwards authorized redirect origins and still rejects unauthorized redirect targets', async () => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'aap-paired-redirect-grant-'));
+  try {
+    const target = { href: 'https://example.test/report', filename: 'report.csv', xpath: '/a', downloadAttribute: 'report.csv' };
+    const bytes = Buffer.from('ok,1\n');
+    let seenAuthorized = null;
+    const okRes = await fetchPairedDownload({
+      evaluate: async (_fn, args) => {
+        seenAuthorized = args.authorizedOrigins;
+        return { base64: bytes.toString('base64'), contentType: 'text/csv' };
+      },
+    }, target, 'https://example.test/start', directory, AbortSignal.timeout(5000), {
+      allowedRedirectOrigins: ['https://cdn.example.test'],
+    });
+    assert.deepEqual(seenAuthorized, ['https://cdn.example.test']);
+    assert.equal(okRes.bytes, bytes.length);
+
+    await assert.rejects(fetchPairedDownload({
+      evaluate: async () => ({ redirectBlocked: true, targetOrigin: 'https://evil.example.test' }),
+    }, target, 'https://example.test/start', directory, AbortSignal.timeout(5000), {
+      allowedRedirectOrigins: ['https://cdn.example.test'],
+    }), /DOWNLOAD_REDIRECT_BLOCKED.*evil\.example\.test/);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 test('formatPairedSnapshot appends live control state tags inline without duplicating existing text', () => {
   const tree = [
     '[0-0] RootWebArea: Form',

@@ -7,6 +7,9 @@ const traceRef = id => typeof id === 'string' && /^\s*\[?\d+(?:-\d+)*\]?\s*$/u.t
 
 const targetError = /^(?:StagehandFacadeInputError:\s*)?(TARGET_IDENTITY_CHANGED|TARGET_UNAVAILABLE) \((\d+) actions dispatched\)/;
 const preDispatchRejectedError = /^(?:StagehandFacadeInputError:\s*)?(?:PRE_DISPATCH_REJECTED \(0 actions dispatched\)|Provide exactly one of |INVALID_WAIT_SELECTOR:|Upload file (?:path must be absolute|does not exist):)/;
+const pointApprovalError = /^(?:StagehandFacadeInputError:\s*)?POINT_APPROVAL_REQUIRED \((\d+) actions dispatched\):/;
+const pointPolicyDeniedError = /^(?:StagehandFacadeInputError:\s*)?POINT_POLICY_DENIED \((\d+) actions dispatched\):/;
+const originOutsideError = /Browser went outside the site registered for this session \(actual=(https?:\/\/[^,\s)]+)/i;
 const authRedirectError = /^(?:StagehandFacadeInputError:\s*)?AUTH_REDIRECT_REQUIRED:/;
 const snapshotChangedError = /^(?:StagehandFacadeInputError:\s*)?SNAPSHOT_CHANGED:/;
 
@@ -48,6 +51,129 @@ const NON_MUTATING_PRESS_KEYS = new Set([
   'arrowdown', 'arrowup', 'arrowleft', 'arrowright',
   'home', 'end', 'tab', 'shift+tab',
 ]);
+
+const DOM_POINT_CHECK_OPS = new Set(['click', 'dblclick', 'right_click', 'upload', 'drag']);
+const DOM_POINT_SUBMIT_KEYS = new Set(['enter', 'return', 'space', ' ']);
+
+/**
+ * 从元素 identity 提取仅属于目标控件自身的业务标签（不拼接祖先整行文案，避免同表相邻按钮误杀）。
+ */
+export function extractElementPointLabel(identity) {
+  if (!identity || typeof identity !== 'object') return '';
+  const parts = [];
+  if (typeof identity.text === 'string' && identity.text.trim()) {
+    parts.push(identity.text.replace(/\s+/g, ' ').trim());
+  }
+  if (Array.isArray(identity.attributes)) {
+    for (const pair of identity.attributes) {
+      if (!Array.isArray(pair) || pair.length < 2) continue;
+      const [attr, val] = pair;
+      if (typeof val !== 'string' || !val.trim()) continue;
+      if (/^(?:aria-label|title|name|value|data-testid|id)$/i.test(String(attr))) {
+        parts.push(val.replace(/\s+/g, ' ').trim());
+      }
+    }
+  }
+  return [...new Set(parts)].join(' ').slice(0, 240);
+}
+
+/**
+ * 判断动作是否应接受 DOM 控件级高危点位守卫评估（排除只读滚动/悬停与普通输入填充）。
+ */
+export function isPointGuardEligibleAction(action) {
+  if (!action || typeof action !== 'object') return false;
+  if (DOM_POINT_CHECK_OPS.has(action.op)) return true;
+  if (action.op === 'press') {
+    const key = typeof action.key === 'string' ? action.key.trim().toLowerCase() : '';
+    return DOM_POINT_SUBMIT_KEYS.has(key);
+  }
+  return false;
+}
+
+/**
+ * 创建会话级 DOM 点位授权配额跟踪器：
+ * - 命中 policy_rules 时检查 grantScope.allowedActions（精确匹配 op + origin + pathname + selector/label 且未超次）
+ *   或入口已核准的 approvedRuleId（限 1 次点位放行）；
+ * - 未命中或配额耗尽即要求单点审批，防止一次授权扩权到页面其他按钮或多次重复触发。
+ */
+export function createPointActionGuard({ grantScope = null, policyRules = [] } = {}) {
+  const actionUsage = new Map();
+  const ruleUsage = new Map();
+  const compiledRules = (Array.isArray(policyRules) ? policyRules : [])
+    .filter(r => r && r.enabled !== false && r.action && r.action !== 'allow' && typeof r.matchPattern === 'string')
+    .map(r => {
+      try {
+        return { rule: r, regex: new RegExp(r.matchPattern, 'i') };
+      } catch {
+        return null;
+      }
+    })
+    .filter(Boolean);
+
+  return {
+    evaluate({ op, pageUrl, selector = '', label = '' }) {
+      const cleanLabel = String(label || '').replace(/\s+/g, ' ').trim();
+      if (!cleanLabel || compiledRules.length === 0) return { decision: 'allow' };
+      let matched = null;
+      for (const entry of compiledRules) {
+        if (entry.regex.test(cleanLabel)) {
+          matched = entry.rule;
+          break;
+        }
+      }
+      if (!matched) return { decision: 'allow' };
+      if (matched.action === 'deny') {
+        return { decision: 'deny', matchedRule: matched, label: cleanLabel };
+      }
+      let origin = '';
+      let pathname = '';
+      try {
+        const parsed = new URL(String(pageUrl || ''));
+        origin = parsed.origin;
+        pathname = parsed.pathname;
+      } catch {}
+      const normOp = String(op || '').trim().toLowerCase();
+      const cleanSelector = String(selector || '').trim();
+      const allowedActions = Array.isArray(grantScope?.allowedActions) ? grantScope.allowedActions : [];
+      for (let i = 0; i < allowedActions.length; i += 1) {
+        const rule = allowedActions[i];
+        if (!rule) continue;
+        if (rule.op !== normOp) continue;
+        if (rule.origin && rule.origin !== origin) continue;
+        if (rule.pathname && rule.pathname !== pathname) continue;
+        const targetMatches = rule.selector
+          ? (cleanSelector && rule.selector === cleanSelector)
+          : (rule.label && rule.label.toLowerCase() === cleanLabel.toLowerCase());
+        if (!targetMatches) continue;
+        const used = actionUsage.get(i) ?? 0;
+        const maxCount = Number.isInteger(rule.maxCount) && rule.maxCount >= 1 ? rule.maxCount : 1;
+        if (used < maxCount) {
+          actionUsage.set(i, used + 1);
+          return { decision: 'allow_authorized', matchedRule: matched, grantIndex: i, remaining: maxCount - used - 1 };
+        }
+        return {
+          decision: 'require_approval',
+          reason: 'quota_exceeded',
+          matchedRule: matched,
+          point: { op: normOp, origin, pathname, selector: cleanSelector, label: cleanLabel },
+        };
+      }
+      if (grantScope?.approvedRuleId && grantScope.approvedRuleId === matched.ruleId) {
+        const used = ruleUsage.get(matched.ruleId) ?? 0;
+        if (used < 1) {
+          ruleUsage.set(matched.ruleId, used + 1);
+          return { decision: 'allow_authorized', matchedRule: matched, viaApprovedRuleId: matched.ruleId, remaining: 0 };
+        }
+      }
+      return {
+        decision: 'require_approval',
+        reason: 'unauthorized_point',
+        matchedRule: matched,
+        point: { op: normOp, origin, pathname, selector: cleanSelector, label: cleanLabel },
+      };
+    },
+  };
+}
 
 export function isMutatingAction(action) {
   if (!action || typeof action !== 'object') return true;
@@ -174,10 +300,17 @@ export function guardBrowserTools(trace, ledger, operation, signal, laneHeaders,
       const infrastructure = response.isError && infrastructureError(errText);
       const downloadRedirect = download && response.isError && errText.startsWith('DOWNLOAD_REDIRECT_BLOCKED:');
       const authRedirect = !infrastructure && response.isError && authRedirectError.test(errText);
+      const pointApproval = !infrastructure && response.isError && pointApprovalError.exec(errText);
+      const pointDenied = !infrastructure && response.isError && pointPolicyDeniedError.exec(errText);
+      const originOutside = !infrastructure && !authRedirect && response.isError && originOutsideError.exec(errText);
       const preDispatchRejected = !infrastructure && response.isError && preDispatchRejectedError.test(errText);
       const target = !infrastructure && response.isError && targetError.exec(errText);
       const snapshotChanged = !infrastructure && response.isError && snapshotChangedError.test(errText);
-      const rejected = Boolean((target && Number(target[2]) === 0) || snapshotChanged || preDispatchRejected || authRedirect
+      const rejected = Boolean((target && Number(target[2]) === 0)
+        || (pointApproval && Number(pointApproval[1]) === 0)
+        || (pointDenied && Number(pointDenied[1]) === 0)
+        || (originOutside && !dispatched)
+        || snapshotChanged || preDispatchRejected || authRedirect
         || (batch && response.structuredContent?.effect === 'not_dispatched'));
       if (writes) {
         if (rejected) await ledger.set(dispatched ? 'dispatching' : 'not_dispatched');
@@ -191,6 +324,18 @@ export function guardBrowserTools(trace, ledger, operation, signal, laneHeaders,
         ? downloadRedirect
           ? browserFailure('DOWNLOAD_REDIRECT_BLOCKED', 'browser', errText.slice('DOWNLOAD_REDIRECT_BLOCKED:'.length).trim(),
             'agent', 'Use a different observed, direct download link if the user requested another attempt.', 'unknown')
+        : pointApproval
+          ? browserFailure('POINT_APPROVAL_REQUIRED', 'policy', errText.slice(errText.indexOf(':') + 1).trim(),
+            'human', 'Confirm the intercepted point action via host elicitation or local CLI, then retry with the issued approvalId.', !dispatched ? 'not_dispatched' : 'unknown')
+        : pointDenied
+          ? browserFailure('POINT_POLICY_DENIED', 'policy', errText.slice(errText.indexOf(':') + 1).trim(),
+            'human', 'This control matched a deny safety policy rule. Update the rule via "aap recipe policy-set" only if you explicitly intend to allow it.', !dispatched ? 'not_dispatched' : 'unknown')
+        : originOutside
+          ? {
+              ...browserFailure('ORIGIN_OUTSIDE_SCOPE', 'policy', errText.trim(),
+                'human', 'Approve a single-task origin allowance or add this origin to provider.origins.', !dispatched ? 'not_dispatched' : 'unknown'),
+              targetOrigin: originOutside[1],
+            }
         : authRedirect
           ? browserFailure('USER_ACCESS_REQUIRED', 'access', errText.slice(errText.indexOf('AUTH_REDIRECT_REQUIRED:') + 'AUTH_REDIRECT_REQUIRED:'.length).trim(),
             'human', 'Sign in to the site in the selected Chrome Profile, or add the SSO origin to provider.authOrigins in local.json.', !dispatched ? 'not_dispatched' : 'unknown')

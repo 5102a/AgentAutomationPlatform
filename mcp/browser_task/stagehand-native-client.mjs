@@ -199,11 +199,17 @@ export async function connectStagehandNative(config, { signal = AbortSignal.time
     if (!res.ok) throw new Error(data.error || 'Could not configure dialog handler.');
     return data;
   };
-  const startRecording = async ({ framesDir, maxDurationMs }) => {
+  const startRecording = async ({ framesDir, maxDurationMs, quality, maxWidth, maxHeight }) => {
     const res = await fetch(origin + '/tasks/' + task.id + '/recording/start', {
       method: 'POST',
       headers: { ...headers, 'content-type': 'application/json' },
-      body: JSON.stringify({ framesDir, maxDurationMs }),
+      body: JSON.stringify({
+        framesDir,
+        maxDurationMs,
+        ...(quality !== undefined ? { quality } : {}),
+        ...(maxWidth !== undefined ? { maxWidth } : {}),
+        ...(maxHeight !== undefined ? { maxHeight } : {}),
+      }),
       signal: AbortSignal.timeout(8000),
     });
     const data = await res.json().catch(() => ({}));

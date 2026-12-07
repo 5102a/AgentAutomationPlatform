@@ -471,7 +471,8 @@ async function handleNative(message) {
         } else if (rec.frames.length < 3600) {
           const seq = ++rec.seq;
           const file = path.join(rec.framesDir, `frame-${String(seq).padStart(5, '0')}.jpg`);
-          const timestampMs = now;
+          const timestampMs = Math.max((rec.lastTimestampMs ?? 0) + 1, now);
+          rec.lastTimestampMs = timestampMs;
           const entry = { file, timestampMs };
           rec.frames.push(entry);
           const buf = Buffer.from(message.params.data, 'base64');
@@ -1080,6 +1081,9 @@ const server = createServer(async (req, res) => {
         return reply(res, 400, { error: 'framesDir must be an absolute path.' });
       }
       const maxDurationMs = Math.max(5_000, Math.min(300_000, Number(body.maxDurationMs) || 120_000));
+      const scQuality = Number.isFinite(Number(body.quality)) ? Math.max(40, Math.min(100, Math.round(Number(body.quality)))) : undefined;
+      const scMaxWidth = Number.isFinite(Number(body.maxWidth)) ? Math.max(320, Math.min(3840, Math.round(Number(body.maxWidth)))) : undefined;
+      const scMaxHeight = Number.isFinite(Number(body.maxHeight)) ? Math.max(240, Math.min(2160, Math.round(Number(body.maxHeight)))) : undefined;
       await mkdir(body.framesDir, { recursive: true });
       const rec = {
         active: true,
@@ -1100,7 +1104,11 @@ const server = createServer(async (req, res) => {
       }, maxDurationMs);
       rec.timer.unref?.();
       task.recording = rec;
-      await extension('start_recording', task.id);
+      await extension('start_recording', task.id, {
+        ...(scQuality !== undefined ? { quality: scQuality } : {}),
+        ...(scMaxWidth !== undefined ? { maxWidth: scMaxWidth } : {}),
+        ...(scMaxHeight !== undefined ? { maxHeight: scMaxHeight } : {}),
+      });
       return reply(res, 200, { ok: true, maxDurationMs });
     }
     const recStopMatch = req.url?.match(/^\/tasks\/([a-f0-9-]+)\/recording\/stop$/);

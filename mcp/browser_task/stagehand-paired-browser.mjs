@@ -6,7 +6,9 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { normalizeClipRect } from './screencast-recorder.mjs';
 import { sanitizeReplayUrl } from '../shared/recipe-compiler.mjs';
+import { computeActionFingerprint, openStateKernel } from '../shared/state-kernel.mjs';
 import { transcodePngBufferToJpeg } from '../shared/video-encoder.mjs';
+import { createPointActionGuard, extractElementPointLabel, isPointGuardEligibleAction } from './browser-task-guard.mjs';
 import {
   ANNOTATE_CONTAINER_ID,
   SEVERITY_STYLES,
@@ -23,11 +25,13 @@ import {
   runMultiEnvFrontendAudit,
 } from './frontend-audit.mjs';
 import { GUIDE_CONTAINER_ID, clearGuideInPage } from './guide-overlay.mjs';
+import { createHumanizeController } from './humanize.mjs';
 import { registerPairedDevtoolsTool } from './paired-devtools.mjs';
 import { narratePairedAction, registerPairedGuideTool } from './paired-guide.mjs';
 import { createPairedRecordingController, registerPairedRecordingTool } from './paired-recording.mjs';
 import { dispatchPointerAction, isCoordinatePointerOp } from './pointer-actions.mjs';
 import { measureClipSelectorInPage } from './safe-scroll.mjs';
+import { applyRecordingViewportDpr } from './screencast-recorder.mjs';
 import { collectSnapshotVisibleIds, fetchPairedDownload, formatPairedSnapshot, isPageLink, readCurrentPageLink, resolvePairedDownload, resolvePairedLink, waitForPairedNavigation } from './stagehand-paired-snapshot.mjs';
 import { assertAllowedPage } from './session-routing.mjs';
 import { connectStagehandNative } from './stagehand-native-client.mjs';
@@ -242,7 +246,21 @@ export function createStagehandPairedBrowser(config, signal) {
   let activeSession;
   let latest;
   let observedAccessGate = null;
+  let pendingPointApproval = null;
   let lastPageTelemetry = null;
+  let pointActionGuard = null;
+  if (config.enforcePointPolicy && !config.dryRun) {
+    try {
+      const k = openStateKernel({ env: process.env });
+      let rules = [];
+      try { rules = k.listPolicyRules({ domain: 'browser' }); } finally { k.close(); }
+      if (rules.length > 0) {
+        pointActionGuard = createPointActionGuard({ grantScope: config.grantScope ?? null, policyRules: rules });
+      }
+    } catch {
+      pointActionGuard = null;
+    }
+  }
   let lastSnapshotUrl = null;
   let tail = Promise.resolve();
   let closing = false;
@@ -255,6 +273,26 @@ export function createStagehandPairedBrowser(config, signal) {
   let seenLateReplyCount = 0;
   let narrateStepSeq = 0;
   const recording = createPairedRecordingController({ config, getActiveSession: () => activeSession });
+  let humanizeCtrl = null;
+  let humanizeBoundPage = null;
+  function getHumanize(page) {
+    if (!config.humanize) return null;
+    if (!humanizeCtrl || humanizeBoundPage !== page) {
+      humanizeBoundPage = page;
+      humanizeCtrl = createHumanizeController(page, config.humanize, {
+        signal,
+        getDeadlineAt: () => config.deadlineAt,
+        getVisualOptions: () => {
+          const recState = recording.getState();
+          return {
+            showCursor: recState ? recState.showCursor : (config.recordVideo?.showCursor !== false),
+            showActionHud: recState ? recState.showActionHud : (config.recordVideo?.showActionHud !== false),
+          };
+        },
+      });
+    }
+    return humanizeCtrl;
+  }
 
   async function currentUrl(page) {
     return await page.evaluate(() => location.href).catch(() => page.url());
@@ -376,7 +414,13 @@ export function createStagehandPairedBrowser(config, signal) {
     const pending = (async () => {
       const tConn = performance.now();
       const options = { signal: AbortSignal.any([signal, AbortSignal.timeout(30_000)]) };
-      const session = await connectStagehandNative(config, options);
+      const effectiveConnectViewport = applyRecordingViewportDpr(config.viewport, config.recordVideo);
+      const session = await connectStagehandNative(
+        effectiveConnectViewport && effectiveConnectViewport !== config.viewport
+          ? { ...config, viewport: effectiveConnectViewport }
+          : config,
+        options,
+      );
       connectTimings.nativeConnectMs = Math.round(performance.now() - tConn);
       try {
         assertAllowedPage(config.startUrl, config.origins);
@@ -503,11 +547,14 @@ export function createStagehandPairedBrowser(config, signal) {
       inputSchema: { steps: browserBatchSteps },
     }, handle(async (page, { steps }, { preUrl, setPostUrl }) => {
       const started = performance.now();
-      const batchSignal = AbortSignal.any([signal, AbortSignal.timeout(5_000)]);
+      const batchBudgetMs = config.humanize ? 25_000 : 5_000;
+      const batchSignal = AbortSignal.any([signal, AbortSignal.timeout(batchBudgetMs)]);
       const hasWriteSteps = steps.some(step => step.op !== 'read');
       try {
         const result = await runBrowserBatch(page, steps, preUrl, batchSignal, {
           session: activeSession,
+          humanize: getHumanize(page),
+          recording,
           onStep: async ({ stepIndex, step, ok, text: readText, error }) => {
             await config.trace?.record('batch_step', {
               step: stepIndex,
@@ -1180,7 +1227,9 @@ export function createStagehandPairedBrowser(config, signal) {
         throw new Error('A download for this link was already attempted in this task. Verify its original result before repeating it.');
       }
       attemptedDownloadLinks.add(target.href);
-      const file = await fetchPairedDownload(page, target, preUrl, config.downloadDir, signal);
+      const file = await fetchPairedDownload(page, target, preUrl, config.downloadDir, signal, {
+        allowedRedirectOrigins: config.allowedDownloadRedirectOrigins,
+      });
       savedDownloads.push(file);
       toolTimings.push({ tool: 'run', mode: 'download', totalMs: Math.round(performance.now() - t0) });
       return text(JSON.stringify({ downloaded: file }));
@@ -1275,10 +1324,12 @@ export function createStagehandPairedBrowser(config, signal) {
       const hasTriggerKey = actions.some(a =>
         Array.isArray(a.keys) && a.keys.some(k => /^(?:enter|return|space| )$/i.test(String(k || '').trim())),
       );
+      const activeHumanize = getHumanize(page);
       for (const action of actions) {
         if (action.op !== 'keys') continue;
-        const pause = action.delayMs ?? 80;
+        const pause = action.delayMs ?? (activeHumanize ? Math.round(110 / activeHumanize.config.speed) : 80);
         for (const key of action.keys) {
+          if (activeHumanize) await activeHumanize.showKeyPress(key);
           await page.keyPress(key);
           if (pause > 0) await new Promise(resolve => setTimeout(resolve, pause));
           executed += 1;
@@ -1336,8 +1387,10 @@ export function createStagehandPairedBrowser(config, signal) {
     for (let i = 0; i < actions.length; i++) {
       const action = actions[i];
       if (action.op === 'keys') {
-        const pause = action.delayMs ?? 80;
+        const activeHumanize = getHumanize(page);
+        const pause = action.delayMs ?? (activeHumanize ? Math.round(110 / activeHumanize.config.speed) : 80);
         for (const key of action.keys) {
+          if (activeHumanize) await activeHumanize.showKeyPress(key);
           await page.keyPress(key);
           if (pause > 0) await new Promise(resolve => setTimeout(resolve, pause));
           executed += 1;
@@ -1348,7 +1401,7 @@ export function createStagehandPairedBrowser(config, signal) {
         if (recording.isActive()) {
           await recording.captureKeyframe(page, 'pre', { op: action.op });
         }
-        await dispatchPointerAction(page, action, { signal });
+        await dispatchPointerAction(page, action, { signal, humanize: getHumanize(page) });
         executed += 1;
         if (recording.isActive()) {
           await new Promise(r => setTimeout(r, 80));
@@ -1411,20 +1464,118 @@ export function createStagehandPairedBrowser(config, signal) {
         await narratePairedAction(page, xpath, action, narrateStepSeq);
       }
       const recState = recording.getState();
-      await showBrowserAction(page, target, action.op, xpath, {
-        showCursor: recState ? recState.showCursor : (config.recordVideo?.showCursor !== false),
-        showActionHud: recState ? recState.showActionHud : (config.recordVideo?.showActionHud !== false),
-        ...(action.key ? { key: action.key } : {}),
-      });
+      const activeHumanize = getHumanize(page);
+      if (!activeHumanize) {
+        await showBrowserAction(page, target, action.op, xpath, {
+          showCursor: recState ? recState.showCursor : (config.recordVideo?.showCursor !== false),
+          showActionHud: recState ? recState.showActionHud : (config.recordVideo?.showActionHud !== false),
+          ...(action.key ? { key: action.key } : {}),
+        });
+      }
       if (recState) {
         await new Promise(r => setTimeout(r, 40));
         await recording.captureKeyframe(page, 'pre', { op: action.op });
       }
-      const replayableMeta = config.trace && ['click', 'fill', 'select'].includes(action.op)
+      const replayableMeta = (config.trace || pointActionGuard) && ['click', 'dblclick', 'right_click', 'fill', 'select', 'press', 'upload', 'drag'].includes(action.op)
         ? await page.evaluate(resolveAndInspectXPathInPage, { xpath, mode: 'stableCss' }).catch(() => null)
         : null;
+      if (pointActionGuard && isPointGuardEligibleAction(action)) {
+        const pointLabel = extractElementPointLabel(identity);
+        const pointCheck = pointActionGuard.evaluate({
+          op: action.op,
+          pageUrl: startPageUrl,
+          selector: replayableMeta?.selector || '',
+          label: pointLabel,
+        });
+        if (pointCheck.decision === 'deny') {
+          throw new Error(`POINT_POLICY_DENIED (${executed} actions dispatched): Action "${action.op}" on "${pointCheck.label}" denied by safety policy (${pointCheck.matchedRule?.ruleId || 'policy'}).`);
+        }
+        if (pointCheck.decision === 'allow_authorized') {
+          await config.trace?.record('point_action_authorized', {
+            op: action.op,
+            ruleId: pointCheck.matchedRule?.ruleId,
+            selector: replayableMeta?.selector || '',
+            label: pointLabel.slice(0, 100),
+            remaining: pointCheck.remaining,
+          }).catch(() => {});
+        } else if (pointCheck.decision === 'require_approval') {
+          let shotPath = '';
+          try {
+            if (replayableMeta?.selector) {
+              await page.evaluate(renderAnnotationsInPage, {
+                containerId: ANNOTATE_CONTAINER_ID,
+                items: [{
+                  selector: replayableMeta.selector,
+                  label: `待授权点位: ${pointCheck.point.label.slice(0, 48)}`,
+                  severity: 'warning',
+                }],
+                styles: SEVERITY_STYLES,
+                fullPage: false,
+                spotlight: true,
+              }).catch(() => {});
+            }
+            const shot = await savePng(page, 'point-guard', []);
+            shotPath = shot?.filePath || '';
+          } catch {} finally {
+            if (replayableMeta?.selector) {
+              await page.evaluate(clearAnnotationsInPage, ANNOTATE_CONTAINER_ID).catch(() => {});
+            }
+          }
+          const opId = config.operationId || `op_${Date.now()}`;
+          const actionHash = computeActionFingerprint({ domain: 'browser', target: config.startUrl, goal: config.goal || '' });
+          const pointGrantScope = {
+            allowedActions: [{
+              op: pointCheck.point.op,
+              origin: pointCheck.point.origin,
+              ...(pointCheck.point.pathname ? { pathname: pointCheck.point.pathname } : {}),
+              ...(pointCheck.point.selector ? { selector: pointCheck.point.selector } : {}),
+              label: pointCheck.point.label.slice(0, 120),
+              ...(pointCheck.matchedRule?.ruleId ? { ruleId: pointCheck.matchedRule.ruleId } : {}),
+              maxCount: 1,
+            }],
+          };
+          const riskLevel = pointCheck.matchedRule?.riskLevel || 'high';
+          const kernel = openStateKernel({ env: process.env });
+          let ticket;
+          let requiresHumanChannel = false;
+          try {
+            requiresHumanChannel = pointCheck.matchedRule?.action === 'require_human_approval'
+              || riskLevel === 'critical'
+              || kernel.getApprovalPolicyMode(process.env) === 'strict';
+            ticket = kernel.issueApproval({
+              operationId: opId,
+              kind: 'point_action_guard',
+              actionSummary: `高危交互点位拦截: ${pointCheck.point.op} "${pointCheck.point.label.slice(0, 100)}" @ ${pointCheck.point.origin}${pointCheck.point.pathname || ''}`,
+              actionHash,
+              screenshotPath: shotPath,
+              grantScope: pointGrantScope,
+              riskLevel,
+              requireHumanChannel: requiresHumanChannel,
+            });
+          } finally {
+            kernel.close();
+          }
+          pendingPointApproval = {
+            status: 'approval_required',
+            operationId: opId,
+            approvalId: ticket.approvalId,
+            actionHash,
+            grantScope: ticket.grantScope,
+            grantScopeSummary: ticket.grantScopeSummary,
+            ...(shotPath ? { screenshotPath: shotPath } : {}),
+            riskLevel,
+            requiresHumanChannel,
+            matchedRule: pointCheck.matchedRule,
+            interceptedPoint: pointCheck.point,
+            message: requiresHumanChannel
+              ? `High-risk control "${pointCheck.point.label.slice(0, 80)}" intercepted before dispatch. Confirm via host elicitation or run "aap recipe approve ${ticket.approvalId}", then retry with operation.id ("${opId}") and approvalId ("${ticket.approvalId}") to allow ONLY this point.`
+              : `High-risk control "${pointCheck.point.label.slice(0, 80)}" intercepted before dispatch. Confirm with the user, approve via aap_resume, then retry with operation.id ("${opId}") and approvalId ("${ticket.approvalId}") to allow ONLY this point.`,
+          };
+          throw new Error(`POINT_APPROVAL_REQUIRED (${executed} actions dispatched): ${pendingPointApproval.message}`);
+        }
+      }
       const outcome = await guardedSnapshotAction(page, browserTargetIdentity, { xpath, ...(targetXpath !== undefined ? { targetXpath } : {}), expected: identity }, action,
-        randomUUID(), selector => page.deepLocator(selector));
+        randomUUID(), selector => page.deepLocator(selector), activeHumanize ? { humanize: activeHumanize } : undefined);
       if (outcome === 'stale' || outcome === 'partial') {
         const dispatched = executed + Number(outcome === 'partial');
         throw await staleSnapshotError(page, `TARGET_IDENTITY_CHANGED (${dispatched} actions dispatched): Snapshot ID "${action.id}" no longer matches its business target.`);
@@ -1580,6 +1731,7 @@ export function createStagehandPairedBrowser(config, signal) {
     finish,
     visited: () => visited,
     observedAccessGate: () => observedAccessGate,
+    pendingPointApproval: () => pendingPointApproval,
     diagnostics: async () => (activeSession?.getDiagnostics ? await activeSession.getDiagnostics().catch(() => null) : null),
     screenshots: () => [...savedScreenshots],
     downloadArtifacts: () => [...savedDownloads],

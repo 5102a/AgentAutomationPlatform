@@ -43,7 +43,7 @@ export const CLI_HELP = `AAP CLI — Personal Agent 物理外骨骼极简命令�
   mcp                    本机 MCP 目录与客户端接入：list | config <名称> | install <名称...|--all> [--client <Agent|all>] | serve <名称>
   doctor                 全链路环境体检、状态内核自检、僵死锁自愈与滚动 GC：doctor [--fix] [--gc] [--dry-run] [--json]
   update                 统一版本检查、无感热切升级与回滚：status | check | apply | rollback
-  recipe                 确定性执行配方与安全策略（state/aap.db）：list | show | save | compile-from-trace | prune | approve | policy-mode | remove | policies
+  recipe                 确定性执行配方与安全策略（state/aap.db）：list | show | save | compile-from-trace | prune | approve | reconcile | policy-set | policy-mode | remove | policies
   trace                  全系统执行轨迹浏览、单条诊断、优化分析与运行态事件：list | show <id> | analyze | runtime
   version                查看本机全部组件版本与当前激活快照（--json）
 
@@ -95,9 +95,11 @@ export const DOMAIN_HELP: Readonly<Record<string, string>> = {
   aap recipe compile-from-trace <traceId> [--name <name>] [--domain desktop|browser] [--description <说明>] [--merge] [--dry-run] [--json]
   aap recipe prune [--dry-run] [--json]
   aap recipe approve <approvalId> [--reject] [--json]
+  aap recipe reconcile <operationId> --effect <applied|not_dispatched> [--json]
   aap recipe policy-mode [standard|strict] [--json]
+  aap recipe policy-set <ruleId> --pattern <正则> --action <allow|require_approval|require_human_approval|deny> [--domain all|browser|desktop] [--risk low|medium|high|critical] [--description <说明>] [--disable|--remove] [--json]
   aap recipe remove <name> [--json]
-  aap recipe policies [--domain browser|desktop] [--json]
+  aap recipe policies [--domain browser|desktop] [--all] [--json]
 `,
   trace: `aap trace — 全系统执行轨迹浏览、单条根因诊断、优化分析与运行态事件
 

@@ -7,6 +7,7 @@ import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { resolveBrowserConfigPath, resolveComputerConfigPath } from './aap-paths.mjs';
 import { normalizeRouteTemplate } from './recipe-compiler.mjs';
+import { buildGrantScopeSummary } from './state-kernel.mjs';
 
 export const HUB_PROTOCOL_VERSION = '2024-11-05';
 const MAX_CHILD_STDERR_BYTES = 8 * 1024;
@@ -19,15 +20,10 @@ const UNSUPPORTED_BATCH_ADVANCED_KEYS = [
   'lanePreset',
   'laneHeaders',
   'laneUrlPrefixes',
-  'recordVideo',
-  'viewport',
-  'colorScheme',
   'downloadDir',
   'visualFidelity',
   'referenceImages',
   'guideMode',
-  'foreground',
-  'keepOpen',
   'dialogPolicy',
   'screenshotDir',
   'parallel',
@@ -73,15 +69,18 @@ export const ADVANCED_TOPICS = {
     example: { lanePreset: 'canary', laneHeaders: { 'x-lane': 'dev-1' }, laneUrlPrefixes: ['https://app.example.com/api'] },
   },
   'browser.video': {
-    summary: '在 browser_task / desktop_task 的 advanced.recordVideo 中开启录屏',
-    example: { recordVideo: { mode: 'auto', format: 'mp4', speed: 'auto' } },
+    summary: '在 browser_task / desktop_task 的 advanced.recordVideo 中开启录屏（支持 quality: "standard" | "high"(默认 1080p HiDPI) | "ultra"(2K 1440p)）；浏览器同时支持 advanced.humanize 开启拟人演示模式（曲线鼠标轨迹+虚拟光标水波纹+逐字打字+平滑滚动，支持 demo/natural/slow 预设，搭配 advanced.recipe 可零 LLM 停顿直录丝滑高清演示视频）',
+    example: {
+      recordVideo: { mode: 'auto', format: 'mp4', quality: 'high', speed: 1, aspectRatio: '16:9' },
+      humanize: { preset: 'demo', cursor: true, typing: true, scrolling: true, pacing: true, speed: 1 },
+    },
   },
   'browser.visual': {
     summary: '在 browser_task 的 advanced 中开启高保真视觉验收（visualFidelity: "high"）与设计稿参考图对照（referenceImages 本地绝对路径数组，最多 4 张）',
     example: { visualFidelity: 'high', referenceImages: ['/abs/path/figma-mockup.png'] },
   },
   'browser.dry_run': {
-    summary: '在 browser_task 中传 dryRun: true，自动放行只读 GraphQL Query 与 readOnlyUrlPatterns，仅拦截真实后端写变更并返回脱敏 Diff、sideEffectHash 与审批票据',
+    summary: '在 browser_task 中传 dryRun: true，自动放行只读 GraphQL Query 与 readOnlyUrlPatterns，仅拦截真实后端写变更并返回脱敏 Diff、sideEffectHash、精确点位 grantScope 与审批票据；批准后重入自动挂载 CDP 点位白名单写锁，仅放行已授权写点位（越界/篡改/超次自动 403 物理熔断）',
     example: {
       startUrl: 'https://app.example.com/orders',
       goal: '提交当前订单（先预演确认）',
@@ -349,12 +348,15 @@ export async function runHubElicitationFlow({
   if (!sc || sc.status !== 'approval_required' || !sc.approvalId || !sc.operationId) {
     return initialRes;
   }
+  const scopeSummary = sc.grantScopeSummary || (sc.grantScope ? buildGrantScopeSummary(sc.grantScope) : '');
   const lines = [
     `AAP 安全护栏拦截了高危操作（operationId: ${sc.operationId}）：`,
     sc.matchedRule?.description ? `规则：${sc.matchedRule.description} (${sc.riskLevel || 'high'})` : '',
     Array.isArray(sc.interceptedRequests) && sc.interceptedRequests.length > 0
       ? `拦截写请求：\n${sc.interceptedRequests.map(r => `- ${r.method} ${r.url}${r.preview ? ` | body: ${r.preview}` : ''}`).join('\n')}`
       : (sc.message || '请确认是否放行本次操作。'),
+    scopeSummary ? `本次确认仅锁定放行以下精确点位（超出范围将物理拦截）：\n${scopeSummary}` : '',
+    sc.screenshotPath ? `现场截图：${sc.screenshotPath}` : '',
   ].filter(Boolean).join('\n');
 
   const elicitStart = performance.now();
@@ -588,6 +590,7 @@ function isBrowserStepsReadOnly(steps) {
 function hasUnsupportedBatchAdvancedParams(adv) {
   if (!adv || typeof adv !== 'object') return false;
   if (typeof adv.session === 'string' && adv.session.trim().toLowerCase() === 'isolated') return true;
+  if (adv.recordVideo && typeof adv.recordVideo === 'object' && adv.recordVideo.mode === 'manual') return true;
   return UNSUPPORTED_BATCH_ADVANCED_KEYS.some(key => {
     const val = adv[key];
     if (val === undefined || val === null || val === false) return false;
@@ -717,7 +720,13 @@ export async function tryBrowserRecipeFastPath({
     ...(extraAuth?.operationId || args.operationId ? { operationId: extraAuth?.operationId || args.operationId } : {}),
     ...(extraAuth?.approvalId || args.approvalId ? { approvalId: extraAuth?.approvalId || args.approvalId } : {}),
     ...(extraAuth?.wasDryRun ? { dryRun: false } : (args.dryRun ?? adv?.dryRun) !== undefined ? { dryRun: args.dryRun ?? adv?.dryRun } : {}),
-    ...(adv?.timeoutMs ? { timeoutMs: Math.min(20_000, Number(adv.timeoutMs) || 20_000) } : {}),
+    ...(adv?.humanize !== undefined ? { humanize: adv.humanize } : {}),
+    ...(adv?.recordVideo !== undefined ? { recordVideo: adv.recordVideo } : {}),
+    ...(adv?.viewport !== undefined ? { viewport: adv.viewport } : {}),
+    ...(adv?.colorScheme !== undefined ? { colorScheme: adv.colorScheme } : {}),
+    ...(adv?.foreground !== undefined ? { foreground: adv.foreground } : {}),
+    ...(adv?.keepOpen !== undefined ? { keepOpen: adv.keepOpen } : {}),
+    ...(adv?.timeoutMs ? { timeoutMs: Math.min(120_000, Number(adv.timeoutMs) || 60_000) } : {}),
   });
 
   const dispatchBatch = extraAuth => invokeDownstream('browser', 'browser_batch', buildBatchArgs(extraAuth), { ...ctx, timeoutMs: adv?.timeoutMs });

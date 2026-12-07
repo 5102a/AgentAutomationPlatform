@@ -212,5 +212,89 @@ test('BOOLEAN_FLAGS 完整覆盖 --tree/--events/--merge/--reject/--include-loca
   assert.deepEqual(locParsed.positionals, ['trace', 'analyze', 'extra']);
   assert.equal(locParsed.flags['include-localhost'], true);
 
+  const disParsed = parseArgv(['recipe', 'policy-set', '--disable', 'custom:rule']);
+  assert.deepEqual(disParsed.positionals, ['recipe', 'policy-set', 'custom:rule']);
+  assert.equal(disParsed.flags.disable, true);
+
   assert.throws(() => assertAllowedFlags(parseArgv(['--unknown']), ['limit'], 'test'), CliUsageError);
+});
+
+test('aap recipe policy-set / policies --all / approve(grantScope) / reconcile 端到端可用', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'aap-cli-policy-'));
+  const env: NodeJS.ProcessEnv = { ...process.env, AAP_DATA_DIR: dir };
+  try {
+    // 1. 新增自定义策略规则并验证在 policies 列表中可见
+    const setIo = createCapture();
+    assert.equal(
+      await runCli([
+        'recipe', 'policy-set', 'custom:transfer', '--domain', 'browser',
+        '--pattern', '转账|wire transfer', '--action', 'require_human_approval',
+        '--risk', 'critical', '--description', '大额转账点位确认', '--json',
+      ], { env, stdout: setIo.stdout, stderr: setIo.stderr }),
+      EXIT_OK,
+      setIo.err,
+    );
+    assert.equal((JSON.parse(setIo.out) as { ok: boolean }).ok, true);
+
+    // 2. 禁用该规则后：默认 policies 隐藏，--all 可见
+    const disableIo = createCapture();
+    assert.equal(
+      await runCli(['recipe', 'policy-set', 'custom:transfer', '--disable', '--json'], { env, stdout: disableIo.stdout, stderr: disableIo.stderr }),
+      EXIT_OK,
+      disableIo.err,
+    );
+    const activeIo = createCapture();
+    await runCli(['recipe', 'policies', '--domain', 'browser', '--json'], { env, stdout: activeIo.stdout, stderr: activeIo.stderr });
+    assert.equal((JSON.parse(activeIo.out) as { policies: Array<{ ruleId: string }> }).policies.some(p => p.ruleId === 'custom:transfer'), false);
+    const allIo = createCapture();
+    await runCli(['recipe', 'policies', '--domain', 'browser', '--all', '--json'], { env, stdout: allIo.stdout, stderr: allIo.stderr });
+    assert.equal((JSON.parse(allIo.out) as { policies: Array<{ ruleId: string; enabled: boolean }> }).policies.find(p => p.ruleId === 'custom:transfer')?.enabled, false);
+
+    // 3. 删除该规则
+    const rmIo = createCapture();
+    assert.equal(
+      await runCli(['recipe', 'policy-set', 'custom:transfer', '--remove', '--json'], { env, stdout: rmIo.stdout, stderr: rmIo.stderr }),
+      EXIT_OK,
+      rmIo.err,
+    );
+    assert.equal((JSON.parse(rmIo.out) as { deleted: boolean }).deleted, true);
+
+    // 4. 审批带 grantScope 的票据并展示授权点位摘要 + 人工终端 reconcile 确认不确定写终态
+    const { loadSharedModule } = await import('../src/cli/shared-loader.ts');
+    const stateMod = await loadSharedModule<{
+      openStateKernel(opts: { env: NodeJS.ProcessEnv }): {
+        issueApproval(opts: Record<string, unknown>): { approvalId: string };
+        upsertOperation(opts: Record<string, unknown>): Record<string, unknown>;
+        close(): void;
+      };
+    }>('state-kernel.mjs', env);
+    const kernel = stateMod.openStateKernel({ env });
+    let ticketId = '';
+    try {
+      const ticket = kernel.issueApproval({
+        operationId: 'op-cli-reconcile-1',
+        kind: 'dry_run_guard',
+        actionSummary: 'Pay order',
+        grantScope: { allowedWrites: [{ method: 'POST', origin: 'https://shop.test', pathname: '/api/pay', bodyKeys: ['amount'], maxCount: 1 }] },
+        requireHumanChannel: true,
+      });
+      ticketId = ticket.approvalId;
+      kernel.upsertOperation({ operationId: 'op-cli-reconcile-1', domain: 'browser', target: 'https://shop.test', state: 'dispatching', effect: 'unknown' });
+    } finally {
+      kernel.close();
+    }
+    const aprIo = createCapture();
+    assert.equal(await runCli(['recipe', 'approve', ticketId], { env, stdout: aprIo.stdout, stderr: aprIo.stderr }), EXIT_OK, aprIo.err);
+    assert.match(aprIo.out, /POST https:\/\/shop\.test\/api\/pay/);
+
+    const recIo = createCapture();
+    assert.equal(
+      await runCli(['recipe', 'reconcile', 'op-cli-reconcile-1', '--effect', 'applied', '--json'], { env, stdout: recIo.stdout, stderr: recIo.stderr }),
+      EXIT_OK,
+      recIo.err,
+    );
+    assert.equal((JSON.parse(recIo.out) as { operation: { effect: string } }).operation.effect, 'applied');
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });

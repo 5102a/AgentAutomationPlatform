@@ -186,10 +186,22 @@ export async function selectReachableSession(startUrl, session, name, providers,
 export function assertAllowedPage(url, origins) {
   if (!isAllowedPageUrl(url, origins)) {
     let actual = url;
-    try { actual = new URL(url).origin; } catch {}
+    let validOrigin = '';
+    try {
+      const parsed = new URL(url);
+      actual = parsed.origin;
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        validOrigin = parsed.origin;
+      }
+    } catch {}
     if (isAuthRedirectUrl(url)) {
       throw new Error(`AUTH_REDIRECT_REQUIRED: Browser redirected to authentication page (${actual}) outside registered site origins (${origins.slice(0, 6).join(', ')}). Sign in manually or add this origin to provider.authOrigins.`);
     }
-    throw new Error(`Browser went outside the site registered for this session (actual=${actual}, allowed=${origins.slice(0, 6).join(', ')}).`);
+    const err = new Error(`Browser went outside the site registered for this session (actual=${actual}, allowed=${origins.slice(0, 6).join(', ')}).`);
+    if (validOrigin) {
+      err.code = 'ORIGIN_OUTSIDE_SCOPE';
+      err.targetOrigin = validOrigin;
+    }
+    throw err;
   }
 }

@@ -832,6 +832,11 @@ export function browserTargetIdentity({ paths, xpath, targetXpath, expected, op,
   const onInput = event => {
     const actualTarget = event.composedPath?.()[0] ?? event.target;
     if (event.type === "focus" && (!actualTarget || actualTarget.nodeType !== 1)) return;
+    // 真实逐字键盘输入后切换焦点到下一个控件时，Chromium 会在已失焦的旧控件上派发原生 change 尾事件；
+    // 该事件不属于当前输入被劫持（劫持会在新聚焦目标上触发 focus/keydown/input），安全忽略。
+    if (event.type === 'change' && actualTarget && !matchesEditableOrSelf(actualTarget) && actualTarget !== ownerDoc.activeElement) {
+      return;
+    }
     // Once a verified input has already been delivered to the pinned element, React/SPA
     // controlled forms routinely mutate sibling helper text, counters, or labels inside the
     // enclosing record container; allow trailing input/change/keyup events as long as the
@@ -921,9 +926,62 @@ function keyMeta(key) {
   return { key: k, code: k, keyCode: 0, ...modifiers };
 }
 
-export async function guardedSnapshotAction(page, identity, target, action, marker, locator) {
+export async function guardedSnapshotAction(page, identity, target, action, marker, locator, options = {}) {
+  const humanize = options?.humanize?.config?.enabled ? options.humanize : null;
   const isPointerClick = action.op === 'click' || action.op === 'dblclick' || action.op === 'right_click';
   const canUseNativePointer = isPointerClick && typeof page?.sendCDP === 'function';
+
+  // 拟人演示模式：先平滑滚入视口并沿曲线移动鼠标（真实触发沿途 hover 与虚拟光标跟手），
+  // 再挂载 TOCTOU 身份守卫并执行最终落点交互，避免沿途 tooltip 误触发 TARGET_IDENTITY_CHANGED。
+  let preTargetInfo = null;
+  if (humanize && target?.xpath && action.op !== 'scroll' && action.op !== 'drag') {
+    preTargetInfo = await humanize.ensureTargetInViewAndInspect({ xpath: target.xpath }).catch(() => null);
+    if (preTargetInfo && humanize.config.cursor) {
+      const moveLabel = action.op === 'right_click' ? 'RIGHT CLICK'
+        : action.op === 'dblclick' ? 'DOUBLE CLICK'
+        : action.op === 'click' ? 'LEFT CLICK'
+        : action.op === 'hover' ? 'HOVER'
+        : action.op === 'fill' ? 'INPUT'
+        : action.op === 'type' ? 'TYPE'
+        : action.op === 'select' ? 'SELECT'
+        : action.op === 'press' ? `KEY: ${action.key || ''}`.trim()
+        : action.op.toUpperCase();
+      await humanize.moveTo(preTargetInfo.x, preTargetInfo.y, {
+        label: moveLabel,
+        pauseBeforeClick: isPointerClick || action.op === 'fill' || action.op === 'type' || action.op === 'select',
+      });
+    }
+  }
+
+  if (humanize && action.op === 'scroll' && humanize.config.scrolling) {
+    const check = await page.evaluate(identity, { ...target, op: 'check', marker });
+    if (check !== 'ok') return check;
+    await humanize.smoothScroll({
+      xpath: target?.xpath,
+      deltaX: action.deltaX ?? 0,
+      deltaY: action.deltaY ?? 600,
+    });
+    await humanize.postActionPause(0.75);
+    return 'ok';
+  }
+
+  if (humanize && action.op === 'drag' && humanize.config.cursor && target?.xpath && target?.targetXpath) {
+    const check = await page.evaluate(identity, { ...target, op: 'check', marker });
+    if (check !== 'ok') return check;
+    const srcInfo = await humanize.ensureTargetInViewAndInspect({ xpath: target.xpath }).catch(() => null);
+    const dstInfo = await humanize.ensureTargetInViewAndInspect({ xpath: target.targetXpath }).catch(() => null);
+    if (srcInfo && dstInfo) {
+      await humanize.dragPath({ x: srcInfo.x, y: srcInfo.y }, { x: dstInfo.x, y: dstInfo.y });
+      // 若页面依赖原生 HTML5 DragEvent（且 pointer drag 未已移走源节点），补发一次 DragEvent 兼容
+      const stillMatches = await page.evaluate(identity, { ...target, op: 'check', marker }).catch(() => 'stale');
+      if (stillMatches === 'ok') {
+        await page.evaluate(identity, { ...target, op: 'drag', marker }).catch(() => 'ok');
+      }
+      await humanize.postActionPause();
+      return 'ok';
+    }
+  }
+
   const result = await page.evaluate(identity, {
     ...target,
     op: action.op,
@@ -937,11 +995,24 @@ export async function guardedSnapshotAction(page, identity, target, action, mark
       const button = action.op === 'right_click' ? 'right' : 'left';
       const buttons = action.op === 'right_click' ? 2 : 1;
       const clicks = action.op === 'dblclick' ? 2 : 1;
-      for (let c = 1; c <= clicks; c += 1) {
-        await page.sendCDP('Input.dispatchMouseEvent', { type: 'mousePressed', x: result.x, y: result.y, button, buttons, clickCount: c });
-        await new Promise(r => setTimeout(r, 15));
-        await page.sendCDP('Input.dispatchMouseEvent', { type: 'mouseReleased', x: result.x, y: result.y, button, buttons: 0, clickCount: c });
-        if (c < clicks) await new Promise(r => setTimeout(r, 25));
+      if (humanize) {
+        const cur = humanize.getCursorPos?.();
+        if (!cur || Math.hypot(result.x - cur.x, result.y - cur.y) > 4) {
+          await humanize.moveTo(result.x, result.y, {
+            minMs: 35,
+            maxMs: 80,
+            allowOvershoot: false,
+            pauseBeforeClick: false,
+          });
+        }
+        await humanize.pressAndReleaseAt(result.x, result.y, { op: action.op, button, clickCount: clicks });
+      } else {
+        for (let c = 1; c <= clicks; c += 1) {
+          await page.sendCDP('Input.dispatchMouseEvent', { type: 'mousePressed', x: result.x, y: result.y, button, buttons, clickCount: c });
+          await new Promise(r => setTimeout(r, 15));
+          await page.sendCDP('Input.dispatchMouseEvent', { type: 'mouseReleased', x: result.x, y: result.y, button, buttons: 0, clickCount: c });
+          if (c < clicks) await new Promise(r => setTimeout(r, 25));
+        }
       }
     } catch (error) {
       failure = error;
@@ -949,6 +1020,7 @@ export async function guardedSnapshotAction(page, identity, target, action, mark
     const outcome = await page.evaluate(identity, { op: 'finish', marker, fallbackClickIfUndelivered: !failure }).catch(() => undefined);
     if (outcome === 'stale' || outcome === 'partial') return outcome;
     if (failure) throw failure;
+    if (humanize) await humanize.postActionPause();
     return 'ok';
   }
   if (result !== 'ok' || isPointerClick || action.op === 'scroll' || action.op === 'drag') return result;
@@ -964,6 +1036,85 @@ export async function guardedSnapshotAction(page, identity, target, action, mark
           const el = (guard?.marker === marker && guard.element) || document.querySelector('[data-aap-action-target="' + marker + '"]');
           return Boolean(el && el.isContentEditable);
         }, marker);
+        if (humanize?.config?.typing && typeof page?.sendCDP === 'function' && typeof action.value === 'string' && action.value.length > 0) {
+          if (preTargetInfo && humanize.config.cursor) {
+            await humanize.pressAndReleaseAt(preTargetInfo.x, preTargetInfo.y, { op: 'fill', button: 'left', clickCount: 1 }).catch(() => {});
+          }
+          await page.evaluate(({ marker, isCE }) => {
+            const guard = globalThis[Symbol.for('aap.action.guard')];
+            const el = (guard?.marker === marker && guard.element) || (typeof document !== 'undefined' ? document.querySelector('[data-aap-action-target="' + marker + '"]') : null);
+            if (!el) return;
+            const host = isCE && (el.tagName === 'BR' || !el.hasAttribute?.('contenteditable'))
+              ? (el.closest?.('[contenteditable="true"],[contenteditable=""],[role="textbox"]') || el)
+              : el;
+            const ownerDoc = host.ownerDocument || (typeof document !== 'undefined' ? document : null);
+            const ownerWin = ownerDoc?.defaultView || (typeof window !== 'undefined' ? window : globalThis);
+            host.focus?.({ preventScroll: true });
+            if (isCE) {
+              try {
+                const sel = ownerWin?.getSelection?.();
+                if (sel && ownerDoc && typeof ownerDoc.createRange === 'function') {
+                  const range = ownerDoc.createRange();
+                  range.selectNodeContents(host);
+                  sel.removeAllRanges();
+                  sel.addRange(range);
+                  ownerDoc.execCommand?.('delete', false);
+                }
+              } catch {}
+            } else if (host.tagName === 'INPUT' || host.tagName === 'TEXTAREA') {
+              const proto = host.tagName === 'TEXTAREA'
+                ? ownerWin?.HTMLTextAreaElement?.prototype
+                : ownerWin?.HTMLInputElement?.prototype;
+              const desc = proto ? Object.getOwnPropertyDescriptor(proto, 'value') : null;
+              if (desc && typeof desc.set === 'function') desc.set.call(host, '');
+              else host.value = '';
+              const EventCtor = ownerWin?.Event || Event;
+              host.dispatchEvent(new EventCtor('input', { bubbles: true }));
+            }
+          }, { marker, isCE }).catch(() => {});
+          await humanize.typeViaCdp(action.value, { isSecret: Boolean(preTargetInfo?.isPassword), op: 'fill' });
+          if (isCE) {
+            await page.evaluate(({ marker, value }) => {
+              const guard = globalThis[Symbol.for('aap.action.guard')];
+              const el = (guard?.marker === marker && guard.element) || (typeof document !== 'undefined' ? document.querySelector('[data-aap-action-target="' + marker + '"]') : null);
+              if (!el) return;
+              const host = (el.tagName === 'BR' || !el.hasAttribute?.('contenteditable'))
+                ? (el.closest?.('[contenteditable="true"],[contenteditable=""],[role="textbox"]') || el)
+                : el;
+              const cur = (host.innerText || host.textContent || '').replace(/\s+/g, ' ').trim();
+              const expectedNorm = value.replace(/\s+/g, ' ').trim();
+              if (!expectedNorm || cur.includes(expectedNorm)) return;
+              const ownerDoc = host.ownerDocument || (typeof document !== 'undefined' ? document : null);
+              const ownerWin = ownerDoc?.defaultView || (typeof window !== 'undefined' ? window : globalThis);
+              const EventCtor = ownerWin?.Event || Event;
+              const InputEventCtor = ownerWin?.InputEvent || (typeof InputEvent !== 'undefined' ? InputEvent : EventCtor);
+              host.textContent = value;
+              host.dispatchEvent(new InputEventCtor('input', { bubbles: true, data: value, inputType: 'insertText' }));
+              host.dispatchEvent(new EventCtor('change', { bubbles: true }));
+            }, { marker, value: action.value }).catch(() => {});
+          } else {
+            await page.evaluate(({ marker, value }) => {
+              const guard = globalThis[Symbol.for('aap.action.guard')];
+              const el = (guard?.marker === marker && guard.element) || (typeof document !== 'undefined' ? document.querySelector('[data-aap-action-target="' + marker + '"]') : null);
+              if (!el || (el.tagName !== 'INPUT' && el.tagName !== 'TEXTAREA')) return;
+              const ownerDoc = el.ownerDocument || (typeof document !== 'undefined' ? document : null);
+              const ownerWin = ownerDoc?.defaultView || (typeof window !== 'undefined' ? window : globalThis);
+              const EventCtor = ownerWin?.Event || Event;
+              const InputEventCtor = ownerWin?.InputEvent || (typeof InputEvent !== 'undefined' ? InputEvent : EventCtor);
+              if (el.value !== value) {
+                const proto = el.tagName === 'TEXTAREA'
+                  ? ownerWin?.HTMLTextAreaElement?.prototype
+                  : ownerWin?.HTMLInputElement?.prototype;
+                const desc = proto ? Object.getOwnPropertyDescriptor(proto, 'value') : null;
+                if (desc && typeof desc.set === 'function') desc.set.call(el, value);
+                else el.value = value;
+                el.dispatchEvent(new InputEventCtor('input', { bubbles: true, data: value, inputType: 'insertText' }));
+              }
+              el.dispatchEvent(new EventCtor('change', { bubbles: true }));
+            }, { marker, value: action.value }).catch(() => {});
+          }
+          break;
+        }
         if (isCE) {
           await page.evaluate(({ marker, value }) => {
             const guard = globalThis[Symbol.for('aap.action.guard')];
@@ -1051,7 +1202,16 @@ export async function guardedSnapshotAction(page, identity, target, action, mark
           }
           return { isCE: false, text: typeof el.value === 'string' ? el.value : '' };
         }, marker).catch(() => null);
-        await pinned.type(action.text, { delay: action.delay });
+        if (humanize?.config?.typing && action.delay === undefined && typeof page?.sendCDP === 'function') {
+          await page.evaluate(marker => {
+            const guard = globalThis[Symbol.for('aap.action.guard')];
+            const el = (guard?.marker === marker && guard.element) || (typeof document !== 'undefined' ? document.querySelector('[data-aap-action-target="' + marker + '"]') : null);
+            el?.focus?.({ preventScroll: true });
+          }, marker).catch(() => {});
+          await humanize.typeViaCdp(action.text, { isSecret: Boolean(preTargetInfo?.isPassword), op: 'type' });
+        } else {
+          await pinned.type(action.text, { delay: action.delay });
+        }
         // 后台失焦标签页中，Chrome 对 contenteditable / input 派发 CDP 键盘事件可能静默丢字；
         // 若检测到文本未发生预期追加，则安全地通过原生 setter / TextNode 补齐并派发 input+change 事件。
         if (beforeText?.isCE && typeof action.text === 'string' && action.text.length > 0) {
@@ -1181,6 +1341,7 @@ export async function guardedSnapshotAction(page, identity, target, action, mark
           return Boolean(element && (element === active || element.contains(active)));
         }, marker);
         if (!focused) throw new Error('The target could not receive focus.');
+        if (humanize) await humanize.showKeyPress(action.key);
         await page.keyPress(action.key);
         // 后台/失焦标签页中 CDP Input.dispatchKeyEvent 可能被浏览器吞掉且不触发 keydown；
         // 若未检测到事件送达目标元素，则通过标准 DOM KeyboardEvent 兜底派发，保持三端同构且不抢窗口层级。
@@ -1228,6 +1389,7 @@ export async function guardedSnapshotAction(page, identity, target, action, mark
   const outcome = await page.evaluate(identity, { op: 'finish', marker }).catch(() => undefined);
   if (outcome === 'stale' || outcome === 'partial') return outcome;
   if (failure) throw failure;
+  if (humanize) await humanize.postActionPause();
   return 'ok';
 }
 

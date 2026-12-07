@@ -59,6 +59,7 @@ CREATE TABLE IF NOT EXISTS approvals (
   action_summary TEXT NOT NULL,
   snapshot_hash TEXT NOT NULL DEFAULT '',
   screenshot_path TEXT NOT NULL DEFAULT '',
+  grant_scope_json TEXT NOT NULL DEFAULT '{}',
   status TEXT NOT NULL,
   decision TEXT NOT NULL DEFAULT '',
   expires_at INTEGER NOT NULL,
@@ -258,6 +259,15 @@ function openSqliteSafely(dbPath) {
           }
         }
       }
+      // 幂等无损扩展 approvals 点位授权列（不增加表数，老版本 aap.db 自动升级且保持向下兼容）
+      const approvalCols = new Set(db.prepare('PRAGMA table_info(approvals)').all().map(c => c.name));
+      if (!approvalCols.has('grant_scope_json')) {
+        try {
+          db.exec("ALTER TABLE approvals ADD COLUMN grant_scope_json TEXT NOT NULL DEFAULT '{}'");
+        } catch (alterErr) {
+          if (!/duplicate column name/i.test(formatSqliteErrText(alterErr))) throw alterErr;
+        }
+      }
       const now = Date.now();
       const upsertMeta = db.prepare(
         'INSERT INTO kv_meta(key, value_json, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO NOTHING',
@@ -307,6 +317,193 @@ export function renderRecipeSteps(steps, params = {}) {
     return node;
   };
   return walk(steps);
+}
+
+const ALLOWED_WRITE_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
+const ALLOWED_ACTION_OPS = new Set(['click', 'dblclick', 'right_click', 'press', 'upload', 'drag', 'submit']);
+const ALLOWED_POLICY_DOMAINS = new Set(['all', 'browser', 'desktop']);
+const ALLOWED_POLICY_ACTIONS = new Set(['allow', 'require_approval', 'require_human_approval', 'deny']);
+const ALLOWED_POLICY_RISKS = new Set(['low', 'medium', 'high', 'critical']);
+
+function parseExactHttpOrigin(raw, fieldName) {
+  const text = String(raw ?? '').trim();
+  if (!text || text.includes('*')) {
+    throw Object.assign(new Error(`Invalid ${fieldName}: wildcard or empty origin is forbidden ("${text}").`), { code: 'INVALID_GRANT_SCOPE' });
+  }
+  let u;
+  try {
+    u = new URL(text);
+  } catch {
+    throw Object.assign(new Error(`Invalid ${fieldName}: must be a valid http(s) origin ("${text}").`), { code: 'INVALID_GRANT_SCOPE' });
+  }
+  if ((u.protocol !== 'http:' && u.protocol !== 'https:') || u.username || u.password) {
+    throw Object.assign(new Error(`Invalid ${fieldName}: only credential-free http(s) origins are allowed.`), { code: 'INVALID_GRANT_SCOPE' });
+  }
+  return u.origin;
+}
+
+function parseExactPathname(raw, fieldName) {
+  const text = String(raw ?? '').trim();
+  if (!text || !text.startsWith('/') || text.includes('*')) {
+    throw Object.assign(new Error(`Invalid ${fieldName}: must be an exact pathname starting with "/" without wildcards ("${text}").`), { code: 'INVALID_GRANT_SCOPE' });
+  }
+  return text.slice(0, 512);
+}
+
+function clampGrantCount(raw, defaultVal = 1, maxVal = 5) {
+  if (raw === undefined || raw === null) return defaultVal;
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < 1 || n > maxVal) {
+    throw Object.assign(new Error(`Invalid maxCount: must be an integer between 1 and ${maxVal}.`), { code: 'INVALID_GRANT_SCOPE' });
+  }
+  return n;
+}
+
+/**
+ * 规范化并严格校验点位授权范围（Fail-Closed：严禁通配符、严禁无限次放行）。
+ */
+export function normalizeGrantScope(raw) {
+  if (raw === null || raw === undefined) return null;
+  if (typeof raw !== 'object' || Array.isArray(raw)) {
+    throw Object.assign(new Error('grantScope must be a plain object.'), { code: 'INVALID_GRANT_SCOPE' });
+  }
+  const allowedWrites = [];
+  if (Array.isArray(raw.allowedWrites)) {
+    if (raw.allowedWrites.length > 10) {
+      throw Object.assign(new Error('grantScope.allowedWrites supports at most 10 exact endpoints.'), { code: 'INVALID_GRANT_SCOPE' });
+    }
+    for (const item of raw.allowedWrites) {
+      if (!item || typeof item !== 'object') {
+        throw Object.assign(new Error('Invalid entry in grantScope.allowedWrites.'), { code: 'INVALID_GRANT_SCOPE' });
+      }
+      const method = String(item.method || '').trim().toUpperCase();
+      if (!ALLOWED_WRITE_METHODS.has(method)) {
+        throw Object.assign(new Error(`Invalid allowedWrites method "${item.method}".`), { code: 'INVALID_GRANT_SCOPE' });
+      }
+      const origin = parseExactHttpOrigin(item.origin, 'allowedWrites.origin');
+      const pathname = parseExactPathname(item.pathname, 'allowedWrites.pathname');
+      const operationName = typeof item.operationName === 'string' ? item.operationName.trim().slice(0, 80) : '';
+      const classification = typeof item.classification === 'string' ? item.classification.trim().slice(0, 40) : '';
+      const bodyKeys = Array.isArray(item.bodyKeys)
+        ? [...new Set(item.bodyKeys.map(k => String(k || '').trim()).filter(Boolean))].sort().slice(0, 40)
+        : [];
+      const businessValueDigest = typeof item.businessValueDigest === 'string' && item.businessValueDigest.trim()
+        ? item.businessValueDigest.trim().slice(0, 64)
+        : '';
+      const maxCount = clampGrantCount(item.maxCount, 1, 5);
+      allowedWrites.push({
+        method,
+        origin,
+        pathname,
+        ...(operationName ? { operationName } : {}),
+        ...(classification ? { classification } : {}),
+        bodyKeys,
+        ...(businessValueDigest ? { businessValueDigest } : {}),
+        maxCount,
+      });
+    }
+  }
+  const allowedActions = [];
+  if (Array.isArray(raw.allowedActions)) {
+    if (raw.allowedActions.length > 10) {
+      throw Object.assign(new Error('grantScope.allowedActions supports at most 10 exact action points.'), { code: 'INVALID_GRANT_SCOPE' });
+    }
+    for (const item of raw.allowedActions) {
+      if (!item || typeof item !== 'object') {
+        throw Object.assign(new Error('Invalid entry in grantScope.allowedActions.'), { code: 'INVALID_GRANT_SCOPE' });
+      }
+      const op = String(item.op || '').trim().toLowerCase();
+      if (!ALLOWED_ACTION_OPS.has(op)) {
+        throw Object.assign(new Error(`Invalid allowedActions op "${item.op}".`), { code: 'INVALID_GRANT_SCOPE' });
+      }
+      const origin = parseExactHttpOrigin(item.origin, 'allowedActions.origin');
+      const pathname = item.pathname ? parseExactPathname(item.pathname, 'allowedActions.pathname') : '';
+      const selector = typeof item.selector === 'string' ? item.selector.trim().slice(0, 300) : '';
+      const label = typeof item.label === 'string' ? item.label.replace(/\s+/g, ' ').trim().slice(0, 160) : '';
+      if (!selector && !label) {
+        throw Object.assign(new Error('allowedActions entry must anchor at least selector or label.'), { code: 'INVALID_GRANT_SCOPE' });
+      }
+      const ruleId = typeof item.ruleId === 'string' ? item.ruleId.trim().slice(0, 120) : '';
+      const maxCount = clampGrantCount(item.maxCount, 1, 5);
+      allowedActions.push({
+        op,
+        origin,
+        ...(pathname ? { pathname } : {}),
+        ...(selector ? { selector } : {}),
+        ...(label ? { label } : {}),
+        ...(ruleId ? { ruleId } : {}),
+        maxCount,
+      });
+    }
+  }
+  const allowExtraOrigins = Array.isArray(raw.allowExtraOrigins)
+    ? [...new Set(raw.allowExtraOrigins.slice(0, 6).map(o => parseExactHttpOrigin(o, 'allowExtraOrigins')))]
+    : [];
+  const allowDownloadRedirectOrigins = Array.isArray(raw.allowDownloadRedirectOrigins)
+    ? [...new Set(raw.allowDownloadRedirectOrigins.slice(0, 6).map(o => parseExactHttpOrigin(o, 'allowDownloadRedirectOrigins')))]
+    : [];
+  let allowWsMutations = 0;
+  if (raw.allowWsMutations !== undefined && raw.allowWsMutations !== null) {
+    const n = Number(raw.allowWsMutations);
+    if (!Number.isInteger(n) || n < 0 || n > 5) {
+      throw Object.assign(new Error('grantScope.allowWsMutations must be an integer between 0 and 5.'), { code: 'INVALID_GRANT_SCOPE' });
+    }
+    allowWsMutations = n;
+  }
+  const approvedRuleId = typeof raw.approvedRuleId === 'string' && raw.approvedRuleId.trim()
+    ? raw.approvedRuleId.trim().slice(0, 120)
+    : '';
+  const hasAny = allowedWrites.length > 0
+    || allowedActions.length > 0
+    || allowExtraOrigins.length > 0
+    || allowDownloadRedirectOrigins.length > 0
+    || allowWsMutations > 0
+    || Boolean(approvedRuleId);
+  if (!hasAny) return null;
+  return {
+    version: 1,
+    ...(allowedWrites.length > 0 ? { allowedWrites } : {}),
+    ...(allowedActions.length > 0 ? { allowedActions } : {}),
+    ...(allowExtraOrigins.length > 0 ? { allowExtraOrigins } : {}),
+    ...(allowDownloadRedirectOrigins.length > 0 ? { allowDownloadRedirectOrigins } : {}),
+    ...(allowWsMutations > 0 ? { allowWsMutations } : {}),
+    ...(approvedRuleId ? { approvedRuleId } : {}),
+  };
+}
+
+/**
+ * 将点位授权范围渲染为简洁可读的中文摘要，供 Elicitation 确认框与人类 CLI 审批审阅。
+ */
+export function buildGrantScopeSummary(grantScope) {
+  if (!grantScope || typeof grantScope !== 'object') return '';
+  const lines = [];
+  if (Array.isArray(grantScope.allowedWrites)) {
+    for (const w of grantScope.allowedWrites) {
+      const keys = Array.isArray(w.bodyKeys) && w.bodyKeys.length > 0 ? ` keys=[${w.bodyKeys.join(',')}]` : '';
+      const opPart = w.operationName ? `#${w.operationName}` : '';
+      const digestPart = w.businessValueDigest ? ` digest=${w.businessValueDigest.slice(0, 14)}` : '';
+      lines.push(`写接口: ${w.method} ${w.origin}${w.pathname}${opPart}${keys}${digestPart} (限 ${w.maxCount ?? 1} 次)`);
+    }
+  }
+  if (Array.isArray(grantScope.allowedActions)) {
+    for (const a of grantScope.allowedActions) {
+      const target = [a.label ? `"${a.label}"` : '', a.selector ? `[${a.selector}]` : ''].filter(Boolean).join(' ');
+      lines.push(`交互点位: ${a.op} ${target} @ ${a.origin}${a.pathname || ''} (限 ${a.maxCount ?? 1} 次)`);
+    }
+  }
+  if (Array.isArray(grantScope.allowExtraOrigins) && grantScope.allowExtraOrigins.length > 0) {
+    lines.push(`单次跨源放行: ${grantScope.allowExtraOrigins.join(', ')}`);
+  }
+  if (Array.isArray(grantScope.allowDownloadRedirectOrigins) && grantScope.allowDownloadRedirectOrigins.length > 0) {
+    lines.push(`单次下载重定向放行: ${grantScope.allowDownloadRedirectOrigins.join(', ')}`);
+  }
+  if (Number(grantScope.allowWsMutations) > 0) {
+    lines.push(`WebSocket 出站写帧: 限 ${grantScope.allowWsMutations} 条`);
+  }
+  if (grantScope.approvedRuleId) {
+    lines.push(`已核准规则点位: ${grantScope.approvedRuleId} (限 1 次)`);
+  }
+  return lines.join('\n');
 }
 
 /**
@@ -448,8 +645,8 @@ export function openStateKernel({ dbPath = resolveStateDbPath(), env } = {}) {
   // 2. Approvals (Stateless Re-entrant HITL Tickets)
   const stmtGetApr = db.prepare('SELECT * FROM approvals WHERE approval_id = ?');
   const stmtInsertApr = db.prepare(`
-    INSERT INTO approvals(approval_id, operation_id, kind, action_summary, snapshot_hash, screenshot_path, status, decision, expires_at, created_at, decided_at)
-    VALUES (?, ?, ?, ?, ?, ?, 'pending', '', ?, ?, NULL)
+    INSERT INTO approvals(approval_id, operation_id, kind, action_summary, snapshot_hash, screenshot_path, grant_scope_json, status, decision, expires_at, created_at, decided_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', '', ?, ?, NULL)
   `);
   const stmtDecideApr = db.prepare(`
     UPDATE approvals SET status = ?, decision = ?, decided_at = ? WHERE approval_id = ? AND status = 'pending'
@@ -489,6 +686,7 @@ export function openStateKernel({ dbPath = resolveStateDbPath(), env } = {}) {
     snapshotHash = '',
     actionHash = '',
     screenshotPath = '',
+    grantScope = null,
     riskLevel = '',
     requireHumanChannel = false,
     ttlMs = 15 * 60_000,
@@ -499,7 +697,9 @@ export function openStateKernel({ dbPath = resolveStateDbPath(), env } = {}) {
     const effectiveKind = (requireHumanChannel || riskLevel === 'critical') && !String(kind).includes(':human')
       ? `${kind}:human`
       : String(kind);
-    stmtInsertApr.run(approvalId, operationId, effectiveKind, String(actionSummary || '').slice(0, 300), effectiveHash, screenshotPath, now + Math.max(5_000, ttlMs), now);
+    const normalizedScope = grantScope ? normalizeGrantScope(grantScope) : null;
+    const scopeJson = normalizedScope ? JSON.stringify(normalizedScope) : '{}';
+    stmtInsertApr.run(approvalId, operationId, effectiveKind, String(actionSummary || '').slice(0, 300), effectiveHash, screenshotPath, scopeJson, now + Math.max(5_000, ttlMs), now);
     return formatApproval(stmtGetApr.get(approvalId));
   }
 
@@ -571,6 +771,16 @@ export function openStateKernel({ dbPath = resolveStateDbPath(), env } = {}) {
   }
 
   function formatApproval(row) {
+    let grantScope = null;
+    if (typeof row.grant_scope_json === 'string' && row.grant_scope_json.trim() && row.grant_scope_json.trim() !== '{}') {
+      try {
+        const parsed = JSON.parse(row.grant_scope_json);
+        if (parsed && typeof parsed === 'object' && Object.keys(parsed).length > 0) {
+          grantScope = parsed;
+        }
+      } catch {}
+    }
+    const grantScopeSummary = grantScope ? buildGrantScopeSummary(grantScope) : '';
     return {
       approvalId: row.approval_id,
       operationId: row.operation_id,
@@ -578,6 +788,7 @@ export function openStateKernel({ dbPath = resolveStateDbPath(), env } = {}) {
       actionSummary: row.action_summary,
       snapshotHash: row.snapshot_hash,
       screenshotPath: row.screenshot_path,
+      ...(grantScope ? { grantScope, grantScopeSummary } : {}),
       status: row.status,
       decision: row.decision,
       expiresAt: row.expires_at,
@@ -949,8 +1160,11 @@ export function openStateKernel({ dbPath = resolveStateDbPath(), env } = {}) {
   }
 
   // 4. Policy Rules (Declarative Zero-Exec Guardrails)
-  function listPolicyRules({ domain } = {}) {
-    return db.prepare('SELECT * FROM policy_rules WHERE enabled = 1 ORDER BY rule_id').all()
+  function listPolicyRules({ domain, includeDisabled = false } = {}) {
+    const sql = includeDisabled
+      ? 'SELECT * FROM policy_rules ORDER BY rule_id'
+      : 'SELECT * FROM policy_rules WHERE enabled = 1 ORDER BY rule_id';
+    return db.prepare(sql).all()
       .filter(r => !domain || r.domain === 'all' || r.domain === domain)
       .map(r => ({
         ruleId: r.rule_id,
@@ -959,10 +1173,24 @@ export function openStateKernel({ dbPath = resolveStateDbPath(), env } = {}) {
         action: r.action,
         riskLevel: r.risk_level,
         description: r.description,
+        enabled: Boolean(r.enabled),
       }));
   }
 
   function upsertPolicyRule({ ruleId, domain = 'all', matchPattern, action = 'require_approval', riskLevel = 'high', description = '', enabled = true }) {
+    const cleanRuleId = String(ruleId || '').trim();
+    if (!cleanRuleId || cleanRuleId.length > 120) {
+      throw Object.assign(new Error('Invalid policy ruleId: must be a non-empty string (<= 120 chars).'), { code: 'INVALID_POLICY_RULE' });
+    }
+    if (!ALLOWED_POLICY_DOMAINS.has(domain)) {
+      throw Object.assign(new Error(`Invalid policy domain "${domain}". Use all, browser, or desktop.`), { code: 'INVALID_POLICY_RULE' });
+    }
+    if (!ALLOWED_POLICY_ACTIONS.has(action)) {
+      throw Object.assign(new Error(`Invalid policy action "${action}". Use allow, require_approval, require_human_approval, or deny.`), { code: 'INVALID_POLICY_RULE' });
+    }
+    if (!ALLOWED_POLICY_RISKS.has(riskLevel)) {
+      throw Object.assign(new Error(`Invalid policy riskLevel "${riskLevel}". Use low, medium, high, or critical.`), { code: 'INVALID_POLICY_RULE' });
+    }
     if (typeof matchPattern !== 'string' || !matchPattern.trim() || matchPattern.length > MAX_POLICY_PATTERN_LEN) {
       throw Object.assign(
         new Error(`Invalid policy matchPattern: must be a non-empty string of length <= ${MAX_POLICY_PATTERN_LEN}.`),
@@ -988,7 +1216,12 @@ export function openStateKernel({ dbPath = resolveStateDbPath(), env } = {}) {
         description = excluded.description,
         enabled = excluded.enabled,
         updated_at = excluded.updated_at
-    `).run(ruleId, domain, matchPattern, action, riskLevel, description, enabled ? 1 : 0, Date.now());
+    `).run(cleanRuleId, domain, matchPattern, action, riskLevel, String(description || '').slice(0, 300), enabled ? 1 : 0, Date.now());
+  }
+
+  function deletePolicyRule(ruleId) {
+    const res = db.prepare('DELETE FROM policy_rules WHERE rule_id = ?').run(String(ruleId || '').trim());
+    return res.changes > 0;
   }
 
   function evaluatePolicy(domain, text) {
@@ -1041,6 +1274,7 @@ export function openStateKernel({ dbPath = resolveStateDbPath(), env } = {}) {
     pruneRecipes,
     listPolicyRules,
     upsertPolicyRule,
+    deletePolicyRule,
     evaluatePolicy,
     inspectHealth,
     close: () => { try { db.close(); } catch {} },
@@ -1102,45 +1336,55 @@ export function evaluatePolicyGate({
               : `Approval check failed for ${opIdForApproval || 'operation'} (${verified.code}).`,
           };
         }
-        return { allowed: true, operationId: opIdForApproval, approvalId, actionHash };
+        return {
+          allowed: true,
+          operationId: opIdForApproval,
+          approvalId,
+          actionHash,
+          approvalKind: verified.approval?.kind || '',
+          grantScope: verified.approval?.grantScope ?? null,
+        };
       }
       if (operationId && typeof kernel.getLatestApprovalForOperation === 'function') {
-        const priorDryRun = kernel.getLatestApprovalForOperation(operationId, 'dry_run_guard');
-        if (priorDryRun && priorDryRun.status !== 'consumed') {
-          const actionHash = priorDryRun.snapshotHash || computeActionFingerprint({ domain, target, goal, steps, text: policyText });
-          if (priorDryRun.status === 'rejected') {
+        const priorTicket = kernel.getLatestApprovalForOperation(operationId);
+        const gatedKinds = ['dry_run_guard', 'point_action_guard', 'origin_boundary_guard', 'download_redirect_guard'];
+        const priorBaseKind = String(priorTicket?.kind || '').split(':')[0];
+        if (priorTicket && gatedKinds.includes(priorBaseKind) && priorTicket.status !== 'consumed') {
+          const actionHash = priorTicket.snapshotHash || computeActionFingerprint({ domain, target, goal, steps, text: policyText });
+          if (priorTicket.status === 'rejected') {
             return {
               allowed: false,
               code: 'APPROVAL_REJECTED_BY_USER',
               operationId,
-              approvalId: priorDryRun.approvalId,
+              approvalId: priorTicket.approvalId,
               actionHash,
-              message: `Dry-run approval ${priorDryRun.approvalId} for operation ${operationId} was rejected by the user.`,
+              message: `Approval ${priorTicket.approvalId} (${priorBaseKind}) for operation ${operationId} was rejected by the user.`,
             };
           }
-          if (priorDryRun.status === 'expired' || Date.now() > priorDryRun.expiresAt) {
+          if (priorTicket.status === 'expired' || Date.now() > priorTicket.expiresAt) {
             return {
               allowed: false,
               code: 'APPROVAL_EXPIRED',
               operationId,
-              approvalId: priorDryRun.approvalId,
+              approvalId: priorTicket.approvalId,
               actionHash,
-              message: `Dry-run approval ${priorDryRun.approvalId} for operation ${operationId} has expired. Run dryRun again to obtain a fresh approval.`,
+              message: `Approval ${priorTicket.approvalId} (${priorBaseKind}) for operation ${operationId} has expired. Request a fresh approval.`,
             };
           }
-          const requireHumanChannel = String(priorDryRun.kind || '').includes(':human')
+          const requireHumanChannel = String(priorTicket.kind || '').includes(':human')
             || kernel.getApprovalPolicyMode(env) === 'strict';
           return {
             allowed: false,
             approvalRequired: true,
             operationId,
-            approvalId: priorDryRun.approvalId,
+            approvalId: priorTicket.approvalId,
             actionHash,
+            ...(priorTicket.grantScope ? { grantScope: priorTicket.grantScope, grantScopeSummary: priorTicket.grantScopeSummary } : {}),
             riskLevel: 'high',
             requiresHumanChannel: requireHumanChannel,
-            message: priorDryRun.status === 'approved'
-              ? `Operation ${operationId} has an approved dry-run ticket (${priorDryRun.approvalId}). Pass approvalId ("${priorDryRun.approvalId}") to consume and execute it.`
-              : `Operation ${operationId} has a pending dry-run approval (${priorDryRun.approvalId}). Confirm and retry with both operationId ("${operationId}") and approvalId ("${priorDryRun.approvalId}").`,
+            message: priorTicket.status === 'approved'
+              ? `Operation ${operationId} has an approved ${priorBaseKind} ticket (${priorTicket.approvalId}). Pass approvalId ("${priorTicket.approvalId}") to consume and execute within its authorized point scope.`
+              : `Operation ${operationId} has a pending ${priorBaseKind} approval (${priorTicket.approvalId}). Confirm and retry with both operationId ("${operationId}") and approvalId ("${priorTicket.approvalId}").`,
           };
         }
       }
@@ -1179,15 +1423,27 @@ export function evaluatePolicyGate({
             : `Approval check failed for ${opId} (${verified.code}).`,
         };
       }
-      return { allowed: true, operationId: opId, approvalId, actionHash };
+      return {
+        allowed: true,
+        operationId: opId,
+        approvalId,
+        actionHash,
+        approvalKind: verified.approval?.kind || kind,
+        grantScope: verified.approval?.grantScope
+          ?? (policy.matchedRule?.ruleId ? { version: 1, approvedRuleId: policy.matchedRule.ruleId } : null),
+      };
     }
     const summary = actionSummary
       || `${policy.matchedRule?.description || `高危${domain}操作`}: ${String(goal || policyText || domain).slice(0, 180)}`;
+    const defaultRuleGrantScope = policy.matchedRule?.ruleId
+      ? { approvedRuleId: policy.matchedRule.ruleId }
+      : null;
     const ticket = kernel.issueApproval({
       operationId: opId,
       kind,
       actionSummary: summary,
       actionHash,
+      grantScope: defaultRuleGrantScope,
       riskLevel,
       requireHumanChannel,
     });
@@ -1197,6 +1453,7 @@ export function evaluatePolicyGate({
       operationId: opId,
       approvalId: ticket.approvalId,
       actionHash,
+      ...(ticket.grantScope ? { grantScope: ticket.grantScope, grantScopeSummary: ticket.grantScopeSummary } : {}),
       riskLevel,
       requiresHumanChannel: requireHumanChannel,
       matchedRule: policy.matchedRule,

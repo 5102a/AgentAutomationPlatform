@@ -169,3 +169,52 @@ test('active visible foreground tab skips device metrics nudge to prevent flicke
   assert.equal(h.replies[1]?.error, undefined);
   assert.equal(h.sent.filter(item => item.method === 'Emulation.setDeviceMetricsOverride').length, 0);
 });
+
+test('active screencast recording skips device metrics nudge on background tabs to prevent flicker and resolution jumps', async () => {
+  const h = harness({
+    sendCommand: (method) => {
+      if (method === 'Page.getLayoutMetrics') {
+        return { cssVisualViewport: { clientWidth: 1280, clientHeight: 720, zoom: 1 } };
+      }
+      if (method === 'Page.captureScreenshot') return { data: 'cmVj' };
+      return {};
+    },
+  });
+  h.chrome.tabs.get = async () => ({ id: 11, windowId: 2, active: false, width: 1920, height: 889 });
+  const respond = await boot(h);
+  await respond(h.port, { id: 1, task: 'rec-tab', op: 'open' });
+  await respond(h.port, {
+    id: 2,
+    task: 'rec-tab',
+    op: 'command',
+    method: 'Emulation.setDeviceMetricsOverride',
+    params: { width: 1280, height: 720, deviceScaleFactor: 1, mobile: false },
+  });
+  await respond(h.port, { id: 3, task: 'rec-tab', op: 'start_recording', quality: 96, maxWidth: 2560, maxHeight: 1440 });
+  const scStart = h.sent.find(item => item.method === 'Page.startScreencast');
+  assert.equal(scStart?.params?.quality, 96, 'start_recording forwards custom screencast JPEG quality');
+  assert.equal(scStart?.params?.maxWidth, 2560, 'start_recording forwards custom screencast maxWidth');
+  assert.equal(scStart?.params?.maxHeight, 1440, 'start_recording forwards custom screencast maxHeight');
+  const overridesBeforeShot = h.sent.filter(item => item.method === 'Emulation.setDeviceMetricsOverride').length;
+
+  await respond(h.port, { id: 4, task: 'rec-tab', op: 'command', method: 'Page.captureScreenshot', params: { format: 'jpeg', quality: 78 } });
+  assert.equal(h.replies[3]?.error, undefined);
+  assert.equal(
+    h.sent.filter(item => item.method === 'Emulation.setDeviceMetricsOverride').length,
+    overridesBeforeShot,
+    'recording tab must never mutate Emulation.setDeviceMetricsOverride (+1px) during Page.captureScreenshot',
+  );
+  assert.equal(
+    h.sent.filter(item => item.method === 'Emulation.clearDeviceMetricsOverride').length,
+    0,
+    'recording tab must never clear active device metrics override during Page.captureScreenshot',
+  );
+
+  // After stopping recording, background screenshot nudge resumes and preserves the saved viewport override
+  await respond(h.port, { id: 5, task: 'rec-tab', op: 'stop_recording' });
+  await respond(h.port, { id: 6, task: 'rec-tab', op: 'command', method: 'Page.captureScreenshot', params: { format: 'png' } });
+  const overridesAfterStop = h.sent.filter(item => item.method === 'Emulation.setDeviceMetricsOverride');
+  assert.equal(overridesAfterStop.length, overridesBeforeShot + 2, 'stopped background tab resumes +1px nudge and exact restore');
+  assert.equal(overridesAfterStop.at(-2).params.width, 1281);
+  assert.deepEqual({ ...overridesAfterStop.at(-1).params }, { width: 1280, height: 720, deviceScaleFactor: 1, mobile: false });
+});

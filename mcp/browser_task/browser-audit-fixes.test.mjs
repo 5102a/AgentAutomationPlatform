@@ -1199,13 +1199,12 @@ test('Group 5B: direct-tools browser_batch({ dryRun: true }) returns approval_re
           evaluate: async (fn, arg) => {
             if (typeof fn === 'string') return { currentUrl, readyState: 'complete', hasMainContent: true };
             if (fn.name === 'capturePageStateTelemetryInPage') return { alerts: [], dialogs: [], accessGate: null };
-            if (mockMode === 'dryrun') {
-              // 模拟点击提交触发 428 后，紧接着的 wait 步骤超时失败
-              // 注意单源 click 走 useLegacyClick（arg.op === 'click' 返回 'ok'），wait 走 inspectOrSet（arg.step.op === 'wait' 返回 { status: 'missing' }）
+            if (mockMode === 'dryrun' || mockMode === 'authorized_write') {
+              // 模拟点击提交触发 428 后，紧接着的 wait 步骤超时失败；authorized_write 批准放行后 wait 成功
               if (arg?.op === 'click') return 'ok';
               const stepOp = arg?.step?.op;
               if (stepOp === 'click') return { status: 'ok', matchedBy: 'selector' };
-              if (stepOp === 'wait') return { status: 'missing' };
+              if (stepOp === 'wait') return mockMode === 'dryrun' ? { status: 'missing' } : { status: 'ok' };
               return { status: 'ok' };
             }
             // browser_extract 模式：执行真实回调逻辑验证 selectorEntries 键名映射
@@ -1240,8 +1239,9 @@ test('Group 5B: direct-tools browser_batch({ dryRun: true }) returns approval_re
                 method: 'POST',
                 url: 'https://shop.test/api/orders',
                 status: 428,
+                headers: { 'content-type': 'application/json' },
                 responseHeaders: { 'x-aap-dry-run': '1' },
-                body: '{"item":"book"}',
+                postData: '{"item":"book","amount":49,"timestamp":1700000001}',
               }]
             : [],
         }),
@@ -1250,7 +1250,11 @@ test('Group 5B: direct-tools browser_batch({ dryRun: true }) returns approval_re
     },
   };
 
-  globalThis.__aapAuditMockSessionFactory = () => sessionHolder.makeSession();
+  const seenConnectOpts = [];
+  globalThis.__aapAuditMockSessionFactory = opts => {
+    seenConnectOpts.push(opts);
+    return sessionHolder.makeSession();
+  };
   t.after(() => { delete globalThis.__aapAuditMockSessionFactory; });
 
   const hooks = registerHooks({
@@ -1258,7 +1262,7 @@ test('Group 5B: direct-tools browser_batch({ dryRun: true }) returns approval_re
       if (specifier === './stagehand-native-client.mjs' && context.parentURL?.includes('direct-tools.mjs')) {
         const source = [
           'export async function probeNativeProvider() { return { reachable: true }; }',
-          'export async function connectStagehandNative() { return globalThis.__aapAuditMockSessionFactory(); }',
+          'export async function connectStagehandNative(opts) { return globalThis.__aapAuditMockSessionFactory(opts); }',
         ].join('\n');
         return { url: 'data:text/javascript,' + encodeURIComponent(source), shortCircuit: true };
       }
@@ -1305,6 +1309,33 @@ test('Group 5B: direct-tools browser_batch({ dryRun: true }) returns approval_re
   assert.equal(batchRes.structuredContent.interceptedRequests.length, 1);
   assert.equal(batchRes.structuredContent.interceptedRequests[0].pathname, '/api/orders');
   assert.ok(batchRes.structuredContent.postInterceptBatchError, 'should record postInterceptBatchError while still issuing ticket');
+  assert.equal(batchRes.structuredContent.grantScope?.allowedWrites?.length, 1, 'dryRun must persist exact point grantScope');
+  assert.deepEqual(batchRes.structuredContent.grantScope.allowedWrites[0].bodyKeys, ['amount', 'item']);
+  assert.match(batchRes.structuredContent.grantScope.allowedWrites[0].businessValueDigest, /^bv_[a-f0-9]{24}$/);
+
+  // 1b) 批准 dryRun 票据后重入 browser_batch：自动挂载 Authorized Write-Gate 协议写锁（而非裸奔）
+  const { openStateKernel } = await import('../shared/state-kernel.mjs');
+  const k = openStateKernel({ env: process.env });
+  try {
+    assert.equal(k.decideApproval(batchRes.structuredContent.approvalId, 'approve_once', { actor: 'human_cli' }).ok, true);
+  } finally {
+    k.close();
+  }
+  mockMode = 'authorized_write';
+  const resumedRes = await tools.get('browser_batch').handler({
+    startUrl: 'https://shop.test/checkout',
+    operationId: batchRes.structuredContent.operationId,
+    approvalId: batchRes.structuredContent.approvalId,
+    steps: [
+      { op: 'click', selector: '#submit' },
+      { op: 'wait', selector: '#never-appears-after-428', timeoutMs: 300 },
+    ],
+  }, { signal: new AbortController().signal });
+  assert.equal(resumedRes.isError, undefined, 'approved point execution should succeed');
+  assert.equal(resumedRes.structuredContent.authorizedWriteGate?.enforced, true);
+  const lastOpts = seenConnectOpts.at(-1);
+  assert.ok(Array.isArray(lastOpts?.mockRoutes) && lastOpts.mockRoutes.length === 4, 'must attach 4-method Authorized Write-Gate routes');
+  assert.equal(lastOpts.mockRoutes[0].headers['x-aap-scope-violation'], '1');
 
   // 2) browser_extract: selectors 对象映射保留自定义 label 键名
   mockMode = 'extract';

@@ -34,20 +34,26 @@ import {
   GUIDE_STYLE_THEME,
   renderGuideInPage,
 } from './guide-overlay.mjs';
+import { createHumanizeController, normalizeHumanize } from './humanize.mjs';
 import { resolveLaneHeaders } from './lane-headers.mjs';
 import { normalizeMockRoutes } from './mock-routes.mjs';
+import { createPairedRecordingController } from './paired-recording.mjs';
 import { compactSnapshot } from './platform.mjs';
 import { measureClipSelectorInPage } from './safe-scroll.mjs';
+import { applyRecordingViewportDpr, normalizeRecordVideo } from './screencast-recorder.mjs';
 import { assertAllowedPage, createCachedProviderProbe, selectReachableSession } from './session-routing.mjs';
 import { connectStagehandNative, probeNativeProvider } from './stagehand-native-client.mjs';
 import { navigateWithHealing, STANDARD_PROBE } from './stagehand-navigation-heal.mjs';
 import { capturePairedScreenshot } from './stagehand-paired-browser.mjs';
-import { computeActionFingerprint, evaluatePolicyGate, openStateKernel, sanitizeReplayUrl } from '../shared/state-kernel.mjs';
+import { buildGrantScopeSummary, computeActionFingerprint, evaluatePolicyGate, openStateKernel, sanitizeReplayUrl } from '../shared/state-kernel.mjs';
 import { nativeFiles, readChromeProfileNames, readState } from './stagehand-native-state.mjs';
 import {
+  buildAuthorizedWriteGateRoutes,
   buildDryRunMockRoutes,
+  buildGrantScopeFromSideEffects,
   buildReadOnlyNetworkShieldRoutes,
   extractReadOnlyBlockedWrites,
+  extractScopeViolations,
   extractSideEffectSummary,
 } from './web-dry-run.mjs';
 
@@ -228,7 +234,7 @@ export function registerDirectBrowserTools({
   configFile,
   recoveryRoot,
   tasks,
-  schemas: { startUrl, mockRouteSchema, viewportSchema, clipRectSchema, colorSchemeSchema },
+  schemas: { startUrl, mockRouteSchema, viewportSchema, clipRectSchema, colorSchemeSchema, recordVideoSchema, humanizeSchema },
   compactDiagnostics,
   summarizeDiagnosticsCounts,
 }) {
@@ -307,7 +313,7 @@ export function registerDirectBrowserTools({
         }
         const checked = tabPool.checkout(activeSessionId);
         checkedOutFromPool = true;
-        if (requiresUnshieldedWrites && (checked.shieldMode === 'readonly' || checked.shieldMode === 'dryrun')) {
+        if (requiresUnshieldedWrites && (checked.shieldMode === 'readonly' || checked.shieldMode === 'dryrun' || checked.shieldMode === 'authorized_write_gate')) {
           checkedOutFromPool = false;
           await tabPool.release(activeSessionId, { close: false }).catch(() => {});
           throw Object.assign(
@@ -998,10 +1004,43 @@ export function registerDirectBrowserTools({
       allowReadOnlyQueries: z.boolean().optional().describe('When dryRun=true, automatically pass read-only GraphQL queries & readOnlyUrlPatterns without triggering false approvals (default true).'),
       readOnlyUrlPatterns: z.array(z.string().trim().min(1).max(300)).max(16).optional().describe('Optional wildcard URL patterns treated as read-only POST queries during dryRun.'),
       clearOriginStorage: z.boolean().optional().describe('Clear all browser storage (localStorage, sessionStorage, IndexedDB, cookies, cache) for startUrl origin via CDP Storage.clearDataForOrigin before navigating (default false).'),
+      viewport: viewportSchema.optional().describe('Optional emulated viewport size & mobile flag (e.g. {width:1280,height:720}).'),
+      colorScheme: colorSchemeSchema.optional().describe('Optional emulated prefers-color-scheme ("light" or "dark").'),
+      foreground: z.boolean().optional().describe('Explicitly activate the task tab in the foreground (default false).'),
+      keepOpen: z.boolean().optional().describe('Keep the task tab open after batch finishes (default false).'),
+      ...(recordVideoSchema ? { recordVideo: recordVideoSchema.optional().describe('Record an in-viewport demo video of this deterministic batch run (zero LLM pause).') } : {}),
+      ...(humanizeSchema ? { humanize: humanizeSchema.optional().describe('Optional human-like interaction mode for smooth demo recordings (curved mouse movement, click ripple, natural typing, eased scrolling). Defaults to false.') } : {}),
       timeoutMs: browserBatchTimeout,
     },
-  }, async ({ startUrl: targetUrl, sessionId, keepSession = false, sessionTtlMs, provider, steps, allowCrossOrigin = false, operationId, approvalId, dryRun = false, allowReadOnlyQueries = true, readOnlyUrlPatterns, clearOriginStorage = false, timeoutMs = 15_000 }, extra) => {
+  }, async ({ startUrl: targetUrl, sessionId, keepSession = false, sessionTtlMs, provider, steps, allowCrossOrigin = false, operationId, approvalId, dryRun = false, allowReadOnlyQueries = true, readOnlyUrlPatterns, clearOriginStorage = false, viewport, colorScheme, foreground = false, keepOpen = false, recordVideo, humanize, timeoutMs }, extra) => {
     const tool = 'browser_batch';
+    let resolvedHumanize = null;
+    try {
+      resolvedHumanize = normalizeHumanize(humanize);
+    } catch (err) {
+      const msg = String(err?.message || err);
+      return {
+        isError: true,
+        content: [{ type: 'text', text: msg }],
+        structuredContent: { ok: false, code: 'INVALID_BATCH', message: msg },
+      };
+    }
+    let resolvedRecordVideo = null;
+    try {
+      resolvedRecordVideo = normalizeRecordVideo(recordVideo, path.join(path.dirname(configFile), 'recordings'));
+    } catch (err) {
+      const msg = String(err?.message || err);
+      return {
+        isError: true,
+        content: [{ type: 'text', text: msg }],
+        structuredContent: { ok: false, code: 'INVALID_BATCH', message: msg },
+      };
+    }
+    if (resolvedHumanize && resolvedRecordVideo && (recordVideo === true || (typeof recordVideo === 'object' && recordVideo?.speed === undefined))) {
+      resolvedRecordVideo = { ...resolvedRecordVideo, speed: 1 };
+    }
+    const effectiveBatchTimeoutMs = timeoutMs ?? ((resolvedHumanize || resolvedRecordVideo) ? 60_000 : 15_000);
+    const effectiveBatchViewport = applyRecordingViewportDpr(viewport || resolvedRecordVideo?.targetViewport, resolvedRecordVideo);
     if (!targetUrl && !sessionId) {
       return {
         isError: true,
@@ -1024,6 +1063,7 @@ export function registerDirectBrowserTools({
     const targetForHash = targetUrl || `session:${sessionId}`;
     const actionHash = computeActionFingerprint({ domain: 'browser', target: targetForHash, steps });
 
+    let authorizedGrantScope = null;
     if (hasMutatingSteps && !dryRun) {
       const gate = evaluatePolicyGate({
         domain: 'browser',
@@ -1042,6 +1082,7 @@ export function registerDirectBrowserTools({
             operationId: gate.operationId,
             approvalId: gate.approvalId,
             actionHash: gate.actionHash,
+            ...(gate.grantScope ? { grantScope: gate.grantScope, grantScopeSummary: gate.grantScopeSummary } : {}),
             riskLevel: gate.riskLevel,
             requiresHumanChannel: gate.requiresHumanChannel,
             matchedRule: gate.matchedRule,
@@ -1052,6 +1093,7 @@ export function registerDirectBrowserTools({
         const payload = { ok: false, error: { code: gate.code, message: gate.message }, operationId: gate.operationId, approvalId };
         return { isError: true, structuredContent: payload, content: [{ type: 'text', text: JSON.stringify(payload) }] };
       }
+      authorizedGrantScope = gate.grantScope ?? null;
 
       if (operationId) {
         const opKernel = openStateKernel({ env: process.env });
@@ -1082,23 +1124,37 @@ export function registerDirectBrowserTools({
           }
         })()
       : 'session';
-    const dryRunRoutes = dryRun
+    const hasWriteGate = Boolean(!dryRun && authorizedGrantScope?.allowedWrites?.length > 0);
+    if (sessionId && hasWriteGate) {
+      const msg = 'SESSION_REUSE_OPTION_CONFLICT: Cannot attach an Authorized Write-Gate onto a reused sessionId. Omit sessionId and pass startUrl to open a clean shielded tab.';
+      return {
+        isError: true,
+        content: [{ type: 'text', text: msg }],
+        structuredContent: { ok: false, code: 'SESSION_REUSE_OPTION_CONFLICT', message: msg },
+      };
+    }
+    const effectiveShieldRoutes = dryRun
       ? buildDryRunMockRoutes({ allowReadOnlyQueries, readOnlyUrlPatterns })
-      : undefined;
+      : hasWriteGate
+        ? buildAuthorizedWriteGateRoutes({ grantScope: authorizedGrantScope, allowReadOnlyQueries, readOnlyUrlPatterns })
+        : undefined;
     const response = await withDirectPairedSession({
       toolName: tool,
       errorCode: 'BROWSER_BATCH_FAILED',
       startUrl: targetUrl,
       sessionId,
-      keepSession: dryRun ? false : keepSession,
+      keepSession: (dryRun || hasWriteGate) ? false : keepSession,
       sessionTtlMs,
       provider,
       clearOriginStorage,
-      ...(dryRunRoutes ? { mockRoutes: dryRunRoutes } : {}),
-      shieldMode: dryRun ? 'dryrun' : null,
-      requiresUnshieldedWrites: hasMutatingSteps && !dryRun,
+      ...(effectiveBatchViewport ? { viewport: effectiveBatchViewport } : {}),
+      ...(colorScheme ? { colorScheme } : {}),
+      ...(foreground ? { foreground: true } : {}),
+      ...(effectiveShieldRoutes ? { mockRoutes: effectiveShieldRoutes } : {}),
+      shieldMode: dryRun ? 'dryrun' : (hasWriteGate ? 'authorized_write_gate' : null),
+      requiresUnshieldedWrites: hasMutatingSteps && !dryRun && !hasWriteGate,
       ...(hasMutatingSteps && !dryRun ? { writeLeaseOrigin: startRoute } : {}),
-      timeoutMs,
+      timeoutMs: effectiveBatchTimeoutMs,
       extraSignal: extra.signal,
       extraMeta: extra?._meta,
       traceStartFields: {
@@ -1106,16 +1162,22 @@ export function registerDirectBrowserTools({
         ...(targetUrl ? { replayUrl: sanitizeReplayUrl(targetUrl) } : {}),
         ...(allowCrossOrigin ? { allowCrossOrigin: true } : {}),
         ...(dryRun ? { dryRun: true } : {}),
+        ...(hasWriteGate ? { authorizedWriteGate: true } : {}),
+        ...(resolvedHumanize ? { humanizePreset: resolvedHumanize.preset } : {}),
+        ...(resolvedRecordVideo ? { recordVideo: true } : {}),
       },
       execute: async ({ session, selected, effectiveUrl, sessionReused, getSessionId, markBatchDispatched, trace, traceCtx, started, leaseWaitedMs, nativeConnectMs, gotoMs, closeSession, signal }) => {
         const runStartUrl = effectiveUrl || session.page.url();
-        assertAllowedPage(runStartUrl, selected.origins);
+        const effectiveOrigins = authorizedGrantScope?.allowExtraOrigins?.length > 0
+          ? [...new Set([...(selected.origins ?? []), ...authorizedGrantScope.allowExtraOrigins])]
+          : selected.origins;
+        assertAllowedPage(runStartUrl, effectiveOrigins);
         const cleanStart = sanitizeReplayUrl(runStartUrl);
         if (cleanStart) {
           await trace?.record('page_navigated', { url: cleanStart }).catch(() => {});
         }
-        const allowedOrigins = allowCrossOrigin
-          ? (Array.isArray(selected.origins) && selected.origins.length > 0 ? selected.origins : ['*'])
+        const allowedOrigins = (allowCrossOrigin || authorizedGrantScope?.allowExtraOrigins?.length > 0)
+          ? (Array.isArray(effectiveOrigins) && effectiveOrigins.length > 0 ? effectiveOrigins : ['*'])
           : null;
         const issueBatchDryRunApproval = async ({ sideEffectSummary, resultPayload, diagnostics, pageTelemetry, runtimeContract, batchMs, batchError = null }) => {
           const interceptedRequests = sideEffectSummary.httpWrites;
@@ -1135,6 +1197,7 @@ export function registerDirectBrowserTools({
             tool, provider: selected.name, url: safeTraceUrl(urlForEntry), elapsedMs,
           };
           const opId = operationId || `op_${Date.now()}`;
+          const dryRunGrantScope = buildGrantScopeFromSideEffects(sideEffectSummary);
           const kernel = openStateKernel({ env: process.env });
           let ticket;
           let requiresHumanChannel = false;
@@ -1152,6 +1215,7 @@ export function registerDirectBrowserTools({
               kind: 'dry_run_guard',
               actionSummary: `Web Dry-Run 拦截 ${summaryParts.join(' + ')}`,
               actionHash,
+              grantScope: dryRunGrantScope,
               riskLevel: 'high',
               requireHumanChannel: requiresHumanChannel,
             });
@@ -1168,6 +1232,7 @@ export function registerDirectBrowserTools({
             approvalId: ticket.approvalId,
             actionHash,
             sideEffectHash: sideEffectSummary.sideEffectHash,
+            ...(ticket.grantScope ? { grantScope: ticket.grantScope, grantScopeSummary: ticket.grantScopeSummary } : {}),
             requiresHumanChannel,
             interceptedRequests,
             ...(sideEffectSummary.wsMutations.length > 0 ? { wsMutations: sideEffectSummary.wsMutations } : {}),
@@ -1181,18 +1246,43 @@ export function registerDirectBrowserTools({
             tabCleanup,
             elapsedMs,
             timings,
-            message: 'Web Dry-Run intercepted real backend mutation(s) before they reached the server. Review interceptedRequests with the user, confirm, then retry without dryRun passing operationId and approvalId.',
+            message: 'Web Dry-Run intercepted real backend mutation(s) before they reached the server. Review interceptedRequests and grantScope with the user, confirm, then retry without dryRun passing operationId and approvalId (execution will enforce an Authorized Write-Gate locked strictly to grantScope).',
           };
           return { content: [{ type: 'text', text: JSON.stringify(payload) }], structuredContent: payload };
         };
 
         const tBatch = performance.now();
+        const recordingCtrl = resolvedRecordVideo
+          ? createPairedRecordingController({
+              config: { configFile, recordVideo: resolvedRecordVideo },
+              getActiveSession: () => session,
+            })
+          : null;
+        const humanizeCtrl = resolvedHumanize
+          ? createHumanizeController(session.page, resolvedHumanize, {
+              signal,
+              getDeadlineAt: () => Date.now() + effectiveBatchTimeoutMs - Math.round(performance.now() - started),
+              getVisualOptions: () => {
+                const rec = recordingCtrl?.getState?.();
+                return {
+                  showCursor: rec ? rec.showCursor : (resolvedRecordVideo?.showCursor !== false),
+                  showActionHud: rec ? rec.showActionHud : (resolvedRecordVideo?.showActionHud !== false),
+                };
+              },
+            })
+          : null;
+        if (recordingCtrl) {
+          await recordingCtrl.start(session.page).catch(() => {});
+        }
+        let savedRecording = null;
         let result;
         try {
           result = await runBrowserBatch(session.page, steps, runStartUrl, signal, {
             allowCrossOrigin,
             allowedOrigins,
             session,
+            humanize: humanizeCtrl,
+            recording: recordingCtrl,
             onStep: async ({ stepIndex, step, ok, text: readText, itemsCount, url: stepUrl, matchedBy, resolvedSelector, error }) => {
               if (ok && isMutatingBrowserBatchSteps([step])) {
                 markBatchDispatched();
@@ -1243,6 +1333,7 @@ export function registerDirectBrowserTools({
             const diagAfterErr = await session.getDiagnostics?.().catch(() => null);
             const summaryAfterErr = extractSideEffectSummary(diagAfterErr);
             if (summaryAfterErr?.hasMutations) {
+              if (recordingCtrl) await recordingCtrl.finalize().catch(() => {});
               const batchMs = Math.round(performance.now() - tBatch);
               return await issueBatchDryRunApproval({
                 sideEffectSummary: summaryAfterErr,
@@ -1255,15 +1346,37 @@ export function registerDirectBrowserTools({
               });
             }
           }
+          if (hasWriteGate) {
+            const diagAfterErr = await session.getDiagnostics?.().catch(() => null);
+            const violations = extractScopeViolations(diagAfterErr);
+            if (violations.length > 0) {
+              await trace?.record('scope_violation_blocked', { count: violations.length, violations: violations.slice(0, 5) }).catch(() => {});
+              if (recordingCtrl) await recordingCtrl.finalize().catch(() => {});
+              throw Object.assign(
+                new Error(`SCOPE_VIOLATION_BLOCKED: Blocked ${violations.length} mutation(s) outside authorized point scope (${violations.map(v => `${v.method} ${v.url} [${v.reason}]`).join('; ')}).`),
+                { code: 'SCOPE_VIOLATION_BLOCKED', batch: { ...batchErr?.batch, scopeViolations: violations, effect: 'not_dispatched' } },
+              );
+            }
+          }
+          if (recordingCtrl) {
+            await recordingCtrl.finalize().catch(() => {});
+          }
           throw batchErr;
         }
+        if (recordingCtrl) {
+          savedRecording = await recordingCtrl.finalize().catch(() => null);
+        }
         if (hasMutatingSteps) markBatchDispatched();
-        assertAllowedPage(result.url, selected.origins);
+        assertAllowedPage(result.url, effectiveOrigins);
         const cleanEnd = sanitizeReplayUrl(result.url);
         if (cleanEnd && cleanEnd !== cleanStart) {
           await trace?.record('page_navigated', { url: cleanEnd }).catch(() => {});
         }
         const diagnostics = await session.getDiagnostics?.().catch(() => null);
+        const scopeViolations = extractScopeViolations(diagnostics);
+        if (scopeViolations.length > 0) {
+          await trace?.record('scope_violation_blocked', { count: scopeViolations.length, violations: scopeViolations.slice(0, 5) }).catch(() => {});
+        }
         const pageTelemetry = await session.page.evaluate(capturePageStateTelemetryInPage).catch(() => null);
         const batchMs = Math.round(performance.now() - tBatch);
         const runtimeContract = diagnostics && (
@@ -1290,7 +1403,7 @@ export function registerDirectBrowserTools({
           });
         }
         const tFinish = performance.now();
-        const tabCleanup = await closeSession();
+        const tabCleanup = await closeSession(keepOpen);
         const tabCleanupMs = Math.round(performance.now() - tFinish);
         const elapsedMs = Math.round(performance.now() - started);
         const timings = {
@@ -1312,11 +1425,15 @@ export function registerDirectBrowserTools({
           ...(sessionReused ? { sessionReused: true } : {}),
           ...(operationId && hasMutatingSteps && !dryRun ? { operationId, effect: 'applied' } : {}),
           ...(dryRun ? { dryRun: true, interceptedRequests: [] } : {}),
+          ...(hasWriteGate ? { authorizedWriteGate: { enforced: true, grantScopeSummary: buildGrantScopeSummary(authorizedGrantScope) } } : {}),
+          ...(scopeViolations.length > 0 ? { scopeViolations } : {}),
           provider: selected.name,
           ...(pageTelemetry?.accessGate ? { accessGate: pageTelemetry.accessGate } : {}),
           ...(pageTelemetry?.alerts?.length ? { alerts: pageTelemetry.alerts } : {}),
           ...(pageTelemetry?.dialogs?.length ? { dialogs: pageTelemetry.dialogs } : {}),
           ...(runtimeContract ? { runtimeContract } : {}),
+          ...(savedRecording ? { recording: savedRecording } : {}),
+          ...(resolvedHumanize ? { humanize: { preset: resolvedHumanize.preset, speed: resolvedHumanize.speed } } : {}),
           ...result,
           tabCleanup,
           elapsedMs,

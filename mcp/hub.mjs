@@ -45,7 +45,7 @@ import {
 export { ADVANCED_TOPICS };
 
 const mcpRoot = path.dirname(fileURLToPath(import.meta.url));
-export const HUB_VERSION = getCachedAapRuntimeVersion({ component: 'aap' }).cliVersion || '0.1.102';
+export const HUB_VERSION = getCachedAapRuntimeVersion({ component: 'aap' }).cliVersion || '0.1.106';
 
 export const HUB_TOOLS = [
   {
@@ -570,7 +570,7 @@ export function createAapHub({
         if (kernel.getApprovalPolicyMode(env) === 'strict') {
           return errJson(
             'HUMAN_CHANNEL_REQUIRED',
-            `Reconciling operation "${operationId}" in strict approval policy mode requires human confirmation rather than agent self-confirmation.`,
+            `Reconciling operation "${operationId}" in strict approval policy mode requires human CLI confirmation ("aap recipe reconcile ${operationId} --effect ${confirmedEffect}") rather than agent self-confirmation.`,
             { operationId, confirmedEffect },
           );
         }

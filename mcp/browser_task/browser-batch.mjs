@@ -16,7 +16,7 @@ import { browserTargetIdentity } from './stagehand/facade/target-identity.js';
 
 const selector = z.string().trim().min(1).max(300);
 const frameSelector = z.string().trim().min(1).max(300).optional();
-const timeoutMs = z.number().int().min(100).max(20_000);
+const timeoutMs = z.number().int().min(100).max(120_000);
 const httpUrlSchema = z.string().trim().min(1).max(2048).refine(raw => {
   try {
     const u = new URL(raw);
@@ -815,6 +815,172 @@ function inspectOrSet({ step, origin, probe, allowCrossOrigin = false, allowedOr
 
   const resolveSingleTarget = () => resolveLocatorPair(step.selector, step.target);
 
+  // --- locate probe（供拟人演示模式在派发动作前解析视口几何坐标，零写副作用） ---
+  if (probe === 'locate') {
+    const computeGeometry = node => {
+      if (!node || node.nodeType !== 1 || typeof node.getBoundingClientRect !== 'function') return null;
+      const doc = node.ownerDocument || targetDoc;
+      const win = doc.defaultView || targetWin;
+      const r = node.getBoundingClientRect();
+      if (!(r.width > 0 && r.height > 0)) return null;
+      let vx = r.left + r.width / 2;
+      let vy = r.top + r.height / 2;
+      try {
+        let curWin = win;
+        while (curWin && curWin !== window && curWin.frameElement) {
+          const fr = curWin.frameElement.getBoundingClientRect();
+          vx += fr.left;
+          vy += fr.top;
+          curWin = curWin.parent;
+        }
+      } catch {}
+      const vw = window.innerWidth || document.documentElement?.clientWidth || 1280;
+      const vh = window.innerHeight || document.documentElement?.clientHeight || 800;
+      const marginY = Math.min(80, Math.round(vh * 0.12));
+      const inViewport = vy >= marginY && vy <= vh - marginY && vx >= 8 && vx <= vw - 8;
+      const neededDeltaY = inViewport ? 0 : Math.round(vy - vh * 0.45);
+      let hitSelf = false;
+      if (inViewport) {
+        try {
+          let hit = doc.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+          while (hit?.shadowRoot) {
+            const inner = hit.shadowRoot.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+            if (!inner || inner === hit) break;
+            hit = inner;
+          }
+          if (hit) {
+            const lbl = hit.closest?.('label');
+            hitSelf = Boolean(node.contains(hit) || hit.contains(node) || (lbl && lbl.control === node));
+          }
+        } catch {}
+      }
+      const isPassword = node.tagName === 'INPUT' && String(node.type || '').toLowerCase() === 'password';
+      return {
+        x: Math.round(vx),
+        y: Math.round(vy),
+        inViewport,
+        neededDeltaY,
+        hitSelf,
+        isPassword,
+        isContentEditable: Boolean(node.isContentEditable),
+        tag: String(node.tagName || '').toLowerCase(),
+      };
+    };
+    if (step.op === 'drag') {
+      const src = resolveLocatorPair(step.selector, step.target);
+      if (src.status !== 'ok') return src;
+      const dst = resolveLocatorPair(step.targetSelector, step.targetTarget);
+      if (dst.status !== 'ok') return dst;
+      return {
+        status: 'ok',
+        src: computeGeometry(src.el),
+        dst: computeGeometry(dst.el),
+      };
+    }
+    if (step.op === 'press' && !step.selector && !step.target) {
+      const active = targetDoc.activeElement instanceof targetWin.HTMLElement ? targetDoc.activeElement : targetDoc.body;
+      return { status: 'ok', geo: computeGeometry(active) };
+    }
+    const loc = resolveSingleTarget();
+    if (loc.status !== 'ok') return loc;
+    const el = loc.el;
+    const blocksReadonly = step.op === 'fill' || step.op === 'select';
+    if (['click', 'fill', 'select', 'check', 'press'].includes(step.op)) {
+      if (el.matches(blocksReadonly ? ':disabled,[readonly]' : ':disabled') || el.closest('[inert],[aria-disabled="true"]')) {
+        return { status: 'blocked' };
+      }
+    }
+    if (step.op === 'click') {
+      if (!(el instanceof targetWin.HTMLElement) && !(el instanceof targetWin.SVGElement)) return { status: 'blocked' };
+      if (el.matches('input[type="file"]')) return { status: 'blocked' };
+      const link = el.closest('a[href]');
+      const submit = el.closest('button[type="submit"],button:not([type]),input[type="submit"],input[type="image"]');
+      const form = submit?.form;
+      const targetAttr = link?.target || (form && (submit.getAttribute('formtarget') ?? form.target))
+        || ((link || form) && targetDoc.querySelector('base[target]')?.target);
+      const action = link?.href || (form && (submit.hasAttribute('formaction') ? submit.formAction : form.action));
+      if ((targetAttr && targetAttr.toLowerCase() !== '_self') || link?.hasAttribute('download')) return { status: 'blocked' };
+      if (action) {
+        let actionUrl = null;
+        try { actionUrl = new URL(action, location.href); } catch {}
+        if (!actionUrl) return { status: 'blocked' };
+        if (actionUrl.protocol === 'http:' || actionUrl.protocol === 'https:') {
+          if (!originAllowed(actionUrl.href)) return { status: 'outside' };
+        } else if (actionUrl.protocol !== 'javascript:') {
+          return { status: 'blocked' };
+        }
+      }
+    }
+    return {
+      status: 'ok',
+      geo: computeGeometry(el),
+      ...(loc.matchedBy === 'semantic' ? { matchedBy: 'semantic', ...(loc.resolvedSelector ? { resolvedSelector: loc.resolvedSelector } : {}) } : {}),
+    };
+  }
+
+  // --- clear_focus probe（拟人 fill 聚焦并清空输入框，再由 CDP 逐字输入） ---
+  if (probe === 'clear_focus') {
+    const loc = resolveSingleTarget();
+    if (loc.status !== 'ok') return loc;
+    const el = loc.el;
+    focusSafe(el);
+    if (el.isContentEditable) {
+      try {
+        const sel = targetWin.getSelection?.();
+        if (sel && typeof targetDoc.createRange === 'function') {
+          const range = targetDoc.createRange();
+          range.selectNodeContents(el);
+          sel.removeAllRanges();
+          sel.addRange(range);
+          targetDoc.execCommand?.('delete', false);
+        }
+      } catch {}
+    } else if (el instanceof targetWin.HTMLTextAreaElement || el instanceof targetWin.HTMLInputElement) {
+      const proto = el instanceof targetWin.HTMLTextAreaElement
+        ? targetWin.HTMLTextAreaElement.prototype
+        : targetWin.HTMLInputElement.prototype;
+      const desc = Object.getOwnPropertyDescriptor(proto, 'value');
+      if (desc && typeof desc.set === 'function') desc.set.call(el, '');
+      else el.value = '';
+      const Ev = targetWin.Event || Event;
+      el.dispatchEvent(new Ev('input', { bubbles: true, composed: true }));
+    }
+    return { status: 'ok' };
+  }
+
+  // --- sync_fill probe（拟人逐字输入完成后校验最终值并确保触发 change） ---
+  if (probe === 'sync_fill') {
+    const loc = resolveSingleTarget();
+    if (loc.status !== 'ok') return loc;
+    const el = loc.el;
+    const Ev = targetWin.Event || Event;
+    if (el.isContentEditable) {
+      const cur = (el.innerText ?? el.textContent ?? '').replace(/\s+/g, ' ').trim();
+      const exp = String(step.value ?? '').replace(/\s+/g, ' ').trim();
+      if (exp && !cur.includes(exp)) {
+        const InputEv = targetWin.InputEvent || InputEvent;
+        el.textContent = step.value;
+        el.dispatchEvent(new InputEv('input', { bubbles: true, composed: true, data: step.value, inputType: 'insertText' }));
+      }
+      el.dispatchEvent(new Ev('change', { bubbles: true }));
+      return { status: 'ok', ...(loc.matchedBy === 'semantic' ? { matchedBy: 'semantic', ...(loc.resolvedSelector ? { resolvedSelector: loc.resolvedSelector } : {}) } : {}) };
+    }
+    if (el instanceof targetWin.HTMLTextAreaElement || el instanceof targetWin.HTMLInputElement) {
+      if (el.value !== step.value) {
+        const proto = el instanceof targetWin.HTMLTextAreaElement
+          ? targetWin.HTMLTextAreaElement.prototype
+          : targetWin.HTMLInputElement.prototype;
+        const desc = Object.getOwnPropertyDescriptor(proto, 'value');
+        if (desc && typeof desc.set === 'function') desc.set.call(el, step.value);
+        else el.value = step.value;
+        el.dispatchEvent(new Ev('input', { bubbles: true, composed: true }));
+      }
+      el.dispatchEvent(new Ev('change', { bubbles: true }));
+      return { status: 'ok', ...(loc.matchedBy === 'semantic' ? { matchedBy: 'semantic', ...(loc.resolvedSelector ? { resolvedSelector: loc.resolvedSelector } : {}) } : {}) };
+    }
+    return { status: 'ok' };
+  }
+
   // --- extract: 批量多元素结构化抽取（支持 Shadow DOM & Iframe，零 LLM） ---
   if (step.op === 'extract') {
     const qRes = queryAllDeep(targetDoc, step.selector);
@@ -1257,8 +1423,9 @@ export async function runBrowserBatch(
   steps,
   startUrl,
   signal,
-  { onStep, allowCrossOrigin = false, allowedOrigins = null, session = null } = {},
+  { onStep, allowCrossOrigin = false, allowedOrigins = null, session = null, humanize = null, recording = null } = {},
 ) {
+  const activeHumanize = humanize?.config?.enabled ? humanize : null;
   const origin = new URL(startUrl).origin;
   const output = [];
   const driftDetected = [];
@@ -1445,11 +1612,234 @@ export async function runBrowserBatch(
       // --- pointer_click / pointer_drag / pointer_wheel: 坐标级 CDP 指针交互（Canvas/SVG/列宽/划词） ---
       if (isCoordinatePointerOp(step.op)) {
         if (step.op !== 'pointer_wheel') mutated = true;
-        const receipt = await withBatchDeadline(signal, () => dispatchPointerAction(page, step, { signal }));
+        if (recording?.isActive?.()) {
+          await recording.captureKeyframe(page, 'pre', { op: step.op }).catch(() => {});
+        }
+        const receipt = await withBatchDeadline(signal, () => dispatchPointerAction(page, step, { signal, humanize: activeHumanize }));
+        if (recording?.isActive?.()) {
+          await delay(60, undefined, { signal }).catch(() => {});
+          await recording.captureKeyframe(page, 'post', { op: step.op }).catch(() => {});
+        }
         output.push(receipt);
         await onStep?.({ stepIndex: index + 1, step, ok: true });
         index += 1;
         continue;
+      }
+
+      // --- 拟人演示模式分支：平滑滚动、曲线拖拽、曲线光标点击/悬停、逐字自然打字 ---
+      if (activeHumanize && ['scroll', 'click', 'hover', 'fill', 'select', 'check', 'press', 'drag'].includes(step.op)) {
+        if (step.op === 'scroll' && activeHumanize.config.scrolling) {
+          if (step.selector || step.target) {
+            const locRes = await withBatchDeadline(signal, () => page.evaluate(inspectOrSet, {
+              step,
+              origin,
+              probe: 'locate',
+              ...(allowCrossOrigin ? { allowCrossOrigin: true } : {}),
+              ...(Array.isArray(allowedOrigins) ? { allowedOrigins } : {}),
+            })).catch(() => null);
+            if (locRes?.status === 'ok' && locRes.geo) {
+              if (step.intoView !== false && !locRes.geo.inViewport && Math.abs(locRes.geo.neededDeltaY) >= 24) {
+                await withBatchDeadline(signal, () => activeHumanize.smoothScroll({ deltaY: locRes.geo.neededDeltaY }));
+              }
+              if (step.deltaX || step.deltaY) {
+                await withBatchDeadline(signal, () => activeHumanize.smoothScroll({
+                  selector: step.selector,
+                  frame: step.frame,
+                  deltaX: step.deltaX ?? 0,
+                  deltaY: step.deltaY ?? 0,
+                }));
+              }
+              await activeHumanize.postActionPause(0.7);
+              output.push({ op: 'scroll' });
+              await onStep?.({ stepIndex: index + 1, step, ok: true });
+              index += 1;
+              continue;
+            }
+          } else {
+            await withBatchDeadline(signal, () => activeHumanize.smoothScroll({
+              deltaX: step.deltaX ?? 0,
+              deltaY: step.deltaY ?? 600,
+            }));
+            await activeHumanize.postActionPause(0.7);
+            output.push({ op: 'scroll' });
+            await onStep?.({ stepIndex: index + 1, step, ok: true });
+            index += 1;
+            continue;
+          }
+        }
+
+        const beforeUrlHuman = step.waitForNavigation ? await readLivePageUrl() : page.url();
+        const locateTarget = () => withBatchDeadline(signal, () => page.evaluate(inspectOrSet, {
+          step,
+          origin,
+          probe: 'locate',
+          ...(allowCrossOrigin ? { allowCrossOrigin: true } : {}),
+          ...(Array.isArray(allowedOrigins) ? { allowedOrigins } : {}),
+        }));
+        let loc = await locateTarget().catch(() => null);
+        // 短暂等待动态元素出现
+        if (loc?.status === 'missing') {
+          const waitUntilTs = performance.now() + 1_200;
+          while (loc?.status === 'missing' && performance.now() < waitUntilTs) {
+            await delay(40, undefined, { signal });
+            loc = await locateTarget().catch(() => null);
+          }
+        }
+
+        if (loc?.status === 'ok') {
+          if (step.op === 'drag' && activeHumanize.config.cursor && loc.src && loc.dst) {
+            if (!loc.src.inViewport && activeHumanize.config.scrolling && Math.abs(loc.src.neededDeltaY) >= 24) {
+              await withBatchDeadline(signal, () => activeHumanize.smoothScroll({ deltaY: loc.src.neededDeltaY }));
+              loc = (await locateTarget().catch(() => loc)) || loc;
+            }
+            if (recording?.isActive?.()) await recording.captureKeyframe(page, 'pre', { op: 'drag' }).catch(() => {});
+            mutated = true;
+            await withBatchDeadline(signal, () => activeHumanize.dragPath(
+              { x: loc.src.x, y: loc.src.y },
+              { x: loc.dst.x, y: loc.dst.y },
+            ));
+            // 兼容监听原生 HTML5 DragEvent 的页面：若源节点未被 pointer drag 移除则补发一次 DragEvent
+            await page.evaluate(inspectOrSet, {
+              step,
+              origin,
+              probe: false,
+              ...(allowCrossOrigin ? { allowCrossOrigin: true } : {}),
+              ...(Array.isArray(allowedOrigins) ? { allowedOrigins } : {}),
+            }).catch(() => {});
+            if (recording?.isActive?.()) {
+              await delay(60, undefined, { signal }).catch(() => {});
+              await recording.captureKeyframe(page, 'post', { op: 'drag' }).catch(() => {});
+            }
+            await activeHumanize.postActionPause();
+            output.push({ op: 'drag' });
+            await onStep?.({ stepIndex: index + 1, step, ok: true });
+            index += 1;
+            continue;
+          }
+
+          if (loc.geo) {
+            if (!loc.geo.inViewport && activeHumanize.config.scrolling && Math.abs(loc.geo.neededDeltaY) >= 24) {
+              await withBatchDeadline(signal, () => activeHumanize.smoothScroll({ deltaY: loc.geo.neededDeltaY }));
+              loc = (await locateTarget().catch(() => loc)) || loc;
+            }
+            const geo = loc.geo;
+            const moveLabel = step.op === 'click' ? 'LEFT CLICK'
+              : step.op === 'hover' ? 'HOVER'
+              : step.op === 'fill' ? 'INPUT'
+              : step.op === 'select' ? 'SELECT'
+              : step.op === 'check' ? 'CHECK'
+              : step.op === 'press' ? `KEY: ${step.key || ''}`.trim()
+              : step.op.toUpperCase();
+            if (activeHumanize.config.cursor && geo) {
+              await withBatchDeadline(signal, () => activeHumanize.moveTo(geo.x, geo.y, {
+                label: moveLabel,
+                pauseBeforeClick: step.op !== 'hover',
+              }));
+            }
+            if (recording?.isActive?.()) {
+              await recording.captureKeyframe(page, 'pre', { op: step.op }).catch(() => {});
+            }
+
+            // 1) click：目标可命中且支持 CDP 时直接用拟人真实鼠标按下/松开（防双点！）
+            if (step.op === 'click' && geo?.hitSelf && typeof page.sendCDP === 'function') {
+              mutated = true;
+              await withBatchDeadline(signal, () => activeHumanize.pressAndReleaseAt(geo.x, geo.y, { op: 'click', button: 'left', clickCount: 1 }));
+              if (step.waitForNavigation) {
+                dispatchUncertain = true;
+                let currentNavUrl = await readLivePageUrl();
+                while (currentNavUrl === beforeUrlHuman) {
+                  await delay(20, undefined, { signal });
+                  currentNavUrl = await readLivePageUrl();
+                }
+                if (!isOriginAllowed(currentNavUrl, origin, allowCrossOrigin, allowedOrigins)) {
+                  throw new Error(stepErrors.outside);
+                }
+                dispatchUncertain = false;
+              }
+              if (recording?.isActive?.()) {
+                await delay(60, undefined, { signal }).catch(() => {});
+                await recording.captureKeyframe(page, 'post', { op: 'click' }).catch(() => {});
+              }
+              await activeHumanize.postActionPause();
+              const stepOut = {
+                op: 'click',
+                ...(loc.matchedBy === 'semantic' ? { matchedBy: 'semantic' } : {}),
+                ...(loc.resolvedSelector ? { resolvedSelector: loc.resolvedSelector } : {}),
+              };
+              if (loc.matchedBy === 'semantic' && step.selector) {
+                driftDetected.push({
+                  stepIndex: index + 1,
+                  op: 'click',
+                  oldSelector: step.selector,
+                  ...(loc.resolvedSelector ? { resolvedSelector: loc.resolvedSelector } : {}),
+                });
+              }
+              output.push(stepOut);
+              await onStep?.({
+                stepIndex: index + 1,
+                step,
+                ok: true,
+                ...(loc.matchedBy ? { matchedBy: loc.matchedBy } : {}),
+                ...(loc.resolvedSelector ? { resolvedSelector: loc.resolvedSelector } : {}),
+              });
+              index += 1;
+              continue;
+            }
+
+            // 2) fill：点击聚焦 → 清空 → 拟人逐字输入 → 同步校验与 change 事件
+            if (step.op === 'fill' && activeHumanize.config.typing && typeof page.sendCDP === 'function' && step.value.length > 0) {
+              mutated = true;
+              if (geo) {
+                await withBatchDeadline(signal, () => activeHumanize.pressAndReleaseAt(geo.x, geo.y, { op: 'fill', button: 'left', clickCount: 1 }));
+              }
+              await withBatchDeadline(signal, () => page.evaluate(inspectOrSet, {
+                step,
+                origin,
+                probe: 'clear_focus',
+                ...(allowCrossOrigin ? { allowCrossOrigin: true } : {}),
+                ...(Array.isArray(allowedOrigins) ? { allowedOrigins } : {}),
+              }));
+              await withBatchDeadline(signal, () => activeHumanize.typeViaCdp(step.value, {
+                isSecret: Boolean(geo?.isPassword),
+                op: 'fill',
+              }));
+              const syncRes = await withBatchDeadline(signal, () => page.evaluate(inspectOrSet, {
+                step,
+                origin,
+                probe: 'sync_fill',
+                ...(allowCrossOrigin ? { allowCrossOrigin: true } : {}),
+                ...(Array.isArray(allowedOrigins) ? { allowedOrigins } : {}),
+              }));
+              if (recording?.isActive?.()) {
+                await delay(60, undefined, { signal }).catch(() => {});
+                await recording.captureKeyframe(page, 'post', { op: 'fill' }).catch(() => {});
+              }
+              await activeHumanize.postActionPause();
+              const stepOut = {
+                op: 'fill',
+                ...(syncRes?.matchedBy === 'semantic' ? { matchedBy: 'semantic' } : {}),
+                ...(syncRes?.resolvedSelector ? { resolvedSelector: syncRes.resolvedSelector } : {}),
+              };
+              output.push(stepOut);
+              await onStep?.({
+                stepIndex: index + 1,
+                step,
+                ok: true,
+                ...(syncRes?.matchedBy ? { matchedBy: syncRes.matchedBy } : {}),
+                ...(syncRes?.resolvedSelector ? { resolvedSelector: syncRes.resolvedSelector } : {}),
+              });
+              index += 1;
+              continue;
+            }
+
+            // 3) press：更新按键 HUD；select / check：仅做虚拟指针按压+水波纹视觉反馈（避免触发原生 OS 下拉菜单或重复翻转复选框），状态变更由 inspectOrSet 确定性执行
+            if (step.op === 'press') {
+              await activeHumanize.showKeyPress(step.key);
+            } else if ((step.op === 'select' || step.op === 'check') && geo) {
+              await withBatchDeadline(signal, () => activeHumanize.pulseAt(geo.x, geo.y, { op: step.op })).catch(() => {});
+            }
+          }
+        }
       }
 
       // --- wait(ms): 纯定时暂停（无需评估 DOM） ---
@@ -1548,6 +1938,13 @@ export async function runBrowserBatch(
             ...(result.matchedBy ? { matchedBy: result.matchedBy } : {}),
             ...(result.resolvedSelector ? { resolvedSelector: result.resolvedSelector } : {}),
           });
+          if (activeHumanize && ['click', 'fill', 'select', 'check', 'press', 'hover', 'scroll', 'drag'].includes(step.op)) {
+            if (recording?.isActive?.()) {
+              await delay(60, undefined, { signal }).catch(() => {});
+              await recording.captureKeyframe(page, 'post', { op: step.op }).catch(() => {});
+            }
+            await activeHumanize.postActionPause();
+          }
           index += 1;
           break;
         }

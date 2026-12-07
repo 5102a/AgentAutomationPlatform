@@ -1,6 +1,11 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { guardBrowserTools } from './browser-task-guard.mjs';
+import {
+  createPointActionGuard,
+  extractElementPointLabel,
+  guardBrowserTools,
+  isPointGuardEligibleAction,
+} from './browser-task-guard.mjs';
 
 function harness({ name = 'screenshot', response }) {
   const recorded = [];
@@ -185,4 +190,84 @@ test('lastTargetRejectedZeroActions is false when >=1 action was dispatched befo
     'TARGET_IDENTITY_CHANGED (1 actions dispatched): Snapshot ID "0-2" no longer matches its business target.'));
   assert.equal(guard.lastError()?.stage, 'target');
   assert.equal(guard.lastTargetRejectedZeroActions(), false);
+});
+
+test('DOM point action guard enforces exact point grants, single-use quota, and blocks scope drift', () => {
+  const label = extractElementPointLabel({
+    text: '确认支付 ¥199',
+    attributes: [['aria-label', 'Pay Now'], ['data-testid', 'pay-btn']],
+    record: { text: '无关整行文案 永久删除' },
+  });
+  assert.match(label, /确认支付/);
+  assert.doesNotMatch(label, /永久删除/, 'must inspect only the target element, not surrounding row text');
+  assert.equal(isPointGuardEligibleAction({ op: 'click', id: '0-1' }), true);
+  assert.equal(isPointGuardEligibleAction({ op: 'scroll', deltaY: 300 }), false);
+  assert.equal(isPointGuardEligibleAction({ op: 'press', id: '0-1', key: 'Enter' }), true);
+  assert.equal(isPointGuardEligibleAction({ op: 'press', id: '0-1', key: 'Escape' }), false);
+
+  const rules = [
+    { ruleId: 'builtin:payment-guard', matchPattern: '确认支付|pay now', action: 'require_approval', riskLevel: 'high', enabled: true },
+    { ruleId: 'builtin:destructive-delete-guard', matchPattern: '永久删除|delete permanently', action: 'require_human_approval', riskLevel: 'critical', enabled: true },
+    { ruleId: 'custom:deny-wire', matchPattern: '电汇转账', action: 'deny', riskLevel: 'critical', enabled: true },
+  ];
+
+  // 1. 未授权：普通按钮直接放行，高危按钮拦截并给出精确点位，deny 规则直接拒止
+  const unauthGuard = createPointActionGuard({ policyRules: rules });
+  assert.equal(unauthGuard.evaluate({ op: 'click', pageUrl: 'https://shop.test/checkout', selector: '#details', label: '查看详情' }).decision, 'allow');
+  const blockedPay = unauthGuard.evaluate({ op: 'click', pageUrl: 'https://shop.test/checkout', selector: '#pay-btn', label: '确认支付 ¥199' });
+  assert.equal(blockedPay.decision, 'require_approval');
+  assert.equal(blockedPay.point.selector, '#pay-btn');
+  assert.equal(blockedPay.point.origin, 'https://shop.test');
+  assert.equal(unauthGuard.evaluate({ op: 'click', pageUrl: 'https://shop.test/wire', selector: '#wire', label: '电汇转账' }).decision, 'deny');
+
+  // 2. 授权精确点位（限 1 次）：同点位第 1 次放行，第 2 次超次拦停；换按钮/换页/点删除均拦截（绝不扩权）
+  const scopedGuard = createPointActionGuard({
+    policyRules: rules,
+    grantScope: {
+      allowedActions: [{
+        op: 'click',
+        origin: 'https://shop.test',
+        pathname: '/checkout',
+        selector: '#pay-btn',
+        label: '确认支付 ¥199',
+        maxCount: 1,
+      }],
+    },
+  });
+  const otherBtn = scopedGuard.evaluate({ op: 'click', pageUrl: 'https://shop.test/checkout', selector: '#delete-btn', label: '永久删除账号' });
+  assert.equal(otherBtn.decision, 'require_approval');
+  const otherPage = scopedGuard.evaluate({ op: 'click', pageUrl: 'https://shop.test/other', selector: '#pay-btn', label: '确认支付 ¥199' });
+  assert.equal(otherPage.decision, 'require_approval');
+  const firstOk = scopedGuard.evaluate({ op: 'click', pageUrl: 'https://shop.test/checkout', selector: '#pay-btn', label: '确认支付 ¥199' });
+  assert.equal(firstOk.decision, 'allow_authorized');
+  assert.equal(firstOk.remaining, 0);
+  const secondBlocked = scopedGuard.evaluate({ op: 'click', pageUrl: 'https://shop.test/checkout', selector: '#pay-btn', label: '确认支付 ¥199' });
+  assert.equal(secondBlocked.decision, 'require_approval');
+  assert.equal(secondBlocked.reason, 'quota_exceeded');
+
+  // 3. 入口规则核准 approvedRuleId：仅放行该规则 1 次，第 2 次拦截，且不放行其他规则
+  const ruleGuard = createPointActionGuard({
+    policyRules: rules,
+    grantScope: { approvedRuleId: 'builtin:payment-guard' },
+  });
+  assert.equal(ruleGuard.evaluate({ op: 'click', pageUrl: 'https://shop.test/checkout', selector: '#del', label: '永久删除' }).decision, 'require_approval');
+  assert.equal(ruleGuard.evaluate({ op: 'click', pageUrl: 'https://shop.test/checkout', selector: '#pay', label: '确认支付' }).decision, 'allow_authorized');
+  assert.equal(ruleGuard.evaluate({ op: 'click', pageUrl: 'https://shop.test/checkout', selector: '#pay', label: '确认支付' }).decision, 'require_approval');
+});
+
+test('guardBrowserTools treats 0-dispatched point approval, point deny, and origin boundary errors as non-dispatched', async () => {
+  for (const [msg, expectedCode] of [
+    ['POINT_APPROVAL_REQUIRED (0 actions dispatched): Confirm control "确认支付"', 'POINT_APPROVAL_REQUIRED'],
+    ['POINT_POLICY_DENIED (0 actions dispatched): Denied by custom:deny-wire', 'POINT_POLICY_DENIED'],
+    ['Browser went outside the site registered for this session (actual=https://pay.vendor.test, allowed=https://shop.test).', 'ORIGIN_OUTSIDE_SCOPE'],
+  ]) {
+    const states = [];
+    const guard = guardBrowserTools({ record: async () => {} }, { set: async s => states.push(s) }, { id: 'op-pt-1' }, new AbortController().signal);
+    const res = await guard.callTool('run', { actions: [{ op: 'click', id: '0-1' }] }, async () => failureText(msg));
+    assert.equal(res.isError, true);
+    assert.equal(guard.dispatched(), false, `${expectedCode} must not mark operation dispatched`);
+    assert.equal(guard.uncertain(), false, `${expectedCode} must not trigger RECONCILIATION_REQUIRED`);
+    assert.equal(guard.lastError()?.code, expectedCode);
+    assert.equal(states.at(-1), 'not_dispatched');
+  }
 });

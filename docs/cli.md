@@ -62,13 +62,15 @@ aap recipe save <name> --domain browser|desktop --steps '<JSON数组>' [--descri
 aap recipe compile-from-trace <traceId> [--name <name>] [--domain desktop|browser] [--merge] [--dry-run] [--json]
 aap recipe prune [--dry-run] [--json]
 aap recipe remove <name> [--json]
-aap recipe policies [--domain browser|desktop] [--json]
+aap recipe policies [--domain browser|desktop] [--all] [--json]
+aap recipe policy-set <ruleId> --pattern <正则> --action <allow|require_approval|require_human_approval|deny> [--domain all|browser|desktop] [--risk low|medium|high|critical] [--description <说明>] [--disable|--remove] [--json]
 aap recipe approve <approvalId> [--reject] [--json]
+aap recipe reconcile <operationId> --effect <applied|not_dispatched> [--json]
 aap recipe policy-mode [standard|strict] [--json]
 ```
 
 - 命名配方作为 JIT 热缓存管理：支持按 `--origin` 过滤活跃高健康分（近 10 次滑窗）配方、`--merge` 同构骨架自动合并升版、连续失败 3 次自动熔断、`aap recipe prune`（及 `aap doctor --gc`）自动归档沉睡配方与清理超期僵尸配方。
-- `policy-mode strict` 下，高危策略或 `dryRun` 拦截票据禁止由 MCP Agent 自批，须经宿主 MCP Elicitation 或人类终端运行 `aap recipe approve <approvalId>` 放行。
+- `policy-mode strict` 下，高危策略、`dryRun` 写预演或 DOM 高危点位拦截票据禁止由 MCP Agent 自批，须经宿主 MCP Elicitation 或人类终端运行 `aap recipe approve <approvalId>` 放行（并展示精确的 `grantScope` 点位范围）；重入执行自动挂载 CDP 点位白名单写锁，仅放行已授权点位，超次或越界写操作被 403 物理熔断。不确定写终态可由人类终端执行 `aap recipe reconcile <operationId> --effect applied|not_dispatched` 完成对账恢复。
 
 ## 5. `aap trace` — 全系统脱敏轨迹浏览、单条诊断与优化分析
 

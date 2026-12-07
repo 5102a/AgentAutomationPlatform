@@ -190,7 +190,9 @@ export async function encodeFrameSequence({
   minFrameMs = 40,
   fallbackMs = 250,
   crfH264 = '23',
+  presetH264 = 'veryfast',
   crfVp9 = '32',
+  colorSpace = null,
   timeoutMs = 60_000,
 }) {
   if (!Array.isArray(frames) || frames.length === 0) {
@@ -226,9 +228,15 @@ export async function encodeFrameSequence({
       const listPath = path.join(framesDir, listFileName);
       await writeFile(listPath, concatLines.join('\n') + '\n', 'utf8');
 
+      const effectiveVf = colorSpace === 'bt709'
+        ? `${vfFilter},scale=iw:ih:flags=lanczos:in_color_matrix=bt601:out_color_matrix=bt709:in_range=full:out_range=tv,format=yuv420p`
+        : vfFilter;
+      const colorArgs = colorSpace === 'bt709'
+        ? ['-color_range', 'tv', '-colorspace', 'bt709', '-color_primaries', 'bt709', '-color_trc', 'bt709']
+        : [];
       const buildArgs = flag => (targetFormat === 'webm'
-        ? ['-hide_banner', '-loglevel', 'error', '-y', '-f', 'concat', '-safe', '0', '-i', listPath, '-vf', vfFilter, ...flag, '-c:v', 'libvpx-vp9', '-crf', crfVp9, '-b:v', '0', '-pix_fmt', 'yuv420p', outPath]
-        : ['-hide_banner', '-loglevel', 'error', '-y', '-f', 'concat', '-safe', '0', '-i', listPath, '-vf', vfFilter, ...flag, '-c:v', 'libx264', '-preset', 'veryfast', '-crf', crfH264, '-pix_fmt', 'yuv420p', '-movflags', '+faststart', outPath]);
+        ? ['-hide_banner', '-loglevel', 'error', '-y', '-f', 'concat', '-safe', '0', '-i', listPath, '-vf', effectiveVf, ...flag, '-c:v', 'libvpx-vp9', '-crf', crfVp9, '-b:v', '0', '-pix_fmt', 'yuv420p', ...colorArgs, outPath]
+        : ['-hide_banner', '-loglevel', 'error', '-y', '-f', 'concat', '-safe', '0', '-i', listPath, '-vf', effectiveVf, ...flag, '-c:v', 'libx264', '-preset', presetH264, '-crf', crfH264, '-pix_fmt', 'yuv420p', ...colorArgs, '-movflags', '+faststart', outPath]);
 
       const alternatives = vfrFlag[0] === '-fps_mode' ? [vfrFlag, ['-vsync', 'vfr']] : [vfrFlag, ['-fps_mode', 'vfr']];
       let encodeError = null;

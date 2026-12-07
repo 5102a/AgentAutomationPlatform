@@ -614,6 +614,9 @@ const denied = new Set(['Page.setDownloadBehavior', 'Emulation.setUserAgentOverr
  */
 async function nudgeFrameForCapture(target, method, params, tab, targetTabId) {
   if (method !== 'Page.captureScreenshot') return null;
+  // 录屏期间 Page.startScreencast 已在持续拉取合成器帧；此时再改设备度量 (+1px) 会触发页面水平重排抖动，
+  // 并在 screencast 流中混入分辨率突变帧（如 1920x1080 -> 1280x720 -> 1920x1080），必须跳过。
+  if (tab?.recording && (tab.recordingTabId === undefined || tab.recordingTabId === targetTabId)) return null;
   const requested = params?.clip;
   // 有 clip/captureBeyondViewport 时视口尺寸已经被调用方显式覆盖，再动度量会改变结果，跳过。
   if (requested || params?.captureBeyondViewport) return null;
@@ -659,7 +662,7 @@ async function nudgeFrameForCapture(target, method, params, tab, targetTabId) {
     }
   };
 }
-async function respond(port, { id, op, task, method, params, sessionId, keepOpen, laneHeaders, laneUrlPrefixes, mockRoutes, foreground, dialogPolicy, downloadDir, tabId: requestedTabId, url: requestedUrl, action, promptText }) {
+async function respond(port, { id, op, task, method, params, sessionId, keepOpen, laneHeaders, laneUrlPrefixes, mockRoutes, foreground, dialogPolicy, downloadDir, tabId: requestedTabId, url: requestedUrl, action, promptText, quality: requestedQuality, maxWidth: requestedMaxWidth, maxHeight: requestedMaxHeight }) {
   try {
     let result = {};
     if (op === 'open') {
@@ -778,18 +781,21 @@ async function respond(port, { id, op, task, method, params, sessionId, keepOpen
       const tab = tabs.get(task);
       if (!tab || tab.closing || tab.id === undefined) throw new Error('Task tab session is unavailable');
       const targetTabId = tab.activeTabId ?? tab.id;
+      const scQuality = Number.isFinite(Number(requestedQuality)) ? Math.max(40, Math.min(100, Math.round(Number(requestedQuality)))) : 92;
+      const scMaxWidth = Number.isFinite(Number(requestedMaxWidth)) ? Math.max(320, Math.min(3840, Math.round(Number(requestedMaxWidth)))) : 1920;
+      const scMaxHeight = Number.isFinite(Number(requestedMaxHeight)) ? Math.max(240, Math.min(2160, Math.round(Number(requestedMaxHeight)))) : 1080;
       const scParams = {
         format: 'jpeg',
-        quality: 78,
-        maxWidth: 1920,
-        maxHeight: 1080,
+        quality: scQuality,
+        maxWidth: scMaxWidth,
+        maxHeight: scMaxHeight,
         everyNthFrame: 1,
       };
       tab.recording = true;
       tab.recordingTabId = targetTabId;
       tab.recordingParams = scParams;
       await chrome.debugger.sendCommand({ tabId: targetTabId }, 'Page.startScreencast', scParams);
-      result = { ok: true, tabId: targetTabId };
+      result = { ok: true, tabId: targetTabId, quality: scQuality, maxWidth: scMaxWidth, maxHeight: scMaxHeight };
     } else if (op === 'stop_recording') {
       const tab = tabs.get(task);
       if (!tab) {
@@ -923,7 +929,7 @@ chrome.debugger.onEvent.addListener(({ tabId, sessionId }, method, params) => {
     if (method === 'Page.screencastFrame') {
       const target = sessionTarget(tabId, sessionId);
       void chrome.debugger.sendCommand(target, 'Page.screencastFrameAck', { sessionId: params.sessionId }).catch(() => {});
-      if (tab.recording && typeof params.data === 'string' && params.data.length > 0 && params.data.length < 900_000) {
+      if (tab.recording && typeof params.data === 'string' && params.data.length > 0 && params.data.length < 4_000_000) {
         send({
           type: 'event',
           task,

@@ -229,22 +229,38 @@ export async function resolvePairedDownload(page, snapshot, id, currentUrl) {
   return { href: observed.href, filename, xpath: snapshot.ids[id], downloadAttribute: proposed };
 }
 
-export async function fetchPairedDownload(page, target, currentUrl, directory, signal) {
+export async function fetchPairedDownload(page, target, currentUrl, directory, signal, { allowedRedirectOrigins = [] } = {}) {
   const destination = await realpath(directory);
   const folder = await mkdtemp(path.join(destination, '.aap-download-'));
   const temporary = path.join(folder, 'response');
+  const authorizedOrigins = Array.isArray(allowedRedirectOrigins)
+    ? [...new Set(allowedRedirectOrigins.filter(o => typeof o === 'string' && /^https?:\/\//i.test(o)))]
+    : [];
   try {
     signal.throwIfAborted();
-    const result = await page.evaluate(async ({ href, url, xpath, downloadAttribute, limit }) => {
+    const result = await page.evaluate(async ({ href, url, xpath, downloadAttribute, limit, authorizedOrigins }) => {
       if (location.href !== url) throw new Error('The page changed before the download.');
       const node = document.evaluate(xpath, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue;
       const anchor = (node?.nodeType === 3 ? node.parentElement : node)?.closest?.('a[download][href]');
       if (!anchor || anchor.href !== href || anchor.getAttribute('download') !== downloadAttribute || anchor.hasAttribute('onclick')) {
         throw new Error('The download link changed before dispatch.');
       }
-      const response = await fetch(href, { method: 'GET', mode: 'same-origin', redirect: 'manual', signal: AbortSignal.timeout(8_000) });
+      const allowRedirect = Array.isArray(authorizedOrigins) && authorizedOrigins.length > 0;
+      const response = await fetch(href, {
+        method: 'GET',
+        mode: allowRedirect ? 'cors' : 'same-origin',
+        redirect: allowRedirect ? 'follow' : 'manual',
+        signal: AbortSignal.timeout(8_000),
+      });
       if (response.type === 'opaqueredirect') return { redirectBlocked: true };
-      if (response.status !== 200 || response.url !== href || !response.body) throw new Error('The download link did not return a complete file.');
+      const finalUrl = response.url || href;
+      const expectedOrigin = new URL(href).origin;
+      let finalOrigin = '';
+      try { finalOrigin = new URL(finalUrl).origin; } catch {}
+      const redirectAllowed = finalUrl === href
+        || (allowRedirect && finalOrigin && (finalOrigin === expectedOrigin || authorizedOrigins.includes(finalOrigin)));
+      if (!redirectAllowed) return { redirectBlocked: true, targetOrigin: finalOrigin };
+      if (response.status !== 200 || !response.body) throw new Error('The download link did not return a complete file.');
       const reader = response.body.getReader();
       let bytes = 0;
       let value = '';
@@ -262,9 +278,12 @@ export async function fetchPairedDownload(page, target, currentUrl, directory, s
         await reader.cancel().catch(() => {});
       }
       return { base64: btoa(value), contentType: response.headers.get('content-type') ?? undefined };
-    }, { href: target.href, url: currentUrl, xpath: target.xpath, downloadAttribute: target.downloadAttribute, limit: 384 * 1024 });
+    }, { href: target.href, url: currentUrl, xpath: target.xpath, downloadAttribute: target.downloadAttribute, limit: 384 * 1024, authorizedOrigins });
     signal.throwIfAborted();
-    if (result.redirectBlocked) throw new Error('DOWNLOAD_REDIRECT_BLOCKED: The download link redirected. Its destination was not requested.');
+    if (result.redirectBlocked) {
+      const targetHint = result.targetOrigin ? ` (redirect target origin: ${result.targetOrigin})` : '';
+      throw new Error(`DOWNLOAD_REDIRECT_BLOCKED: The download link redirected${targetHint}. Its destination was not requested.`);
+    }
     const content = Buffer.from(result.base64, 'base64');
     if (content.length > 384 * 1024) throw new Error('The download exceeds the 384 KiB paired link export limit.');
     await writeFile(temporary, content, { flag: 'wx' });

@@ -20,7 +20,7 @@ export class CliUsageError extends Error {
 /** 全局布尔标志：即使后面紧跟位置参数，也不吞掉下一个 token。 */
 const BOOLEAN_FLAGS = new Set([
   'help', 'h', 'json', 'all', 'fix', 'gc', 'dry-run', 'force', 'skip-build', 'by-version',
-  'tree', 'events', 'merge', 'reject', 'include-localhost',
+  'tree', 'events', 'merge', 'reject', 'include-localhost', 'disable', 'remove',
 ]);
 
 export function parseArgv(argv: readonly string[]): ParsedArgs {

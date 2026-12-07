@@ -16,8 +16,8 @@ description: AAP（Personal Agent 物理外骨骼与确定性执行外挂）路�
 | 阶梯 | 工具 / 入口 | 适用场景 | 耗时与成本 |
 | --- | --- | --- | --- |
 | **L0 眼睛**<br>（只读直看） | `browser_profiles` / `browser_extract` / `browser_inspect`<br>`desktop_windows` / `desktop_inspect` | 查已登录内网/SaaS 数据（`includeInteractive: true` 自动穿透 Shadow DOM `>>>` 与同源 Iframe，`keepSession: true` 返回 60s 复用 `sessionId`；复杂读取可直接传 `probe` 受控只读 JS，自动加 CDP 403 写熔断锁与凭证脱敏）、前端视觉验收与全页盲审体检（`includeAudit: true` / `fullPage` + `spotlight` 防重叠标注 / `grid: true` 像素坐标标尺）、桌面纯 AX 感知（`includeScreenshot: false`） | < 1s / 0 模型 |
-| **L1 肌肉记忆**<br>（确定性执行） | `browser_batch` / `desktop_batch` / `desktop_act`<br>配合 `aap_recipe` / `aap recipe` 命名配方 | 强模型直驱零 LLM 宏执行（传 `sessionId` 同 Tab 直跑；支持 `click/fill/select/check/press/hover/scroll/read/extract/wait/goto` + 下沉原语 `drag/upload/dialog/tab/eval_action/pointer_click/pointer_drag/pointer_wheel` + `>>>` Shadow DOM + `frame` 同源 Iframe + 双定位 + 智能 `dryRun` 写预演） | < 2s / 0 模型 |
-| **L2 灵巧手**<br>（浏览器统一主力 / 桌面受控探索） | `browser_task` / `desktop_task` | **统一网关 `mcp/hub.mjs` 下浏览器唯一执行入口（默认主力 `deepseek-v4.1-flash` 关闭思考，内嵌可选零 LLM 确定性配方快路径 `advanced.recipe`/`useRecipe` 且漂移自动回退 L2 自愈）**：覆盖多页交互、前端盲审体检 `audit`、高保真视觉与设计稿对照（`visualFidelity: "high"` + `referenceImages`）、动态视口/暗黑仿真、录屏、泳道/Mock 与安全护栏 | 5–30s / 小模型 |
+| **L1 肌肉记忆**<br>（确定性执行） | `browser_batch` / `desktop_batch` / `desktop_act`<br>配合 `aap_recipe` / `aap recipe` 命名配方 | 强模型直驱零 LLM 宏执行（传 `sessionId` 同 Tab 直跑；支持 `click/fill/select/check/press/hover/scroll/read/extract/wait/goto` + 下沉原语 `drag/upload/dialog/tab/eval_action/pointer_click/pointer_drag/pointer_wheel` + `>>>` Shadow DOM + `frame` 同源 Iframe + 双定位 + 智能 `dryRun` 写预演 + 可选 `humanize` 拟人演示模式与 `recordVideo`（`quality: standard/high/ultra`）零停顿高清录屏） | < 2s / 0 模型 |
+| **L2 灵巧手**<br>（浏览器统一主力 / 桌面受控探索） | `browser_task` / `desktop_task` | **统一网关 `mcp/hub.mjs` 下浏览器唯一执行入口（默认主力 `deepseek-v4.1-flash` 关闭思考，内嵌可选零 LLM 确定性配方快路径 `advanced.recipe`/`useRecipe` 且漂移自动回退 L2 自愈）**：覆盖多页交互、前端盲审体检 `audit`、高保真视觉与设计稿对照（`visualFidelity: "high"` + `referenceImages`）、动态视口/暗黑仿真、录屏与可选 `humanize` 拟人演示模式、泳道/Mock 与安全护栏 | 5–30s / 小模型 |
 | **L3 协同与黑匣子** | `browser_guide` / `desktop_guide`<br>`aap_trace` / `browser_trace` / `desktop_trace` / `aap_resume` | 屏幕高亮引导（零注入请人类亲手点）、人机审批原地续跑、全链路脱敏轨迹排障与优化分析 | 实时 |
 
 **两种接入形态（均经 `supervisor.mjs` 零断连热重载）**：
@@ -29,7 +29,7 @@ description: AAP（Personal Agent 物理外骨骼与确定性执行外挂）路�
 ## 二、安全护栏与人机接力铁律（严禁绕过）
 
 1. **写操作防双写**：带业务副作用的提交/付款/发布务必传入稳定 `operationId`（`operation.id`）。一旦返回 `RECONCILIATION_REQUIRED` 或 `effect: "unknown"`，**绝不允许自动重试**——先只读核验权威终态，无法确认则带截图问人类。
-2. **高危与人工拦截原地交权**：遇到 `approval_required`（含 `dryRun: true` 网络写预演 Diff）、`USER_ACCESS_REQUIRED`（登录/MFA/验证码）、`SENSITIVE_WINDOW_BLOCKED`、`FOREGROUND_LOCKED_BY_ELEVATED_WINDOW` 或 `HUMAN_TAKEOVER_DETECTED`（人工抢鼠标）时，立即停机把截图/请求 Diff 与问题在原对话呈现给用户；支持 MCP Elicitation 的宿主将自动拉起原生确认弹窗，严格模式下由人类运行 `aap recipe approve <approvalId>` 核准后携原 `operationId` / `approvalId` 续跑（强制校验动作指纹防篡改），不另开审批台。
+2. **有界代执行与高危点位交权**：遇到 `approval_required`（含 `dryRun: true` 写预演 Diff、DOM 高危控件点位拦截 `point_action_guard` 或跨源单点放行 `origin_boundary_guard`）、`USER_ACCESS_REQUIRED`（登录/MFA/验证码）、`SENSITIVE_WINDOW_BLOCKED`、`FOREGROUND_LOCKED_BY_ELEVATED_WINDOW` 或 `HUMAN_TAKEOVER_DETECTED`（人工抢鼠标）时，立即停机把截图/请求 Diff 与精确 `grantScope` 呈现给用户；用户经宿主 MCP Elicitation 或人类终端 `aap recipe approve <approvalId>` 明确承担风险授权后，携原 `operationId` / `approvalId` 续跑即可执行，且执行期自动挂载 CDP 点位白名单写锁与 DOM 点位配额锁，严格限定只放行已授权点位（越界/改值/超次自动 403 `SCOPE_VIOLATION_BLOCKED` 物理熔断，绝不扩权）。
 3. **跨进程物理互斥与轻边界协同**：多宿主并发操作桌面及共享登录态同路由写入（`serializeRouteWrites`）由 OS 跨进程文件租约锁自动排队；不要强杀或绕过锁文件。浏览器流程遇 `OS_BOUNDARY_HANDOFF`（原生文件选择弹窗）优先用 `upload`，若为非 DOM 系统弹窗或 `EXTERNAL_PROTOCOL_HANDOFF`（`vscode://`、`zoommtg://` 等原生协议）则按需切至 `desktop_inspect`/`desktop_act` 或交还人工。
 4. **JIT 热路径固化与防膨胀治理**：`aap_discover(topic='recipes', origin=<url>)` 按当前站点按需披露高健康分活跃配方（零上下文膨胀）。同一站点高频热路径（建议满足 `aap_trace(mode='optimize')` `readyForPromotion` 频次门槛）跑通后，用 `aap_recipe(op='compile_from_trace'|'save', mergeSimilar=true)` 或 `aap recipe compile-from-trace <traceId> --name <name> --merge` 自动提取参数占位符、后置断言并同构合并升版；滑窗连续失败 3 次自动熔断交还强模型原地自愈，沉睡/僵尸配方由 `aap_recipe(op='prune')` 或 `aap doctor --gc` 自动归档与清理。遇阻排障调用 `aap_trace(mode='detail', traceId)` 查看时间瀑布与根因 `diagnosis`；若未启动 L2 网关（`L2_GATEWAY_UNAVAILABLE`），直接由宿主大脑驱动 L0+L1 闭环。
 
@@ -41,4 +41,4 @@ description: AAP（Personal Agent 物理外骨骼与确定性执行外挂）路�
 - **全链路体检与零运维清理**：`aap doctor --fix --gc --json`（巡检状态内核 `state/aap.db`、回收僵死锁、按配额滚动清理旧截图/成品录屏/过期 Trace，并重载在线 Chrome 扩展）。
 - **不断线热更新与回滚**：`aap update --client all --json`（本地开发热切用 `--source local --only mcp,extension,native-host`），新版本异常时 `supervisor.mjs` 自动回切上一稳定版，也可手工 `aap update rollback`。
 - **全链路 Trace 诊断与优化**：`aap trace list --json` / `aap trace show <traceId> --tree --events --json` / `aap trace analyze --by-version --compare <vA>..<vB> --json` / `aap trace runtime --json`（统一聚合 Hub + Browser + Desktop 全部轨迹与运行态生命周期事件）。
-- **配方、审批与版本**：`aap recipe list|show|save|compile-from-trace|prune|remove|policies|approve|policy-mode --json`；`aap version --json`。
+- **配方、审批、策略与版本**：`aap recipe list|show|save|compile-from-trace|prune|remove|policies|policy-set|approve|reconcile|policy-mode --json`；`aap version --json`。
