@@ -286,6 +286,230 @@ html, body {
   font-size: 10px;
 }
 
+/* 自定义 Header Profile 下拉框 */
+.p-select-trigger {
+  width: 100%;
+  height: 32px;
+  padding: 0 8px 0 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border-strong);
+  background: var(--card);
+  color: var(--fg);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  cursor: pointer;
+  outline: none;
+  text-align: left;
+  transition: border-color 0.14s, box-shadow 0.14s, background 0.14s;
+}
+.p-select-trigger:hover {
+  background: var(--surface);
+  border-color: var(--border-strong);
+}
+.p-select-trigger:focus-visible,
+.select-wrap.open .p-select-trigger {
+  border-color: var(--primary);
+  background: var(--card);
+  box-shadow: 0 0 0 3px var(--primary-soft);
+}
+.dd-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: var(--muted);
+}
+.dd-dot.on {
+  background: var(--success);
+  box-shadow: 0 0 0 2.5px var(--success-soft);
+}
+.dd-dot.paused {
+  background: var(--warning);
+  box-shadow: 0 0 0 2.5px var(--warning-soft);
+}
+.dd-dot.empty {
+  background: transparent;
+  border: 1.5px solid var(--muted);
+}
+.dd-dot.idle {
+  background: var(--border-strong);
+}
+.dd-trigger-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.dd-trigger-label.is-empty {
+  color: var(--muted);
+  font-weight: 500;
+}
+.dd-count-pill {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  color: var(--muted);
+  flex-shrink: 0;
+  line-height: 15px;
+}
+.dd-count-pill.on {
+  background: var(--success-soft);
+  border-color: transparent;
+  color: var(--success);
+}
+.dd-count-pill.paused {
+  background: var(--warning-soft);
+  border-color: transparent;
+  color: var(--warning);
+}
+.dd-chevron {
+  color: var(--muted);
+  flex-shrink: 0;
+  transition: transform 0.16s ease, color 0.14s;
+}
+.select-wrap.open .dd-chevron {
+  transform: rotate(180deg);
+  color: var(--primary);
+}
+
+.dd-menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  width: max(100%, 272px);
+  max-width: 392px;
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 11px;
+  padding: 5px;
+  box-shadow: 0 12px 30px rgba(15, 23, 42, 0.14), 0 2px 6px rgba(15, 23, 42, 0.06);
+  z-index: 40;
+  animation: dd-pop 0.12s ease-out;
+}
+@media (prefers-color-scheme: dark) {
+  .dd-menu {
+    border-color: var(--border-strong);
+    box-shadow: 0 14px 34px rgba(0, 0, 0, 0.55), 0 2px 8px rgba(0, 0, 0, 0.35);
+  }
+}
+@keyframes dd-pop {
+  from { opacity: 0; transform: translateY(-4px) scale(0.985); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+
+.dd-search-wrap {
+  padding: 2px 2px 6px;
+  border-bottom: 1px solid var(--border);
+  margin-bottom: 4px;
+}
+.dd-search-input {
+  width: 100%;
+  height: 28px;
+  padding: 0 9px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--fg);
+  font: inherit;
+  font-size: 12px;
+  outline: none;
+}
+.dd-search-input:focus {
+  border-color: var(--primary);
+  background: var(--card);
+}
+
+.dd-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 232px;
+  overflow-y: auto;
+}
+.dd-divider {
+  height: 1px;
+  background: var(--border);
+  margin: 4px 6px;
+}
+.dd-option {
+  width: 100%;
+  border: none;
+  background: transparent;
+  color: var(--fg);
+  font: inherit;
+  padding: 7px 9px;
+  border-radius: 7px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+  text-align: left;
+  transition: background 0.1s;
+}
+.dd-option:hover,
+.dd-option.highlighted {
+  background: var(--surface);
+}
+.dd-option.selected {
+  background: var(--primary-soft);
+}
+.dd-option-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.dd-option-title {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--fg);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.dd-option.selected .dd-option-title {
+  color: var(--primary);
+  font-weight: 600;
+}
+.dd-option-sub {
+  font-size: 10.5px;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.dd-option-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.dd-check {
+  width: 14px;
+  height: 14px;
+  color: var(--primary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+.dd-empty-note {
+  padding: 12px 8px;
+  text-align: center;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
 .icon-btn {
   height: 32px;
   min-width: 30px;

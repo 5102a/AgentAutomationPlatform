@@ -24,7 +24,15 @@ const syncNote = $('sync-note');
 const masterToggle = $('master-toggle');
 const masterLabel = $('master-label');
 const tabActiveCount = $('tab-active-count');
-const profileSelect = $('profile-select');
+const profileDropdown = $('profile-dropdown');
+const profileTrigger = $('profile-trigger');
+const profileTriggerDot = $('profile-trigger-dot');
+const profileTriggerLabel = $('profile-trigger-label');
+const profileTriggerMeta = $('profile-trigger-meta');
+const profileMenu = $('profile-menu');
+const profileSearchWrap = $('profile-search-wrap');
+const profileSearchInput = $('profile-search-input');
+const profileMenuList = $('profile-menu-list');
 const profileMetaBar = $('profile-meta-bar');
 const profileMetaDot = $('profile-meta-dot');
 const profileMetaText = $('profile-meta-text');
@@ -56,6 +64,9 @@ let activeMcpTasks = [];
 let parsedCurlEntries = [];
 let saveDebounceTimer = null;
 let toastTimer = null;
+let dropdownOpen = false;
+let dropdownQuery = '';
+let dropdownHighlightIdx = -1;
 
 function makeId(prefix) {
   if (typeof crypto?.randomUUID === 'function') {
@@ -257,10 +268,6 @@ function parseCurlHeaders(text) {
   return [...map.values()];
 }
 
-function quoteShell(str) {
-  return `'${String(str).replaceAll("'", "'\\''")}'`;
-}
-
 function uniqueProfileName(base) {
   const existing = new Set((headerStore.profiles || []).map(p => p.name.toLowerCase()));
   if (!existing.has(base.toLowerCase())) return base;
@@ -295,6 +302,7 @@ function updateConnectionHeader() {
 }
 
 function renderTabs() {
+  closeProfileDropdown();
   for (const btn of document.querySelectorAll('.tab-btn')) {
     const isAct = btn.dataset.tab === activeTab;
     btn.classList.toggle('active', isAct);
@@ -302,6 +310,160 @@ function renderTabs() {
   }
   $('tab-headers').classList.toggle('hidden', activeTab !== 'headers');
   $('tab-pair').classList.toggle('hidden', activeTab !== 'pair');
+}
+
+function closeProfileDropdown({ restoreFocus = false } = {}) {
+  if (!dropdownOpen) return;
+  dropdownOpen = false;
+  dropdownQuery = '';
+  dropdownHighlightIdx = -1;
+  if (profileSearchInput) profileSearchInput.value = '';
+  profileDropdown?.classList.remove('open');
+  profileMenu?.classList.add('hidden');
+  profileTrigger?.setAttribute('aria-expanded', 'false');
+  if (restoreFocus) profileTrigger?.focus();
+}
+
+function selectProfileId(nextId) {
+  closeProfileDropdown();
+  closeRename();
+  const normalized = nextId || null;
+  if ((headerStore.activeProfileId || null) === normalized) return;
+  headerStore.activeProfileId = normalized;
+  renderHeadersView();
+  void persistHeadersNow();
+  const p = currentProfile();
+  showToast(p ? `已激活「${p.name}」` : '已切换到空配置（不影响 MCP）');
+}
+
+function renderProfileDropdownMenu() {
+  if (!profileMenuList) return;
+  const p = currentProfile();
+  const allProfiles = headerStore.profiles || [];
+  const showSearch = allProfiles.length >= 6;
+  profileSearchWrap?.classList.toggle('hidden', !showSearch);
+
+  const q = dropdownQuery.trim().toLowerCase();
+  const filtered = q
+    ? allProfiles.filter(item => String(item.name || '').toLowerCase().includes(q))
+    : allProfiles;
+
+  profileMenuList.innerHTML = '';
+  const items = [];
+
+  if (!q || '空配置'.includes(q) || 'empty'.includes(q)) {
+    items.push({ kind: 'empty', id: '' });
+  }
+  if (items.length > 0 && filtered.length > 0) {
+    items.push({ kind: 'divider' });
+  }
+  for (const prof of filtered) {
+    items.push({ kind: 'profile', id: prof.id, prof });
+  }
+
+  const selectable = items.filter(x => x.kind !== 'divider');
+  if (selectable.length === 0) {
+    const emptyNote = document.createElement('div');
+    emptyNote.className = 'dd-empty-note';
+    emptyNote.textContent = '没有匹配的 Header Profile';
+    profileMenuList.appendChild(emptyNote);
+    return;
+  }
+
+  let optIndex = 0;
+  for (const entry of items) {
+    if (entry.kind === 'divider') {
+      const div = document.createElement('div');
+      div.className = 'dd-divider';
+      profileMenuList.appendChild(div);
+      continue;
+    }
+    const thisIdx = optIndex++;
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'dd-option';
+    btn.setAttribute('role', 'option');
+    btn.dataset.optIndex = String(thisIdx);
+
+    const isSelected = entry.kind === 'empty' ? !p : p?.id === entry.id;
+    btn.setAttribute('aria-selected', isSelected ? 'true' : 'false');
+    if (isSelected) btn.classList.add('selected');
+    if (thisIdx === dropdownHighlightIdx) btn.classList.add('highlighted');
+
+    const dot = document.createElement('span');
+    dot.className = 'dd-dot';
+    const main = document.createElement('div');
+    main.className = 'dd-option-main';
+    const title = document.createElement('span');
+    title.className = 'dd-option-title';
+    const right = document.createElement('div');
+    right.className = 'dd-option-right';
+
+    if (entry.kind === 'empty') {
+      dot.classList.add('empty');
+      title.textContent = '空配置';
+      const sub = document.createElement('span');
+      sub.className = 'dd-option-sub';
+      sub.textContent = '不注入手动 Header（不影响 MCP）';
+      main.append(title, sub);
+    } else {
+      const prof = entry.prof;
+      const total = (prof.headers || []).length;
+      const onCount = (prof.headers || []).filter(h => h.enabled !== false && String(h.name || '').trim()).length;
+      if (isSelected) {
+        dot.classList.add(headerStore.masterEnabled === false ? 'paused' : (onCount > 0 ? 'on' : 'idle'));
+      } else {
+        dot.classList.add(onCount > 0 ? 'idle' : 'empty');
+      }
+      title.textContent = prof.name;
+      title.title = prof.name;
+      main.append(title);
+
+      const pill = document.createElement('span');
+      pill.className = 'dd-count-pill';
+      if (isSelected && headerStore.masterEnabled === false) pill.classList.add('paused');
+      else if (isSelected && onCount > 0) pill.classList.add('on');
+      pill.textContent = `${onCount}/${total}`;
+      right.append(pill);
+    }
+
+    const chk = document.createElement('span');
+    chk.className = 'dd-check';
+    if (isSelected) {
+      chk.innerHTML = '<svg viewBox="0 0 16 16" width="13" height="13" fill="none" aria-hidden="true"><path d="M3.5 8.2L6.6 11.3L12.7 4.8" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+    }
+    right.append(chk);
+
+    btn.append(dot, main, right);
+    btn.addEventListener('mouseenter', () => {
+      dropdownHighlightIdx = thisIdx;
+      for (const el of profileMenuList.querySelectorAll('.dd-option')) {
+        el.classList.toggle('highlighted', Number(el.dataset.optIndex) === thisIdx);
+      }
+    });
+    btn.addEventListener('click', e => {
+      e.stopPropagation();
+      selectProfileId(entry.id || null);
+    });
+    profileMenuList.appendChild(btn);
+  }
+}
+
+function openProfileDropdown() {
+  if (dropdownOpen) return;
+  dropdownOpen = true;
+  dropdownQuery = '';
+  const all = headerStore.profiles || [];
+  const p = currentProfile();
+  dropdownHighlightIdx = p ? (all.findIndex(item => item.id === p.id) + 1) : 0;
+  profileDropdown?.classList.add('open');
+  profileMenu?.classList.remove('hidden');
+  profileTrigger?.setAttribute('aria-expanded', 'true');
+  renderProfileDropdownMenu();
+  if (all.length >= 6 && profileSearchInput) {
+    profileSearchInput.value = '';
+    profileSearchInput.focus();
+  }
 }
 
 function renderHeadersView() {
@@ -313,23 +475,27 @@ function renderHeadersView() {
   masterLabel.classList.toggle('on', masterToggle.checked);
   tabActiveCount.textContent = String(effective.length);
 
-  profileSelect.innerHTML = '';
-  const emptyOpt = document.createElement('option');
-  emptyOpt.value = '';
-  emptyOpt.textContent = '○ 空配置（不注入手动 Header）';
-  profileSelect.appendChild(emptyOpt);
-  for (const prof of headerStore.profiles || []) {
-    const opt = document.createElement('option');
-    opt.value = prof.id;
-    const onCount = (prof.headers || []).filter(h => h.enabled !== false && String(h.name || '').trim()).length;
-    opt.textContent = `${prof.name}（${onCount}/${(prof.headers || []).length}）`;
-    profileSelect.appendChild(opt);
+  if (p) {
+    const total = (p.headers || []).length;
+    const onCount = (p.headers || []).filter(h => h.enabled !== false && String(h.name || '').trim()).length;
+    profileTriggerDot.className = 'dd-dot ' + (headerStore.masterEnabled === false ? 'paused' : (onCount > 0 ? 'on' : 'idle'));
+    profileTriggerLabel.textContent = p.name;
+    profileTriggerLabel.title = p.name;
+    profileTriggerLabel.classList.remove('is-empty');
+    profileTriggerMeta.textContent = `${onCount}/${total}`;
+    profileTriggerMeta.className = 'dd-count-pill'
+      + (headerStore.masterEnabled === false ? ' paused' : (onCount > 0 ? ' on' : ''));
+  } else {
+    profileTriggerDot.className = 'dd-dot empty';
+    profileTriggerLabel.textContent = '空配置（不注入手动 Header）';
+    profileTriggerLabel.title = '空配置（不注入手动 Header）';
+    profileTriggerLabel.classList.add('is-empty');
+    profileTriggerMeta.className = 'dd-count-pill hidden';
   }
-  profileSelect.value = p ? p.id : '';
+  if (dropdownOpen) renderProfileDropdownMenu();
 
   $('btn-dup-profile').disabled = !p;
   $('btn-del-profile').disabled = !p;
-  $('btn-copy-curl').disabled = !p || effective.length === 0;
 
   emptyCard.classList.toggle('hidden', Boolean(p));
   profileMetaBar.classList.toggle('hidden', !p);
@@ -706,13 +872,60 @@ masterToggle.addEventListener('change', () => {
   void persistHeadersNow();
 });
 
-profileSelect.addEventListener('change', () => {
-  closeRename();
-  headerStore.activeProfileId = profileSelect.value || null;
-  renderHeadersView();
-  void persistHeadersNow();
-  const p = currentProfile();
-  showToast(p ? `已激活「${p.name}」` : '已切换到空配置（不影响 MCP）');
+profileTrigger.addEventListener('click', e => {
+  e.stopPropagation();
+  if (dropdownOpen) closeProfileDropdown();
+  else openProfileDropdown();
+});
+
+profileTrigger.addEventListener('keydown', e => {
+  if (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Enter' || e.key === ' ') {
+    if (!dropdownOpen) {
+      e.preventDefault();
+      openProfileDropdown();
+    }
+  }
+});
+
+profileSearchInput?.addEventListener('input', () => {
+  dropdownQuery = profileSearchInput.value;
+  dropdownHighlightIdx = 0;
+  renderProfileDropdownMenu();
+});
+
+document.addEventListener('click', e => {
+  if (dropdownOpen && !profileDropdown?.contains(e.target)) {
+    closeProfileDropdown();
+  }
+});
+
+document.addEventListener('keydown', e => {
+  if (!dropdownOpen) return;
+  const opts = [...(profileMenuList?.querySelectorAll('.dd-option') || [])];
+  if (e.key === 'Escape') {
+    e.preventDefault();
+    e.stopPropagation();
+    closeProfileDropdown({ restoreFocus: true });
+    return;
+  }
+  if (e.key === 'ArrowDown' && opts.length > 0) {
+    e.preventDefault();
+    dropdownHighlightIdx = (dropdownHighlightIdx + 1) % opts.length;
+    opts.forEach((el, i) => el.classList.toggle('highlighted', i === dropdownHighlightIdx));
+    opts[dropdownHighlightIdx]?.scrollIntoView({ block: 'nearest' });
+    return;
+  }
+  if (e.key === 'ArrowUp' && opts.length > 0) {
+    e.preventDefault();
+    dropdownHighlightIdx = dropdownHighlightIdx <= 0 ? opts.length - 1 : dropdownHighlightIdx - 1;
+    opts.forEach((el, i) => el.classList.toggle('highlighted', i === dropdownHighlightIdx));
+    opts[dropdownHighlightIdx]?.scrollIntoView({ block: 'nearest' });
+    return;
+  }
+  if (e.key === 'Enter' && opts.length > 0 && dropdownHighlightIdx >= 0 && opts[dropdownHighlightIdx]) {
+    e.preventDefault();
+    opts[dropdownHighlightIdx].click();
+  }
 });
 
 $('btn-new-profile').addEventListener('click', createNewProfile);
@@ -836,18 +1049,6 @@ addHeaderBtn.addEventListener('click', () => {
   renderHeadersView();
   const inputs = headersList.querySelectorAll('.header-row:last-child .h-input');
   if (inputs[0]) inputs[0].focus();
-});
-
-$('btn-copy-curl').addEventListener('click', async () => {
-  const active = getEffectiveManualHeaders();
-  if (!active.length) return;
-  const flags = active.map(h => `-H ${quoteShell(`${h.name}: ${h.value}`)}`).join(' \\\n  ');
-  try {
-    await navigator.clipboard.writeText(flags);
-    showToast(`已复制 cURL Header 参数（${active.length} 条）`);
-  } catch {
-    showToast('剪贴板写入失败');
-  }
 });
 
 $('btn-json-io').addEventListener('click', () => openJsonModal('export'));

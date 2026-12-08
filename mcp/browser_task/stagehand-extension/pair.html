@@ -44,9 +44,30 @@
   <!-- Tab 1: Header 配置（本 Chrome Profile 独立维护） -->
   <main class="p-body" id="tab-headers">
     <div class="profile-bar">
-      <div class="select-wrap">
-        <select id="profile-select" class="p-select" aria-label="选择 Header Profile"></select>
-        <span class="select-caret">▾</span>
+      <div class="select-wrap" id="profile-dropdown">
+        <button
+          type="button"
+          id="profile-trigger"
+          class="p-select-trigger"
+          role="combobox"
+          aria-haspopup="listbox"
+          aria-expanded="false"
+          aria-controls="profile-menu"
+          aria-label="选择 Header Profile"
+        >
+          <span id="profile-trigger-dot" class="dd-dot empty"></span>
+          <span id="profile-trigger-label" class="dd-trigger-label">空配置</span>
+          <span id="profile-trigger-meta" class="dd-count-pill hidden"></span>
+          <svg class="dd-chevron" viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true">
+            <path d="M4.25 6.25L8 10l3.75-3.75" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </button>
+        <div id="profile-menu" class="dd-menu hidden" role="listbox" aria-label="Header Profile 列表">
+          <div id="profile-search-wrap" class="dd-search-wrap hidden">
+            <input id="profile-search-input" type="search" class="dd-search-input" placeholder="筛选 Header Profile…" autocomplete="off">
+          </div>
+          <div id="profile-menu-list" class="dd-list"></div>
+        </div>
       </div>
       <button type="button" class="icon-btn" id="btn-new-profile" title="新建 Header Profile">＋</button>
       <button type="button" class="icon-btn" id="btn-dup-profile" title="复制当前 Profile">⧉</button>
@@ -70,7 +91,6 @@
 
     <div class="action-strip">
       <button type="button" class="chip-btn" id="btn-import-curl">↳ 导入 cURL</button>
-      <button type="button" class="chip-btn" id="btn-copy-curl">⧉ 复制 cURL</button>
       <button type="button" class="chip-btn" id="btn-json-io">⇄ 导入 / 导出 JSON</button>
     </div>
 
