@@ -1,3 +1,5 @@
+import { resolveLanePresetAcrossProviders } from '../shared/header-profiles.mjs';
+
 export const laneHeadersEnv = 'STAGEHAND_AAP_LANE_HEADERS';
 export const maxLaneHeadersBytes = 4096;
 export const maxLaneUrlPrefixesBytes = 8192;
@@ -63,6 +65,49 @@ export function resolveLaneHeaders(presets, { lanePreset, laneHeaders, laneUrlPr
     headers: persistent && temporary ? normalizeLaneHeaders({ ...persistent, ...temporary }) : persistent ?? temporary,
     ...(scope !== undefined && { urlPrefixes: normalizeLaneUrlPrefixes(scope) }),
   };
+}
+
+export async function resolveLaneHeadersWithProfiles({
+  configFile,
+  browserProviders = [],
+  legacyLanePresets,
+  lanePreset,
+  laneHeaders,
+  laneUrlPrefixes,
+  provider,
+  preferredProvider,
+} = {}) {
+  if (lanePreset === undefined && laneHeaders === undefined && laneUrlPrefixes === undefined) return {};
+  if (lanePreset !== undefined && configFile) {
+    const matched = await resolveLanePresetAcrossProviders({
+      configFile,
+      browserProviders,
+      legacyLanePresets,
+      lanePreset,
+      provider,
+      preferredProvider,
+    });
+    if (matched?.source === 'header-profile') {
+      const persistent = normalizeLaneHeaders(matched.headers);
+      const temporary = laneHeaders === undefined ? undefined : normalizeLaneHeaders(laneHeaders);
+      const merged = temporary ? normalizeLaneHeaders({ ...persistent, ...temporary }) : persistent;
+      const scope = laneUrlPrefixes !== undefined ? normalizeLaneUrlPrefixes(laneUrlPrefixes) : undefined;
+      return {
+        provider: matched.provider,
+        lanePreset: matched.profileName,
+        headers: merged,
+        ...(scope !== undefined && { urlPrefixes: scope }),
+        ...(matched.skippedReserved?.length ? { skippedReserved: matched.skippedReserved } : {}),
+      };
+    }
+    if (matched?.source === 'legacy-local-json') {
+      const resolved = resolveLaneHeaders(legacyLanePresets, { lanePreset, laneHeaders, laneUrlPrefixes });
+      return { ...resolved, lanePreset };
+    }
+    throw new Error('The requested lane preset is unavailable.');
+  }
+  const resolved = resolveLaneHeaders(legacyLanePresets, { lanePreset, laneHeaders, laneUrlPrefixes });
+  return lanePreset !== undefined ? { ...resolved, lanePreset } : resolved;
 }
 
 export function takeLaneHeadersFromEnv() {

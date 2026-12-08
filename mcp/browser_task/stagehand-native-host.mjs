@@ -5,6 +5,7 @@ import path from 'node:path';
 import { createServer } from 'node:http';
 import { WebSocketServer } from 'ws';
 import { maxLaneHeadersBytes, maxLaneUrlPrefixesBytes, normalizeLaneHeaders, normalizeLaneUrlPrefixes } from './lane-headers.mjs';
+import { classifyHeaderName, readProviderHeaderStore, writeProviderHeaderStore } from '../shared/header-profiles.mjs';
 import {
   createMockRouteEvaluator,
   hasAdvancedMockRoutes,
@@ -65,6 +66,51 @@ let supportsLaneHeaders = false;
 let supportsLaneUrlPrefixes = false;
 let supportsMockRoutes = false;
 let supportsMockRouteHandlers = false;
+let supportsHeaderProfiles = false;
+
+function buildActiveMcpTasksSummary() {
+  const list = [];
+  for (const t of tasks.values()) {
+    if (t.detached || t.finish) continue;
+    const headers = t.laneHeaders
+      ? Object.entries(t.laneHeaders).map(([name, value]) => ({
+          name,
+          value: classifyHeaderName(name).sensitive ? '<REDACTED>' : String(value),
+        }))
+      : [];
+    list.push({
+      taskId: t.id.slice(0, 8),
+      ...(t.lanePreset ? { lanePreset: t.lanePreset } : {}),
+      headers,
+    });
+  }
+  return list;
+}
+
+function pushMcpActiveHeaders() {
+  if (!supportsHeaderProfiles || !paired || !provider) return;
+  try {
+    send({
+      type: 'mcp_active_headers',
+      provider: provider.name,
+      tasks: buildActiveMcpTasksSummary(),
+    });
+  } catch {}
+}
+
+async function pushHeaderStoreToExtension(explicitStore) {
+  if (!supportsHeaderProfiles || !paired || !provider) return null;
+  const store = explicitStore ?? await readProviderHeaderStore(configFile, provider.name);
+  try {
+    send({
+      type: 'header_profiles_updated',
+      provider: provider.name,
+      store,
+      activeTasks: buildActiveMcpTasksSummary(),
+    });
+  } catch {}
+  return store;
+}
 
 function send(message) {
   const body = Buffer.from(JSON.stringify(message));
@@ -253,6 +299,7 @@ function disconnectTasks() {
     task.socket?.terminate();
   }
   tasks.clear();
+  pushMcpActiveHeaders();
   // 扩展断开意味着这些任务全部作废：迟到应答与墓碑一并清掉，不留悬空引用。
   lateByTask.clear();
   timedOutRequests.clear();
@@ -266,6 +313,7 @@ async function handleNative(message) {
     supportsLaneUrlPrefixes = supportsLaneHeaders && message.laneUrlPrefixes === true;
     supportsMockRoutes = message.mockRoutes === true;
     supportsMockRouteHandlers = supportsMockRoutes && message.mockRouteHandlers === true;
+    supportsHeaderProfiles = message.headerProfiles === true;
     for (const candidate of providers) {
       const candidateFiles = nativeFiles(configFile, candidate.name);
       const saved = await readState(candidateFiles.pairing);
@@ -411,6 +459,46 @@ async function handleNative(message) {
     clearTimeout(pending.deadline);
     if (message.error) pending.reject(new Error(message.error));
     else pending.resolve(message.result);
+    return;
+  }
+  if (message.type === 'header_profiles_get') {
+    const reqId = message.reqId;
+    if (!paired || !provider) {
+      send({ type: 'header_profiles_reply', reqId, error: 'Stagehand extension is not paired.' });
+      return;
+    }
+    try {
+      const store = await readProviderHeaderStore(configFile, provider.name);
+      send({
+        type: 'header_profiles_reply',
+        reqId,
+        provider: provider.name,
+        store,
+        activeTasks: buildActiveMcpTasksSummary(),
+      });
+    } catch (error) {
+      send({ type: 'header_profiles_reply', reqId, error: String(error?.message || error) });
+    }
+    return;
+  }
+  if (message.type === 'header_profiles_save') {
+    const reqId = message.reqId;
+    if (!paired || !provider) {
+      send({ type: 'header_profiles_reply', reqId, error: 'Stagehand extension is not paired.' });
+      return;
+    }
+    try {
+      const saved = await writeProviderHeaderStore(configFile, provider.name, message.store);
+      send({
+        type: 'header_profiles_reply',
+        reqId,
+        provider: provider.name,
+        store: saved,
+        activeTasks: buildActiveMcpTasksSummary(),
+      });
+    } catch (error) {
+      send({ type: 'header_profiles_reply', reqId, error: String(error?.message || error) });
+    }
     return;
   }
   if (!paired) throw new Error('Stagehand extension is not paired.');
@@ -705,6 +793,7 @@ async function closeTask(task, keepOpen) {
       return { status: 'unverified' };
     } finally {
       tasks.delete(task.id);
+      pushMcpActiveHeaders();
       // 任务结束就没人会再来核对它的迟到应答了，必须就地清掉，否则长跑进程会一直攒。
       lateByTask.delete(task.id);
       for (const [id, tomb] of timedOutRequests) {
@@ -855,10 +944,11 @@ async function taskOptions(req) {
     for await (const part of req) parts.push(part);
     const body = JSON.parse(Buffer.concat(parts).toString('utf8'));
     if (!body || typeof body !== 'object' || Array.isArray(body)) throw new Error();
-    const allowedKeys = new Set(['laneHeaders', 'laneUrlPrefixes', 'mockRoutes', 'foreground', 'dialogPolicy', 'downloadDir']);
+    const allowedKeys = new Set(['laneHeaders', 'laneUrlPrefixes', 'lanePreset', 'mockRoutes', 'foreground', 'dialogPolicy', 'downloadDir']);
     if (Object.keys(body).some(k => !allowedKeys.has(k))) throw new Error();
     let laneHeaders;
     let laneUrlPrefixes;
+    let lanePreset;
     let mockRoutes;
     let foreground = false;
     let dialogPolicy;
@@ -866,6 +956,12 @@ async function taskOptions(req) {
     if (body.laneHeaders !== undefined) {
       if (!supportsLaneHeaders) throw new Error('Lane headers unsupported by extension.');
       laneHeaders = normalizeLaneHeaders(body.laneHeaders);
+    }
+    if (body.lanePreset !== undefined) {
+      if (typeof body.lanePreset !== 'string' || !body.lanePreset.trim() || body.lanePreset.length > 120) {
+        throw new Error('lanePreset must be a non-empty string.');
+      }
+      lanePreset = body.lanePreset.trim();
     }
     if (body.laneUrlPrefixes !== undefined) {
       if (!laneHeaders || !supportsLaneUrlPrefixes) throw new Error('Scoped lane headers require a compatible extension.');
@@ -892,7 +988,7 @@ async function taskOptions(req) {
       }
       downloadDir = body.downloadDir;
     }
-    return { laneHeaders, laneUrlPrefixes, mockRoutes, foreground, dialogPolicy, downloadDir };
+    return { laneHeaders, laneUrlPrefixes, lanePreset, mockRoutes, foreground, dialogPolicy, downloadDir };
   } catch (err) {
     throw new Error(err?.message || 'Invalid task payload.');
   }
@@ -910,7 +1006,23 @@ const server = createServer(async (req, res) => {
         ...(supportsLaneUrlPrefixes && { laneUrlPrefixes: true }),
         ...(supportsMockRoutes && { mockRoutes: true }),
         ...(supportsMockRouteHandlers && { mockRouteHandlers: true }),
+        ...(supportsHeaderProfiles && { headerProfiles: true }),
         heavyGate: heavyGate.stats() });
+    }
+    if (req.method === 'GET' && req.url === '/header-profiles') {
+      const store = await readProviderHeaderStore(configFile, provider.name);
+      return reply(res, 200, { ok: true, provider: provider.name, store, activeTasks: buildActiveMcpTasksSummary() });
+    }
+    if (req.method === 'POST' && req.url === '/header-profiles/sync') {
+      const body = await readJsonBody(req, 512 * 1024).catch(() => null);
+      let store;
+      if (body?.store !== undefined) {
+        store = await writeProviderHeaderStore(configFile, provider.name, body.store);
+      } else {
+        store = await readProviderHeaderStore(configFile, provider.name);
+      }
+      if (supportsHeaderProfiles) await pushHeaderStoreToExtension(store);
+      return reply(res, 200, { ok: true, provider: provider.name, store, pushed: supportsHeaderProfiles });
     }
     if (req.method === 'POST' && req.url === '/reload') {
       if (tasks.size > 0) return reply(res, 409, { error: 'Active browser tasks are running; retry reload later.' });
@@ -931,12 +1043,13 @@ const server = createServer(async (req, res) => {
       if (tasks.size >= 100) return reply(res, 429, { error: 'Too many browser tasks.' });
       let laneHeaders;
       let laneUrlPrefixes;
+      let lanePreset;
       let mockRoutes;
       let foreground = false;
       let dialogPolicy;
       let downloadDir;
       try {
-        ({ laneHeaders, laneUrlPrefixes, mockRoutes, foreground = false, dialogPolicy, downloadDir } = await taskOptions(req));
+        ({ laneHeaders, laneUrlPrefixes, lanePreset, mockRoutes, foreground = false, dialogPolicy, downloadDir } = await taskOptions(req));
       } catch (error) {
         return reply(res, 400, { error: error.message });
       }
@@ -951,6 +1064,7 @@ const server = createServer(async (req, res) => {
         session: randomUUID(),
         key: randomBytes(32).toString('hex'),
         lane: Boolean(laneHeaders),
+        ...(lanePreset ? { lanePreset } : {}),
         ...(laneHeaders ? { laneHeaders } : {}),
         ...(laneUrlPrefixes ? { laneUrlPrefixes } : {}),
         ...(extensionMockRoutes ? { extensionMockRoutes } : {}),
@@ -985,6 +1099,7 @@ const server = createServer(async (req, res) => {
         task.target = { ...targetInfo, attached: true, url: 'about:blank' };
         task.timer = setTimeout(() => void closeTask(task, false), 20000);
         task.timer.unref();
+        pushMcpActiveHeaders();
         return reply(res, 201, { id, key: task.key });
       } catch (error) {
         await closeTask(task, false);
@@ -1175,6 +1290,9 @@ async function listen(record) {
     canUnpair: true,
     overview,
   });
+  if (supportsHeaderProfiles) {
+    await pushHeaderStoreToExtension().catch(() => {});
+  }
 }
 
 let pending = Buffer.alloc(0), tail = Promise.resolve();

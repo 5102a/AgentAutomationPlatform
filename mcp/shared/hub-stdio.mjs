@@ -6,6 +6,7 @@ import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { resolveBrowserConfigPath, resolveComputerConfigPath } from './aap-paths.mjs';
+import { PROVIDER_NAME_RE, readProviderHeaderStore, summarizeHeaderStoreForMcp } from './header-profiles.mjs';
 import { normalizeRouteTemplate } from './recipe-compiler.mjs';
 import { buildGrantScopeSummary } from './state-kernel.mjs';
 
@@ -17,9 +18,6 @@ const CHILD_HARD_CLOSE_WAIT_MS = 800;
 const BROWSER_READ_ONLY_OPS = new Set(['read', 'extract', 'wait', 'scroll', 'hover', 'goto', 'dialog', 'pointer_wheel']);
 const UNSUPPORTED_BATCH_ADVANCED_KEYS = [
   'mockRoutes',
-  'lanePreset',
-  'laneHeaders',
-  'laneUrlPrefixes',
   'downloadDir',
   'visualFidelity',
   'referenceImages',
@@ -65,8 +63,11 @@ export const ADVANCED_TOPICS = {
     },
   },
   'browser.lane': {
-    summary: '在 browser_task 的 advanced 中注入灰度泳道请求头',
-    example: { lanePreset: 'canary', laneHeaders: { 'x-lane': 'dev-1' }, laneUrlPrefixes: ['https://app.example.com/api'] },
+    summary: '在 browser_task 的 advanced（或 browser_batch）中通过 lanePreset / laneHeaders 注入泳道请求头；各 Chrome Profile 的 Header Profile 组与插件面板双向同步，可通过 browser_headers 管理（切 Profile 激活/一键启停/单条开关/空配置/JSON与cURL导入导出），且 MCP 任务 Tab 始终忽略插件手动配置',
+    example: {
+      browserTask: { lanePreset: 'boe-order', laneHeaders: { 'x-lane': 'dev-1' } },
+      browserHeaders: { op: 'upsert', provider: 'work', name: 'boe-order', headers: [{ name: 'x-tt-env', value: 'boe_v1', enabled: true }] },
+    },
   },
   'browser.video': {
     summary: '在 browser_task / desktop_task 的 advanced.recordVideo 中开启录屏（支持 quality: "standard" | "high"(默认 1080p HiDPI) | "ultra"(2K 1440p)）；浏览器同时支持 advanced.humanize 开启拟人演示模式（曲线鼠标轨迹+虚拟光标水波纹+逐字打字+平滑滚动，支持 demo/natural/slow 预设，搭配 advanced.recipe 可零 LLM 停顿直录丝滑高清演示视频）',
@@ -418,6 +419,30 @@ export async function handleHubDiscoverTool({
   okJson,
 }) {
   const { topic, domain, origin, query, includeArchived = false, limit = 10 } = args || {};
+  if (topic === 'browser.lane') {
+    const configFile = resolveBrowserConfigPath(env);
+    let localCfg = null;
+    try {
+      localCfg = JSON.parse(await readFile(configFile, 'utf8'));
+    } catch {}
+    const providers = (localCfg?.browserProviders ?? []).filter(
+      p => p && p.enabled !== false && p.transport === 'stagehand-native' && PROVIDER_NAME_RE.test(String(p.name ?? '')),
+    );
+    const headerProfilesByProvider = [];
+    for (const p of providers) {
+      const store = await readProviderHeaderStore(configFile, p.name).catch(() => null);
+      if (store) headerProfilesByProvider.push(summarizeHeaderStoreForMcp(store, p.name));
+    }
+    const legacyLocalJsonPresets = localCfg?.lanePresets && typeof localCfg.lanePresets === 'object'
+      ? Object.keys(localCfg.lanePresets)
+      : [];
+    return okJson({
+      topic,
+      ...ADVANCED_TOPICS[topic],
+      headerProfilesByProvider,
+      ...(legacyLocalJsonPresets.length ? { legacyLocalJsonPresets } : {}),
+    });
+  }
   if (topic && ADVANCED_TOPICS[topic]) return okJson({ topic, ...ADVANCED_TOPICS[topic] });
   if (topic === 'profiles') return await invokeDownstream('browser', 'browser_profiles', {}, ctx);
   if (topic === 'windows') return await invokeDownstream('desktop', 'desktop_windows', {}, ctx);
@@ -717,6 +742,9 @@ export async function tryBrowserRecipeFastPath({
     startUrl: args.startUrl,
     steps: renderedSteps,
     ...(args.provider ? { provider: args.provider } : {}),
+    ...(adv?.lanePreset !== undefined ? { lanePreset: adv.lanePreset } : {}),
+    ...(adv?.laneHeaders !== undefined ? { laneHeaders: adv.laneHeaders } : {}),
+    ...(adv?.laneUrlPrefixes !== undefined ? { laneUrlPrefixes: adv.laneUrlPrefixes } : {}),
     ...(extraAuth?.operationId || args.operationId ? { operationId: extraAuth?.operationId || args.operationId } : {}),
     ...(extraAuth?.approvalId || args.approvalId ? { approvalId: extraAuth?.approvalId || args.approvalId } : {}),
     ...(extraAuth?.wasDryRun ? { dryRun: false } : (args.dryRun ?? adv?.dryRun) !== undefined ? { dryRun: args.dryRun ?? adv?.dryRun } : {}),

@@ -1262,6 +1262,7 @@ test('Group 5B: direct-tools browser_batch({ dryRun: true }) returns approval_re
       if (specifier === './stagehand-native-client.mjs' && context.parentURL?.includes('direct-tools.mjs')) {
         const source = [
           'export async function probeNativeProvider() { return { reachable: true }; }',
+          'export async function notifyNativeProviderHeaderSync() { return { synced: false, reason: "mock" }; }',
           'export async function connectStagehandNative(opts) { return globalThis.__aapAuditMockSessionFactory(opts); }',
         ].join('\n');
         return { url: 'data:text/javascript,' + encodeURIComponent(source), shortCircuit: true };

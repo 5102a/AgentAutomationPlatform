@@ -512,3 +512,192 @@ test('closing active child tab falls back activeTabId to main tab and primary de
   await respond(port, { id: 5, task: 'multi', op: 'open' });
   assert.equal(messages.find(m => m.id === 5)?.error, undefined);
 });
+
+test('manual Header Profiles install DNR rules excluding MCP task tabs and switching to empty config leaves MCP rules untouched', async () => {
+  const rules = new Map();
+  const storage = {};
+  const badgeUpdates = [];
+  let onMessage;
+  let onTabCreated;
+  let nextTabId = 200;
+  const event = { addListener() {} };
+  const port = { postMessage() {} };
+  const chrome = {
+    declarativeNetRequest: {
+      getSessionRules: async () => [...rules.values()],
+      updateSessionRules: async ({ addRules = [], removeRuleIds = [] }) => {
+        for (const id of removeRuleIds) rules.delete(id);
+        for (const rule of addRules) rules.set(rule.id, rule);
+      },
+    },
+    permissions: { contains: async () => true },
+    storage: {
+      local: {
+        get: async key => (typeof key === 'string' ? { [key]: storage[key] } : { ...storage }),
+        set: async patch => Object.assign(storage, patch),
+      },
+    },
+    action: {
+      setBadgeText: async v => { badgeUpdates.push(v.text); },
+      setBadgeBackgroundColor: async () => {},
+      setBadgeTextColor: async () => {},
+    },
+    tabs: {
+      onCreated: { addListener(fn) { onTabCreated = fn; } },
+      onRemoved: event,
+      create: async opts => ({ id: ++nextTabId, windowId: 1, url: opts?.url || 'about:blank' }),
+      update: async (id, patch) => ({ id, windowId: 1, url: patch?.url || '' }),
+      get: async id => ({ id, windowId: 1, url: 'about:blank' }),
+      remove: async () => {},
+    },
+    debugger: {
+      onEvent: event,
+      onDetach: event,
+      attach: async () => {},
+      detach: async () => {},
+      sendCommand: async () => ({ targetInfo: { targetId: 'page', type: 'page' } }),
+    },
+    windows: { getLastFocused: async () => ({ id: 1 }) },
+    runtime: {
+      getURL: name => `chrome-extension://test/${name}`,
+      onMessage: { addListener(fn) { onMessage = fn; } },
+      onInstalled: event,
+      onStartup: event,
+      sendMessage: async () => {},
+    },
+    alarms: { onAlarm: event, create() {} },
+  };
+  const source = await readFile(new URL('./worker.js', import.meta.url), 'utf8');
+  const ctx = runInNewContext(source + '\nnative = port; ({ respond, manualHeadersReady });', { chrome, port, setTimeout, clearTimeout });
+  await ctx.manualHeadersReady;
+
+  const sendPopup = req => new Promise(resolve => {
+    onMessage(req, { url: 'chrome-extension://test/pair.html' }, resolve);
+  });
+
+  // 1. 用户在面板激活 Header Profile（含启用条 + 禁用条）
+  const saveRes = await sendPopup({
+    type: 'headers_save',
+    store: {
+      masterEnabled: true,
+      activeProfileId: 'p1',
+      profiles: [
+        {
+          id: 'p1',
+          name: 'boe-order',
+          enabled: true,
+          headers: [
+            { id: 'h1', name: 'X-TT-Env', value: 'boe_v1', enabled: true },
+            { id: 'h2', name: 'X-Disabled', value: '0', enabled: false },
+          ],
+        },
+      ],
+    },
+  });
+  assert.equal(saveRes.ok, true);
+  const manualRule1 = rules.get(200_000_000);
+  assert.ok(manualRule1, 'manual DNR session rule must be installed at id 200_000_000');
+  assert.equal(manualRule1.priority, 10);
+  assert.deepEqual(JSON.parse(JSON.stringify(manualRule1.action.requestHeaders)), [{ header: 'x-tt-env', value: 'boe_v1', operation: 'set' }]);
+  assert.equal(manualRule1.condition.excludedTabIds, undefined);
+  assert.equal(badgeUpdates.at(-1), '1');
+
+  // 2. MCP 打开带 scoped laneHeaders 的任务 Tab -> 自动把该 Tab 加入 excludedTabIds，物理隔离手动 Header
+  await ctx.respond(port, {
+    id: 1,
+    task: 'mcp-1',
+    op: 'open',
+    laneHeaders: { 'x-mcp-lane': 'canary' },
+    laneUrlPrefixes: ['https://api.example.test/'],
+  });
+  const manualRuleWithMcp = rules.get(200_000_000);
+  assert.deepEqual([...manualRuleWithMcp.condition.excludedTabIds], [201]);
+  const mcpScopedRules = [...rules.values()].filter(r => r.id >= 1_000_000_000);
+  assert.equal(mcpScopedRules.length, 1);
+  assert.equal(mcpScopedRules[0].priority, 100);
+  assert.deepEqual([...mcpScopedRules[0].condition.tabIds], [201]);
+
+  // 3. MCP Tab 打开弹出子标签 -> 子标签也立刻被排除在手动 Header 之外
+  onTabCreated({ id: 250, openerTabId: 201, windowId: 1 });
+  await new Promise(r => setImmediate(r));
+  assert.deepEqual([...rules.get(200_000_000).condition.excludedTabIds], [201, 250]);
+
+  // 4. 用户手动切换到「空配置」 -> 仅清除 200_000_000 手动规则与角标，MCP 任务规则完全不受影响
+  await sendPopup({
+    type: 'headers_save',
+    store: {
+      masterEnabled: true,
+      activeProfileId: null,
+      profiles: saveRes.store.profiles,
+    },
+  });
+  assert.equal(rules.has(200_000_000), false);
+  assert.equal(badgeUpdates.at(-1), '');
+  assert.equal([...rules.values()].filter(r => r.id >= 1_000_000_000).length, 2, 'both primary and popup MCP scoped lane rules must survive manual empty config switch');
+
+  await ctx.respond(port, { id: 2, task: 'mcp-1', op: 'close' });
+  assert.equal([...rules.values()].filter(r => r.id >= 1_000_000_000).length, 0);
+});
+
+test('header_profiles_updated with empty store from already-paired provider clears local profiles instead of resurrecting them', async () => {
+  const rules = new Map();
+  const storage = {
+    aapHeaderProfilesV1: {
+      schema: 'aap.header-profiles',
+      version: 1,
+      provider: 'work',
+      masterEnabled: true,
+      activeProfileId: 'p1',
+      updatedAt: '2026-12-08T00:00:00.000Z',
+      profiles: [{ id: 'p1', name: 'old', enabled: true, headers: [{ id: 'h1', name: 'x-old', value: '1', enabled: true }] }],
+    },
+  };
+  const posted = [];
+  let onPortMessage;
+  const event = { addListener() {} };
+  const port = {
+    postMessage: msg => posted.push(msg),
+    onMessage: { addListener(fn) { onPortMessage = fn; } },
+    onDisconnect: event,
+  };
+  const chrome = {
+    declarativeNetRequest: {
+      getSessionRules: async () => [...rules.values()],
+      updateSessionRules: async ({ addRules = [], removeRuleIds = [] }) => {
+        for (const id of removeRuleIds) rules.delete(id);
+        for (const rule of addRules) rules.set(rule.id, rule);
+      },
+    },
+    storage: {
+      local: {
+        get: async key => (typeof key === 'string' ? { [key]: storage[key] } : { ...storage }),
+        set: async patch => Object.assign(storage, patch),
+      },
+    },
+    tabs: { onCreated: event, onRemoved: event },
+    debugger: { onEvent: event, onDetach: event },
+    windows: { getLastFocused: async () => ({ id: 1 }) },
+    runtime: {
+      connectNative: () => port,
+      onMessage: event,
+      onInstalled: event,
+      onStartup: event,
+      sendMessage: async () => {},
+    },
+    alarms: { onAlarm: event, create() {} },
+  };
+  const source = await readFile(new URL('./worker.js', import.meta.url), 'utf8');
+  const ctx = runInNewContext(source + '\n({ connect, manualHeadersReady });', { chrome, setTimeout, clearTimeout, crypto });
+  await ctx.manualHeadersReady;
+  assert.equal(rules.has(200_000_000), true);
+  void ctx.connect();
+  onPortMessage({
+    type: 'header_profiles_updated',
+    provider: 'work',
+    store: { schema: 'aap.header-profiles', version: 1, provider: 'work', masterEnabled: true, activeProfileId: null, updatedAt: '', profiles: [] },
+  });
+  await new Promise(r => setTimeout(r, 30));
+  assert.equal(storage.aapHeaderProfilesV1.profiles.length, 0);
+  assert.equal(rules.has(200_000_000), false);
+  assert.equal(posted.some(m => m.type === 'header_profiles_save'), false, 'must NOT overwrite empty remote store with stale local profiles');
+});

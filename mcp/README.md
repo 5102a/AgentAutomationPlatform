@@ -22,7 +22,7 @@ aap mcp serve aap_browser_use
 
 MCP 服务标识为 `aap_browser_use`，源码在 [browser_task](browser_task/mcp.json)，完整能力蓝图与端到端评测库规范见 [Browser Use 能力规格](../docs/browser-use-spec.md)。
 
-支持 Windows、macOS 与 Linux，按不同浏览器使用场景提供七个工具。
+支持 Windows、macOS 与 Linux，按不同浏览器使用场景提供八个工具。
 
 | 工具 | 内部子模型 | 典型耗时 | 适用场景 | 使用边界 |
 | --- | --- | --- | --- | --- |
@@ -31,6 +31,7 @@ MCP 服务标识为 `aap_browser_use`，源码在 [browser_task](browser_task/mc
 | `browser_inspect` | 无 | `~0.3–0.7s` | UI 验收、编号 Bug 标注、无损 PNG / `fullPage` 长截图 / `clipSelector` 局部截图（支持 `waitFor` SPA 就绪等待、`laneHeaders`、组合条件与可编程 `mockRoutes`、`viewport`/`colorScheme` 与运行时诊断） | 单页视觉检查与标注，不做多步交互 |
 | `browser_batch` | 无 | `< 2s` | 按给定的 CSS 选择器顺序执行点击、填值、选择和读取（接入策略门禁与 `aap recipe`） | 配对 Chrome 单标签、同源执行，首错停止 |
 | `browser_task` | 有（默认 `deepseek-v4.1-flash`，关闭思考） | `~5–20s` | 多步自治操作（填表/筛选/跳转/文件上传下载/原生弹窗/多标签页/显式等待/DevTools 调试/页面内动态录屏 `recordVideo`/自动巡检并标注 Bug） | 简单读取用 `browser_extract`，确定性标注截图用 `browser_inspect` |
+| `browser_headers` | 无 | `< 50ms` | 按 Chrome Profile 独立管理多套 Header Profile（增删改、一键启停、单条 Header 开关、切空配置、JSON 导入导出、cURL 导入导出），与插件面板实时同步 | 仅管理纯 Header 规则；手动配置与开关仅作用于非 MCP 普通标签页 |
 | `browser_guide` | 无 | 实时 | 页面元素高亮引导（零注入请人类亲手完成敏感/登录步骤） | 仅引导标注，不代点 |
 | `browser_trace` | 无 | 本机文件读取 | 按 `traceId` 读取单次详细轨迹，或省略 `traceId` 从 `traces/index.jsonl` 列表回捞最近 `browser_task` / `browser_extract` / `browser_inspect` / `browser_batch` 轨迹（支持按工具/仅失败过滤） | 只读本机记录 |
 
@@ -38,7 +39,7 @@ MCP 服务标识为 `aap_browser_use`，源码在 [browser_task](browser_task/mc
 
 `browser_batch` 接收 `startUrl`、可选 `provider`、最多 20 个 `steps` 和可选总超时。每步传 `op` 与唯一的 CSS `selector`。`fill` 适用于文本输入框和文本域，`select` 按原生单选下拉框的 `value` 选择，`read` 可用 `text` 等待可见文本精确匹配。预期改变 URL 的点击设置 `waitForNavigation: true`。调用返回逐步结果、耗时和清理回执。失败回执包含 `completedSteps`、失败步骤与 `effect`，效果未知时先核对页面状态再重试。有业务副作用的提交沿用 `browser_task` 的 `operation` 对账路径。普通配对 `browser_task` 在掌握唯一选择器后可以复用相同执行器，将完整动作和读取校验合并到一个模型回合。
 
-`browser_task` 可选传入 `lanePreset` 和 `laneHeaders`。在本机 `local.json` 的 `lanePresets` 按需求登记 `{"预设名":{"provider":"ai-test","headers":{"x-example-lane":"test-example"}}}`，其中 `provider` 可省略。修改文件后重连 MCP。调用时可单独传 `laneHeaders`，也可与预设合用。头名按大小写不敏感处理，临时值覆盖同名预设值，其他预设值保留。有效头集合最多 4096 字节。临时值只在当前任务内生效。
+`browser_task` / `browser_batch` / `browser_extract` / `browser_inspect` 均可选传入 `lanePreset` 和 `laneHeaders`。除兼容 `local.json` 的静态 `lanePresets` 外，推荐使用 Chrome 扩展面板或 `browser_headers` 按各 Chrome Profile 独立维护多套 Header Profile（持久化于 `stagehand-native-<provider>.headers.json`，切到对应 Profile 即激活，支持一键启停、单条 Header 开关、切空配置、JSON 导入导出与 cURL 互通）。插件面板手动配置与开关仅对非 MCP 普通标签页生效，MCP 任务标签页通过 DNR `excludedTabIds` 物理隔离，始终忽略用户手动配置。调用时可单独传 `laneHeaders`，也可与预设合用；头名按大小写不敏感处理，临时值覆盖同名预设值，有效头集合最多 4096 字节。
 
 配对 Chrome 的 `browser_task`、`browser_extract` 和 `browser_inspect` 可传 `laneUrlPrefixes`，或在预设中配置 `urlPrefixes`。调用值优先于预设。前缀为 1–16 个绝对 HTTP(S) URL，不含凭据、查询参数或片段。Chrome 扩展需要所有站点访问权限，以便通过 DNR 会话规则同时匹配 AAP 任务标签页和 URL，例如 `https://api.example.test/v1/`。规则在 AAP 主任务页和主动创建的子页首次导航前生效。网站自行打开的弹窗只有被识别为任务子页并由任务切换接管后才应用。没有任务标签页归属的 Worker 请求不在此模式覆盖范围内。独立会话和强制使用独立会话的并行预读阶段会拒绝该模式。任务结束或保留任务标签前撤销规则。
 

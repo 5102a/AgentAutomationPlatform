@@ -26,7 +26,7 @@ import { readState } from './stagehand-native-state.mjs';
 import { probeNativeProvider } from './stagehand-native-client.mjs';
 import { pairedStagehandVersion } from './stagehand-profile.mjs';
 import { createCachedProviderProbe, extractGoalOrigins, selectReachableSession, selectSession } from './session-routing.mjs';
-import { laneHeadersEnv, resolveLaneHeaders } from './lane-headers.mjs';
+import { laneHeadersEnv, resolveLaneHeadersWithProfiles } from './lane-headers.mjs';
 import { normalizeHumanize } from './humanize.mjs';
 import { normalizeMockRoutes } from './mock-routes.mjs';
 import { applyRecordingViewportDpr, normalizeRecordVideo } from './screencast-recorder.mjs';
@@ -345,7 +345,15 @@ async function runBrowserTaskRequest({ parallel, lanePreset, laneHeaders, laneUr
   const latestConfig = (await readState(configFile).catch(() => null)) ?? config;
   let lane;
   try {
-    lane = resolveLaneHeaders(latestConfig.lanePresets, { lanePreset, laneHeaders, laneUrlPrefixes });
+    lane = await resolveLaneHeadersWithProfiles({
+      configFile,
+      browserProviders: latestConfig.browserProviders ?? [],
+      legacyLanePresets: latestConfig.lanePresets,
+      lanePreset,
+      laneHeaders,
+      laneUrlPrefixes,
+      provider: args.provider,
+    });
   } catch (error) {
     return failedBrowserTask(browserFailure('INVALID_LANE_HEADERS', 'input', error.message,
       'agent', 'Check the selected preset and task headers.'));
@@ -407,6 +415,7 @@ async function runBrowserTaskRequest({ parallel, lanePreset, laneHeaders, laneUr
     }
     laneOptions = {
       ...(lane.headers && { laneHeaders: lane.headers }),
+      ...(lane.lanePreset && { lanePreset: lane.lanePreset }),
       ...(lane.urlPrefixes && { laneUrlPrefixes: lane.urlPrefixes }),
       ...(normalizedMockRoutes && { mockRoutes: normalizedMockRoutes }),
       selected,
@@ -465,8 +474,8 @@ async function runBrowserTaskRequest({ parallel, lanePreset, laneHeaders, laneUr
       const trace = await createBrowserTrace(recoveryRoot, { tool: 'browser_task', ...replicaTraceMeta });
       const replicaLaneOptions = laneOptions
         ? (readOnlyGoal
-            ? { laneHeaders: laneOptions.laneHeaders, selected: null }
-            : { laneHeaders: laneOptions.laneHeaders, mockRoutes: laneOptions.mockRoutes, laneUrlPrefixes: laneOptions.laneUrlPrefixes, selected: laneOptions.selected })
+            ? { laneHeaders: laneOptions.laneHeaders, ...(laneOptions.lanePreset && { lanePreset: laneOptions.lanePreset }), selected: null }
+            : { laneHeaders: laneOptions.laneHeaders, ...(laneOptions.lanePreset && { lanePreset: laneOptions.lanePreset }), mockRoutes: laneOptions.mockRoutes, laneUrlPrefixes: laneOptions.laneUrlPrefixes, selected: laneOptions.selected })
         : undefined;
       return runBrowserTask(readArgs, { ...extra, signal: childSignal, _meta: undefined }, {
         readOnly: true, progress, trace, traceMeta: replicaTraceMeta, ...replicaLaneOptions,
@@ -509,7 +518,7 @@ function profileUnavailable(traceId) {
     'agent', 'Call browser_profiles; choose an authorized paired profile, or use an isolated session if login is unnecessary.'), traceId);
 }
 
-async function runBrowserTask({ goal, startUrl, mode = 'auto', guideMode = 'off', operation, recoveryHint, foreground = false, dialogPolicy, viewport, colorScheme, downloadDir, recordVideo, humanize, session = 'auto', provider, keepOpen = false, screenshotDir, returnImages = true, visualFidelity, referenceImages, dryRun = false, timeoutMs }, extra, { readOnly = false, preparation, progress, trace, guard, traceMeta = {}, authContext = null, laneHeaders, laneUrlPrefixes, mockRoutes, selected, failoverFrom } = {}) {
+async function runBrowserTask({ goal, startUrl, mode = 'auto', guideMode = 'off', operation, recoveryHint, foreground = false, dialogPolicy, viewport, colorScheme, downloadDir, recordVideo, humanize, session = 'auto', provider, keepOpen = false, screenshotDir, returnImages = true, visualFidelity, referenceImages, dryRun = false, timeoutMs }, extra, { readOnly = false, preparation, progress, trace, guard, traceMeta = {}, authContext = null, laneHeaders, lanePreset, laneUrlPrefixes, mockRoutes, selected, failoverFrom } = {}) {
   const started = performance.now();
   const startedAt = Date.now();
   const latestConfig = (await readState(configFile).catch(() => null)) ?? config;
@@ -797,6 +806,7 @@ async function runBrowserTask({ goal, startUrl, mode = 'auto', guideMode = 'off'
       ...(effectiveViewport && { viewport: effectiveViewport }),
       ...(colorScheme && { colorScheme }),
       ...(laneHeaders && { laneHeaders }),
+      ...(lanePreset && { lanePreset }),
       ...(laneUrlPrefixes && { laneUrlPrefixes }),
       ...(effectiveMockRoutes && { mockRoutes: effectiveMockRoutes }),
     } : null;

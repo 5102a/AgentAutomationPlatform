@@ -79,7 +79,7 @@ test('AAP Browser Use anonymous browser MCP end to end', { timeout: 240_000 }, a
   await t.test('public tool discovery uses no configured Chrome profile', async () => {
     const { tools } = await client.listTools();
     assert.deepEqual(tools.map(tool => tool.name).sort(),
-      ['browser_batch', 'browser_extract', 'browser_guide', 'browser_inspect', 'browser_profiles', 'browser_task', 'browser_trace']);
+      ['browser_batch', 'browser_extract', 'browser_guide', 'browser_headers', 'browser_inspect', 'browser_profiles', 'browser_task', 'browser_trace']);
     assert.deepEqual(checkSuccess(await call('browser_profiles'), 'profiles').providers, []);
     const batch = await call('browser_batch', {
       startUrl: fixture.origin + '/simple',
@@ -242,5 +242,74 @@ test('AAP Browser Use anonymous browser MCP end to end', { timeout: 240_000 }, a
       assert.equal(fixture.route(name).writes, 1);
       assert.ok((await trace(first[i].structuredContent.traceId)).some(event => event.event === 'dispatch_intent_persisted'));
     }
+  });
+
+  await t.test('browser_headers manages per-profile Header Profiles with toggles, empty config, JSON and cURL import/export', async () => {
+    const up = checkSuccess(await call('browser_headers', {
+      op: 'upsert',
+      provider: 'work',
+      name: 'boe-order',
+      headers: [
+        { name: 'X-TT-Env', value: 'boe_v1', enabled: true },
+        { name: 'X-Debug', value: '1', enabled: true },
+      ],
+      activateForManualTabs: true,
+    }), 'upsert');
+    assert.equal(up.profile, 'boe-order');
+    assert.equal(up.summary.activeProfile, 'boe-order');
+
+    const togHdr = checkSuccess(await call('browser_headers', {
+      op: 'toggle_header',
+      provider: 'work',
+      name: 'boe-order',
+      headerName: 'x-debug',
+      enabled: false,
+    }), 'toggle_header');
+    assert.equal(togHdr.summary.profiles[0].enabledHeaderCount, 1);
+
+    const expCurl = checkSuccess(await call('browser_headers', {
+      op: 'export_curl',
+      provider: 'work',
+      name: 'boe-order',
+    }), 'export_curl');
+    assert.equal(expCurl.curl, "-H 'X-TT-Env: boe_v1'");
+
+    const emptyActive = checkSuccess(await call('browser_headers', {
+      op: 'set_manual_active',
+      provider: 'work',
+      name: null,
+    }), 'set_manual_active empty');
+    assert.equal(emptyActive.activeProfile, null);
+
+    const expJson = checkSuccess(await call('browser_headers', {
+      op: 'export_json',
+      provider: 'work',
+      scope: 'all',
+    }), 'export_json');
+    assert.equal(expJson.data.schema, 'aap.header-profiles');
+    assert.equal(expJson.data.profiles.length, 1);
+
+    const impCurl = checkSuccess(await call('browser_headers', {
+      op: 'import_curl',
+      provider: 'work',
+      name: 'from-curl',
+      curl: "curl 'https://api.example.test' -H 'x-canary: yes' -H 'user-agent: Mozilla'",
+    }), 'import_curl');
+    assert.deepEqual(impCurl.importedHeaders, ['x-canary']);
+
+    const impJson = checkSuccess(await call('browser_headers', {
+      op: 'import_json',
+      provider: 'qa',
+      strategy: 'replace',
+      json: expJson.json,
+    }), 'import_json to isolated provider');
+    assert.equal(impJson.provider, 'qa');
+    assert.equal(impJson.total, 1);
+
+    // Confirm work and qa buckets remain independent
+    const listedWork = checkSuccess(await call('browser_headers', { op: 'list', provider: 'work' }), 'list work');
+    const listedQa = checkSuccess(await call('browser_headers', { op: 'list', provider: 'qa' }), 'list qa');
+    assert.equal(listedWork.providers[0].profileCount, 2);
+    assert.equal(listedQa.providers[0].profileCount, 1);
   });
 });

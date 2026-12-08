@@ -86,6 +86,45 @@ export async function probeNativeProvider(config, { signal = AbortSignal.timeout
   }
 }
 
+/**
+ * 通知在线的指定 Chrome Profile Native Host 重新拉取并向扩展推送最新 Header Profiles。
+ * 离线或未配对时静默返回 synced=false（已写盘，下次 Chrome 打开自动同步）。
+ */
+export async function notifyNativeProviderHeaderSync(configFile, providerName, { signal = AbortSignal.timeout(2500) } = {}) {
+  let files;
+  try {
+    files = nativeFiles(configFile, providerName);
+  } catch {
+    return { synced: false, reason: 'invalid-provider' };
+  }
+  const binding = await readState(files.pairing).catch(() => null);
+  if (binding?.version !== 1 || binding.provider !== providerName
+      || !/^[0-9a-f-]{36}$/.test(binding.instance) || !/^[0-9a-f]{64}$/.test(binding.token)) {
+    return { synced: false, reason: 'not-paired' };
+  }
+  const endpoint = await readState(files.endpoint).catch(() => null);
+  if (endpoint?.instance !== binding.instance
+      || !Number.isInteger(endpoint.port) || endpoint.port <= 0 || endpoint.port > 65535) {
+    return { synced: false, reason: 'no-endpoint' };
+  }
+  try {
+    const res = await fetch('http://127.0.0.1:' + endpoint.port + '/header-profiles/sync', {
+      method: 'POST',
+      headers: {
+        authorization: 'Bearer ' + binding.token,
+        'content-type': 'application/json',
+      },
+      body: '{}',
+      signal,
+    });
+    if (!res.ok) return { synced: false, reason: `http-${res.status}` };
+    const data = await res.json().catch(() => ({}));
+    return { synced: true, pushed: data.pushed === true, provider: providerName };
+  } catch {
+    return { synced: false, reason: 'unreachable' };
+  }
+}
+
 export async function connectStagehandNative(config, { signal = AbortSignal.timeout(30_000) } = {}) {
   const files = nativeFiles(config.configFile, config.name);
   const binding = await readNativeBinding(config);
@@ -128,10 +167,11 @@ export async function connectStagehandNative(config, { signal = AbortSignal.time
     await setTimeout(500, undefined, { signal });
   }
   if (!origin) throw new Error('AAP Stagehand is offline. Open the paired Chrome Profile.');
-  const hasPayload = Boolean(config.laneHeaders || config.laneUrlPrefixes || config.mockRoutes || config.foreground || config.dialogPolicy || config.downloadDir);
+  const hasPayload = Boolean(config.laneHeaders || config.laneUrlPrefixes || config.lanePreset || config.mockRoutes || config.foreground || config.dialogPolicy || config.downloadDir);
   const payload = {
     ...(config.laneHeaders && { laneHeaders: config.laneHeaders }),
     ...(config.laneUrlPrefixes && { laneUrlPrefixes: config.laneUrlPrefixes }),
+    ...(config.lanePreset && { lanePreset: config.lanePreset }),
     ...(config.mockRoutes && { mockRoutes: config.mockRoutes }),
     ...(config.foreground === true && { foreground: true }),
     ...(config.dialogPolicy && { dialogPolicy: config.dialogPolicy }),

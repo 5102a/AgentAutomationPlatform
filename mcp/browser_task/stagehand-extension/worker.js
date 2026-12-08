@@ -3,13 +3,237 @@ const GROUP_TITLE = 'AAP';
 const tabs = new Map();
 const firstScopedRuleId = 1_000_000_000;
 let nextScopedRuleId = firstScopedRuleId;
+const MANUAL_RULE_ID = 200_000_000;
+const MANUAL_RULE_ID_MAX = 299_999_999;
+const MANUAL_STORAGE_KEY = 'aapHeaderProfilesV1';
+const FORBIDDEN_MANUAL_HEADERS = new Set([
+  'host', 'content-length', 'connection', 'keep-alive', 'transfer-encoding',
+  'upgrade', 'te', 'trailer', 'via', 'expect', 'date', '__proto__', 'constructor', 'prototype',
+]);
+const MANUAL_HEADER_NAME_RE = /^[!#$%&'*+.^_`|~0-9a-z-]{1,128}$/i;
+const MANUAL_HEADER_VALUE_RE = /^[ -~]{0,1024}$/;
 const dnr = chrome.declarativeNetRequest;
+let activeManualRuleInstalled = false;
+let manualHeaderState = {
+  provider: '',
+  store: {
+    schema: 'aap.header-profiles',
+    version: 1,
+    masterEnabled: true,
+    activeProfileId: null,
+    updatedAt: '',
+    profiles: [],
+  },
+  activeTasks: [],
+};
+let manualSyncChain = Promise.resolve();
+let nextHeaderReqId = 0;
+const pendingHeaderReqs = new Map();
+
+function normalizeManualStoreLocal(input, fallbackProvider = '') {
+  const base = {
+    schema: 'aap.header-profiles',
+    version: 1,
+    provider: fallbackProvider || (typeof input?.provider === 'string' ? input.provider.trim() : ''),
+    masterEnabled: input?.masterEnabled !== false,
+    activeProfileId: null,
+    updatedAt: typeof input?.updatedAt === 'string' ? input.updatedAt : '',
+    profiles: [],
+  };
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return base;
+  const rawProfiles = Array.isArray(input.profiles) ? input.profiles.slice(0, 64) : [];
+  const seenNames = new Set();
+  for (const raw of rawProfiles) {
+    if (!raw || typeof raw !== 'object') continue;
+    const name = typeof raw.name === 'string' ? raw.name.trim().slice(0, 120) : '';
+    if (!name || seenNames.has(name.toLowerCase())) continue;
+    seenNames.add(name.toLowerCase());
+    const id = typeof raw.id === 'string' && raw.id.trim() ? raw.id.trim().slice(0, 64) : `prof_${Math.random().toString(36).slice(2, 10)}`;
+    const headers = [];
+    for (const h of (Array.isArray(raw.headers) ? raw.headers.slice(0, 64) : [])) {
+      if (!h || typeof h !== 'object') continue;
+      const hName = typeof h.name === 'string' ? h.name.trim().slice(0, 128) : '';
+      const hValue = h.value === undefined || h.value === null ? '' : String(h.value).trim().slice(0, 1024);
+      if (!hName) continue;
+      const lower = hName.toLowerCase();
+      if (!MANUAL_HEADER_NAME_RE.test(hName) || FORBIDDEN_MANUAL_HEADERS.has(lower) || !MANUAL_HEADER_VALUE_RE.test(hValue)) continue;
+      headers.push({
+        id: typeof h.id === 'string' && h.id.trim() ? h.id.trim().slice(0, 64) : `hdr_${Math.random().toString(36).slice(2, 10)}`,
+        name: hName,
+        value: hValue,
+        enabled: h.enabled !== false,
+      });
+    }
+    base.profiles.push({ id, name, headers });
+  }
+  if (typeof input.activeProfileId === 'string' && input.activeProfileId.trim()) {
+    const matched = base.profiles.find(p => p.id === input.activeProfileId.trim());
+    if (matched) base.activeProfileId = matched.id;
+  } else if (typeof input.activeProfile === 'string' && input.activeProfile.trim()) {
+    const matched = base.profiles.find(p => p.name.toLowerCase() === input.activeProfile.trim().toLowerCase());
+    if (matched) base.activeProfileId = matched.id;
+  }
+  return base;
+}
+
+function computeEffectiveManualHeaders(store) {
+  if (!store || store.masterEnabled === false || !store.activeProfileId) return [];
+  const profile = (store.profiles || []).find(p => p.id === store.activeProfileId);
+  if (!profile) return [];
+  const map = new Map();
+  for (const h of (profile.headers || [])) {
+    if (h.enabled === false) continue;
+    const name = typeof h.name === 'string' ? h.name.trim() : '';
+    const lower = name.toLowerCase();
+    const value = h.value === undefined || h.value === null ? '' : String(h.value).trim();
+    if (!name || !MANUAL_HEADER_NAME_RE.test(name) || FORBIDDEN_MANUAL_HEADERS.has(lower) || !MANUAL_HEADER_VALUE_RE.test(value)) continue;
+    map.set(lower, { header: lower, value, operation: 'set' });
+  }
+  return [...map.values()];
+}
+
+function hasActiveManualHeaders() {
+  return computeEffectiveManualHeaders(manualHeaderState.store).length > 0;
+}
+
+function collectManagedTabIds() {
+  const ids = new Set();
+  for (const tab of tabs.values()) {
+    if (Number.isInteger(tab.id) && tab.id >= 0) ids.add(tab.id);
+    if (tab.popups) {
+      for (const pid of tab.popups) {
+        if (Number.isInteger(pid) && pid >= 0) ids.add(pid);
+      }
+    }
+    if (tab.attachedTabs) {
+      for (const aid of tab.attachedTabs) {
+        if (Number.isInteger(aid) && aid >= 0) ids.add(aid);
+      }
+    }
+  }
+  return [...ids].sort((a, b) => a - b);
+}
+
+function updateHeaderActionBadge(count) {
+  if (!chrome.action || typeof chrome.action.setBadgeText !== 'function') return;
+  try {
+    void chrome.action.setBadgeText({ text: count > 0 ? String(count) : '' });
+    if (count > 0 && typeof chrome.action.setBadgeBackgroundColor === 'function') {
+      void chrome.action.setBadgeBackgroundColor({ color: '#16a34a' });
+    }
+    if (count > 0 && typeof chrome.action.setBadgeTextColor === 'function') {
+      void chrome.action.setBadgeTextColor({ color: '#ffffff' });
+    }
+  } catch {}
+}
+
+function syncManualHeaderRules({ forceClean = false } = {}) {
+  const run = async () => {
+    const requestHeaders = computeEffectiveManualHeaders(manualHeaderState.store);
+    updateHeaderActionBadge(requestHeaders.length);
+    if (!dnr || typeof dnr.updateSessionRules !== 'function') return;
+    if (requestHeaders.length === 0) {
+      if (activeManualRuleInstalled || forceClean) {
+        await dnr.updateSessionRules({ removeRuleIds: [MANUAL_RULE_ID] }).catch(() => {});
+        activeManualRuleInstalled = false;
+      }
+      return;
+    }
+    const excludedTabIds = collectManagedTabIds();
+    const rule = {
+      id: MANUAL_RULE_ID,
+      priority: 10,
+      action: { type: 'modifyHeaders', requestHeaders },
+      condition: {
+        urlFilter: '|http',
+        excludedResourceTypes: ['websocket'],
+        ...(excludedTabIds.length > 0 ? { excludedTabIds } : {}),
+      },
+    };
+    await dnr.updateSessionRules({ removeRuleIds: [MANUAL_RULE_ID], addRules: [rule] });
+    activeManualRuleInstalled = true;
+  };
+  manualSyncChain = manualSyncChain.catch(() => {}).then(run);
+  return manualSyncChain;
+}
+
+function syncManualHeaderRulesIfActive() {
+  if (!activeManualRuleInstalled && !hasActiveManualHeaders()) return Promise.resolve();
+  return syncManualHeaderRules();
+}
+
+async function persistManualStoreLocal(store) {
+  if (!chrome.storage?.local || typeof chrome.storage.local.set !== 'function') return;
+  await chrome.storage.local.set({ [MANUAL_STORAGE_KEY]: store }).catch(() => {});
+}
+
+function broadcastPopupMessage(payload) {
+  if (typeof chrome.runtime?.sendMessage !== 'function') return;
+  try {
+    const ret = chrome.runtime.sendMessage(payload);
+    if (ret && typeof ret.catch === 'function') ret.catch(() => {});
+  } catch {}
+}
+
+function requestNativeHeaderOp(type, payload = {}, timeoutMs = 4000) {
+  if (!native) return Promise.reject(new Error('Native host unavailable.'));
+  const reqId = ++nextHeaderReqId;
+  return new Promise((resolve, reject) => {
+    const timer = typeof setTimeout === 'function'
+      ? setTimeout(() => {
+          pendingHeaderReqs.delete(reqId);
+          reject(new Error('Native header sync timed out.'));
+        }, timeoutMs)
+      : 0;
+    pendingHeaderReqs.set(reqId, { resolve, reject, timer });
+    try {
+      send({ type, reqId, ...payload });
+    } catch (err) {
+      clearTimeout(timer);
+      pendingHeaderReqs.delete(reqId);
+      reject(err);
+    }
+  });
+}
+
+function clearPendingHeaderReqs(reason) {
+  for (const [reqId, pending] of pendingHeaderReqs) {
+    clearTimeout(pending.timer);
+    pending.reject(new Error(reason || 'Native host disconnected.'));
+    pendingHeaderReqs.delete(reqId);
+  }
+}
+
+function resolveHeaderReqReply(message) {
+  const pending = pendingHeaderReqs.get(message.reqId);
+  if (!pending) return;
+  pendingHeaderReqs.delete(message.reqId);
+  clearTimeout(pending.timer);
+  if (message.error) pending.reject(new Error(message.error));
+  else pending.resolve(message);
+}
+
 // Session rules outlive a service worker restart, but the task map does not.
 const scopedRulesReady = (async () => {
   if (!dnr) return false;
   const rules = await dnr.getSessionRules();
   const removeRuleIds = rules.filter(rule => rule.id >= firstScopedRuleId).map(rule => rule.id);
+  const staleManualIds = rules.filter(rule => rule.id >= MANUAL_RULE_ID && rule.id <= MANUAL_RULE_ID_MAX).map(rule => rule.id);
+  if (staleManualIds.length) activeManualRuleInstalled = true;
   if (removeRuleIds.length) await dnr.updateSessionRules({ removeRuleIds });
+  return true;
+})().catch(() => false);
+
+const manualHeadersReady = (async () => {
+  await scopedRulesReady.catch(() => {});
+  if (chrome.storage?.local && typeof chrome.storage.local.get === 'function') {
+    const data = await chrome.storage.local.get(MANUAL_STORAGE_KEY).catch(() => ({}));
+    if (data && data[MANUAL_STORAGE_KEY]) {
+      manualHeaderState.store = normalizeManualStoreLocal(data[MANUAL_STORAGE_KEY]);
+      manualHeaderState.provider = manualHeaderState.store.provider || '';
+    }
+  }
+  await syncManualHeaderRules({ forceClean: activeManualRuleInstalled });
   return true;
 })().catch(() => false);
 let native, state = { message: '正在连接本机 AAP…' };
@@ -360,6 +584,7 @@ function installScopedLaneHeaders(tab, tabId) {
   }));
   const addRules = tab.laneUrlPrefixes.map(prefix => ({
     id: nextScopedRuleId++,
+    priority: 100,
     action: { type: 'modifyHeaders', requestHeaders },
     condition: {
       tabIds: [tabId],
@@ -463,6 +688,7 @@ function closeTab(task, keepOpen = false) {
       }
     } finally {
       tabs.delete(task);
+      void syncManualHeaderRulesIfActive().catch(() => {});
     }
   })();
 }
@@ -499,11 +725,56 @@ function connect() {
         resolve();
       } else if (message.type === 'request') void respond(port, message);
       else if (message.type === 'mock_eval_reply') resolveMockEvalReply(message);
+      else if (message.type === 'header_profiles_reply') resolveHeaderReqReply(message);
+      else if (message.type === 'mcp_active_headers') {
+        manualHeaderState.activeTasks = Array.isArray(message.tasks) ? message.tasks : [];
+        broadcastPopupMessage({ type: 'mcp_active_push', activeTasks: manualHeaderState.activeTasks });
+      } else if (message.type === 'header_profiles_updated') {
+        void (async () => {
+          await manualHeadersReady;
+          const remoteProvider = typeof message.provider === 'string' ? message.provider.trim() : '';
+          const remoteStore = normalizeManualStoreLocal(message.store, remoteProvider);
+          const localStore = manualHeaderState.store;
+          const isInitialMigration = !localStore.provider
+            && localStore.profiles.length > 0
+            && remoteStore.profiles.length === 0
+            && !remoteStore.updatedAt;
+          if (Array.isArray(message.activeTasks)) {
+            manualHeaderState.activeTasks = message.activeTasks;
+          }
+          if (isInitialMigration && native === port) {
+            const migrated = normalizeManualStoreLocal({ ...localStore, provider: remoteProvider }, remoteProvider);
+            manualHeaderState.provider = remoteProvider;
+            manualHeaderState.store = migrated;
+            await persistManualStoreLocal(migrated);
+            await syncManualHeaderRules().catch(() => {});
+            void requestNativeHeaderOp('header_profiles_save', { store: migrated }).then(reply => {
+              if (reply?.store) {
+                manualHeaderState.store = normalizeManualStoreLocal(reply.store, remoteProvider);
+                void persistManualStoreLocal(manualHeaderState.store);
+              }
+            }).catch(() => {});
+          } else {
+            manualHeaderState.provider = remoteProvider;
+            manualHeaderState.store = remoteStore;
+            await persistManualStoreLocal(remoteStore);
+            await syncManualHeaderRules().catch(() => {});
+          }
+          broadcastPopupMessage({
+            type: 'headers_state_push',
+            provider: manualHeaderState.provider,
+            store: manualHeaderState.store,
+            activeTasks: manualHeaderState.activeTasks,
+          });
+        })();
+      }
     });
     port.onDisconnect.addListener(() => {
       if (native !== port) return;
       native = undefined;
       clearPendingMockEvals('Native host disconnected.');
+      clearPendingHeaderReqs('Native host disconnected.');
+      manualHeaderState.activeTasks = [];
       state = { message: chrome.runtime.lastError?.message || '本机 AAP 已断开。' };
       for (const task of tabs.keys()) void closeTab(task).catch(() => {});
       resolve();
@@ -514,7 +785,7 @@ function connect() {
     void Promise.all([identity(), scopedRulesReady]).then(([data, scopedLanes]) => {
       if (native === port) port.postMessage({
         type: 'hello', ...data,
-        laneHeaders: true, mockRoutes: true, mockRouteHandlers: true, foreground: true, multiTab: true, dialogs: true, downloadEvents: true,
+        laneHeaders: true, mockRoutes: true, mockRouteHandlers: true, foreground: true, multiTab: true, dialogs: true, downloadEvents: true, headerProfiles: true,
         ...(scopedLanes && { laneUrlPrefixes: true }),
       });
     });
@@ -714,6 +985,8 @@ async function respond(port, { id, op, task, method, params, sessionId, keepOpen
         const windowId = await tab.created;
         const tabId = tab.id;
         requireActive();
+        await syncManualHeaderRulesIfActive();
+        requireActive();
         await groupTaskTab(tabId, windowId);
         requireActive();
         await attachTaskTab(tab, tabId);
@@ -814,9 +1087,10 @@ async function respond(port, { id, op, task, method, params, sessionId, keepOpen
       if (!tab || tab.closing || tab.id === undefined) throw new Error('Task tab session is unavailable');
       const mainInfo = await chrome.tabs.get(tab.id).catch(() => null);
       if (!mainInfo) throw new Error('Main task tab no longer exists.');
+      const deferNavForRules = Boolean(tab.laneUrlPrefixes) || hasActiveManualHeaders();
       const created = await chrome.tabs.create({
         windowId: mainInfo.windowId,
-        url: tab.laneUrlPrefixes ? 'about:blank' : requestedUrl || 'about:blank',
+        url: deferNavForRules ? 'about:blank' : requestedUrl || 'about:blank',
         active: Boolean(tab.foreground),
         openerTabId: tab.id,
       });
@@ -824,9 +1098,10 @@ async function respond(port, { id, op, task, method, params, sessionId, keepOpen
       tab.popups.add(created.id);
       if (created.windowId !== undefined) void groupTaskTab(created.id, created.windowId);
       let opened = created;
-      if (tab.laneUrlPrefixes) {
+      if (deferNavForRules) {
         try {
-          await installScopedLaneHeaders(tab, created.id);
+          await syncManualHeaderRulesIfActive();
+          if (tab.laneUrlPrefixes) await installScopedLaneHeaders(tab, created.id);
           if (tab.closing) throw new Error('The scoped lane task is closing.');
           if (requestedUrl) opened = await chrome.tabs.update(created.id, { url: requestedUrl });
         } catch (error) {
@@ -1311,6 +1586,7 @@ chrome.tabs.onCreated.addListener(tab => {
     if (task.id === undefined) continue;
     if (task.id === tab.openerTabId || task.popups.has(tab.openerTabId)) {
       task.popups.add(tab.id);
+      void syncManualHeaderRulesIfActive().catch(() => {});
       if (tab.id !== undefined && tab.windowId !== undefined) void groupTaskTab(tab.id, tab.windowId);
       if (tab.id !== undefined && task.laneUrlPrefixes) {
         void installScopedLaneHeaders(task, tab.id).catch(() => {});
@@ -1331,6 +1607,7 @@ chrome.tabs.onRemoved.addListener(tabId => {
     task.networkEnabledTabs?.delete(tabId);
     task.deviceMetricsOverrides?.delete(tabId);
     if (hadPopup) {
+      void syncManualHeaderRulesIfActive().catch(() => {});
       send({ type: 'event', task: taskId, method: 'AAP.childTabClosed', params: { tabId } });
     }
   }
@@ -1393,6 +1670,60 @@ if (chrome.downloads?.onChanged && typeof chrome.downloads.onChanged.addListener
 chrome.runtime.onMessage.addListener((request, sender, reply) => {
   if (sender.url !== chrome.runtime.getURL('pair.html')) return;
   void (async () => {
+    if (request.type === 'headers_get') {
+      await manualHeadersReady;
+      await connect();
+      if (native && state?.canUnpair) {
+        try {
+          const res = await requestNativeHeaderOp('header_profiles_get');
+          if (res?.store) {
+            manualHeaderState.provider = res.provider || manualHeaderState.provider;
+            manualHeaderState.store = normalizeManualStoreLocal(res.store, manualHeaderState.provider);
+            manualHeaderState.activeTasks = Array.isArray(res.activeTasks) ? res.activeTasks : manualHeaderState.activeTasks;
+            await persistManualStoreLocal(manualHeaderState.store);
+            await syncManualHeaderRules().catch(() => {});
+          }
+        } catch {}
+      }
+      return {
+        ok: true,
+        provider: manualHeaderState.provider,
+        store: manualHeaderState.store,
+        activeTasks: manualHeaderState.activeTasks,
+        connected: Boolean(native && state?.canUnpair),
+      };
+    }
+    if (request.type === 'headers_save') {
+      await manualHeadersReady;
+      const nextStore = normalizeManualStoreLocal(request.store, manualHeaderState.provider);
+      manualHeaderState.store = nextStore;
+      await persistManualStoreLocal(nextStore);
+      await syncManualHeaderRules();
+      let synced = false;
+      let syncError;
+      if (native && state?.canUnpair) {
+        try {
+          const res = await requestNativeHeaderOp('header_profiles_save', { store: nextStore });
+          if (res?.store) {
+            manualHeaderState.provider = res.provider || manualHeaderState.provider;
+            manualHeaderState.store = normalizeManualStoreLocal(res.store, manualHeaderState.provider);
+            if (Array.isArray(res.activeTasks)) manualHeaderState.activeTasks = res.activeTasks;
+            await persistManualStoreLocal(manualHeaderState.store);
+          }
+          synced = true;
+        } catch (err) {
+          syncError = String(err?.message || err);
+        }
+      }
+      return {
+        ok: true,
+        provider: manualHeaderState.provider,
+        store: manualHeaderState.store,
+        activeTasks: manualHeaderState.activeTasks,
+        synced,
+        ...(syncError ? { syncError } : {}),
+      };
+    }
     await connect();
     if (!native) return state;
     const waitStatus = () => new Promise(resolve => {
@@ -1416,6 +1747,8 @@ chrome.runtime.onMessage.addListener((request, sender, reply) => {
       const next = await waitStatus();
       delete data.token;
       await chrome.storage.local.set({ identity: data });
+      manualHeaderState.provider = '';
+      manualHeaderState.activeTasks = [];
       return next;
     }
     if (request.type === 'switch') {

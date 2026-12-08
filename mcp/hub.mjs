@@ -2,7 +2,7 @@
 /**
  * AAP Exoskeleton 统一精简外挂 MCP 入口（mcp/hub.mjs，零第三方依赖）：
  * - 纯 node:* 标准库实现 MCP JSON-RPC 2.0 over stdio（冷启动 < 50ms，无需 node_modules）；
- * - 对 Personal Agent 仅暴露 9 个高频瘦身工具（tools/list < 5KB），浏览器统一走 L2 browser_task，保留桌面与 recipe/trace 工具；
+ * - 对 Personal Agent 仅暴露 10 个高频瘦身工具（tools/list < 5KB），浏览器统一走 L2 browser_task + browser_headers，保留桌面与 recipe/trace 工具；
  * - 低频重参数（mockRoutes / laneHeaders / recordVideo / dryRun / 精细桌面动作）经 aap_discover 按需披露；
  * - 策略门禁与副作用账本统一收口到下游执行器（单一守门人，杜绝双重拦截与双重记账）；
  * - 透明透传 notifications/progress 与 notifications/cancelled，支持动态超时与无状态 MCP Elicitation 人机确认；
@@ -45,7 +45,7 @@ import {
 export { ADVANCED_TOPICS };
 
 const mcpRoot = path.dirname(fileURLToPath(import.meta.url));
-export const HUB_VERSION = getCachedAapRuntimeVersion({ component: 'aap' }).cliVersion || '0.1.106';
+export const HUB_VERSION = getCachedAapRuntimeVersion({ component: 'aap' }).cliVersion || '0.1.107';
 
 export const HUB_TOOLS = [
   {
@@ -172,6 +172,20 @@ export const HUB_TOOLS = [
         approvalId: { type: 'string' },
         decision: { type: 'string', enum: ['approve_once', 'completed_by_human', 'reject'] },
         confirmedEffect: { type: 'string', enum: ['applied', 'not_dispatched'] },
+      },
+    },
+  },
+  {
+    name: 'browser_headers',
+    description: 'Manage per-Chrome-profile Header Profiles synced with extension (toggles, empty config, JSON/cURL import-export).',
+    inputSchema: {
+      type: 'object',
+      required: ['op'],
+      properties: {
+        op: { type: 'string', enum: ['list', 'upsert', 'delete', 'toggle_header', 'set_manual_active', 'import_json', 'export_json', 'import_curl', 'export_curl'] },
+        provider: { type: 'string' },
+        name: { type: ['string', 'null'] },
+        params: { type: 'object' },
       },
     },
   },
@@ -544,6 +558,12 @@ export function createAapHub({
         }
       }
       return resolved;
+    }
+
+    if (name === 'browser_headers') {
+      const { params: extraParams, ...rest } = args || {};
+      const forwarded = extraParams && typeof extraParams === 'object' ? { ...extraParams, ...rest } : rest;
+      return await invokeDownstream('browser', 'browser_headers', forwarded, ctx);
     }
 
     if (name === 'aap_guide') {

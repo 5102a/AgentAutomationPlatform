@@ -35,14 +35,26 @@ import {
   renderGuideInPage,
 } from './guide-overlay.mjs';
 import { createHumanizeController, normalizeHumanize } from './humanize.mjs';
-import { resolveLaneHeaders } from './lane-headers.mjs';
+import { resolveLaneHeadersWithProfiles } from './lane-headers.mjs';
+import {
+  PROVIDER_NAME_RE,
+  applyHeaderProfilesImport,
+  exportHeaderProfilesJson,
+  exportProfileAsCurl,
+  normalizeHeaderProfile,
+  parseCurlHeaders,
+  parseHeaderProfilesImport,
+  readProviderHeaderStore,
+  summarizeHeaderStoreForMcp,
+  writeProviderHeaderStore,
+} from '../shared/header-profiles.mjs';
 import { normalizeMockRoutes } from './mock-routes.mjs';
 import { createPairedRecordingController } from './paired-recording.mjs';
 import { compactSnapshot } from './platform.mjs';
 import { measureClipSelectorInPage } from './safe-scroll.mjs';
 import { applyRecordingViewportDpr, normalizeRecordVideo } from './screencast-recorder.mjs';
 import { assertAllowedPage, createCachedProviderProbe, selectReachableSession } from './session-routing.mjs';
-import { connectStagehandNative, probeNativeProvider } from './stagehand-native-client.mjs';
+import { connectStagehandNative, notifyNativeProviderHeaderSync, probeNativeProvider } from './stagehand-native-client.mjs';
 import { navigateWithHealing, STANDARD_PROBE } from './stagehand-navigation-heal.mjs';
 import { capturePairedScreenshot } from './stagehand-paired-browser.mjs';
 import { buildGrantScopeSummary, computeActionFingerprint, evaluatePolicyGate, openStateKernel, sanitizeReplayUrl } from '../shared/state-kernel.mjs';
@@ -373,7 +385,15 @@ export function registerDirectBrowserTools({
           throw new Error(`${toolName} requires either startUrl or an active sessionId.`);
         }
         const latestConfig = (await readState(configFile).catch(() => null)) ?? config;
-        const lane = resolveLaneHeaders(latestConfig.lanePresets, { lanePreset, laneHeaders, laneUrlPrefixes });
+        const lane = await resolveLaneHeadersWithProfiles({
+          configFile,
+          browserProviders: latestConfig.browserProviders ?? [],
+          legacyLanePresets: latestConfig.lanePresets,
+          lanePreset,
+          laneHeaders,
+          laneUrlPrefixes,
+          provider,
+        });
         const normalizedMockRoutes = mockRoutes !== undefined ? normalizeMockRoutes(mockRoutes) : undefined;
         const choice = await selectReachableSession(
           targetUrl, 'existing', provider || lane.provider, latestConfig.browserProviders ?? [], [],
@@ -429,6 +449,7 @@ export function registerDirectBrowserTools({
           ...(viewport && { viewport }),
           ...(colorScheme && { colorScheme }),
           ...(lane.headers && { laneHeaders: lane.headers }),
+          ...(lane.lanePreset && { lanePreset: lane.lanePreset }),
           ...(lane.urlPrefixes && { laneUrlPrefixes: lane.urlPrefixes }),
           ...(normalizedMockRoutes && { mockRoutes: normalizedMockRoutes }),
         }, { signal });
@@ -996,6 +1017,9 @@ export function registerDirectBrowserTools({
       keepSession: z.boolean().optional().describe('Keep the tab alive after this batch finishes or fails (60s idle auto-reclaim, default false).'),
       sessionTtlMs: z.number().int().min(5_000).max(300_000).optional().describe('Custom idle auto-reclaim TTL in ms when keepSession=true (default 60000).'),
       provider: z.string().optional().describe('Configured paired Chrome profile.'),
+      lanePreset: z.string().trim().min(1).max(120).optional().describe('Optional Header Profile name (from extension panel or local.json).'),
+      laneHeaders: z.record(z.string().max(128), z.string().max(1024)).optional().describe('Optional task-scoped HTTP routing headers (isolated from extension manual headers).'),
+      laneUrlPrefixes: z.array(z.string()).min(1).max(16).optional().describe('Optional absolute HTTP(S) URL prefixes for scoped lane headers.'),
       steps: browserBatchSteps,
       allowCrossOrigin: z.boolean().optional().describe('Allow cross-origin navigation/redirects within the paired profile allowed origins list (default false).'),
       operationId: z.string().max(120).optional().describe('Optional stable operation ID for side-effect ledger and policy approval binding.'),
@@ -1012,7 +1036,7 @@ export function registerDirectBrowserTools({
       ...(humanizeSchema ? { humanize: humanizeSchema.optional().describe('Optional human-like interaction mode for smooth demo recordings (curved mouse movement, click ripple, natural typing, eased scrolling). Defaults to false.') } : {}),
       timeoutMs: browserBatchTimeout,
     },
-  }, async ({ startUrl: targetUrl, sessionId, keepSession = false, sessionTtlMs, provider, steps, allowCrossOrigin = false, operationId, approvalId, dryRun = false, allowReadOnlyQueries = true, readOnlyUrlPatterns, clearOriginStorage = false, viewport, colorScheme, foreground = false, keepOpen = false, recordVideo, humanize, timeoutMs }, extra) => {
+  }, async ({ startUrl: targetUrl, sessionId, keepSession = false, sessionTtlMs, provider, lanePreset, laneHeaders, laneUrlPrefixes, steps, allowCrossOrigin = false, operationId, approvalId, dryRun = false, allowReadOnlyQueries = true, readOnlyUrlPatterns, clearOriginStorage = false, viewport, colorScheme, foreground = false, keepOpen = false, recordVideo, humanize, timeoutMs }, extra) => {
     const tool = 'browser_batch';
     let resolvedHumanize = null;
     try {
@@ -1048,10 +1072,11 @@ export function registerDirectBrowserTools({
         structuredContent: { ok: false, code: 'INVALID_BATCH', message: 'browser_batch requires either startUrl or an active sessionId.' },
       };
     }
-    if (sessionId && (dryRun || clearOriginStorage)) {
+    if (sessionId && (dryRun || clearOriginStorage || lanePreset || laneHeaders || laneUrlPrefixes)) {
       const conflicts = [];
       if (dryRun) conflicts.push('dryRun');
       if (clearOriginStorage) conflicts.push('clearOriginStorage');
+      if (lanePreset || laneHeaders || laneUrlPrefixes) conflicts.push('laneHeaders');
       const msg = `SESSION_REUSE_OPTION_CONFLICT: Cannot use ${conflicts.join(', ')} with an existing sessionId. Omit sessionId and pass startUrl to open a fresh isolated/shielded tab.`;
       return {
         isError: true,
@@ -1146,6 +1171,9 @@ export function registerDirectBrowserTools({
       keepSession: (dryRun || hasWriteGate) ? false : keepSession,
       sessionTtlMs,
       provider,
+      ...(lanePreset ? { lanePreset } : {}),
+      ...(laneHeaders ? { laneHeaders } : {}),
+      ...(laneUrlPrefixes ? { laneUrlPrefixes } : {}),
       clearOriginStorage,
       ...(effectiveBatchViewport ? { viewport: effectiveBatchViewport } : {}),
       ...(colorScheme ? { colorScheme } : {}),
@@ -1900,5 +1928,289 @@ export function registerDirectBrowserTools({
         return { structuredContent: payload, content };
       },
     });
+  });
+
+  // ── 浏览器 Header Profiles 管理（按 Chrome Profile 独立分桶，与插件面板/cURL/JSON 双向同步） ──
+  const headerItemSchema = z.strictObject({
+    name: z.string().trim().min(1).max(128),
+    value: z.string().max(1024),
+    enabled: z.boolean().optional(),
+  });
+
+  async function resolveHeaderTargetProvider(latestConfig, requestedProvider, signal) {
+    const enabled = (latestConfig.browserProviders ?? []).filter(
+      item => item && item.enabled !== false && item.transport === 'stagehand-native' && PROVIDER_NAME_RE.test(String(item.name ?? '')),
+    );
+    if (requestedProvider) {
+      const clean = requestedProvider.trim();
+      if (!PROVIDER_NAME_RE.test(clean)) throw new Error(`Invalid Chrome profile provider name "${requestedProvider}".`);
+      if (enabled.length > 0 && !enabled.some(p => p.name === clean)) {
+        throw new Error(`Unknown Chrome profile provider "${clean}". Available: ${enabled.map(p => p.name).join(', ')}.`);
+      }
+      return clean;
+    }
+    if (enabled.length === 1) return enabled[0].name;
+    if (enabled.length === 0) throw new Error('No stagehand-native Chrome profile is configured in local.json.');
+    const online = [];
+    for (const item of enabled) {
+      const probe = await probeNativeProvider({ ...item, configFile }, { signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(1500)]) : AbortSignal.timeout(1500) }).catch(() => ({ reachable: false }));
+      if (probe.reachable) online.push(item.name);
+    }
+    if (online.length === 1) return online[0];
+    throw new Error(`Multiple Chrome profiles configured (${enabled.map(p => p.name).join(', ')}). Specify provider to select which Chrome profile's header profiles to manage.`);
+  }
+
+  server.registerTool('browser_headers', {
+    description: [
+      'Manage per-Chrome-profile HTTP Header Profiles shared between the AAP Chrome extension panel, MCP browser tasks (lanePreset), JSON import/export, and cURL.',
+      'Each Chrome profile (provider) maintains its own independent set of header profiles, per-header toggles, a one-click manual injection toggle, and active profile selection (including null for empty config).',
+      'Manual extension headers and toggles only apply to non-MCP tabs; MCP-controlled task tabs always ignore all manual extension settings.',
+    ].join(' '),
+    inputSchema: {
+      op: z.enum([
+        'list',
+        'upsert',
+        'delete',
+        'toggle_header',
+        'set_manual_active',
+        'import_json',
+        'export_json',
+        'import_curl',
+        'export_curl',
+      ]).describe('Operation to perform on per-Chrome-profile Header Profiles.'),
+      provider: z.string().trim().min(1).max(40).optional().describe('Target Chrome profile (provider) name. For list, omit to list all configured Chrome profiles; for write/export ops, auto-selected when only one Chrome profile is configured or online.'),
+      name: z.string().max(120).nullable().optional().describe('Header Profile name. For set_manual_active, pass null or empty string to switch manual tabs to empty config (does not affect MCP tasks).'),
+      enabled: z.boolean().optional().describe('Enable/disable flag for op="toggle_header".'),
+      masterEnabled: z.boolean().optional().describe('One-click manual injection toggle for non-MCP tabs in set_manual_active.'),
+      activateForManualTabs: z.boolean().optional().describe('When true on upsert/import_curl, also set this profile active for non-MCP manual tabs (default false).'),
+      headers: z.union([
+        z.array(headerItemSchema).max(64),
+        z.record(z.string().max(128), z.string().max(1024)),
+      ]).optional().describe('Headers for op="upsert" (array of {name, value, enabled?} or key-value map).'),
+      headerName: z.string().trim().min(1).max(128).optional().describe('Target header name for op="toggle_header".'),
+      json: z.union([z.string().max(262_144), z.record(z.string(), z.unknown())]).optional().describe('JSON payload (string or object) for op="import_json".'),
+      strategy: z.enum(['merge', 'replace']).optional().describe('Import strategy for op="import_json" (default "merge").'),
+      scope: z.enum(['all', 'single']).optional().describe('Export scope for op="export_json" (default "all").'),
+      redactSensitive: z.boolean().optional().describe('Redact sensitive headers on export_json / export_curl (default true for export_json, false for export_curl).'),
+      curl: z.string().min(1).max(65_536).optional().describe('cURL command string for op="import_curl".'),
+      includeNoise: z.boolean().optional().describe('Include browser-managed headers when importing cURL (default false).'),
+      url: z.string().trim().min(1).max(2048).optional().describe('Optional HTTP(S) URL for op="export_curl" to output a full curl command.'),
+    },
+  }, async (args, extra) => {
+    const ok = payload => ({ structuredContent: payload, content: [{ type: 'text', text: JSON.stringify(payload) }] });
+    const fail = (code, message) => ({
+      isError: true,
+      structuredContent: { ok: false, code, message },
+      content: [{ type: 'text', text: JSON.stringify({ ok: false, code, message }) }],
+    });
+    try {
+      const latestConfig = (await readState(configFile).catch(() => null)) ?? config;
+      const enabledProviders = (latestConfig.browserProviders ?? []).filter(
+        item => item && item.enabled !== false && item.transport === 'stagehand-native' && PROVIDER_NAME_RE.test(String(item.name ?? '')),
+      );
+      const { op } = args;
+
+      if (op === 'list') {
+        const targetNames = args.provider
+          ? [await resolveHeaderTargetProvider(latestConfig, args.provider, extra?.signal)]
+          : enabledProviders.map(p => p.name);
+        const byProvider = [];
+        for (const provName of targetNames) {
+          const store = await readProviderHeaderStore(configFile, provName);
+          byProvider.push(summarizeHeaderStoreForMcp(store, provName));
+        }
+        const legacyNames = latestConfig.lanePresets && typeof latestConfig.lanePresets === 'object'
+          ? Object.keys(latestConfig.lanePresets)
+          : [];
+        return ok({
+          ok: true,
+          op,
+          providers: byProvider,
+          ...(legacyNames.length ? { legacyLocalJsonPresets: legacyNames } : {}),
+        });
+      }
+
+      const targetProvider = await resolveHeaderTargetProvider(latestConfig, args.provider, extra?.signal);
+      const store = await readProviderHeaderStore(configFile, targetProvider);
+
+      const persistAndSync = async (nextStore, extraFields = {}) => {
+        const saved = await writeProviderHeaderStore(configFile, targetProvider, nextStore);
+        const sync = await notifyNativeProviderHeaderSync(configFile, targetProvider, {
+          signal: extra?.signal ? AbortSignal.any([extra.signal, AbortSignal.timeout(2500)]) : AbortSignal.timeout(2500),
+        });
+        return ok({
+          ok: true,
+          op,
+          provider: targetProvider,
+          syncedToExtension: sync.synced && sync.pushed,
+          syncReason: sync.synced ? 'pushed' : sync.reason,
+          ...extraFields,
+          summary: summarizeHeaderStoreForMcp(saved, targetProvider),
+        });
+      };
+
+      if (op === 'export_json') {
+        const scope = args.scope === 'single' ? 'single' : 'all';
+        const data = exportHeaderProfilesJson(store, {
+          scope,
+          profileName: typeof args.name === 'string' && args.name.trim() ? args.name.trim() : undefined,
+          redactSensitive: args.redactSensitive !== false,
+        });
+        return ok({ ok: true, op, provider: targetProvider, scope, data, json: JSON.stringify(data, null, 2) });
+      }
+
+      if (op === 'export_curl') {
+        const key = typeof args.name === 'string' && args.name.trim() ? args.name.trim().toLowerCase() : null;
+        const prof = key
+          ? store.profiles.find(p => p.name.toLowerCase() === key)
+          : store.profiles.find(p => p.id === store.activeProfileId);
+        if (!prof) {
+          return fail('HEADER_PROFILE_NOT_FOUND', key
+            ? `Header profile "${args.name}" not found in Chrome profile "${targetProvider}".`
+            : `No active manual header profile in Chrome profile "${targetProvider}". Specify name.`);
+        }
+        const curlText = exportProfileAsCurl(prof, {
+          url: args.url,
+          redactSensitive: args.redactSensitive === true,
+        });
+        return ok({
+          ok: true,
+          op,
+          provider: targetProvider,
+          profile: prof.name,
+          curl: curlText,
+          enabledHeadersCount: prof.headers.filter(h => h.enabled).length,
+        });
+      }
+
+      if (op === 'upsert') {
+        const cleanName = typeof args.name === 'string' ? args.name.trim() : '';
+        if (!cleanName) return fail('INVALID_ARGS', 'name is required for op="upsert".');
+        const idx = store.profiles.findIndex(p => p.name.toLowerCase() === cleanName.toLowerCase());
+        const existing = idx >= 0 ? store.profiles[idx] : null;
+        const nextProf = normalizeHeaderProfile({
+          id: existing?.id,
+          name: cleanName,
+          headers: args.headers !== undefined ? args.headers : (existing ? existing.headers : []),
+        });
+        const nextProfiles = [...store.profiles];
+        if (idx >= 0) nextProfiles[idx] = nextProf;
+        else nextProfiles.push(nextProf);
+        const nextActiveId = args.activateForManualTabs === true ? nextProf.id : store.activeProfileId;
+        return await persistAndSync({ ...store, profiles: nextProfiles, activeProfileId: nextActiveId }, {
+          action: idx >= 0 ? 'updated' : 'created',
+          profile: nextProf.name,
+        });
+      }
+
+      if (op === 'delete') {
+        const cleanName = typeof args.name === 'string' ? args.name.trim() : '';
+        if (!cleanName) return fail('INVALID_ARGS', 'name is required for op="delete".');
+        const idx = store.profiles.findIndex(p => p.name.toLowerCase() === cleanName.toLowerCase());
+        if (idx < 0) return fail('HEADER_PROFILE_NOT_FOUND', `Header profile "${cleanName}" not found in "${targetProvider}".`);
+        const target = store.profiles[idx];
+        const nextProfiles = store.profiles.filter(p => p.id !== target.id);
+        const nextActiveId = store.activeProfileId === target.id
+          ? (idx > 0 ? (nextProfiles[idx - 1]?.id ?? null) : null)
+          : store.activeProfileId;
+        return await persistAndSync({ ...store, profiles: nextProfiles, activeProfileId: nextActiveId }, {
+          deleted: target.name,
+        });
+      }
+
+      if (op === 'toggle_header') {
+        const cleanName = typeof args.name === 'string' ? args.name.trim() : '';
+        const targetHeader = typeof args.headerName === 'string' ? args.headerName.trim().toLowerCase() : '';
+        if (!cleanName || !targetHeader || typeof args.enabled !== 'boolean') {
+          return fail('INVALID_ARGS', 'name, headerName, and boolean enabled are required for op="toggle_header".');
+        }
+        const idx = store.profiles.findIndex(p => p.name.toLowerCase() === cleanName.toLowerCase());
+        if (idx < 0) return fail('HEADER_PROFILE_NOT_FOUND', `Header profile "${cleanName}" not found in "${targetProvider}".`);
+        let matched = false;
+        const nextHeaders = store.profiles[idx].headers.map(h => {
+          if (h.name.trim().toLowerCase() === targetHeader) {
+            matched = true;
+            return { ...h, enabled: args.enabled };
+          }
+          return h;
+        });
+        if (!matched) {
+          return fail('HEADER_NOT_FOUND', `Header "${args.headerName}" not found in profile "${store.profiles[idx].name}".`);
+        }
+        const nextProfiles = store.profiles.map((p, i) => (i === idx ? { ...p, headers: nextHeaders } : p));
+        return await persistAndSync({ ...store, profiles: nextProfiles }, {
+          profile: store.profiles[idx].name,
+          headerName: args.headerName.trim(),
+          enabled: args.enabled,
+        });
+      }
+
+      if (op === 'set_manual_active') {
+        let nextActiveId = store.activeProfileId;
+        if (args.name !== undefined) {
+          if (args.name === null || String(args.name).trim() === '') {
+            nextActiveId = null;
+          } else {
+            const found = store.profiles.find(p => p.name.toLowerCase() === String(args.name).trim().toLowerCase());
+            if (!found) return fail('HEADER_PROFILE_NOT_FOUND', `Header profile "${args.name}" not found in "${targetProvider}".`);
+            nextActiveId = found.id;
+          }
+        }
+        const nextMaster = args.masterEnabled !== undefined ? args.masterEnabled : store.masterEnabled;
+        return await persistAndSync({ ...store, activeProfileId: nextActiveId, masterEnabled: nextMaster }, {
+          activeProfile: nextActiveId ? store.profiles.find(p => p.id === nextActiveId)?.name ?? null : null,
+          masterEnabled: nextMaster,
+        });
+      }
+
+      if (op === 'import_json') {
+        if (args.json === undefined) return fail('INVALID_ARGS', 'json payload is required for op="import_json".');
+        const imported = parseHeaderProfilesImport(args.json);
+        const applied = applyHeaderProfilesImport(store, imported, { strategy: args.strategy || 'merge' });
+        return await persistAndSync(applied.store, {
+          strategy: args.strategy || 'merge',
+          added: applied.added,
+          updated: applied.updated,
+          total: applied.total,
+        });
+      }
+
+      if (op === 'import_curl') {
+        if (!args.curl) return fail('INVALID_ARGS', 'curl string is required for op="import_curl".');
+        const parsed = parseCurlHeaders(args.curl);
+        const chosen = parsed.filter(item => !item.forbidden && (args.includeNoise ? true : item.recommended));
+        if (chosen.length === 0) {
+          return fail('NO_HEADERS_EXTRACTED', 'No eligible HTTP headers were found in the supplied cURL command.');
+        }
+        const cleanName = typeof args.name === 'string' && args.name.trim()
+          ? args.name.trim()
+          : `curl-import-${store.profiles.length + 1}`;
+        const idx = store.profiles.findIndex(p => p.name.toLowerCase() === cleanName.toLowerCase());
+        const existingHeaders = idx >= 0 ? store.profiles[idx].headers.map(h => ({ ...h })) : [];
+        for (const h of chosen) {
+          const hIdx = existingHeaders.findIndex(e => e.name.trim().toLowerCase() === h.lower);
+          if (hIdx >= 0) existingHeaders[hIdx] = { ...existingHeaders[hIdx], value: h.value, enabled: true };
+          else existingHeaders.push({ name: h.name, value: h.value, enabled: true });
+        }
+        const nextProf = normalizeHeaderProfile({
+          id: idx >= 0 ? store.profiles[idx].id : undefined,
+          name: cleanName,
+          headers: existingHeaders,
+        });
+        const nextProfiles = [...store.profiles];
+        if (idx >= 0) nextProfiles[idx] = nextProf;
+        else nextProfiles.push(nextProf);
+        const nextActiveId = args.activateForManualTabs === true ? nextProf.id : store.activeProfileId;
+        return await persistAndSync({ ...store, profiles: nextProfiles, activeProfileId: nextActiveId }, {
+          profile: nextProf.name,
+          importedHeaders: chosen.map(h => h.name),
+          skippedCount: parsed.length - chosen.length,
+        });
+      }
+
+      return fail('INVALID_ARGS', `Unsupported op "${op}".`);
+    } catch (error) {
+      return fail('BROWSER_HEADERS_FAILED', String(error?.message || error));
+    }
   });
 }

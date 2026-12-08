@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "AAP Stagehand Runtime",
-  "version": "1.2.12",
+  "version": "1.3.0",
   "description": "Links Stagehand task tabs to your AAP Browser Use (aap_browser_use) Provider.",
   "minimum_chrome_version": "125",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAmx7emTTWwfAVg7WIbdLUBMhaHsofJsbdYS1aZnT5AOKVb9ARKMy54P9ikAo3MDX9DRfnPW1+NoqX6/Gu/pQ8qe4X27P0PaDUjMY2fC/E1P2Mu6CadQbRShomNNTYj/YjVgPeH28s5Us0wHnBIjmlwJwaTyv4kQ9HYwwyq+FvSeqi403Q9bJVT+tQxAN6wtV9XTs+nJ2MYvP//bj50kwWRWK44RK4O/iRFVUAzxN+xxycuySw0HWA+Y/Bd/SttTUe/Y9Vye2Bkt7qLVtmYzor9azYjnMgslnlWdJoAARcH4JuUO2al+5VnARrFk+q6gtKa8B+MwJOymerl7rlV6OJEQIDAQAB",

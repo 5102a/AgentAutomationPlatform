@@ -242,6 +242,7 @@ test('multi-profile native host pairs multiple Chrome profiles independently and
     spawned.push(child);
     let buf = Buffer.alloc(0);
     const waiters = [];
+    const queue = [];
     child.stdout.on('data', chunk => {
       buf = Buffer.concat([buf, chunk]);
       while (buf.length >= 4) {
@@ -249,7 +250,9 @@ test('multi-profile native host pairs multiple Chrome profiles independently and
         if (buf.length < 4 + len) break;
         const msg = JSON.parse(buf.subarray(4, 4 + len).toString('utf8'));
         buf = buf.subarray(4 + len);
-        waiters.shift()?.(msg);
+        const waiter = waiters.shift();
+        if (waiter) waiter(msg);
+        else queue.push(msg);
       }
     });
     return {
@@ -260,6 +263,7 @@ test('multi-profile native host pairs multiple Chrome profiles independently and
         child.stdin.write(Buffer.concat([hdr, body]));
       },
       next() {
+        if (queue.length > 0) return Promise.resolve(queue.shift());
         return new Promise((resolve, reject) => {
           const timer = setTimeout(() => reject(new Error('timeout waiting for native host reply')), 5000);
           waiters.push(msg => { clearTimeout(timer); resolve(msg); });
@@ -388,6 +392,67 @@ test('multi-profile native host pairs multiple Chrome profiles independently and
     hostLane.send({ type: 'reply', id: close.id, result: {} });
     hostLane.send({ type: 'reply', id: open.id, error: 'Closed during open' });
     hostLane.close();
+
+    // 6. Per-provider Header Profiles isolation & HTTP /header-profiles/sync push to extension
+    const hostHdrA = startHost();
+    hostHdrA.send({ type: 'hello', instance: instA, token: tokA2, laneHeaders: true, headerProfiles: true });
+    assert.equal((await hostHdrA.next()).canUnpair, true);
+    const initialPushA = await hostHdrA.next();
+    assert.equal(initialPushA.type, 'header_profiles_updated');
+    assert.equal(initialPushA.provider, 'p18');
+    assert.deepEqual(initialPushA.store.profiles, []);
+
+    hostHdrA.send({
+      type: 'header_profiles_save',
+      reqId: 11,
+      store: {
+        masterEnabled: true,
+        activeProfile: 'p18-lane',
+        profiles: [
+          {
+            name: 'p18-lane',
+            enabled: true,
+            headers: [{ name: 'x-p18', value: 'yes', enabled: true }],
+          },
+        ],
+      },
+    });
+    const saveReplyA = await hostHdrA.next();
+    assert.equal(saveReplyA.type, 'header_profiles_reply');
+    assert.equal(saveReplyA.reqId, 11);
+    assert.equal(saveReplyA.store.profiles[0].name, 'p18-lane');
+
+    // HTTP sync endpoint updates p18 and pushes updated store to extension
+    const { port: portA } = await readState(nativeFiles(configFile, 'p18').endpoint);
+    const syncRes = await fetch('http://127.0.0.1:' + portA + '/header-profiles/sync', {
+      method: 'POST',
+      headers: { authorization: 'Bearer ' + tokA2, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        store: {
+          masterEnabled: true,
+          activeProfile: null,
+          profiles: [
+            { name: 'p18-synced', enabled: true, headers: [{ name: 'x-sync', value: 'ok', enabled: true }] },
+          ],
+        },
+      }),
+    });
+    assert.equal(syncRes.status, 200);
+    const pushedA = await hostHdrA.next();
+    assert.equal(pushedA.type, 'header_profiles_updated');
+    assert.equal(pushedA.store.profiles[0].name, 'p18-synced');
+    assert.equal(pushedA.store.activeProfileId, null);
+    hostHdrA.close();
+
+    // Verify p19 Chrome profile has its own completely empty independent bucket
+    const hostHdrB = startHost();
+    hostHdrB.send({ type: 'hello', instance: instB, token: tokB, laneHeaders: true, headerProfiles: true });
+    assert.equal((await hostHdrB.next()).canUnpair, true);
+    const initialPushB = await hostHdrB.next();
+    assert.equal(initialPushB.type, 'header_profiles_updated');
+    assert.equal(initialPushB.provider, 'p19');
+    assert.deepEqual(initialPushB.store.profiles, []);
+    hostHdrB.close();
   } finally {
     for (const child of spawned) {
       try { child.stdin.end(); child.kill(); } catch {}

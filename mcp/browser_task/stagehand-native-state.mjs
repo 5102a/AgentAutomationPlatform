@@ -8,7 +8,7 @@ export const nativeHostName = 'com.aap.stagehand';
 export function nativeFiles(configFile, provider) {
   if (!/^[A-Za-z0-9_-]{1,40}$/.test(provider)) throw new Error('Invalid Stagehand provider name.');
   const prefix = path.join(path.dirname(configFile), 'stagehand-native-' + provider);
-  return { pairing: prefix + '.json', endpoint: prefix + '.endpoint.json' };
+  return { pairing: prefix + '.json', endpoint: prefix + '.endpoint.json', headers: prefix + '.headers.json' };
 }
 export function extensionIdFromManifestKey(key) {
   return createHash('sha256').update(Buffer.from(key, 'base64')).digest('hex').slice(0, 32)

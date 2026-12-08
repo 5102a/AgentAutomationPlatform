@@ -310,7 +310,7 @@ test('aap hub exposes compact <=6KB tool surface, strips goto on browser recipe 
   assert.equal(initReply.result.serverInfo.name, 'aap_exoskeleton');
   const listedReply = await hub.handleJsonRpc({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} });
   const tools = listedReply.result.tools;
-  assert.equal(tools.length, 9);
+  assert.equal(tools.length, 10);
   const toolNames = tools.map(item => item.name);
   assert.equal(toolNames.includes('browser_extract'), false);
   assert.equal(toolNames.includes('browser_batch'), false);
@@ -755,7 +755,7 @@ test('L2 gateway probe and hub real stdio progress/cancel passthrough work end-t
   const init = await rpc({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'test', version: '1.0' } } });
   assert.equal(init.result.serverInfo.name, 'aap_exoskeleton');
   const list = await rpc({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} });
-  assert.equal(list.result.tools.length, 9);
+  assert.equal(list.result.tools.length, 10);
   const disc = await rpc({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'aap_discover', arguments: {} } });
   assert.equal(disc.result.structuredContent.ok, true);
   assert.equal(disc.result.structuredContent.capabilities.l2GatewayAvailable, false);
@@ -1676,18 +1676,36 @@ test('hub & hub-stdio P0/P1: fast-path guards, query-aware goto remap, desktop_i
   assert.equal(sameQueryRes.isError, undefined);
   assert.equal(calls[0].args.steps.length, 2, 'identical origin+path+search strips leading goto and remaps assertions -1');
 
-  // 4e2. humanize + auto recordVideo pass through recipe fast path to browser_batch
+  // 4e2. humanize + auto recordVideo + lanePreset pass through recipe fast path to browser_batch
   calls.length = 0;
   const demoFastRes = await hub.callTool('browser_task', {
     goal: 'Search customer orders',
     startUrl: 'https://portal.test/orders?tab=active',
-    advanced: { recipe: 'search-orders', recipeParams: { q: '123' }, humanize: true, recordVideo: true },
+    advanced: { recipe: 'search-orders', recipeParams: { q: '123' }, humanize: true, recordVideo: true, lanePreset: 'boe-order', laneHeaders: { 'x-lane': 'fast' } },
   });
   assert.equal(demoFastRes.isError, undefined);
   assert.equal(calls.length, 1);
   assert.equal(calls[0].toolName, 'browser_batch');
   assert.equal(calls[0].args.humanize, true);
   assert.equal(calls[0].args.recordVideo, true);
+  assert.equal(calls[0].args.lanePreset, 'boe-order');
+  assert.deepEqual(calls[0].args.laneHeaders, { 'x-lane': 'fast' });
+
+  // 4e3. browser_headers tool proxies cleanly to downstream browser MCP and flattens params
+  calls.length = 0;
+  await hub.callTool('browser_headers', {
+    op: 'upsert',
+    provider: 'work',
+    name: 'boe-order',
+    params: { headers: [{ name: 'x-tt-env', value: 'boe_v1', enabled: true }] },
+  });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].kind, 'browser');
+  assert.equal(calls[0].toolName, 'browser_headers');
+  assert.equal(calls[0].args.op, 'upsert');
+  assert.equal(calls[0].args.provider, 'work');
+  assert.equal(calls[0].args.name, 'boe-order');
+  assert.equal(calls[0].args.headers[0].name, 'x-tt-env');
 
   // 4f. Post-execution assertion failure on mutating recipe must NOT fall back to L2
   calls.length = 0;

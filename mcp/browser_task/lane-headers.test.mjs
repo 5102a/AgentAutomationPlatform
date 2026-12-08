@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import test from 'node:test';
-import { normalizeLaneHeaders, normalizeLaneUrlPrefixes, resolveLaneHeaders } from './lane-headers.mjs';
+import { writeProviderHeaderStore } from '../shared/header-profiles.mjs';
+import { normalizeLaneHeaders, normalizeLaneUrlPrefixes, resolveLaneHeaders, resolveLaneHeadersWithProfiles } from './lane-headers.mjs';
 
 test('scoped lane prefixes are canonical, explicit, and require headers', () => {
   const laneHeaders = { 'x-lane': 'test' };
@@ -46,4 +50,44 @@ test('lane headers reject unsafe, malformed, duplicate and oversized input witho
   }
   assert.throws(() => resolveLaneHeaders({}, { lanePreset: 'unknown' }), /unavailable/);
   assert.throws(() => resolveLaneHeaders({ story: { headers: { 'x-lane': secret }, hosts: [] } }, { lanePreset: 'story' }), /may specify a provider/);
+});
+
+test('resolveLaneHeadersWithProfiles reads per-provider Header Profiles, merges overrides, and preserves local.json fallback', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'aap-lane-prof-'));
+  const configFile = path.join(dir, 'local.json');
+  try {
+    await writeProviderHeaderStore(configFile, 'work', {
+      activeProfile: null,
+      profiles: [
+        {
+          name: 'boe-order',
+          enabled: true,
+          headers: [
+            { name: 'X-TT-Env', value: 'boe_v1', enabled: true },
+            { name: 'X-Off', value: 'ignored', enabled: false },
+          ],
+        },
+      ],
+    });
+    const resolved = await resolveLaneHeadersWithProfiles({
+      configFile,
+      browserProviders: [{ name: 'work', enabled: true }],
+      legacyLanePresets: { legacy: { headers: { 'x-legacy': '1' } } },
+      lanePreset: 'boe-order',
+      laneHeaders: { 'x-extra': 'yes' },
+    });
+    assert.equal(resolved.provider, 'work');
+    assert.equal(resolved.lanePreset, 'boe-order');
+    assert.deepEqual(resolved.headers, { 'x-extra': 'yes', 'x-tt-env': 'boe_v1' });
+
+    const legacy = await resolveLaneHeadersWithProfiles({
+      configFile,
+      browserProviders: [{ name: 'work', enabled: true }],
+      legacyLanePresets: { legacy: { headers: { 'x-legacy': '1' } } },
+      lanePreset: 'legacy',
+    });
+    assert.deepEqual(legacy.headers, { 'x-legacy': '1' });
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });
