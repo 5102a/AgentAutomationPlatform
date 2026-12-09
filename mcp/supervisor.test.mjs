@@ -658,3 +658,96 @@ rl.on('line', line => {
     await rm(workDir, { recursive: true, force: true });
   }
 });
+
+test('supervisor defers idle worker spindown while resident tab session lease is active and resumes once released', async () => {
+  const workDir = await mkdtemp(join(tmpdir(), 'aap-sup-lease-'));
+  const v1Dir = join(workDir, 'v1');
+  const currentLink = join(workDir, 'current');
+  const generationFile = join(workDir, '.generation');
+  await mkdir(v1Dir, { recursive: true });
+  await writeFile(join(v1Dir, 'worker.mjs'), `
+import readline from 'node:readline';
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', line => {
+  const trimmed = line.trim();
+  if (!trimmed) return;
+  const msg = JSON.parse(trimmed);
+  if (msg.method === 'initialize') {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: '2024-11-05', capabilities: { tools: {} }, serverInfo: { name: 'lease_demo', version: '1.0.0' } } }) + '\\n');
+  } else if (msg.method === 'tools/list') {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { tools: [{ name: 'hold' }, { name: 'release' }] } }) + '\\n');
+  } else if (msg.method === 'tools/call') {
+    if (msg.params?.name === 'hold') {
+      const ttlMs = Number(msg.params?.arguments?.ttlMs) || 1200;
+      process.stdout.write(JSON.stringify({
+        jsonrpc: '2.0',
+        method: 'notifications/aap/session_lease',
+        params: { activeCount: 1, busyCount: 0, maxExpiresAt: Date.now() + ttlMs },
+      }) + '\\n');
+    } else if (msg.params?.name === 'release') {
+      process.stdout.write(JSON.stringify({
+        jsonrpc: '2.0',
+        method: 'notifications/aap/session_lease',
+        params: { activeCount: 0, busyCount: 0, maxExpiresAt: 0 },
+      }) + '\\n');
+    }
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: { content: [{ type: 'text', text: JSON.stringify({ pid: process.pid, supervised: process.env.AAP_MCP_SUPERVISED }) }] },
+    }) + '\\n');
+  }
+});
+`);
+  await switchDirLink(v1Dir, currentLink);
+  await writeFile(generationFile, JSON.stringify({ release: 'v1', generation: 'lease-gen-1' }));
+
+  const child = spawn(process.execPath, [SUPERVISOR_PATH, 'lease_demo', join(currentLink, 'worker.mjs')], {
+    stdio: ['pipe', 'pipe', 'pipe'],
+    windowsHide: true,
+    env: {
+      ...process.env,
+      AAP_DATA_DIR: workDir,
+      AAP_MCP_GENERATION_FILE: generationFile,
+      AAP_MCP_IDLE_SHUTDOWN_MS: '250',
+    },
+  });
+
+  try {
+    const rpc = createJsonRpcClient(child);
+    await rpc.request('initialize', { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 't', version: '1' } });
+    rpc.notify('notifications/initialized');
+
+    const holdRes = await rpc.request('tools/call', { name: 'hold', arguments: { ttlMs: 1200 } });
+    const info = JSON.parse(holdRes.content[0].text);
+    assert.equal(info.supervised, '1');
+    // 内部租约通知必须被 Supervisor 消费，绝不泄漏给外部客户端
+    assert.equal(rpc.notifications.some(n => n.method === 'notifications/aap/session_lease'), false);
+
+    // 超过 idleShutdown (250ms) 但在租约期 (1200ms) 内：worker 必须继续存活
+    await new Promise(r => setTimeout(r, 550));
+    let stillAlive = true;
+    try { process.kill(info.pid, 0); } catch { stillAlive = false; }
+    assert.equal(stillAlive, true, 'worker must stay alive while resident session lease has not expired');
+
+    // 释放租约后，应在 idleShutdown (250ms) 后恢复正常自动休眠
+    const relRes = await rpc.request('tools/call', { name: 'release', arguments: {} });
+    assert.equal(JSON.parse(relRes.content[0].text).pid, info.pid);
+    const deadline = Date.now() + 3000;
+    let exited = false;
+    while (Date.now() < deadline) {
+      try { process.kill(info.pid, 0); } catch { exited = true; break; }
+      await new Promise(r => setTimeout(r, 60));
+    }
+    assert.equal(exited, true, 'worker should spin down after resident session lease is released');
+  } finally {
+    try { child.stdin.end(); } catch {}
+    await new Promise(resolveExit => {
+      if (child.exitCode !== null) return resolveExit();
+      const t = setTimeout(() => { try { child.kill('SIGKILL'); } catch {} resolveExit(); }, 3000);
+      t.unref?.();
+      child.once('exit', () => { clearTimeout(t); resolveExit(); });
+    });
+    await rm(workDir, { recursive: true, force: true });
+  }
+});

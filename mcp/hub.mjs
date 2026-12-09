@@ -45,16 +45,16 @@ import {
 export { ADVANCED_TOPICS };
 
 const mcpRoot = path.dirname(fileURLToPath(import.meta.url));
-export const HUB_VERSION = getCachedAapRuntimeVersion({ component: 'aap' }).cliVersion || '0.1.108';
+export const HUB_VERSION = getCachedAapRuntimeVersion({ component: 'aap' }).cliVersion || '0.1.109';
 
 export const HUB_TOOLS = [
   {
     name: 'aap_discover',
-    description: 'Discover active high-health recipes (filter by origin/query for zero context bloat), safety policies, live profiles/windows, or advanced parameter guides.',
+    description: 'Discover active recipes (filter by origin/query), policies, live profiles/windows, or advanced guides.',
     inputSchema: {
       type: 'object',
       properties: {
-        topic: { type: 'string', enum: ['recipes', 'policies', 'profiles', 'windows', 'browser.mock', 'browser.lane', 'browser.video', 'browser.visual', 'browser.dry_run', 'browser.recipe', 'desktop.advanced'] },
+        topic: { type: 'string', enum: ['recipes', 'policies', 'profiles', 'windows', 'browser.session', 'browser.mock', 'browser.lane', 'browser.video', 'browser.visual', 'browser.dry_run', 'browser.recipe', 'desktop.advanced'] },
         domain: { type: 'string', enum: ['browser', 'desktop'] },
         origin: { type: 'string' },
         query: { type: 'string' },
@@ -65,7 +65,7 @@ export const HUB_TOOLS = [
   },
   {
     name: 'desktop_inspect',
-    description: 'L0 read-only desktop accessibility tree, optional screenshot (set includeScreenshot=false for fast AX-only inspect), and OCR without stealing focus.',
+    description: 'L0 read-only desktop AX tree, optional screenshot (includeScreenshot=false for fast AX-only), and OCR without stealing focus.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -79,7 +79,7 @@ export const HUB_TOOLS = [
   },
   {
     name: 'desktop_batch',
-    description: 'L1 zero-LLM deterministic desktop actions or named recipe replay with assertion verification and side-effect ledger.',
+    description: 'L1 zero-LLM deterministic desktop actions or named recipe replay with assertions and side-effect ledger.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -96,13 +96,16 @@ export const HUB_TOOLS = [
   },
   {
     name: 'browser_task',
-    description: 'L2 autonomous browser agent (State Delta, audit, CSS patch, annotations, video, auth/safety gates, optional zero-LLM recipe fast-path).',
+    description: 'L2 browser agent (audit, video, resident tab sessionId/keepSession/sessionTtlMs default 180s, safety gates, recipe fast-path).',
     inputSchema: {
       type: 'object',
-      required: ['goal', 'startUrl'],
+      required: ['goal'],
       properties: {
         goal: { type: 'string' },
         startUrl: { type: 'string' },
+        sessionId: { type: 'string' },
+        keepSession: { type: 'boolean' },
+        sessionTtlMs: { type: 'integer' },
         provider: { type: 'string' },
         mode: { type: 'string', enum: ['auto', 'readonly', 'interactive'] },
         operationId: { type: 'string' },
@@ -162,7 +165,7 @@ export const HUB_TOOLS = [
   },
   {
     name: 'aap_resume',
-    description: 'Record an approval/rejection decision for a suspended operation (blocked in strict/critical mode unless confirmed via elicitation or CLI), or query/reconcile operation state.',
+    description: 'Record approval/rejection decision for a suspended operation (strict mode needs elicitation/CLI), or query/reconcile state.',
     inputSchema: {
       type: 'object',
       required: ['op'],
@@ -177,7 +180,7 @@ export const HUB_TOOLS = [
   },
   {
     name: 'browser_headers',
-    description: 'Manage per-Chrome-profile Header Profiles synced with extension (toggles, empty config, JSON/cURL import-export).',
+    description: 'Manage per-profile Header Profiles synced with extension (toggles, empty config, JSON/cURL import-export).',
     inputSchema: {
       type: 'object',
       required: ['op'],
@@ -191,7 +194,7 @@ export const HUB_TOOLS = [
   },
   {
     name: 'aap_trace',
-    description: 'Inspect execution traces, root-cause diagnosis, optimization insights, or runtime events across hub, browser, and desktop.',
+    description: 'Inspect traces, root-cause diagnosis, optimization insights, or runtime events across hub, browser, and desktop.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -320,6 +323,10 @@ export function createAapHub({
         env,
         onExit: () => { children.delete(kind); },
         onNotification: note => {
+          if (note.method === 'notifications/aap/session_lease') {
+            if (env?.AAP_MCP_SUPERVISED === '1') emitToClient(note);
+            return;
+          }
           if (note.method === 'notifications/progress') {
             const token = note.params?.progressToken;
             if (progressTokenMap.has(token)) {
@@ -484,7 +491,7 @@ export function createAapHub({
 
     if (name === 'browser_task' || name === 'desktop_task') {
       const domain = name === 'browser_task' ? 'browser' : 'desktop';
-      const { goal, startUrl, provider, mode, targetApp, readOnly, operationId, approvalId, dryRun, advanced } = args;
+      const { goal, startUrl, sessionId, keepSession, sessionTtlMs, provider, mode, targetApp, readOnly, operationId, approvalId, dryRun, advanced } = args;
       let recipeFallback = null;
       if (domain === 'browser' && advanced && (advanced.recipe || advanced.useRecipe)) {
         const fastPath = await tryBrowserRecipeFastPath({
@@ -505,6 +512,9 @@ export function createAapHub({
       const cleanAdvanced = advanced
         ? Object.fromEntries(Object.entries(advanced).filter(([k]) => !['recipe', 'recipeParams', 'useRecipe', 'fallbackToL2'].includes(k)))
         : undefined;
+      const effSessionId = sessionId ?? cleanAdvanced?.sessionId;
+      const effKeepSession = keepSession ?? cleanAdvanced?.keepSession;
+      const effSessionTtlMs = sessionTtlMs ?? cleanAdvanced?.sessionTtlMs;
       const buildDownstreamArgs = extraAuth => {
         const effOpId = extraAuth?.operationId || operationId;
         const effAprId = extraAuth?.approvalId || approvalId;
@@ -517,7 +527,10 @@ export function createAapHub({
           ? {
               ...(cleanAdvanced ?? {}),
               goal,
-              startUrl,
+              ...(startUrl !== undefined ? { startUrl } : {}),
+              ...(effSessionId !== undefined ? { sessionId: effSessionId } : {}),
+              ...(effKeepSession !== undefined ? { keepSession: effKeepSession } : {}),
+              ...(effSessionTtlMs !== undefined ? { sessionTtlMs: effSessionTtlMs } : {}),
               ...(provider ? { provider } : {}),
               ...(mode ? { mode } : {}),
               ...(fallbackHint && !cleanAdvanced?.recoveryHint ? { recoveryHint: fallbackHint } : {}),

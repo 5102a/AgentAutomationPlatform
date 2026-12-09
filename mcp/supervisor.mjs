@@ -149,6 +149,17 @@ let pendingReload = false;
 let internalSeq = 0;
 let idleTimer = null;
 let lifecycleLock = Promise.resolve();
+let activeSessionLease = { activeCount: 0, busyCount: 0, maxExpiresAt: 0 };
+
+function resetSessionLease() {
+  activeSessionLease = { activeCount: 0, busyCount: 0, maxExpiresAt: 0 };
+}
+
+function hasLiveSessionLease(nowMs = Date.now()) {
+  if (activeSessionLease.activeCount <= 0) return false;
+  if (activeSessionLease.busyCount > 0) return true;
+  return activeSessionLease.maxExpiresAt > nowMs;
+}
 
 function withLifecycleLock(fn) {
   const next = lifecycleLock.then(fn, fn);
@@ -195,9 +206,14 @@ async function spinDownIdleWorker() {
     clearIdleTimer();
     if (shuttingDown || reloadInProgress || !worker || !savedInitializeParams) return;
     if (clientInFlight.size > 0 || queuedClientMessages.length > 0) return;
+    if (hasLiveSessionLease()) {
+      scheduleIdleShutdown();
+      return;
+    }
     const oldWorker = worker;
     worker = null;
     workerReady = false;
+    resetSessionLease();
     await stopWorker(oldWorker);
     logInfo(`worker 空闲超过 ${WORKER_IDLE_SHUTDOWN_MS}ms，已自动休眠释放内存（下次调用自动无感唤醒）`);
     void appendRuntimeEvent({
@@ -212,9 +228,16 @@ function scheduleIdleShutdown() {
   clearIdleTimer();
   if (WORKER_IDLE_SHUTDOWN_MS <= 0 || shuttingDown || !worker || !savedInitializeParams) return;
   if (clientInFlight.size > 0 || queuedClientMessages.length > 0 || reloadInProgress) return;
+  if (activeSessionLease.activeCount > 0 && activeSessionLease.busyCount > 0) return;
+  const nowMs = Date.now();
+  const leaseSlackMs = Math.min(5_000, Math.max(50, Math.round(WORKER_IDLE_SHUTDOWN_MS * 0.2)));
+  const leaseRemainingMs = (activeSessionLease.activeCount > 0 && activeSessionLease.maxExpiresAt > nowMs)
+    ? (activeSessionLease.maxExpiresAt - nowMs) + leaseSlackMs
+    : 0;
+  const delayMs = Math.max(WORKER_IDLE_SHUTDOWN_MS, leaseRemainingMs);
   idleTimer = setTimeout(() => {
     void spinDownIdleWorker();
-  }, WORKER_IDLE_SHUTDOWN_MS);
+  }, delayMs);
   idleTimer.unref?.();
 }
 
@@ -376,7 +399,23 @@ function attachWorkerHandlers(child) {
       return;
     }
 
-    // 3. Worker 主动通知或服务端发起请求（如 elicitation/create），直接透传给客户端
+    // 3. 内部常驻会话租约通知：仅由 Supervisor 消费以推迟空闲休眠，绝不透传给外部 AI 客户端
+    if (msg.method === 'notifications/aap/session_lease' && !Object.hasOwn(msg, 'id')) {
+      if (worker === child) {
+        const p = msg.params && typeof msg.params === 'object' ? msg.params : {};
+        activeSessionLease = {
+          activeCount: Math.max(0, Number(p.activeCount) || 0),
+          busyCount: Math.max(0, Number(p.busyCount) || 0),
+          maxExpiresAt: Number.isFinite(Number(p.maxExpiresAt)) ? Number(p.maxExpiresAt) : 0,
+        };
+        if (clientInFlight.size === 0 && queuedClientMessages.length === 0) {
+          scheduleIdleShutdown();
+        }
+      }
+      return;
+    }
+
+    // 4. Worker 主动通知或服务端发起请求（如 elicitation/create），直接透传给客户端
     writeClientMessage(msg);
   });
 
@@ -406,6 +445,7 @@ function attachWorkerHandlers(child) {
       const aliveMs = Date.now() - workerStartedAt;
       worker = null;
       workerReady = false;
+      resetSessionLease();
       const failedCount = clientInFlight.size;
       if (failedCount > 0) {
         failInFlightRequests(`MCP worker '${serverName}' exited (code=${code}, signal=${signal}); retry will auto-restart.`);
@@ -533,6 +573,7 @@ async function triggerReload(reason) {
     const oldWorker = worker;
     worker = null;
     workerReady = false;
+    resetSessionLease();
 
     if (oldWorker) {
       await stopWorker(oldWorker);

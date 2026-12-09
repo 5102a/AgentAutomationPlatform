@@ -50,6 +50,15 @@ function isSameDocumentUrl(before, after) {
   }
 }
 
+function isSameNavigationUrl(target, current) {
+  if (!target || !current) return false;
+  try {
+    return new URL(target).href === new URL(current).href;
+  } catch {
+    return String(target) === String(current);
+  }
+}
+
 export async function capturePairedScreenshot(page, params, assist = true) {
   const capture = () => page.sendCDP('Page.captureScreenshot', {
     ...params,
@@ -403,8 +412,72 @@ export function createStagehandPairedBrowser(config, signal) {
         }
         return session.page;
       } catch (err) {
-        if (/TASK_TAB_DETACHED:/.test(String(err?.message || ''))) throw err;
+        if (config.reusedSession || /TASK_TAB_DETACHED:/.test(String(err?.message || ''))) throw err;
         connection = undefined;   // 上一次连接已经死了，允许重建
+      }
+    }
+    if (config.reusedSession) {
+      const pending = (async () => {
+        const tConn = performance.now();
+        const session = config.reusedSession;
+        const closedWhy = session?.isTransportClosed?.();
+        if (closedWhy) {
+          throw new Error(`TASK_TAB_DETACHED: CDP transport closed (${closedWhy}).`);
+        }
+        activeSession = session;
+        // 复用既有常驻 Tab 时对齐诊断游标，避免把上一轮历史错误/弹窗/下载当作本轮新事件重复注入提示
+        if (session.getDiagnostics) {
+          const priorDiag = await session.getDiagnostics().catch(() => null);
+          if (priorDiag) {
+            seenDialogCount = Array.isArray(priorDiag.dialogs) ? priorDiag.dialogs.length : 0;
+            seenDownloadCount = Array.isArray(priorDiag.downloads) ? priorDiag.downloads.length : 0;
+            seenFailedRequestCount = Array.isArray(priorDiag.failedRequests) ? priorDiag.failedRequests.length : 0;
+            seenPageErrorCount = Array.isArray(priorDiag.pageErrors) ? priorDiag.pageErrors.length : 0;
+            seenConsoleErrorCount = Array.isArray(priorDiag.consoleErrors) ? priorDiag.consoleErrors.length : 0;
+            seenLateReplyCount = Array.isArray(priorDiag.lateReplies) ? priorDiag.lateReplies.length : 0;
+          }
+        }
+        const effectiveConnectViewport = applyRecordingViewportDpr(config.viewport, config.recordVideo);
+        if (effectiveConnectViewport) {
+          await session.page.sendCDP('Emulation.setDeviceMetricsOverride', {
+            width: effectiveConnectViewport.width,
+            height: effectiveConnectViewport.height,
+            deviceScaleFactor: effectiveConnectViewport.deviceScaleFactor ?? 1,
+            mobile: Boolean(effectiveConnectViewport.mobile),
+          }).catch(() => {});
+        }
+        if (config.colorScheme) {
+          await session.page.sendCDP('Emulation.setEmulatedMedia', {
+            features: [{ name: 'prefers-color-scheme', value: config.colorScheme }],
+          }).catch(() => {});
+        }
+        const liveUrl = await currentUrl(session.page);
+        let gotoMs = 0;
+        if (config.explicitStartUrl && !isSameNavigationUrl(config.explicitStartUrl, liveUrl)) {
+          assertAllowedPage(config.explicitStartUrl, config.origins);
+          const tGoto = performance.now();
+          await navigateWithHealing(session.page, config.explicitStartUrl, {
+            timeoutMs: 35_000,
+            readState: () => session.page.evaluate(STANDARD_PROBE),
+          });
+          gotoMs = Math.round(performance.now() - tGoto);
+        } else {
+          assertAllowedPage(liveUrl, config.origins);
+        }
+        connectTimings.nativeConnectMs = 0;
+        connectTimings.gotoMs = gotoMs;
+        connectTimings.totalMs = Math.round(performance.now() - tConn);
+        connectTimings.reusedSession = true;
+        return session;
+      })();
+      connection = pending;
+      try {
+        const session = await pending;
+        activeSession = session;
+        return session.page;
+      } catch (error) {
+        if (connection === pending) connection = undefined;
+        throw error;
       }
     }
     if (connectAttempts >= 3) {
@@ -1695,8 +1768,12 @@ export function createStagehandPairedBrowser(config, signal) {
         await activeSession.page.evaluate(clearGuideInPage, GUIDE_CONTAINER_ID).catch(() => {});
       }
       await recording.finalize().catch(() => {});
-      const session = await connection?.catch(() => undefined);
-      return session ? session.finish(!forceClose && config.keepOpen) : { status: 'not-opened' };
+      const session = (await connection?.catch(() => undefined)) ?? config.reusedSession;
+      if (!session) return { status: 'not-opened' };
+      if (typeof config.onFinishSession === 'function') {
+        return await config.onFinishSession(session, { forceClose });
+      }
+      return await session.finish(!forceClose && config.keepOpen);
     })();
   }
   async function bootstrap() {

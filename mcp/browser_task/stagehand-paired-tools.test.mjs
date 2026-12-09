@@ -226,3 +226,85 @@ test('a stalled paired screenshot wakes and stops a temporary screencast', async
     clearTimeout(keepAlive);
   }
 });
+
+test('paired browser reuses pooled session without reloading when startUrl omitted/unchanged, syncs diagnostics cursor, and delegates finish', async () => {
+  const origin = 'http://127.0.0.1:9753';
+  const gotoUrls = [];
+  const finishEvents = [];
+  const location = { href: origin + '/upload?draft=1' };
+  const diag = {
+    consoleErrors: [{ text: 'old-console-err' }],
+    pageErrors: [],
+    failedRequests: [],
+    dialogs: [],
+    downloads: [],
+    lateReplies: [],
+  };
+  const page = {
+    goto: async url => {
+      gotoUrls.push(url);
+      location.href = url;
+      return { status: 200 };
+    },
+    waitForLoadState: async () => {},
+    url: () => location.href,
+    evaluate: async expression => typeof expression === 'string'
+      ? { currentUrl: location.href, readyState: 'complete', hasMainContent: true }
+      : expression.name === 'clearGuideInPage'
+        ? {}
+        : location.href,
+    snapshot: async () => ({ xpathMap: {}, urlMap: {}, formattedTree: '[0-1] button Upload 43%' }),
+    sendCDP: async () => ({}),
+  };
+  const reusedSession = {
+    page,
+    isTransportClosed: () => null,
+    getDiagnostics: async () => diag,
+    finish: async () => { throw new Error('must not call direct session.finish when onFinishSession is supplied'); },
+  };
+
+  // 1) 未传 explicitStartUrl：零 goto，直接原地 bootstrap，且不重复回报旧诊断
+  const task1 = createStagehandPairedBrowser({
+    origins: [origin],
+    startUrl: location.href,
+    reusedSession,
+    explicitStartUrl: undefined,
+    onFinishSession: async (sess, opts) => {
+      finishEvents.push({ same: sess === reusedSession, forceClose: opts.forceClose });
+      return { status: 'kept_alive', sessionId: 'tab_reused1234', idleTtlMs: 600_000, expiresAt: Date.now() + 600_000 };
+    },
+  }, AbortSignal.timeout(5_000));
+  const snap1 = await task1.bootstrap();
+  assert.equal(snap1.url, origin + '/upload?draft=1');
+  assert.deepEqual(gotoUrls, [], 'omitting explicitStartUrl must not reload reused tab');
+  assert.equal(task1.timings().connect.reusedSession, true);
+  assert.equal(task1.timings().connect.nativeConnectMs, 0);
+  const cleanup1 = await task1.finish(false);
+  assert.equal(cleanup1.status, 'kept_alive');
+  assert.deepEqual(finishEvents, [{ same: true, forceClose: false }]);
+
+  // 2) 传入相同 explicitStartUrl：同样零 goto
+  const task2 = createStagehandPairedBrowser({
+    origins: [origin],
+    startUrl: origin + '/upload?draft=1',
+    reusedSession,
+    explicitStartUrl: origin + '/upload?draft=1',
+    onFinishSession: async () => ({ status: 'kept_alive' }),
+  }, AbortSignal.timeout(5_000));
+  await task2.bootstrap();
+  assert.deepEqual(gotoUrls, [], 'matching explicitStartUrl must not reload reused tab');
+  await task2.finish(false);
+
+  // 3) 传入不同 explicitStartUrl：导航到新 URL
+  const task3 = createStagehandPairedBrowser({
+    origins: [origin],
+    startUrl: origin + '/publish',
+    reusedSession,
+    explicitStartUrl: origin + '/publish',
+    onFinishSession: async () => ({ status: 'closed' }),
+  }, AbortSignal.timeout(5_000));
+  const snap3 = await task3.bootstrap();
+  assert.equal(snap3.url, origin + '/publish');
+  assert.deepEqual(gotoUrls, [origin + '/publish']);
+  await task3.finish(false);
+});

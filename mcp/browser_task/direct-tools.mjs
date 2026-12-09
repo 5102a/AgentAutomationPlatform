@@ -18,7 +18,7 @@ import {
 } from './browser-batch.mjs';
 import { extractInteractiveMapInPage } from './browser-interactive-map.mjs';
 import { executeReadOnlyProbe, validateReadOnlyProbeCode } from './browser-readonly-probe.mjs';
-import { createEphemeralTabPool } from './ephemeral-tab-pool.mjs';
+import { createEphemeralTabPool, DEFAULT_IDLE_TTL_MS, MAX_IDLE_TTL_MS, MIN_IDLE_TTL_MS } from './ephemeral-tab-pool.mjs';
 import {
   COORD_GRID_CONTAINER_ID,
   capturePageStateTelemetryInPage,
@@ -249,13 +249,16 @@ export function registerDirectBrowserTools({
   schemas: { startUrl, mockRouteSchema, viewportSchema, clipRectSchema, colorSchemeSchema, recordVideoSchema, humanizeSchema },
   compactDiagnostics,
   summarizeDiagnosticsCounts,
+  tabPool: externalTabPool,
 }) {
   const cachedProviderProbe = createCachedProviderProbe(
     candidate => probeNativeProvider({ ...candidate, configFile }).then(r => r.reachable),
     { negativeTtlMs: 30_000 },
   );
-  const tabPool = createEphemeralTabPool({ defaultTtlMs: 60_000, maxSessions: 24 });
-  tasks.signal?.addEventListener?.('abort', () => { void tabPool.closeAll(); }, { once: true });
+  const tabPool = externalTabPool ?? createEphemeralTabPool({ defaultTtlMs: DEFAULT_IDLE_TTL_MS, maxTtlMs: MAX_IDLE_TTL_MS, maxSessions: 24 });
+  if (!externalTabPool) {
+    tasks.signal?.addEventListener?.('abort', () => { void tabPool.closeAll(); }, { once: true });
+  }
 
   /**
    * 统一的直连工具生命周期包装：创建 trace、选择并连接 stagehand-native 会话（或复用短生命周期 sessionId）、
@@ -588,7 +591,11 @@ export function registerDirectBrowserTools({
           ...(trace && { traceId: trace.id }),
           ...(structuredErr ? { error: structuredErr } : {}),
           ...(error?.code ? { code: error.code } : (isAuthRedirect ? { code: 'USER_ACCESS_REQUIRED' } : {})),
-          ...(retainedSessionId ? { sessionId: retainedSessionId } : {}),
+          ...(retainedSessionId ? {
+            sessionId: retainedSessionId,
+            ...(tabCleanup?.idleTtlMs ? { sessionTtlMs: tabCleanup.idleTtlMs } : {}),
+            ...(tabCleanup?.expiresAt ? { sessionExpiresAt: new Date(tabCleanup.expiresAt).toISOString() } : {}),
+          } : {}),
           ...(tabCleanup && { tabCleanup }),
           ...(resolvedBatchErrorMeta || {}),
         },
@@ -675,15 +682,15 @@ export function registerDirectBrowserTools({
   server.registerTool('browser_extract', {
     description: [
       'Fast read-only single-page content, Shadow DOM/Iframe interactive map (includeInteractive=true), selector extractor, & programmable read-only probe (~0.2-0.6s, zero internal LLM).',
-      'USE FOR: reading authenticated internal pages (including Shadow DOM >>> selectors and same-origin iframes), running safe read-only JS probes with CDP network write-shield (probe), and extracting interactive controls before browser_batch (pass keepSession=true for a 60s reusable sessionId).',
+      'USE FOR: reading authenticated internal pages (including Shadow DOM >>> selectors and same-origin iframes), running safe read-only JS probes with CDP network write-shield (probe), and extracting interactive controls before browser_batch (pass keepSession=true or sessionTtlMs for a reusable sessionId, default 180s).',
       'DO NOT USE FOR: multi-step unfamiliar exploration (use browser_task) or DevTools video recording.',
-      'BOUNDARIES: strictly read-only (probe enforces CDP 403 write-shield + credential redaction); auto-closes the tab unless keepSession=true (60s idle auto-reclaim).',
+      'BOUNDARIES: strictly read-only (probe enforces CDP 403 write-shield + credential redaction); auto-closes the tab unless keepSession=true or sessionTtlMs is set (default 180s idle auto-reclaim).',
     ].join(' '),
     inputSchema: {
       startUrl: startUrl.optional().describe('HTTP or HTTPS page to read (optional when reusing an existing sessionId).'),
-      sessionId: z.string().trim().min(4).max(64).optional().describe('Reuse an active ephemeral tab session returned by a previous keepSession=true call (zero reopen/navigation overhead).'),
-      keepSession: z.boolean().optional().describe('Keep the tab alive in memory for immediate browser_batch reuse (auto-reclaimed after 60s idle, default false).'),
-      sessionTtlMs: z.number().int().min(5_000).max(300_000).optional().describe('Custom idle auto-reclaim TTL in ms when keepSession=true (default 60000).'),
+      sessionId: z.string().trim().min(4).max(64).optional().describe('Reuse an active ephemeral tab session returned by a previous keepSession=true or sessionTtlMs call (zero reopen/navigation overhead).'),
+      keepSession: z.boolean().optional().describe('Keep the tab alive in memory for immediate reuse (auto-reclaimed after idle TTL, default 180s; defaults to true when sessionTtlMs is provided, otherwise false).'),
+      sessionTtlMs: z.number().int().min(MIN_IDLE_TTL_MS).max(MAX_IDLE_TTL_MS).optional().describe('Custom idle auto-reclaim TTL in ms (default 180000 = 180s; range 5000..7200000 = 5s..2h). Setting sessionTtlMs enables keepSession unless keepSession=false.'),
       provider: z.string().max(100).optional().describe('Registered Chrome profile provider name (defaults to default provider).'),
       selectors: z.union([
         z.array(z.string().trim().min(1).max(300)).max(20),
@@ -711,7 +718,8 @@ export function registerDirectBrowserTools({
       dialogPolicy: z.enum(['accept', 'dismiss']).optional().describe('Default action for native dialogs (default "accept").'),
       waitFor: directWaitForSchema.optional().describe('Optional SPA readiness wait before extraction (selector, visible text, CSS animation settled, or ms pause).'),
     },
-  }, async ({ startUrl: targetUrl, sessionId, keepSession = false, sessionTtlMs, provider, selectors: rawSelectors = [], frame, pierceShadow = true, includeIframes = true, probe, probeTimeoutMs, readOnlyNetworkShield, maxTextChars = 8000, includeSnapshot = false, includeInteractive = false, maxInteractive = 80, lanePreset, laneHeaders, laneUrlPrefixes, mockRoutes, viewport, colorScheme, foreground = false, dialogPolicy, waitFor }, extra) => {
+  }, async ({ startUrl: targetUrl, sessionId, keepSession, sessionTtlMs, provider, selectors: rawSelectors = [], frame, pierceShadow = true, includeIframes = true, probe, probeTimeoutMs, readOnlyNetworkShield, maxTextChars = 8000, includeSnapshot = false, includeInteractive = false, maxInteractive = 80, lanePreset, laneHeaders, laneUrlPrefixes, mockRoutes, viewport, colorScheme, foreground = false, dialogPolicy, waitFor }, extra) => {
+    const effectiveKeepSession = keepSession !== undefined ? Boolean(keepSession) : sessionTtlMs !== undefined;
     const selectorEntries = Array.isArray(rawSelectors)
       ? rawSelectors.map(sel => ({ key: sel, sel }))
       : (rawSelectors && typeof rawSelectors === 'object'
@@ -749,7 +757,7 @@ export function registerDirectBrowserTools({
       errorCode: 'BROWSER_EXTRACT_FAILED',
       startUrl: targetUrl,
       sessionId,
-      keepSession,
+      keepSession: effectiveKeepSession,
       sessionTtlMs,
       provider,
       lanePreset,
@@ -966,11 +974,15 @@ export function registerDirectBrowserTools({
             ...(diagnosticsCounts && { diagnosticsCounts }),
           }).catch(() => {});
         }
-        const retainedId = keepSession ? getSessionId() : null;
+        const retainedId = effectiveKeepSession ? getSessionId() : null;
         const effectiveAccessGate = pageTelemetry?.accessGate || extracted.accessGate;
         const output = {
           ...(trace && { traceId: trace.id }),
-          ...(retainedId ? { sessionId: retainedId, sessionTtlMs: tabCleanup?.idleTtlMs ?? 60_000 } : {}),
+          ...(retainedId ? {
+            sessionId: retainedId,
+            sessionTtlMs: tabCleanup?.idleTtlMs ?? DEFAULT_IDLE_TTL_MS,
+            ...(tabCleanup?.expiresAt ? { sessionExpiresAt: new Date(tabCleanup.expiresAt).toISOString() } : {}),
+          } : {}),
           ...(sessionReused ? { sessionReused: true } : {}),
           provider: selected.name,
           ...extracted,
@@ -1009,13 +1021,13 @@ export function registerDirectBrowserTools({
   server.registerTool('browser_batch', {
     description: [
       'Execute up to 20 deterministic zero-LLM steps (click, fill including contenteditable, select, check, press combos, hover, scroll, read, extract, wait, goto, drag, upload, dialog, tab, eval_action) in one paired Chrome tab.',
-      'Supports >>> Shadow DOM pierce selectors, same-origin iframe targeting via step.frame, dual CSS+semantic locators, 60s sessionId reuse, failureContext self-heal, and smart CDP dryRun side-effect shield (allows read-only GraphQL queries while intercepting real mutations).',
+      'Supports >>> Shadow DOM pierce selectors, same-origin iframe targeting via step.frame, dual CSS+semantic locators, reusable sessionId (default 180s idle TTL, customizable up to 2h), failureContext self-heal, and smart CDP dryRun side-effect shield (allows read-only GraphQL queries while intercepting real mutations).',
     ].join(' '),
     inputSchema: {
       startUrl: startUrl.optional().describe('Page URL (optional when reusing an active sessionId).'),
-      sessionId: z.string().trim().min(4).max(64).optional().describe('Reuse an active ephemeral tab session from browser_extract/browser_batch (zero reopen/navigation).'),
-      keepSession: z.boolean().optional().describe('Keep the tab alive after this batch finishes or fails (60s idle auto-reclaim, default false).'),
-      sessionTtlMs: z.number().int().min(5_000).max(300_000).optional().describe('Custom idle auto-reclaim TTL in ms when keepSession=true (default 60000).'),
+      sessionId: z.string().trim().min(4).max(64).optional().describe('Reuse an active ephemeral tab session from browser_task/browser_extract/browser_batch (zero reopen/navigation).'),
+      keepSession: z.boolean().optional().describe('Keep the tab alive after this batch finishes or fails (default 180s idle auto-reclaim; defaults to true when sessionTtlMs is provided, otherwise false).'),
+      sessionTtlMs: z.number().int().min(MIN_IDLE_TTL_MS).max(MAX_IDLE_TTL_MS).optional().describe('Custom idle auto-reclaim TTL in ms (default 180000 = 180s; range 5000..7200000 = 5s..2h). Setting sessionTtlMs enables keepSession unless keepSession=false.'),
       provider: z.string().optional().describe('Configured paired Chrome profile.'),
       lanePreset: z.string().trim().min(1).max(120).optional().describe('Optional Header Profile name (from extension panel or local.json).'),
       laneHeaders: z.record(z.string().max(128), z.string().max(1024)).optional().describe('Optional task-scoped HTTP routing headers (isolated from extension manual headers).'),
@@ -1036,8 +1048,9 @@ export function registerDirectBrowserTools({
       ...(humanizeSchema ? { humanize: humanizeSchema.optional().describe('Optional human-like interaction mode for smooth demo recordings (curved mouse movement, click ripple, natural typing, eased scrolling). Defaults to false.') } : {}),
       timeoutMs: browserBatchTimeout,
     },
-  }, async ({ startUrl: targetUrl, sessionId, keepSession = false, sessionTtlMs, provider, lanePreset, laneHeaders, laneUrlPrefixes, steps, allowCrossOrigin = false, operationId, approvalId, dryRun = false, allowReadOnlyQueries = true, readOnlyUrlPatterns, clearOriginStorage = false, viewport, colorScheme, foreground = false, keepOpen = false, recordVideo, humanize, timeoutMs }, extra) => {
+  }, async ({ startUrl: targetUrl, sessionId, keepSession, sessionTtlMs, provider, lanePreset, laneHeaders, laneUrlPrefixes, steps, allowCrossOrigin = false, operationId, approvalId, dryRun = false, allowReadOnlyQueries = true, readOnlyUrlPatterns, clearOriginStorage = false, viewport, colorScheme, foreground = false, keepOpen = false, recordVideo, humanize, timeoutMs }, extra) => {
     const tool = 'browser_batch';
+    const effectiveKeepSession = keepSession !== undefined ? Boolean(keepSession) : sessionTtlMs !== undefined;
     let resolvedHumanize = null;
     try {
       resolvedHumanize = normalizeHumanize(humanize);
@@ -1168,7 +1181,7 @@ export function registerDirectBrowserTools({
       errorCode: 'BROWSER_BATCH_FAILED',
       startUrl: targetUrl,
       sessionId,
-      keepSession: (dryRun || hasWriteGate) ? false : keepSession,
+      keepSession: (dryRun || hasWriteGate) ? false : effectiveKeepSession,
       sessionTtlMs,
       provider,
       ...(lanePreset ? { lanePreset } : {}),
@@ -1446,10 +1459,14 @@ export function registerDirectBrowserTools({
         };
         await trace?.record('task_completed', { ...entry, timings, tabCleanup: tabCleanup?.status }).catch(() => {});
         if (trace) await appendBrowserTraceIndex(recoveryRoot, { ...entry, ...traceCtx, traceId: trace.id, ok: true }).catch(() => {});
-        const retainedId = keepSession ? getSessionId() : null;
+        const retainedId = (!dryRun && !hasWriteGate && effectiveKeepSession) ? getSessionId() : null;
         const output = {
           ...(trace && { traceId: trace.id }),
-          ...(retainedId ? { sessionId: retainedId, sessionTtlMs: tabCleanup?.idleTtlMs ?? 60_000 } : {}),
+          ...(retainedId ? {
+            sessionId: retainedId,
+            sessionTtlMs: tabCleanup?.idleTtlMs ?? DEFAULT_IDLE_TTL_MS,
+            ...(tabCleanup?.expiresAt ? { sessionExpiresAt: new Date(tabCleanup.expiresAt).toISOString() } : {}),
+          } : {}),
           ...(sessionReused ? { sessionReused: true } : {}),
           ...(operationId && hasMutatingSteps && !dryRun ? { operationId, effect: 'applied' } : {}),
           ...(dryRun ? { dryRun: true, interceptedRequests: [] } : {}),
@@ -1498,9 +1515,9 @@ export function registerDirectBrowserTools({
     ].join(' '),
     inputSchema: {
       startUrl: startUrl.optional().describe('HTTP or HTTPS page to inspect (optional when reusing an active sessionId).'),
-      sessionId: z.string().trim().min(4).max(64).optional().describe('Reuse an active ephemeral tab session returned by a previous keepSession=true call (zero reopen/navigation overhead).'),
-      keepSession: z.boolean().optional().describe('Keep the tab alive in memory for subsequent browser_extract/browser_batch/browser_inspect reuse (60s idle auto-reclaim, default false).'),
-      sessionTtlMs: z.number().int().min(5_000).max(300_000).optional().describe('Custom idle auto-reclaim TTL in ms when keepSession=true (default 60000).'),
+      sessionId: z.string().trim().min(4).max(64).optional().describe('Reuse an active ephemeral tab session returned by a previous keepSession=true or sessionTtlMs call (zero reopen/navigation overhead).'),
+      keepSession: z.boolean().optional().describe('Keep the tab alive in memory for subsequent reuse (default 180s idle auto-reclaim; defaults to true when sessionTtlMs is provided, otherwise false).'),
+      sessionTtlMs: z.number().int().min(MIN_IDLE_TTL_MS).max(MAX_IDLE_TTL_MS).optional().describe('Custom idle auto-reclaim TTL in ms (default 180000 = 180s; range 5000..7200000 = 5s..2h). Setting sessionTtlMs enables keepSession unless keepSession=false.'),
       provider: z.string().max(100).optional().describe('Name of the registered Chrome profile provider (defaults to the default provider).'),
       foreground: z.boolean().optional().describe('Explicitly activate the task tab in the foreground (default false).'),
       dialogPolicy: z.enum(['accept', 'dismiss']).optional().describe('Default action for native dialogs (default "accept").'),
@@ -1532,7 +1549,7 @@ export function registerDirectBrowserTools({
   }, async ({
     startUrl: targetUrl,
     sessionId,
-    keepSession = false,
+    keepSession,
     sessionTtlMs,
     provider,
     foreground = false,
@@ -1558,12 +1575,13 @@ export function registerDirectBrowserTools({
     returnImages = true,
     waitFor,
   }, extra) => {
+    const effectiveKeepSession = keepSession !== undefined ? Boolean(keepSession) : sessionTtlMs !== undefined;
     return await withDirectPairedSession({
       toolName: 'browser_inspect',
       errorCode: 'BROWSER_INSPECT_FAILED',
       startUrl: targetUrl,
       sessionId,
-      keepSession,
+      keepSession: effectiveKeepSession,
       sessionTtlMs,
       provider,
       lanePreset,
@@ -1818,10 +1836,14 @@ export function registerDirectBrowserTools({
           }).catch(() => {});
         }
 
-        const retainedId = keepSession ? getSessionId() : null;
+        const retainedId = effectiveKeepSession ? getSessionId() : null;
         const output = {
           ...(trace && { traceId: trace.id }),
-          ...(retainedId ? { sessionId: retainedId, sessionTtlMs: tabCleanup?.idleTtlMs ?? 60_000 } : {}),
+          ...(retainedId ? {
+            sessionId: retainedId,
+            sessionTtlMs: tabCleanup?.idleTtlMs ?? DEFAULT_IDLE_TTL_MS,
+            ...(tabCleanup?.expiresAt ? { sessionExpiresAt: new Date(tabCleanup.expiresAt).toISOString() } : {}),
+          } : {}),
           ...(sessionReused ? { sessionReused: true } : {}),
           url: finalUrl,
           provider: selected.name,

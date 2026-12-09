@@ -130,9 +130,12 @@ test('resolveEffectiveParallel defaults side-effect-free readonly tasks to 3-way
     resolveEffectiveParallel({ mode: 'readonly', goal: 'Read status' }, undefined, {}),
     { instances: 3, strategy: 'merge', autoDefault: true },
   );
-  // 写操作、前台、保留标签页、录屏、导览模式不自动并发
+  // 写操作、前台、保留标签页、常驻会话、录屏、导览模式不自动并发
   assert.equal(resolveEffectiveParallel({ mode: 'readonly', operation: { id: 'op1' } }, undefined, {}), null);
   assert.equal(resolveEffectiveParallel({ mode: 'readonly', keepOpen: true }, undefined, {}), null);
+  assert.equal(resolveEffectiveParallel({ mode: 'readonly', sessionId: 'tab_1234567890ab' }, undefined, {}), null);
+  assert.equal(resolveEffectiveParallel({ mode: 'readonly', keepSession: true }, undefined, {}), null);
+  assert.equal(resolveEffectiveParallel({ mode: 'readonly', sessionTtlMs: 600_000 }, undefined, {}), null);
   assert.equal(resolveEffectiveParallel({ mode: 'readonly', foreground: true }, undefined, {}), null);
   assert.equal(resolveEffectiveParallel({ mode: 'readonly', recordVideo: true }, undefined, {}), null);
   assert.equal(resolveEffectiveParallel({ mode: 'readonly', guideMode: 'copilot' }, undefined, {}), null);

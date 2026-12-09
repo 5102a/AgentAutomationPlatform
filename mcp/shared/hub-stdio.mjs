@@ -54,6 +54,14 @@ const NON_FALLBACK_NON_PENALTY_CODES = new Set([
 ]);
 
 export const ADVANCED_TOPICS = {
+  'browser.session': {
+    summary: '在 browser_task（以及独立 browser_extract/browser_batch/browser_inspect）中跨调用保留常驻 Tab 并复用页面状态（DOM、sessionStorage、大文件上传进度等）：传 keepSession: true（默认空闲 180 秒 = 180000ms 后自动关闭回收）或自定义 sessionTtlMs（5000..7200000ms，即 5 秒..2 小时，传 sessionTtlMs 自动开启保活）；后续调用传返回的 sessionId（startUrl 可省略，复用期间自动刷新倒计时），最后一步传 keepSession: false 立即关闭回收',
+    example: {
+      start: { startUrl: 'https://studio.youtube.com', goal: '选择视频开始上传并保持标签页常驻', keepSession: true, sessionTtlMs: 1800000 },
+      followUp: { sessionId: 'tab_xxxxxxxxxxxx', goal: '检查上传进度并补全标题与简介' },
+      finish: { sessionId: 'tab_xxxxxxxxxxxx', goal: '点击保存并核验结果', keepSession: false },
+    },
+  },
   'browser.mock': {
     summary: '在 browser_task 的 advanced.mockRoutes 中拦截或改写接口返回',
     example: {
@@ -733,13 +741,19 @@ export async function tryBrowserRecipeFastPath({
 
   // 若首步 goto 与 startUrl 同源同路径且同查询串，剔除冗余导航并在断言评估时重映射索引 -1
   let strippedLeadingGoto = false;
-  if (renderedSteps.length > 1 && renderedSteps[0]?.op === 'goto' && isSameUrlOriginAndPath(renderedSteps[0].url, args.startUrl)) {
+  if (args.startUrl && renderedSteps.length > 1 && renderedSteps[0]?.op === 'goto' && isSameUrlOriginAndPath(renderedSteps[0].url, args.startUrl)) {
     renderedSteps = renderedSteps.slice(1);
     strippedLeadingGoto = true;
   }
 
+  const effSessionId = args.sessionId ?? adv?.sessionId;
+  const effKeepSession = args.keepSession ?? adv?.keepSession;
+  const effSessionTtlMs = args.sessionTtlMs ?? adv?.sessionTtlMs;
   const buildBatchArgs = extraAuth => ({
-    startUrl: args.startUrl,
+    ...(args.startUrl ? { startUrl: args.startUrl } : {}),
+    ...(effSessionId !== undefined ? { sessionId: effSessionId } : {}),
+    ...(effKeepSession !== undefined ? { keepSession: effKeepSession } : {}),
+    ...(effSessionTtlMs !== undefined ? { sessionTtlMs: effSessionTtlMs } : {}),
     steps: renderedSteps,
     ...(args.provider ? { provider: args.provider } : {}),
     ...(adv?.lanePreset !== undefined ? { lanePreset: adv.lanePreset } : {}),

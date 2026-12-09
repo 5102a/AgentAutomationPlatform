@@ -38,6 +38,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { registerDirectBrowserTools } from './direct-tools.mjs';
+import { createEphemeralTabPool, DEFAULT_IDLE_TTL_MS, MAX_IDLE_TTL_MS, MIN_IDLE_TTL_MS } from './ephemeral-tab-pool.mjs';
 import { resolveBrowserConfigPath } from '../shared/aap-paths.mjs';
 import {
   isGatewayUnavailableError,
@@ -94,6 +95,20 @@ const server = new McpServer({
 });
 const transport = new StdioServerTransport();
 const tasks = new AbortController();
+const notifySupervisorSessionLease = summary => {
+  if (process.env.AAP_MCP_SUPERVISED !== '1') return;
+  void server.server.notification({
+    method: 'notifications/aap/session_lease',
+    params: summary,
+  }).catch(() => {});
+};
+const tabPool = createEphemeralTabPool({
+  defaultTtlMs: DEFAULT_IDLE_TTL_MS,
+  maxTtlMs: MAX_IDLE_TTL_MS,
+  maxSessions: 24,
+  onChange: notifySupervisorSessionLease,
+});
+tasks.signal.addEventListener('abort', () => { void tabPool.closeAll(); }, { once: true });
 
 const baseEnv = buildBaseEnv(process.env);
 const bridge = path.join(root, '..', 'stdio.pyw');
@@ -246,7 +261,10 @@ server.registerTool('browser_task', {
   ].join(' '),
   inputSchema: {
     goal: z.string().trim().min(1).max(4000).describe('The intended browser task and the desired result'),
-    startUrl: startUrl.describe('HTTP or HTTPS page at which to start'),
+    startUrl: startUrl.optional().describe('HTTP or HTTPS page at which to start (required unless reusing an active sessionId; when sessionId is provided and startUrl is omitted or matches the current URL, keeps the tab as-is without reloading).'),
+    sessionId: z.string().trim().min(4).max(64).optional().describe('Reuse an active resident tab session returned by a previous keepSession=true or sessionTtlMs call (zero reopen overhead; preserves DOM, sessionStorage, and in-progress uploads).'),
+    keepSession: z.boolean().optional().describe('Keep the task tab alive and reusable in memory after this call (default false for new tabs; defaults to true when sessionTtlMs is provided or when reusing an existing sessionId unless explicitly set to false). Auto-reclaimed after idle TTL (default 180000ms = 180s).'),
+    sessionTtlMs: z.number().int().min(MIN_IDLE_TTL_MS).max(MAX_IDLE_TTL_MS).optional().describe('Custom idle keep-alive duration in milliseconds for the resident tab session (default 180000 = 180s; range 5000..7200000 = 5s..2h). Passing sessionTtlMs automatically enables keepSession unless keepSession=false.'),
     recoveryHint: z.string().trim().min(1).max(1200).optional().describe('Fresh evidence or an alternate observed route from the caller. Keep the original goal and operation ID for recovery.'),
     mode: z.enum(['auto', 'readonly', 'interactive']).optional().describe('Execution mode: auto (default, recommended for most read and write tasks, including clicking SPA tabs/filters/pagination), readonly (strict zero-click/zero-form-input mode; allows snapshot, follow, scroll, hover, and navigation keys like Escape/PageDown/Arrow* only, and defaults to 3 independent parallel lanes with best/merged synthesis unless parallel.instances is set to 1), interactive (explicit full atomic actions).'),
     guideMode: z.enum(['off', 'narrate', 'copilot']).optional().describe('Real-time in-tab onboarding guide overlay mode: off (default), narrate (highlight each automated step so screenshots/videos include onboarding callouts), or copilot (human-in-the-loop: highlight target and wait for human click/Next before advancing).'),
@@ -279,7 +297,7 @@ server.registerTool('browser_task', {
       instances: z.number().int().min(1).max(3),
       strategy: z.enum(['auto', 'race', 'verify', 'merge']).default('merge').describe('merge (default) runs all replicas independently, early-exits on majority consensus, or synthesizes the best/merged result from all successful replicas and partial findings. auto hedges a stalled read, or requires a majority for mixed preparation. race returns the first completed replica. verify requires a strict majority.'),
       readOnlyGoal: z.string().trim().min(1).max(4000).optional().describe('For mixed work, specify the read-only preparation goal. Only one worker executes the main goal after preparation succeeds.'),
-    }).optional().describe('Independent read-only replicas. Automatically defaults to {instances: 3, strategy: "merge"} for side-effect-free mode="readonly" tasks (set instances: 1 to force single-lane). Supports both isolated headless browsers and isolated background tabs in a paired Chrome profile. The goal is read-only unless readOnlyGoal is supplied. Foreground, keepOpen, guideMode, recording and download-directory options apply to single execution.'),
+    }).optional().describe('Independent read-only replicas. Automatically defaults to {instances: 3, strategy: "merge"} for side-effect-free mode="readonly" tasks (set instances: 1 to force single-lane). Supports both isolated headless browsers and isolated background tabs in a paired Chrome profile. The goal is read-only unless readOnlyGoal is supplied. Foreground, keepOpen, sessionId, keepSession, sessionTtlMs, guideMode, recording and download-directory options apply to single execution.'),
   },
 }, runBrowserTaskRequest);
 
@@ -342,6 +360,79 @@ function checkedTask(args, extra, options) {
 }
 
 async function runBrowserTaskRequest({ parallel, lanePreset, laneHeaders, laneUrlPrefixes, mockRoutes, ...args }, extra) {
+  const incomingSessionId = args.sessionId?.trim() || null;
+  const effectiveKeepSession = args.keepSession !== undefined
+    ? Boolean(args.keepSession)
+    : (args.sessionTtlMs !== undefined || Boolean(incomingSessionId));
+  if (!args.startUrl && !incomingSessionId) {
+    return failedBrowserTask(browserFailure('INVALID_EXECUTION_SCOPE', 'input', 'browser_task requires either startUrl or an active sessionId.',
+      'agent', 'Provide startUrl for a new task tab, or pass an active sessionId returned by a previous keepSession=true/sessionTtlMs call.'));
+  }
+  if (args.keepOpen && effectiveKeepSession) {
+    return failedBrowserTask(browserFailure('INVALID_EXECUTION_SCOPE', 'input', 'keepOpen and keepSession/sessionTtlMs are mutually exclusive.',
+      'agent', 'Use keepSession/sessionTtlMs for a reusable resident tab with auto-reclaim TTL, or keepOpen=true to detach CDP permanently.'));
+  }
+  if (args.dryRun && effectiveKeepSession) {
+    return failedBrowserTask(browserFailure('INVALID_EXECUTION_SCOPE', 'input', 'dryRun cannot be combined with keepSession or sessionTtlMs.',
+      'agent', 'Remove keepSession/sessionTtlMs when running a dryRun write preview.'));
+  }
+  if (incomingSessionId) {
+    if (args.session === 'isolated') {
+      return failedBrowserTask(browserFailure('INVALID_EXECUTION_SCOPE', 'input', 'Reusing a resident tab sessionId requires a paired Chrome Profile (not supported in isolated mode).',
+        'agent', 'Remove session="isolated" or omit sessionId to start a fresh isolated session.'));
+    }
+    const reuseConflicts = [];
+    if (lanePreset) reuseConflicts.push('lanePreset');
+    if (laneHeaders) reuseConflicts.push('laneHeaders');
+    if (laneUrlPrefixes) reuseConflicts.push('laneUrlPrefixes');
+    if (Array.isArray(mockRoutes) && mockRoutes.length > 0) reuseConflicts.push('mockRoutes');
+    if (args.dryRun) reuseConflicts.push('dryRun');
+    if (reuseConflicts.length > 0) {
+      return failedBrowserTask(browserFailure('SESSION_REUSE_OPTION_CONFLICT', 'input',
+        `Cannot apply ${reuseConflicts.join(', ')} when reusing an existing sessionId.`,
+        'agent', 'Omit sessionId and pass startUrl to open a fresh tab with custom laneHeaders, mockRoutes, or dryRun.'));
+    }
+    const peeked = tabPool.peek(incomingSessionId);
+    if (!peeked) {
+      if (tabPool.has(incomingSessionId)) await tabPool.close(incomingSessionId).catch(() => {});
+      return failedBrowserTask(browserFailure('TAB_SESSION_EXPIRED', 'browser',
+        `Session "${incomingSessionId}" does not exist or was auto-reclaimed after idle timeout.`,
+        'agent', 'Omit sessionId and call browser_task with startUrl and keepSession=true (or custom sessionTtlMs) to open a fresh resident tab.'));
+    }
+    if (peeked.busy) {
+      return failedBrowserTask(browserFailure('TAB_SESSION_BUSY', 'browser',
+        `Session "${incomingSessionId}" is currently executing another command.`,
+        'agent', 'Wait for the in-flight call on this sessionId to finish before reusing it.'));
+    }
+    if (args.provider && peeked.selected?.name && args.provider !== peeked.selected.name) {
+      return failedBrowserTask(browserFailure('SESSION_REUSE_OPTION_CONFLICT', 'input',
+        `Session "${incomingSessionId}" belongs to paired Chrome profile "${peeked.selected.name}", not "${args.provider}".`,
+        'agent', `Pass provider="${peeked.selected.name}" (or omit provider) when reusing this sessionId.`));
+    }
+    if (peeked.shieldMode && args.mode !== 'readonly') {
+      return failedBrowserTask(browserFailure('SESSION_REUSE_OPTION_CONFLICT', 'input',
+        `Session "${incomingSessionId}" has an active ${peeked.shieldMode} network write shield and cannot run non-readonly browser_task.`,
+        'agent', 'Use mode="readonly" on this sessionId, or omit sessionId and pass startUrl to open a clean writable tab.'));
+    }
+    const effectiveStartUrl = args.startUrl || peeked.url;
+    if (!effectiveStartUrl || !startUrl.safeParse(effectiveStartUrl).success) {
+      return failedBrowserTask(browserFailure('INVALID_EXECUTION_SCOPE', 'input',
+        `Reused session "${incomingSessionId}" does not currently hold an HTTP(S) page URL.`,
+        'agent', 'Provide an explicit HTTP(S) startUrl alongside sessionId.'));
+    }
+    const explicitParallelCheck = resolveEffectiveParallel(args, parallel, config, { paired: true });
+    if (explicitParallelCheck) {
+      const conflicts = readReplicaConflicts(args);
+      return failedBrowserTask(browserFailure('INVALID_EXECUTION_SCOPE', 'input',
+        `Read replicas cannot honor: ${conflicts.length ? conflicts.join(', ') : 'sessionId'}.`,
+        'agent', 'Set parallel.instances to 1 or omit parallel when reusing a resident sessionId.'));
+    }
+    return checkedTask(
+      { ...args, startUrl: effectiveStartUrl, sessionId: incomingSessionId },
+      extra,
+      { selected: peeked.selected, explicitStartUrl: args.startUrl },
+    );
+  }
   const latestConfig = (await readState(configFile).catch(() => null)) ?? config;
   let lane;
   try {
@@ -518,9 +609,80 @@ function profileUnavailable(traceId) {
     'agent', 'Call browser_profiles; choose an authorized paired profile, or use an isolated session if login is unnecessary.'), traceId);
 }
 
-async function runBrowserTask({ goal, startUrl, mode = 'auto', guideMode = 'off', operation, recoveryHint, foreground = false, dialogPolicy, viewport, colorScheme, downloadDir, recordVideo, humanize, session = 'auto', provider, keepOpen = false, screenshotDir, returnImages = true, visualFidelity, referenceImages, dryRun = false, timeoutMs }, extra, { readOnly = false, preparation, progress, trace, guard, traceMeta = {}, authContext = null, laneHeaders, lanePreset, laneUrlPrefixes, mockRoutes, selected, failoverFrom } = {}) {
+async function runBrowserTask({ goal, startUrl, sessionId, keepSession, sessionTtlMs, mode = 'auto', guideMode = 'off', operation, recoveryHint, foreground = false, dialogPolicy, viewport, colorScheme, downloadDir, recordVideo, humanize, session = 'auto', provider, keepOpen = false, screenshotDir, returnImages = true, visualFidelity, referenceImages, dryRun = false, timeoutMs }, extra, { readOnly = false, preparation, progress, trace, guard, traceMeta = {}, authContext = null, laneHeaders, lanePreset, laneUrlPrefixes, mockRoutes, selected, failoverFrom, explicitStartUrl } = {}) {
   const started = performance.now();
   const startedAt = Date.now();
+  const incomingSessionId = sessionId?.trim() || null;
+  const effectiveKeepSession = keepSession !== undefined
+    ? Boolean(keepSession)
+    : (sessionTtlMs !== undefined || Boolean(incomingSessionId));
+  let checkedOutSession = null;
+  let activePoolSessionId = incomingSessionId;
+  let checkedOutFromPool = false;
+  let sessionReused = false;
+  let poolSettled = false;
+  let poolCleanupResult = null;
+  let hasWriteGate = false;
+  const buildSessionFields = cleanupInfo => (
+    cleanupInfo?.status === 'kept_alive'
+      ? {
+          sessionId: cleanupInfo.sessionId,
+          sessionTtlMs: cleanupInfo.idleTtlMs,
+          sessionExpiresAt: new Date(cleanupInfo.expiresAt).toISOString(),
+          ...(sessionReused ? { sessionReused: true } : {}),
+        }
+      : (sessionReused ? { sessionReused: true } : {})
+  );
+  const finalizePoolSession = async (sessionObj, { forceClose = false } = {}) => {
+    if (poolSettled) return poolCleanupResult ?? { status: 'closed' };
+    poolSettled = true;
+    const processShuttingDown = tasks.signal.aborted;
+    const hasUncertainWrite = Boolean(guard?.uncertain?.());
+    const hasWriteLockOnTab = Boolean(dryRun || hasWriteGate);
+    const canKeepAlive = effectiveKeepSession
+      && !keepOpen
+      && !processShuttingDown
+      && !hasUncertainWrite
+      && !hasWriteLockOnTab
+      && Boolean(sessionObj)
+      && !sessionObj.isTransportClosed?.();
+    if (checkedOutFromPool && activePoolSessionId) {
+      checkedOutFromPool = false;
+      if (canKeepAlive) {
+        poolCleanupResult = await tabPool.release(activePoolSessionId, { close: false, ttlMs: sessionTtlMs });
+        return poolCleanupResult;
+      }
+      poolCleanupResult = await tabPool.release(activePoolSessionId, { close: true });
+      return poolCleanupResult;
+    }
+    if (canKeepAlive && sessionObj) {
+      try {
+        const reg = await tabPool.register({
+          session: sessionObj,
+          selected,
+          ttlMs: sessionTtlMs,
+          shieldMode: null,
+        });
+        activePoolSessionId = reg.sessionId;
+        poolCleanupResult = {
+          status: 'kept_alive',
+          sessionId: reg.sessionId,
+          idleTtlMs: reg.idleTtlMs,
+          expiresAt: reg.expiresAt,
+        };
+        return poolCleanupResult;
+      } catch {
+        poolCleanupResult = await sessionObj.finish(false).catch(() => ({ status: 'unverified' }));
+        return poolCleanupResult;
+      }
+    }
+    if (sessionObj) {
+      poolCleanupResult = await sessionObj.finish(!forceClose && keepOpen);
+      return poolCleanupResult;
+    }
+    poolCleanupResult = { status: 'not-opened' };
+    return poolCleanupResult;
+  };
   const latestConfig = (await readState(configFile).catch(() => null)) ?? config;
   const effectiveVisualFidelity = (visualFidelity ?? process.env.AAP_BROWSER_VISUAL_FIDELITY ?? latestConfig.visualFidelity ?? 'standard').trim().toLowerCase() === 'high'
     ? 'high'
@@ -611,8 +773,8 @@ async function runBrowserTask({ goal, startUrl, mode = 'auto', guideMode = 'off'
   if (laneUrlPrefixes && !selected) {
     return failedBrowserTask(browserFailure('INVALID_EXECUTION_SCOPE', 'input', 'Scoped lane headers require paired Chrome.', 'agent', 'Use a paired Chrome profile for laneUrlPrefixes.'), trace?.id);
   }
-  if (!selected && (foreground || keepOpen)) {
-    return failedBrowserTask(browserFailure('INVALID_EXECUTION_SCOPE', 'input', 'Viewing or keeping a task tab requires an already paired Chrome Profile. Isolated sessions run headlessly.', 'agent', 'Use a paired Chrome profile or disable foreground/keepOpen.'), trace?.id);
+  if (!selected && (foreground || keepOpen || effectiveKeepSession || incomingSessionId)) {
+    return failedBrowserTask(browserFailure('INVALID_EXECUTION_SCOPE', 'input', 'Viewing or keeping a task tab (foreground / keepOpen / keepSession / sessionTtlMs / sessionId) requires an already paired Chrome Profile. Isolated sessions run headlessly.', 'agent', 'Use a paired Chrome profile or disable foreground/keepOpen/keepSession.'), trace?.id);
   }
   if (selected && selected.transport !== 'stagehand-native') {
     return failedBrowserTask(browserFailure('INVALID_EXECUTION_SCOPE', 'input', 'Background automation requires AAP Stagehand Runtime pairing for this Chrome Profile.', 'human', 'Pair this Chrome Profile via the AAP Stagehand extension.'), trace?.id);
@@ -774,7 +936,40 @@ async function runBrowserTask({ goal, startUrl, mode = 'auto', guideMode = 'off'
     const effectiveViewport = applyRecordingViewportDpr(viewport || resolvedRecordVideo?.targetViewport, resolvedRecordVideo);
     const effectiveForeground = foreground || guideMode === 'copilot';
     const grantScope = authContext?.grantScope ?? null;
-    const hasWriteGate = Boolean(!dryRun && selected && grantScope?.allowedWrites?.length > 0);
+    hasWriteGate = Boolean(!dryRun && selected && grantScope?.allowedWrites?.length > 0);
+    if (incomingSessionId && hasWriteGate) {
+      return failedBrowserTask(browserFailure('SESSION_REUSE_OPTION_CONFLICT', 'input',
+        'Cannot attach an Authorized Write-Gate onto a reused sessionId.',
+        'agent', 'Omit sessionId and pass startUrl to open a clean shielded tab for this authorized write.'), trace?.id);
+    }
+    if (incomingSessionId) {
+      let checked;
+      try {
+        checked = tabPool.checkout(incomingSessionId);
+      } catch (poolErr) {
+        const code = poolErr?.code === 'TAB_SESSION_BUSY' ? 'TAB_SESSION_BUSY' : 'TAB_SESSION_EXPIRED';
+        return failedBrowserTask(browserFailure(code, 'browser', String(poolErr?.message || poolErr),
+          'agent', code === 'TAB_SESSION_BUSY'
+            ? 'Wait for the in-flight call on this sessionId to finish before reusing it.'
+            : 'Omit sessionId and call browser_task with startUrl and keepSession=true (or custom sessionTtlMs) to open a fresh resident tab.'), trace?.id);
+      }
+      checkedOutSession = checked.session;
+      checkedOutFromPool = true;
+      sessionReused = true;
+      if (provider && checked.selected?.name && provider !== checked.selected.name) {
+        await finalizePoolSession(checkedOutSession, { forceClose: false });
+        return failedBrowserTask(browserFailure('SESSION_REUSE_OPTION_CONFLICT', 'input',
+          `Session "${incomingSessionId}" belongs to paired Chrome profile "${checked.selected.name}", not "${provider}".`,
+          'agent', `Pass provider="${checked.selected.name}" (or omit provider) when reusing this sessionId.`), trace?.id);
+      }
+      if (checked.shieldMode && mode !== 'readonly') {
+        await finalizePoolSession(checkedOutSession, { forceClose: false });
+        return failedBrowserTask(browserFailure('SESSION_REUSE_OPTION_CONFLICT', 'input',
+          `Session "${incomingSessionId}" has an active ${checked.shieldMode} write shield and cannot run non-readonly browser_task.`,
+          'agent', 'Use mode="readonly" on this sessionId, or omit sessionId and pass startUrl to open a clean writable tab.'), trace?.id);
+      }
+      selected = checked.selected;
+    }
     const effectiveOrigins = selected
       ? [...new Set([...(selected.origins ?? []), ...(grantScope?.allowExtraOrigins ?? [])])]
       : [];
@@ -786,6 +981,8 @@ async function runBrowserTask({ goal, startUrl, mode = 'auto', guideMode = 'off'
     const existing = selected ? {
       name: selected.name, profileDirectoryName: selected.profileDirectoryName, origins: effectiveOrigins, startUrl,
       configFile, keepOpen, guard, trace, allowBatch,
+      ...(checkedOutSession ? { reusedSession: checkedOutSession, explicitStartUrl } : {}),
+      ...((effectiveKeepSession || checkedOutFromPool) ? { onFinishSession: finalizePoolSession } : {}),
       deadlineAt: startedAt + budget.budgetMs,
       budgetMs: budget.budgetMs,
       screenshotDir: resolvedScreenshotDir,
@@ -961,6 +1158,7 @@ async function runBrowserTask({ goal, startUrl, mode = 'auto', guideMode = 'off'
       const tabCleanupPoint = await browser.finish();
       const pointPayload = {
         ...earlyPointApproval,
+        ...buildSessionFields(tabCleanupPoint),
         ...(trace && { traceId: trace.id }),
         sources: [...browserSources],
         tabCleanup: tabCleanupPoint,
@@ -1039,6 +1237,7 @@ async function runBrowserTask({ goal, startUrl, mode = 'auto', guideMode = 'off'
       || (parsedOutput.completed !== false && !blocked && hasNonEmptyAnswer);
     const output = {
       ...(tabCleanup && { tabCleanup }),
+      ...buildSessionFields(tabCleanup),
       ...(screenshots.length > 0 && { screenshots }),
       ...(downloadArtifacts.length > 0 && { downloadArtifacts }),
       ...(recording && { recording }),
@@ -1134,11 +1333,14 @@ async function runBrowserTask({ goal, startUrl, mode = 'auto', guideMode = 'off'
         };
       }
     }
-    const tabCleanup = await browser?.finish(signal.aborted).catch(() => ({ status: 'unverified' }));
+    const tabCleanup = browser
+      ? await browser.finish(signal.aborted).catch(() => ({ status: 'unverified' }))
+      : (checkedOutFromPool ? await finalizePoolSession(checkedOutSession, { forceClose: tasks.signal.aborted }).catch(() => ({ status: 'unverified' })) : undefined);
     const pendingPointApproval = !isCallerCancel ? browser?.pendingPointApproval?.() : null;
     if (pendingPointApproval) {
       const pointPayload = {
         ...pendingPointApproval,
+        ...buildSessionFields(tabCleanup),
         ...(trace && { traceId: trace.id }),
         sources: [...browserSources],
         tabCleanup,
@@ -1183,6 +1385,7 @@ async function runBrowserTask({ goal, startUrl, mode = 'auto', guideMode = 'off'
       }
       const originPayload = {
         status: 'approval_required',
+        ...buildSessionFields(tabCleanup),
         ...(trace && { traceId: trace.id }),
         operationId: opId,
         approvalId: ticket.approvalId,
@@ -1313,6 +1516,7 @@ async function runBrowserTask({ goal, startUrl, mode = 'auto', guideMode = 'off'
     }
     const artifacts = browser?.downloadArtifacts?.() ?? [];
     return failedBrowserTask(failure, trace?.id, {
+      ...buildSessionFields(tabCleanup),
       tabCleanup,
       budget,
       ...(artifacts.length > 0 && { downloadArtifacts: artifacts }),
@@ -1324,7 +1528,12 @@ async function runBrowserTask({ goal, startUrl, mode = 'auto', guideMode = 'off'
     signal.removeEventListener('abort', stopTask);
     clearInterval(heartbeat);
     clearInterval(idleWatchdog);
-    await browser?.finish().catch(() => {});
+    if (browser) {
+      await browser.finish().catch(() => {});
+    }
+    if (!poolSettled && checkedOutFromPool && activePoolSessionId) {
+      await finalizePoolSession(checkedOutSession, { forceClose: tasks.signal.aborted }).catch(() => {});
+    }
     /**
      * 任务 workspace 清理。
      *
@@ -1355,6 +1564,7 @@ registerDirectBrowserTools({
   schemas: { startUrl, mockRouteSchema, viewportSchema, clipRectSchema, colorSchemeSchema, recordVideoSchema, humanizeSchema },
   compactDiagnostics,
   summarizeDiagnosticsCounts,
+  tabPool,
 });
 
 server.server.onclose = () => {

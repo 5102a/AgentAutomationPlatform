@@ -51,8 +51,10 @@
 - **有副作用红线不变**：一旦受保护写操作已派发且结果不确定，仍严格阻断盲目重放并走权威对账。
 
 ### 5. 动态任务执行策略
-- 按任务语义、步数特征与运行模式动态计算时间预算、空闲看门狗与最大轮次（`simple` / `standard` / `complex`）。
-- 并发策略按场景切换：`race`（竞速降延迟）、`verify`（JSON 归一化多数一致防幻觉）、`auto`（慢首屏/5xx 自动补路）、`readOnlyGoal`（并发预查 + 单实例执行）。
+- **动态任务执行策略与常驻 Tab 会话复用**：
+  - 按任务语义、步数特征与运行模式动态计算时间预算、空闲看门狗与最大轮次（`simple` / `standard` / `complex`）。
+  - 并发策略按场景切换：`race`（竞速降延迟）、`verify`（JSON 归一化多数一致防幻觉）、`auto`（慢首屏/5xx 自动补路）、`readOnlyGoal`（并发预查 + 单实例执行）。
+  - **可自定义常驻时长的 Tab 会话复用（`keepSession` / `sessionTtlMs` / `sessionId`）**：`browser_task` 与直连工具（`browser_extract`/`browser_batch`/`browser_inspect`）共享内存级 `ephemeral-tab-pool`（零落盘、按 `sessionId` 互斥、跨会话并发）；开启 `keepSession: true` 或直接传 `sessionTtlMs` 后，任务结束不关 Tab、不断开 CDP 并返回 `sessionId`/`sessionTtlMs`/`sessionExpiresAt`，**默认空闲常驻 180 秒（`180000`ms）**，支持自定义传入 **`5000`–`7200000`ms（5 秒–2 小时）**；后续 `browser_task` 传入 `sessionId`（可省略 `startUrl`）零重载原地接续（保留 DOM、`sessionStorage`、进行中的大文件上传进度，默认自动延续并刷新倒计时，最后一步传 `keepSession: false` 立即关闭回收）；任务超时/失败时只要 Tab 仍存活且无不确定写副作用，继续保活返回 `sessionId` 供无损续跑；同时通过内部租约通知自动推迟 `supervisor.mjs` 空闲休眠直至常驻会话到期或释放，守住空闲态 0 常驻红线。
 
 ### 6. 去重、多维度、可持续演进的端到端评测库
 - 真实端到端任务清单维护在 [benchmarks/tasks.json](../mcp/browser_task/benchmarks/tasks.json)，运行器与维度去重守卫在 [benchmarks/run.mjs](../mcp/browser_task/benchmarks/run.mjs)。

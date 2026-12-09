@@ -320,7 +320,7 @@ export function synthesizeReadReplicaResults(jobs) {
   };
 }
 
-export function readReplicaConflicts({ foreground, keepOpen, guideMode, recordVideo, humanize, downloadDir }) {
+export function readReplicaConflicts({ foreground, keepOpen, sessionId, keepSession, sessionTtlMs, guideMode, recordVideo, humanize, downloadDir }) {
   const humanizeActive = Boolean(
     humanize === true
     || (typeof humanize === 'string' && humanize !== 'off' && humanize !== 'false')
@@ -329,6 +329,9 @@ export function readReplicaConflicts({ foreground, keepOpen, guideMode, recordVi
   return [
     foreground && 'foreground',
     keepOpen && 'keepOpen',
+    sessionId?.trim() && 'sessionId',
+    keepSession && 'keepSession',
+    sessionTtlMs !== undefined && 'sessionTtlMs',
     guideMode && guideMode !== 'off' && 'guideMode',
     recordVideo && recordVideo.enabled !== false && 'recordVideo',
     humanizeActive && 'humanize',

@@ -2180,3 +2180,109 @@ test('Bounded delegated execution: grantScope validation, noise-invariant digest
   assert.match(elicitedMessages[0], /精确点位/);
   assert.match(elicitedMessages[0], /POST https:\/\/shop\.test\/api\/orders\/101\/pay/);
 });
+
+test('Hub browser_task forwards resident tab sessionId/keepSession/sessionTtlMs (top-level & advanced), supports optional startUrl on reuse, and gates session_lease notifications', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'aap-hub-session-'));
+  let kernel = null;
+  let hub = null;
+  try {
+    const env = { ...process.env, AAP_DATA_DIR: dir, AAP_MCP_SUPERVISED: '1' };
+    kernel = openStateKernel({ env });
+    const calls = [];
+    hub = createAapHub({
+      kernel,
+      env,
+      callDownstream: async (kind, tool, args) => {
+        calls.push({ kind, tool, args });
+        const payload = {
+          ok: true,
+          answer: 'ok',
+          sessionId: args.sessionId || 'tab_hub123456789',
+          sessionTtlMs: args.sessionTtlMs ?? 180_000,
+          tabCleanup: args.keepSession === false
+            ? { status: 'closed' }
+            : { status: 'kept_alive', sessionId: args.sessionId || 'tab_hub123456789', idleTtlMs: args.sessionTtlMs ?? 180_000, expiresAt: Date.now() + (args.sessionTtlMs ?? 180_000) },
+        };
+        return { content: [{ type: 'text', text: JSON.stringify(payload) }], structuredContent: payload };
+      },
+      probeGateway: async () => ({ available: true }),
+    });
+
+    // Schema 检查：startUrl 可选，顶层包含 sessionId/keepSession/sessionTtlMs
+    const toolsList = (await hub.handleJsonRpc({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} })).result.tools;
+    const bt = toolsList.find(t => t.name === 'browser_task');
+    assert.deepEqual(bt.inputSchema.required, ['goal']);
+    assert.ok(bt.inputSchema.properties.sessionId);
+    assert.ok(bt.inputSchema.properties.keepSession);
+    assert.ok(bt.inputSchema.properties.sessionTtlMs);
+
+    // 1. 顶层传 keepSession + 自定义 sessionTtlMs (600s)
+    const r1 = (await hub.handleJsonRpc({
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'tools/call',
+      params: {
+        name: 'browser_task',
+        arguments: {
+          goal: '上传视频并保留页面',
+          startUrl: 'https://studio.example/upload',
+          keepSession: true,
+          sessionTtlMs: 600_000,
+        },
+      },
+    })).result;
+    assert.equal(r1.isError, undefined);
+    assert.equal(calls[0].args.keepSession, true);
+    assert.equal(calls[0].args.sessionTtlMs, 600_000);
+    assert.equal(calls[0].args.startUrl, 'https://studio.example/upload');
+
+    // 2. 复用 sessionId 且省略 startUrl（不注入 undefined startUrl）
+    const r2 = (await hub.handleJsonRpc({
+      jsonrpc: '2.0',
+      id: 3,
+      method: 'tools/call',
+      params: {
+        name: 'browser_task',
+        arguments: {
+          goal: '检查上传进度',
+          sessionId: 'tab_hub123456789',
+        },
+      },
+    })).result;
+    assert.equal(r2.isError, undefined);
+    assert.equal(calls[1].args.sessionId, 'tab_hub123456789');
+    assert.equal('startUrl' in calls[1].args, false);
+
+    // 3. 通过 advanced 传入也能透传（顶层优先）
+    await hub.handleJsonRpc({
+      jsonrpc: '2.0',
+      id: 4,
+      method: 'tools/call',
+      params: {
+        name: 'browser_task',
+        arguments: {
+          goal: '最后一步并关闭',
+          advanced: { sessionId: 'tab_hub123456789', keepSession: false, sessionTtlMs: 900_000 },
+        },
+      },
+    });
+    assert.equal(calls[2].args.sessionId, 'tab_hub123456789');
+    assert.equal(calls[2].args.keepSession, false);
+    assert.equal(calls[2].args.sessionTtlMs, 900_000);
+
+    // 4. aap_discover(topic='browser.session') 返回常驻会话使用手册
+    const disc = (await hub.handleJsonRpc({
+      jsonrpc: '2.0',
+      id: 5,
+      method: 'tools/call',
+      params: { name: 'aap_discover', arguments: { topic: 'browser.session' } },
+    })).result;
+    assert.equal(disc.isError, undefined);
+    assert.match(disc.structuredContent.summary, /180/);
+    assert.match(disc.structuredContent.summary, /sessionTtlMs/);
+  } finally {
+    await hub?.close().catch(() => {});
+    kernel?.close?.();
+    await rm(dir, { recursive: true, force: true }).catch(() => {});
+  }
+});
