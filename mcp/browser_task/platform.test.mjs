@@ -99,22 +99,40 @@ test('resolveDefaultChrome detects macOS, Linux, and Windows paths', () => {
   );
 });
 
-test('resolveGatewayConfig preserves AsterGate defaults and supports custom gateway overrides', () => {
-  assert.deepEqual(resolveGatewayConfig({}), {
-    model: DEFAULT_MODEL,
-    gatewayUrl: DEFAULT_GATEWAY_URL,
-    route: DEFAULT_MODEL,
+test('resolveGatewayConfig uses standard Anthropic defaults and supports env/local overrides', () => {
+  const cleanEnv = {};
+  const defaults = resolveGatewayConfig({}, cleanEnv);
+  assert.equal(defaults.model, DEFAULT_MODEL);
+  assert.equal(defaults.gatewayUrl, DEFAULT_GATEWAY_URL);
+  assert.equal(defaults.route, DEFAULT_MODEL);
+  assert.equal(defaults.configured, false);
+
+  const fromAnthropicEnv = resolveGatewayConfig({}, {
+    ANTHROPIC_BASE_URL: 'https://proxy.example.com',
+    ANTHROPIC_MODEL: 'claude-haiku-4-5',
+    ANTHROPIC_API_KEY: 'sk-test',
   });
-  assert.deepEqual(
-    resolveGatewayConfig({ gatewayUrl: 'https://api.example.com/v1/messages', model: 'claude-sonnet-4-5' }),
-    {
-      model: 'claude-sonnet-4-5',
-      gatewayUrl: 'https://api.example.com/v1/messages',
-      route: 'claude-sonnet-4-5',
-    },
+  assert.equal(fromAnthropicEnv.gatewayUrl, 'https://proxy.example.com/v1/messages');
+  assert.equal(fromAnthropicEnv.model, 'claude-haiku-4-5');
+  assert.equal(fromAnthropicEnv.configured, true);
+
+  // Explicit local.json overrides ambient ANTHROPIC_* env, while AAP_* env overrides local.json
+  const fromLocal = resolveGatewayConfig(
+    { gatewayUrl: 'http://127.0.0.1:9000/v1/messages', model: 'local-fast-model' },
+    { ANTHROPIC_BASE_URL: 'https://proxy.example.com', ANTHROPIC_MODEL: 'claude-haiku-4-5' },
   );
+  assert.equal(fromLocal.gatewayUrl, 'http://127.0.0.1:9000/v1/messages');
+  assert.equal(fromLocal.model, 'local-fast-model');
+
+  const fromAapEnv = resolveGatewayConfig(
+    { gatewayUrl: 'http://127.0.0.1:9000/v1/messages', model: 'local-fast-model' },
+    { AAP_GATEWAY_URL: 'https://api.example.com/v1', AAP_MODEL: 'custom-model' },
+  );
+  assert.equal(fromAapEnv.gatewayUrl, 'https://api.example.com/v1/messages');
+  assert.equal(fromAapEnv.model, 'custom-model');
+
   assert.throws(
-    () => resolveGatewayConfig({ gatewayUrl: 'http://user:pass@127.0.0.1:18082/v1/messages' }),
+    () => resolveGatewayConfig({ gatewayUrl: 'http://user:pass@127.0.0.1:9000/v1/messages' }, cleanEnv),
     /credentials/,
   );
 });
@@ -278,18 +296,18 @@ test('buildHeadlessChromeArgs and Linux NativeMessagingDirs support persistent h
 test('restartProfileWithSessionCookies preserves only session cookies across restart and tolerates offline profiles', async () => {
   const order = [];
   let reimported = null;
-  const onlineRes = await restartProfileWithSessionCookies('ai-bytedance', {
-    provider: { name: 'ai-bytedance' },
+  const onlineRes = await restartProfileWithSessionCookies('work-profile', {
+    provider: { name: 'work-profile' },
     isOnline: async () => true,
     exportCookies: async () => {
       order.push('export');
       return [
-        { name: 'x_lsc_pcd_token', value: 'tok1', domain: '.larkoffice.com', session: true },
-        { name: 'persistent_id', value: 'p1', domain: '.larkoffice.com', session: false, expires: 1999999999 },
+        { name: 'session_token', value: 'tok1', domain: '.app.example.com', session: true },
+        { name: 'persistent_id', value: 'p1', domain: '.app.example.com', session: false, expires: 1999999999 },
       ];
     },
     stop: async () => { order.push('stop'); },
-    start: async () => { order.push('start'); return { ok: true, name: 'ai-bytedance', pid: 101, port: 23456 }; },
+    start: async () => { order.push('start'); return { ok: true, name: 'work-profile', pid: 101, port: 23456 }; },
     importCookies: async cookies => {
       order.push('import');
       reimported = cookies;
@@ -297,18 +315,18 @@ test('restartProfileWithSessionCookies preserves only session cookies across res
     },
   });
   assert.deepEqual(order, ['export', 'stop', 'start', 'import']);
-  assert.deepEqual(reimported.map(c => c.name), ['x_lsc_pcd_token']);
+  assert.deepEqual(reimported.map(c => c.name), ['session_token']);
   assert.equal(onlineRes.preservedSessionCookies, 1);
   assert.equal(onlineRes.restoredSessionCookies, 1);
 
   // 离线状态不阻断重启
   const offlineOrder = [];
-  const offlineRes = await restartProfileWithSessionCookies('ai-test', {
-    provider: { name: 'ai-test' },
+  const offlineRes = await restartProfileWithSessionCookies('qa-profile', {
+    provider: { name: 'qa-profile' },
     isOnline: async () => false,
     exportCookies: async () => { throw new Error('should not export when offline'); },
     stop: async () => { offlineOrder.push('stop'); },
-    start: async () => { offlineOrder.push('start'); return { ok: true, name: 'ai-test', pid: 102, port: 23457 }; },
+    start: async () => { offlineOrder.push('start'); return { ok: true, name: 'qa-profile', pid: 102, port: 23457 }; },
     importCookies: async () => { throw new Error('should not import when none preserved'); },
   });
   assert.deepEqual(offlineOrder, ['stop', 'start']);
@@ -316,24 +334,31 @@ test('restartProfileWithSessionCookies preserves only session cookies across res
   assert.equal(offlineRes.restoredSessionCookies, 0);
 });
 
-test('session-routing supports wildcard subdomains, Feishu/Lark tenant redirects, and diagnostic error messages', () => {
+test('session-routing supports same-root subdomains, explicit authOrigins, and diagnostic error messages', () => {
   const providers = [
-    { name: 'ai-bytedance', enabled: true, default: true, origins: ['https://ai.feishu.cn'] },
-    { name: 'ai-test', enabled: true, origins: [] },
+    {
+      name: 'work-profile',
+      enabled: true,
+      default: true,
+      origins: ['https://app.acme.test'],
+      authOrigins: ['https://sso.identity-provider.test'],
+    },
+    { name: 'strict-profile', enabled: true, allowSubdomains: false, origins: [] },
   ];
-  const feishuSession = selectSession('https://ai.feishu.cn/drive/home/', 'existing', 'ai-bytedance', providers);
-  assert.equal(isAllowedPageUrl('https://bytedance.larkoffice.com/drive/home/', feishuSession.origins), true);
-  assert.equal(isAllowedPageUrl('https://yikaikaitong.feishu.cn/drive/home/', feishuSession.origins), true);
-  assert.equal(isAllowedPageUrl('https://evil.example.com/', feishuSession.origins), false);
+  const workSession = selectSession('https://app.acme.test/drive/home/', 'existing', 'work-profile', providers);
+  assert.equal(isAllowedPageUrl('https://tenant-a.acme.test/drive/home/', workSession.origins), true);
+  assert.equal(isAllowedPageUrl('https://sso.identity-provider.test/oauth', workSession.origins), true);
+  assert.equal(isAllowedPageUrl('https://evil.example.com/', workSession.origins), false);
   assert.throws(
-    () => assertAllowedPage('https://evil.example.com/phish', feishuSession.origins),
+    () => assertAllowedPage('https://evil.example.com/phish', workSession.origins),
     /actual=https:\/\/evil\.example\.com.*allowed=/,
   );
 
-  // 普通非飞书域名不跨根域放行
-  const genericSession = selectSession('https://example.org/docs', 'existing', 'ai-test', providers);
-  assert.equal(isAllowedPageUrl('https://example.org/other', genericSession.origins), true);
-  assert.equal(isAllowedPageUrl('https://other-site.org/', genericSession.origins), false);
+  // 显式关闭同根域自动通配时仅放行精确 origin
+  const strictSession = selectSession('https://portal.example.org/docs', 'existing', 'strict-profile', providers);
+  assert.equal(isAllowedPageUrl('https://portal.example.org/other', strictSession.origins), true);
+  assert.equal(isAllowedPageUrl('https://sub.example.org/', strictSession.origins), false);
+  assert.equal(isAllowedPageUrl('https://other-site.org/', strictSession.origins), false);
 });
 
 

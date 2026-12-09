@@ -235,7 +235,7 @@ test('aap hub exposes compact <=6KB tool surface, strips goto on browser recipe 
   hub = createAapHub({
     kernel,
     env,
-    probeGateway: async () => ({ available: false, gatewayUrl: 'http://127.0.0.1:18082/v1/messages', reason: 'ECONNREFUSED' }),
+    probeGateway: async () => ({ available: false, gatewayUrl: 'http://127.0.0.1:19999/v1/messages', reason: 'ECONNREFUSED' }),
     sendToClient: msg => {
       emitted.push(msg);
       if (msg.method === 'elicitation/create' && msg.id) {
@@ -722,7 +722,7 @@ test('L2 gateway probe and hub real stdio progress/cancel passthrough work end-t
   srv.close();
   const closedProbe = await probeL2Gateway({ gatewayUrl: `http://127.0.0.1:${openPort}/v1/messages`, timeoutMs: 250 });
   assert.equal(closedProbe.available, false);
-  assert.equal(isGatewayUnavailableError(new Error('connect ECONNREFUSED 127.0.0.1:18082')), true);
+  assert.equal(isGatewayUnavailableError(new Error('connect ECONNREFUSED 127.0.0.1:19999')), true);
   assert.equal(isGatewayUnavailableError(new Error('Gateway credential missing.')), true);
 
   // 2. 真实 stdio 启动 mcp/hub.mjs，验证冷启初始化、11 工具列表与工具调用
@@ -887,7 +887,7 @@ test('P0-P2: dual-locator recipe compilation, step_items_non_empty assertion & H
   const calls = [];
   const hub = createAapHub({
     env,
-    probeGateway: async () => ({ available: false, gatewayUrl: 'http://127.0.0.1:18082/v1/messages' }),
+    probeGateway: async () => ({ available: false, gatewayUrl: 'http://127.0.0.1:19999/v1/messages' }),
     callDownstream: async (domain, toolName, args) => {
       calls.push({ domain, toolName, args });
       if (toolName === 'desktop_inspect') {
@@ -1051,7 +1051,7 @@ test('Direction 3: Recipe JIT lifecycle (skeleton merge, quality score, sliding 
   const hub = createAapHub({
     kernel,
     env,
-    probeGateway: async () => ({ available: false, gatewayUrl: 'http://127.0.0.1:18082/v1/messages' }),
+    probeGateway: async () => ({ available: false, gatewayUrl: 'http://127.0.0.1:19999/v1/messages' }),
     callDownstream: async (_d, _t, args) => ({ structuredContent: { ok: true, args }, content: [{ type: 'text', text: JSON.stringify({ ok: true, args }) }] }),
   });
   t.after(async () => {
@@ -1681,14 +1681,14 @@ test('hub & hub-stdio P0/P1: fast-path guards, query-aware goto remap, desktop_i
   const demoFastRes = await hub.callTool('browser_task', {
     goal: 'Search customer orders',
     startUrl: 'https://portal.test/orders?tab=active',
-    advanced: { recipe: 'search-orders', recipeParams: { q: '123' }, humanize: true, recordVideo: true, lanePreset: 'boe-order', laneHeaders: { 'x-lane': 'fast' } },
+    advanced: { recipe: 'search-orders', recipeParams: { q: '123' }, humanize: true, recordVideo: true, lanePreset: 'staging-order', laneHeaders: { 'x-lane': 'fast' } },
   });
   assert.equal(demoFastRes.isError, undefined);
   assert.equal(calls.length, 1);
   assert.equal(calls[0].toolName, 'browser_batch');
   assert.equal(calls[0].args.humanize, true);
   assert.equal(calls[0].args.recordVideo, true);
-  assert.equal(calls[0].args.lanePreset, 'boe-order');
+  assert.equal(calls[0].args.lanePreset, 'staging-order');
   assert.deepEqual(calls[0].args.laneHeaders, { 'x-lane': 'fast' });
 
   // 4e3. browser_headers tool proxies cleanly to downstream browser MCP and flattens params
@@ -1696,16 +1696,16 @@ test('hub & hub-stdio P0/P1: fast-path guards, query-aware goto remap, desktop_i
   await hub.callTool('browser_headers', {
     op: 'upsert',
     provider: 'work',
-    name: 'boe-order',
-    params: { headers: [{ name: 'x-tt-env', value: 'boe_v1', enabled: true }] },
+    name: 'staging-order',
+    params: { headers: [{ name: 'x-canary-env', value: 'staging_v1', enabled: true }] },
   });
   assert.equal(calls.length, 1);
   assert.equal(calls[0].kind, 'browser');
   assert.equal(calls[0].toolName, 'browser_headers');
   assert.equal(calls[0].args.op, 'upsert');
   assert.equal(calls[0].args.provider, 'work');
-  assert.equal(calls[0].args.name, 'boe-order');
-  assert.equal(calls[0].args.headers[0].name, 'x-tt-env');
+  assert.equal(calls[0].args.name, 'staging-order');
+  assert.equal(calls[0].args.headers[0].name, 'x-canary-env');
 
   // 4f. Post-execution assertion failure on mutating recipe must NOT fall back to L2
   calls.length = 0;

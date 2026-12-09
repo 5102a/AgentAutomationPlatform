@@ -1188,10 +1188,10 @@ server.registerTool('desktop_batch', {
   });
 });
 
-// 4. desktop_task: 内置 VLM 子模型（固定默认 deepseek-v4.1-flash）自治闭环
+// 4. desktop_task: 内置 VLM 子模型（Anthropic Messages 兼容，默认 claude-sonnet-4-5，可按需配置）自治闭环
 server.registerTool('desktop_task', {
   title: 'Desktop Autonomous Task',
-  description: 'Run a multi-step autonomous desktop task using the built-in VLM sub-agent (default deepseek-v4.1-flash) with hybrid accessibility + vision grounding, clipboard/window management, wait_for conditions, numbered UI annotations, optional video recording, focus guards, and human-takeover protection.',
+  description: 'Run a multi-step autonomous desktop task using the configured L2 VLM sub-agent (Anthropic Messages API compatible) with hybrid accessibility + vision grounding, clipboard/window management, wait_for conditions, numbered UI annotations, optional video recording, focus guards, and human-takeover protection.',
   inputSchema: {
     goal: z.string().min(1).max(2000).describe('Concrete desktop goal to achieve and verify.'),
     targetApp: z.string().max(120).optional().describe('Restrict automation to this desktop application.'),

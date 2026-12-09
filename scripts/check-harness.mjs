@@ -58,6 +58,15 @@ const FORBIDDEN_EVAL_HARDCODE_PATTERNS = [
   { label: 'Computer Use 评测靶场硬编码', regex: /\b(?:AapBenchmarkFixture|AAP-CLIP-9527|WorkflowFixture)\b/ },
 ];
 
+// 开源防隐私泄漏与反特化静态红线：生产运行时与扩展 UI 严禁硬编码企业内网域名、私有网关端口/代号、内部泳道头或个人路径
+const FORBIDDEN_PRIVATE_COUPLING_PATTERNS = [
+  { label: '企业内网域名硬编码', regex: /\b(?:bytedance\.(?:net|com)|byted\.org|larkoffice\.com)\b/i },
+  { label: '内部泳道头特化硬编码', regex: /\b(?:x-tt-env|boe_[a-z0-9]+)\b/i },
+  { label: '私有本地网关硬编码', regex: /\bastergate\b|127\.0\.0\.1:18082/i },
+  { label: '内部私有客户端特化', regex: /@deepseek-ai\/dsh-mcp-client|cordis\.patch\.yml/i },
+  { label: '个人本机绝对路径硬编码', regex: /(?:\/Users\/(?!<user>|alice|tester|dev\b)[a-zA-Z0-9._-]{2,}\/|C:\\?Users\\?(?!<user>|alice|tester|dev\b)[a-zA-Z0-9._-]{2,}[\\/])/i },
+];
+
 const REQUIRED_PRODUCT_SKILL_TOKENS = [
   'browser_profiles',
   'browser_extract',
@@ -588,7 +597,7 @@ async function checkAntiEvalOverfittingRedlines(root, report) {
       const full = join(dir, entry.name);
       if (entry.isDirectory()) {
         await walkProd(full);
-      } else if (entry.isFile() && /\.(?:m?js|cjs|ts|cs|rs|m)$/i.test(entry.name) && !/\.test\.(?:m?js|cjs|ts)$/i.test(entry.name)) {
+      } else if (entry.isFile() && /\.(?:m?js|cjs|ts|cs|rs|m|html)$/i.test(entry.name) && !/\.test\.(?:m?js|cjs|ts)$/i.test(entry.name)) {
         prodFiles.push(full);
       }
     }
@@ -604,6 +613,12 @@ async function checkAntiEvalOverfittingRedlines(root, report) {
       const match = rule.regex.exec(source);
       if (match) {
         report(`${rel} 触发反过拟合红线（${rule.label}）：检测到评测特化标识 "${match[0]}"，严禁在生产运行时中硬编码或耦合具体评测题/靶场`);
+      }
+    }
+    for (const rule of FORBIDDEN_PRIVATE_COUPLING_PATTERNS) {
+      const match = rule.regex.exec(source);
+      if (match) {
+        report(`${rel} 触发开源防泄漏/反特化红线（${rule.label}）：检测到私有耦合标识 "${match[0]}"，请改用通用配置或环境变量`);
       }
     }
   }

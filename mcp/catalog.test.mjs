@@ -61,13 +61,18 @@ test('registration preserves unrelated entries, writes atomic .last-good backup,
   }
 });
 
-test('updates managed canonical stdio argv in JSON, Codex TOML, and DSH without dropping settings', () => {
+test('updates managed canonical stdio argv in JSON, VS Code servers, and Codex TOML without dropping settings', () => {
   const prev = join(tmpdir(), 'snap-1', 'mcp', 'browser_task', 'aap-browser.mjs');
   const next = join(tmpdir(), 'snap-2', 'mcp', 'browser_task', 'aap-browser.mjs');
   const definition = { name: 'aap_browser_use', entry: next, spec: { command: 'pythonw.exe', args: [next] } };
   const json = JSON.stringify({ mcpServers: { aap_browser_use: { command: 'old', args: [prev], timeout: 87 }, other: { command: 'other' } } });
   const updatedJson = JSON.parse(renderClient({ client: 'pi', file: 'memory', format: 'json' }, json, [definition]));
   assert.deepEqual(updatedJson.mcpServers, { other: { command: 'other' }, aap_browser_use: { timeout: 87, ...definition.spec } });
+  const vscodeJson = JSON.stringify({ servers: { aap_browser_use: { type: 'stdio', command: 'old', args: [prev] }, other: { command: 'other' } } });
+  const updatedVscode = JSON.parse(renderClient({ client: 'vscode', file: 'memory', format: 'json', rootKey: 'servers' }, vscodeJson, [definition]));
+  assert.deepEqual(updatedVscode.servers, { other: { command: 'other' }, aap_browser_use: { type: 'stdio', ...definition.spec } });
+  const cursorFresh = JSON.parse(renderClient({ client: 'cursor', file: 'memory', format: 'json' }, null, [definition]));
+  assert.deepEqual(cursorFresh.mcpServers, { aap_browser_use: definition.spec });
   const codex = '[mcp_servers.aap_browser_use]\r\ncommand = "old"\r\nargs = ' + JSON.stringify([prev])
     + '\r\ntool_timeout_sec = 130\r\n\r\n[mcp_servers.aap_browser_use.env]\r\nEXAMPLE = "local"\r\n\r\n[mcp_servers.other]\r\ncommand = "old-other"\r\n';
   const updatedToml = renderClient({ client: 'codex', file: 'memory', format: 'toml' }, codex, [definition]);
@@ -75,16 +80,9 @@ test('updates managed canonical stdio argv in JSON, Codex TOML, and DSH without 
   assert.match(updatedToml, /\[mcp_servers\.aap_browser_use\]/);
   assert.match(updatedToml, /\[mcp_servers\.aap_browser_use\.env\]/);
   assert.match(updatedToml, /tool_timeout_sec = 130[\s\S]*\[mcp_servers.other\][\s\S]*old-other/);
-  const dsh = '# Existing profile\n- insert:\n    - id: mcp-aap-browser-use\n      name: \'@deepseek-ai/dsh-mcp-client\'\n      config:\n'
-    + '        serverName: aap_browser_use\n        transport: stdio\n        command: "old"\n        args: ' + JSON.stringify([prev]) + '\n';
-  const updatedDsh = renderClient({ client: 'dsh', file: 'memory', format: 'dsh' }, dsh, [definition]);
-  assert.ok(updatedDsh.startsWith('# Existing profile'));
-  assert.ok(updatedDsh.includes(JSON.stringify([next])));
-  assert.match(updatedDsh, /id: mcp-aap-browser-use[\s\S]*serverName: aap_browser_use/);
-  assert.equal(renderClient({ client: 'dsh', file: 'memory', format: 'dsh' }, updatedDsh, [definition]), updatedDsh);
 });
 
-test('installing unified aap hub prunes legacy managed split MCP entries across JSON, TOML, and DSH', () => {
+test('installing unified aap hub prunes legacy managed split MCP entries across JSON, VS Code, and TOML', () => {
   const browserEntry = join(tmpdir(), 'snap-1', 'mcp', 'browser_task', 'aap-browser.mjs');
   const computerEntry = join(tmpdir(), 'snap-1', 'mcp', 'computer_use', 'aap-computer.mjs');
   const hubEntry = join(tmpdir(), 'snap-2', 'mcp', 'hub.mjs');

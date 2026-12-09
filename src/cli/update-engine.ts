@@ -32,7 +32,6 @@ export {
 };
 
 const exec = promisify(execFile);
-const DEFAULT_UPDATE_REPO = '5102a/AgentAutomationPlatform';
 const NATIVE_HOST_PROTOCOL_VERSION = 1;
 const CLI_SHIM_MARKER = '# AAP-MANAGED-CLI-SHIM';
 
@@ -419,7 +418,17 @@ export async function resolveGitHubRepo(
   } catch {
     // fall through
   }
-  return DEFAULT_UPDATE_REPO;
+  for (const pkgPath of [join(repoRoot, 'package.json'), resolve(dirname(fileURLToPath(import.meta.url)), '../../package.json')]) {
+    try {
+      const pkg = JSON.parse(await readFile(pkgPath, 'utf8')) as { repository?: string | { url?: string } };
+      const rawRepo = typeof pkg.repository === 'string' ? pkg.repository : pkg.repository?.url ?? '';
+      const match = /github\.com[:/]([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+?)(?:\.git)?$/i.exec(rawRepo.trim());
+      if (match?.[1]) return match[1];
+    } catch {
+      // fall through
+    }
+  }
+  throw new Error('无法自动解析 GitHub 更新仓库，请在 package.json 配置 repository 或设置环境变量 AAP_UPDATE_REPO=<owner>/<repo>。');
 }
 
 export function planUpdate(
@@ -960,7 +969,7 @@ export async function checkUpdate(options: {
       release: `v${targetCliVersion}`,
       gitSha: targetGitSha,
       createdAt: new Date().toISOString(),
-      node: '>=26.13.1 <27',
+      node: '>=22.18.0',
       components: {
         cli: { version: targetCliVersion, asset: '', bytes: 0, sha256: '' },
         mcp: mcpEntries,

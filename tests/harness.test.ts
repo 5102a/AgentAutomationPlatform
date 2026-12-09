@@ -188,6 +188,14 @@ test('guardrail rejects benchmark site or task-ID hardcoding in production MCP r
     assert.match(cliBlocked.output, /触发反过拟合红线/);
     await rm(badCli, { force: true });
 
+    // 开源防泄漏与反特化红线：严禁在生产源码中重新引入内部域名、私有网关或个人绝对路径
+    const badLeak = join(folder, 'mcp', 'browser_task', 'private-leak.mjs');
+    await writeFile(badLeak, 'export const gw = "http://127.0.0.1:18082/v1/messages";\nexport const h = "x-tt-env";\n', 'utf8');
+    const leakBlocked = await runHarness(folder);
+    assert.notEqual(leakBlocked.code, 0, leakBlocked.output);
+    assert.match(leakBlocked.output, /触发开源防泄漏\/反特化红线/);
+    await rm(badLeak, { force: true });
+
     const restored = await runHarness(folder);
     assert.equal(restored.code, 0, restored.output);
   } finally {

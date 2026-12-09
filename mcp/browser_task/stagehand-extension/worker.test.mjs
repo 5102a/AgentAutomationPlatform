@@ -584,10 +584,10 @@ test('manual Header Profiles install DNR rules excluding MCP task tabs and switc
       profiles: [
         {
           id: 'p1',
-          name: 'boe-order',
+          name: 'staging-order',
           enabled: true,
           headers: [
-            { id: 'h1', name: 'X-TT-Env', value: 'boe_v1', enabled: true },
+            { id: 'h1', name: 'X-Canary-Env', value: 'staging_v1', enabled: true },
             { id: 'h2', name: 'X-Disabled', value: '0', enabled: false },
           ],
         },
@@ -598,7 +598,7 @@ test('manual Header Profiles install DNR rules excluding MCP task tabs and switc
   const manualRule1 = rules.get(200_000_000);
   assert.ok(manualRule1, 'manual DNR session rule must be installed at id 200_000_000');
   assert.equal(manualRule1.priority, 10);
-  assert.deepEqual(JSON.parse(JSON.stringify(manualRule1.action.requestHeaders)), [{ header: 'x-tt-env', value: 'boe_v1', operation: 'set' }]);
+  assert.deepEqual(JSON.parse(JSON.stringify(manualRule1.action.requestHeaders)), [{ header: 'x-canary-env', value: 'staging_v1', operation: 'set' }]);
   assert.equal(manualRule1.condition.excludedTabIds, undefined);
   assert.equal(badgeUpdates.at(-1), '1');
 

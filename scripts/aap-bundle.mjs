@@ -236,7 +236,7 @@ export async function packBundle({ root = DEFAULT_ROOT, outDir, releaseTag, gitS
       release,
       gitSha: sha,
       createdAt: new Date().toISOString(),
-      node: pkg.engines?.node ?? '>=26.13.1 <27',
+      node: pkg.engines?.node ?? '>=22.18.0',
       components: {
         cli: {
           version: cliVersion,

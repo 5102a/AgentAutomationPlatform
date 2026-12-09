@@ -42,6 +42,9 @@ const addHeaderBtn = $('btn-add-header');
 const mcpStrip = $('mcp-strip');
 const mcpStripTitle = $('mcp-strip-title');
 const mcpTasksBox = $('mcp-tasks-box');
+const residualStrip = $('residual-strip');
+const residualText = $('residual-text');
+const cleanupTabsBtn = $('btn-cleanup-tabs');
 
 const manifestVersion = chrome.runtime?.getManifest?.()?.version;
 if (extVersion && manifestVersion) {
@@ -61,6 +64,7 @@ let headerStore = {
   profiles: [],
 };
 let activeMcpTasks = [];
+let managedTabsStatus = { activeTaskCount: 0, liveTabCount: 0, aapGroupTabCount: 0, residualTabCount: 0 };
 let parsedCurlEntries = [];
 let saveDebounceTimer = null;
 let toastTimer = null;
@@ -732,6 +736,53 @@ async function sendPairAction(type, explicitProvider) {
   }
 }
 
+function renderResidualStrip() {
+  if (!residualStrip || !residualText) return;
+  const count = Number(managedTabsStatus?.residualTabCount) || 0;
+  const protectedCount = Number(managedTabsStatus?.protectedTabCount) || 0;
+  if (count <= 0) {
+    residualStrip.classList.add('hidden');
+    return;
+  }
+  residualText.textContent = protectedCount > 0
+    ? `检测到 ${count} 个闲置 AAP 标签（${protectedCount} 个 5 分钟保护中）`
+    : `检测到 ${count} 个闲置 AAP 标签`;
+  residualStrip.classList.remove('hidden');
+}
+
+async function loadManagedTabsStatus() {
+  try {
+    const res = await chrome.runtime.sendMessage({ type: 'tabs_status' });
+    if (res?.ok && res.status) {
+      managedTabsStatus = res.status;
+      renderResidualStrip();
+    }
+  } catch {}
+}
+
+async function cleanupIdleAapTabs() {
+  if (!cleanupTabsBtn) return;
+  cleanupTabsBtn.disabled = true;
+  try {
+    const res = await chrome.runtime.sendMessage({ type: 'cleanup_idle_tabs' });
+    if (res?.ok) {
+      if (res.status) managedTabsStatus = res.status;
+      renderResidualStrip();
+      const closed = Number(res.closedCount) || 0;
+      const detached = Number(res.detachedCount) || 0;
+      showToast(closed > 0
+        ? `已清理 ${closed} 个闲置 AAP 标签`
+        : detached > 0
+          ? `已释放 ${detached} 个残留调试连接`
+          : '当前无残留 AAP 标签');
+    }
+  } catch {
+    showToast('清理失败，请重试');
+  } finally {
+    cleanupTabsBtn.disabled = false;
+  }
+}
+
 async function loadHeadersState() {
   try {
     const res = await chrome.runtime.sendMessage({ type: 'headers_get' });
@@ -1150,6 +1201,7 @@ document.addEventListener('keydown', e => {
 
 allowBtn.addEventListener('click', () => void sendPairAction('approve'));
 unpairBtn.addEventListener('click', () => void sendPairAction('unpair'));
+cleanupTabsBtn?.addEventListener('click', () => void cleanupIdleAapTabs());
 
 // 监听 worker.js 推送的实时同步消息（MCP 修改或任务启停）
 if (chrome.runtime?.onMessage?.addListener) {
@@ -1165,9 +1217,12 @@ if (chrome.runtime?.onMessage?.addListener) {
     } else if (msg.type === 'mcp_active_push') {
       activeMcpTasks = Array.isArray(msg.activeTasks) ? msg.activeTasks : [];
       renderMcpActiveStrip();
+    } else if (msg.type === 'tabs_status_push' && msg.status) {
+      managedTabsStatus = msg.status;
+      renderResidualStrip();
     }
   });
 }
 
 renderTabs();
-void Promise.all([sendPairAction('status'), loadHeadersState()]);
+void Promise.all([sendPairAction('status'), loadHeadersState(), loadManagedTabsStatus()]);

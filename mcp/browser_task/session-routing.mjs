@@ -2,7 +2,7 @@ function parseOriginEntry(entry) {
   const raw = String(entry ?? '').trim();
   if (!raw) return null;
   if (raw === '*') return { kind: 'wildcard-all' };
-  // 支持 *.feishu.cn / https://*.larkoffice.com 通配子域白名单（适配飞书/SSO 多租户跳转）
+  // 支持 *.example.com / https://*.tenant.example.com 通配子域白名单（适配多租户与同域 SSO 跳转）
   const wildcard = /^(?:(https?):\/\/)?\*\.([a-z0-9.-]+)(?::(\d+))?$/i.exec(raw);
   if (wildcard) {
     return {
@@ -74,21 +74,25 @@ function collectAllowedOrigins(startOrigin, provider, extraOrigins = []) {
     ...(provider?.authOrigins ?? []),
     ...extraOrigins,
   ];
-  // 同根域名自动放行（例如 ai.feishu.cn 重定向到 yikaikaitong.feishu.cn / accounts.feishu.cn）；
-  // 常见飞书/Lark/字节 SSO 登录态跳转自动放行，避免正常登录态跳转被误判越界。
-  try {
-    const startHost = new URL(startOrigin).hostname.toLowerCase();
-    const parts = startHost.split('.');
-    if (parts.length >= 2) {
-      const rootDomain = parts.slice(-2).join('.');
-      if (rootDomain === 'feishu.cn' || rootDomain === 'larkoffice.com') {
-        list.push('*.feishu.cn', '*.larkoffice.com');
-      } else if (rootDomain === 'bytedance.net' || rootDomain === 'bytedance.com' || rootDomain === 'byted.org') {
-        list.push(`*.${rootDomain}`, 'https://accounts.feishu.cn', 'https://passport.feishu.cn', 'https://sso.bytedance.com', 'https://login.bytedance.net');
+  // 同根域名自动放行（例如 app.example.com 重定向到 tenant.example.com / auth.example.com）；
+  // 可通过 provider.allowSubdomains === false 关闭，跨根域 SSO 请配置 provider.authOrigins / allowedDomains。
+  if (provider?.allowSubdomains !== false) {
+    try {
+      const startHost = new URL(startOrigin).hostname.toLowerCase();
+      const parts = startHost.split('.');
+      const isIp = /^\d+(?:\.\d+){3}$/.test(startHost) || startHost.includes(':');
+      const commonSecondLevel = new Set(['co', 'com', 'net', 'org', 'gov', 'edu', 'ac']);
+      if (!isIp && parts.length >= 2) {
+        const rootDomain = parts.length >= 3 && parts.at(-1).length === 2 && commonSecondLevel.has(parts.at(-2))
+          ? parts.slice(-3).join('.')
+          : parts.slice(-2).join('.');
+        if (rootDomain.includes('.')) {
+          list.push(`*.${rootDomain}`);
+        }
       }
+    } catch {
+      // ignore
     }
-  } catch {
-    // ignore
   }
   return [...new Set(list.filter(Boolean))];
 }

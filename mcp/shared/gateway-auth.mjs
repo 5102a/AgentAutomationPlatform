@@ -6,10 +6,79 @@ import { promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
 
+export const DEFAULT_ANTHROPIC_GATEWAY_URL = 'https://api.anthropic.com/v1/messages';
+export const DEFAULT_L2_MODEL = 'claude-sonnet-4-5';
+
 export const L2_GATEWAY_FALLBACK_RECOVERY = {
   mode: 'agent',
   action: 'Internal L2 model gateway is unavailable. Fall back to host-driven L0+L1 (browser_extract/desktop_inspect + browser_batch/desktop_batch), then compile to a deterministic recipe via aap_recipe.',
 };
+
+/**
+ * 规范化 Anthropic Messages API 端点：
+ * - 允许传完整 URL（如 https://api.anthropic.com/v1/messages 或 http://127.0.0.1:8080/v1/messages）；
+ * - 也允许传标准 ANTHROPIC_BASE_URL（如 https://api.anthropic.com 或 https://proxy.example.com/v1），自动补齐 /v1/messages 或 /messages；
+ * - 拒绝非 http(s) 协议或嵌入明文账密的 URL。
+ */
+export function normalizeMessagesEndpoint(rawUrl, label = 'gatewayUrl') {
+  const trimmed = String(rawUrl ?? '').trim();
+  if (!trimmed) return '';
+  const parsed = new URL(trimmed);
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error(`Unsupported ${label} protocol: ${parsed.protocol}`);
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error(`${label} must not embed credentials.`);
+  }
+  const cleanPath = parsed.pathname.replace(/\/+$/, '');
+  if (!cleanPath) {
+    parsed.pathname = '/v1/messages';
+  } else if (cleanPath.endsWith('/v1')) {
+    parsed.pathname = `${cleanPath}/messages`;
+  } else if (!cleanPath.endsWith('/messages')) {
+    parsed.pathname = `${cleanPath}/v1/messages`;
+  }
+  return parsed.toString();
+}
+
+/**
+ * 统一解析 L2 子模型网关与模型配置：
+ * - 网关优先级：AAP_GATEWAY_URL > local.json gatewayUrl > ANTHROPIC_BASE_URL > 默认官方 Anthropic Messages 端点；
+ * - 模型优先级：AAP_MODEL > local.json model > ANTHROPIC_MODEL > 默认通用模型；
+ * - configured 标记用户是否已显式配置 L2 端点或凭据（未配置时 L0/L1 零模型工具照常完全可用）。
+ */
+export function resolveSharedGatewayConfig({
+  config = {},
+  env = process.env,
+  defaultUrl = DEFAULT_ANTHROPIC_GATEWAY_URL,
+  defaultModel = DEFAULT_L2_MODEL,
+  label = 'gatewayUrl',
+} = {}) {
+  const envUrl = env?.AAP_GATEWAY_URL?.trim() || '';
+  const cfgUrl = typeof config?.gatewayUrl === 'string' ? config.gatewayUrl.trim() : '';
+  const anthropicBase = env?.ANTHROPIC_BASE_URL?.trim() || '';
+  const rawUrl = envUrl || cfgUrl || anthropicBase || defaultUrl;
+  const gatewayUrl = normalizeMessagesEndpoint(rawUrl, label);
+
+  const envModel = env?.AAP_MODEL?.trim() || '';
+  const cfgModel = typeof config?.model === 'string' ? config.model.trim() : '';
+  const anthropicModel = env?.ANTHROPIC_MODEL?.trim() || '';
+  const model = envModel || cfgModel || anthropicModel || defaultModel;
+  const route = (typeof config?.modelRoute === 'string' ? config.modelRoute.trim() : '') || model;
+
+  const hasCredential = Boolean(
+    env?.AAP_GATEWAY_AUTH_TOKEN?.trim()
+    || env?.AAP_COMPUTER_USE_AUTH_TOKEN?.trim()
+    || env?.ANTHROPIC_API_KEY?.trim()
+    || env?.ANTHROPIC_AUTH_TOKEN?.trim()
+    || (typeof config?.gatewayAuthToken === 'string' && config.gatewayAuthToken.trim())
+    || (typeof config?.credentialSettings === 'string' && config.credentialSettings.trim())
+    || config?.allowEmptyAuth === true,
+  );
+  const configured = Boolean(envUrl || cfgUrl || anthropicBase || hasCredential);
+
+  return { gatewayUrl, model, route, configured, hasCredential };
+}
 
 function isLoopbackHostname(hostname) {
   const h = String(hostname || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
@@ -48,7 +117,7 @@ function tcpProbe(host, port, timeoutMs) {
  * 本机回环保持 450ms 快速探针；远端 HTTPS/HTTP 网关放宽至 2500ms，避免跨网段误报离线。
  */
 export async function probeL2Gateway({
-  gatewayUrl = 'http://127.0.0.1:18082/v1/messages',
+  gatewayUrl = DEFAULT_ANTHROPIC_GATEWAY_URL,
   timeoutMs,
   env = process.env,
 } = {}) {
@@ -95,19 +164,20 @@ export function isGatewayUnavailableError(error) {
   const msg = String(error?.message || error || '');
   const code = String(error?.code || error?.cause?.code || '');
   if (['ECONNREFUSED', 'EHOSTUNREACH', 'ENOTFOUND', 'ETIMEDOUT'].includes(code)) return true;
-  return /gateway credential missing|econnrefused|fetch failed|connect econnrefused|127\.0\.0\.1:18082/i.test(msg);
+  return /gateway credential missing|econnrefused|fetch failed|connect econnrefused/i.test(msg);
 }
 
 /**
- * 统一解析本地网关鉴权 Token（环境变量 -> local.json -> credentialSettings -> apiKeyHelper）。
+ * 统一解析网关鉴权 Token（显式 AAP_* 环境变量 -> local.json -> credentialSettings -> ANTHROPIC_API_KEY / ANTHROPIC_AUTH_TOKEN -> allowEmptyAuth）。
  * 不向日志或子进程泄露密钥。
  */
 export async function resolveSharedGatewayAuthToken({
   config = {},
   env = process.env,
   envKeys = ['AAP_GATEWAY_AUTH_TOKEN'],
+  fallbackEnvKeys = ['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN'],
   signal,
-  missingMessage = 'Gateway credential missing. Configure credentialSettings or gatewayAuthToken in local.json.',
+  missingMessage = 'Gateway credential missing. Set ANTHROPIC_API_KEY / AAP_GATEWAY_AUTH_TOKEN, or configure gatewayAuthToken / credentialSettings in local.json.',
   requireGatewayUrlForEmptyAuth = false,
 } = {}) {
   let secret = '';
@@ -131,6 +201,16 @@ export async function resolveSharedGatewayAuthToken({
         ...(signal ? { signal } : {}),
       });
       secret = stdout.trim();
+    }
+  }
+
+  if (!secret) {
+    for (const key of fallbackEnvKeys) {
+      const val = env[key]?.trim();
+      if (val) {
+        secret = val;
+        break;
+      }
     }
   }
 

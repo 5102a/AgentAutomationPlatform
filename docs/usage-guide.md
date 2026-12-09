@@ -8,20 +8,33 @@ AAP 是面向任意 Personal Agent（Claude Code、Codex、T3 Code、Pi、OMP、
 
 ## 1. 环境准备与一键接入
 
-本机需具备 **Node.js `>=26.13.1 <27`** 与 **pnpm `11.22.0`**（Windows 后台无黑框执行链另需 `pythonw.exe`）：
+本机需具备 **Node.js `>=22.18.0`**（Windows 后台无黑框执行链另需 `pythonw.exe`）。
+
+### 方式一：终端一键安装（免克隆）
+
+```bash
+# macOS / Linux
+curl -fsSL https://raw.githubusercontent.com/5102a/AgentAutomationPlatform/main/scripts/install.sh | bash
+```
+
+```powershell
+# Windows (PowerShell)
+irm https://raw.githubusercontent.com/5102a/AgentAutomationPlatform/main/scripts/install.ps1 | iex
+```
+
+### 方式二：从源码一键引导
 
 ```bash
 pnpm install --frozen-lockfile --ignore-scripts
-pnpm run build
-pnpm aap update --source local --client all --json
-pnpm aap doctor --fix --gc --json
+pnpm run setup
 ```
 
 ### 选择适合你的 MCP 接入形态
 
-1. **统一精简 Hub（推荐，低上下文税：9 核心工具 / `<4.5KB` Schema，浏览器统一走 L2 `browser_task`）**：
+1. **统一精简 Hub（推荐，低上下文税：10 核心工具 / `<5KB` Schema，浏览器统一走 L2 `browser_task` + `browser_headers`）**：
    ```bash
    aap mcp install aap --client claude
+   # 也支持 claude-desktop / codex / cursor / windsurf / vscode / antigravity / pi / omp / all
    ```
 2. **独立双肢体 MCP（`aap_browser_use` + `aap_computer_use`）**：
    ```bash

@@ -6,6 +6,7 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { resolveBrowserConfigPath } from '../shared/aap-paths.mjs';
+import { resolveDefaultPythonw } from './platform.mjs';
 import {
   extensionIdFromManifestKey,
   nativeHostName,
@@ -22,23 +23,85 @@ const root = process.argv[1]
   ? path.dirname(path.resolve(process.argv[1]))
   : path.dirname(fileURLToPath(import.meta.url));
 const configFile = path.resolve(resolveBrowserConfigPath(process.env));
-const config = await readState(configFile);
-const requested = process.argv.slice(2).filter(Boolean);
-const enabledProviders = (config?.browserProviders ?? []).filter(item => item.enabled !== false);
+const rawArgs = process.argv.slice(2).filter(Boolean);
+let initMode = false;
+let initProfileName = 'default';
+const initOrigins = [];
+const requested = [];
+for (let i = 0; i < rawArgs.length; i += 1) {
+  const arg = rawArgs[i];
+  if (arg === '--init') {
+    initMode = true;
+  } else if (arg === '--profile' && rawArgs[i + 1]) {
+    initProfileName = rawArgs[++i];
+    initMode = true;
+  } else if (arg.startsWith('--profile=')) {
+    initProfileName = arg.slice('--profile='.length);
+    initMode = true;
+  } else if (arg === '--origin' && rawArgs[i + 1]) {
+    initOrigins.push(rawArgs[++i]);
+  } else if (arg.startsWith('--origin=')) {
+    initOrigins.push(arg.slice('--origin='.length));
+  } else {
+    requested.push(arg);
+  }
+}
+
+let config = await readState(configFile);
+if (!config || typeof config !== 'object') {
+  if (!initMode) {
+    throw new Error(`browser_task local.json not found at ${configFile}. Run with --init to create a default profile configuration.`);
+  }
+  config = { browserProviders: [] };
+}
+if (!Array.isArray(config.browserProviders)) {
+  config.browserProviders = [];
+}
+if (initMode) {
+  const existingProvider = config.browserProviders.find(item => item?.name === initProfileName);
+  if (!existingProvider) {
+    config.browserProviders.push({
+      name: initProfileName,
+      enabled: true,
+      default: config.browserProviders.length === 0,
+      transport: 'stagehand-native',
+      origins: initOrigins,
+    });
+  } else {
+    existingProvider.enabled = true;
+    existingProvider.transport = 'stagehand-native';
+    if (initOrigins.length > 0) {
+      existingProvider.origins = [...new Set([...(existingProvider.origins ?? []), ...initOrigins])];
+    }
+  }
+  if (requested.length === 0) requested.push('--all');
+}
+
+const enabledProviders = config.browserProviders.filter(item => item.enabled !== false);
 const selectedProviders = requested.length === 0 || requested.includes('--all')
   ? enabledProviders
   : requested.map(name => {
       const match = enabledProviders.find(item => item.name === name);
-      if (!match) throw new Error('Specify enabled local browser provider(s) in local.json (or pass --all): ' + name);
+      if (!match) throw new Error('Specify enabled local browser provider(s) in local.json (or pass --init / --all): ' + name);
       return match;
     });
-if (selectedProviders.length === 0) throw new Error('Specify an enabled local browser provider in local.json.');
-if (process.platform === 'win32' && !config.pythonw) {
-  throw new Error('Windows requires pythonw in browser_task local.json.');
+if (selectedProviders.length === 0) {
+  throw new Error('Specify an enabled local browser provider in local.json (or rerun with --init to create a default profile).');
+}
+const resolvedPythonw = process.platform === 'win32'
+  ? (config.pythonw || resolveDefaultPythonw(process.env))
+  : null;
+if (process.platform === 'win32' && !resolvedPythonw) {
+  throw new Error('Windows requires pythonw.exe (install Python 3, set AAP_PYTHONW, or configure pythonw in browser_task/local.json).');
+}
+if (resolvedPythonw && !config.pythonw) {
+  config.pythonw = resolvedPythonw;
 }
 for (const item of selectedProviders) item.transport = 'stagehand-native';
 const nativeProviders = enabledProviders.filter(item => item.transport === 'stagehand-native');
 const hostProviderArg = nativeProviders.length > 1 || requested.includes('--all') ? '*' : selectedProviders[0].name;
+
+await mkdir(path.dirname(configFile), { recursive: true });
 
 const folder = path.join(path.dirname(configFile), 'stagehand-native-host');
 await mkdir(folder, { recursive: true });
@@ -120,7 +183,8 @@ if (process.platform === 'win32') {
 }
 
 await writeState(configFile, config);
-console.log('Registered AAP Stagehand for: ' + selectedProviders.map(item => `${item.name} (${item.profileDirectoryName})`).join(', '));
+console.log('Registered AAP Stagehand for: ' + selectedProviders.map(item => `${item.name}${item.profileDirectoryName ? ` (${item.profileDirectoryName})` : ''}`).join(', '));
 console.log('Host mode: ' + (hostProviderArg === '*' ? 'multi-profile (*)' : hostProviderArg));
+console.log('Config file: ' + configFile);
 console.log('Extension ID: ' + id);
 console.log('Extension directory: ' + path.join(root, 'stagehand-extension'));

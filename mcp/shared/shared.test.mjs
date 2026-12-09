@@ -48,14 +48,23 @@ test('resolveSharedGatewayAuthToken resolves env, config, and allowEmptyAuth cle
   assert.equal(
     await resolveSharedGatewayAuthToken({
       config: { gatewayAuthToken: 'cfg-token' },
-      env: {},
+      env: { ANTHROPIC_API_KEY: 'ambient-key' },
       envKeys: ['MY_TOKEN'],
     }),
     'cfg-token',
   );
+  // 零配置开箱体验：当 local.json 未配凭据时直接回退标准 ANTHROPIC_API_KEY
   assert.equal(
     await resolveSharedGatewayAuthToken({
-      config: { allowEmptyAuth: true, gatewayUrl: 'http://127.0.0.1:18082/v1/messages' },
+      config: {},
+      env: { ANTHROPIC_API_KEY: 'sk-ant-standard' },
+      envKeys: ['AAP_GATEWAY_AUTH_TOKEN'],
+    }),
+    'sk-ant-standard',
+  );
+  assert.equal(
+    await resolveSharedGatewayAuthToken({
+      config: { allowEmptyAuth: true, gatewayUrl: 'http://127.0.0.1:9000/v1/messages' },
       env: {},
       requireGatewayUrlForEmptyAuth: true,
     }),

@@ -248,20 +248,20 @@ test('AAP Browser Use anonymous browser MCP end to end', { timeout: 240_000 }, a
     const up = checkSuccess(await call('browser_headers', {
       op: 'upsert',
       provider: 'work',
-      name: 'boe-order',
+      name: 'staging-order',
       headers: [
-        { name: 'X-TT-Env', value: 'boe_v1', enabled: true },
+        { name: 'X-Canary-Env', value: 'staging_v1', enabled: true },
         { name: 'X-Debug', value: '1', enabled: true },
       ],
       activateForManualTabs: true,
     }), 'upsert');
-    assert.equal(up.profile, 'boe-order');
-    assert.equal(up.summary.activeProfile, 'boe-order');
+    assert.equal(up.profile, 'staging-order');
+    assert.equal(up.summary.activeProfile, 'staging-order');
 
     const togHdr = checkSuccess(await call('browser_headers', {
       op: 'toggle_header',
       provider: 'work',
-      name: 'boe-order',
+      name: 'staging-order',
       headerName: 'x-debug',
       enabled: false,
     }), 'toggle_header');
@@ -270,9 +270,9 @@ test('AAP Browser Use anonymous browser MCP end to end', { timeout: 240_000 }, a
     const expCurl = checkSuccess(await call('browser_headers', {
       op: 'export_curl',
       provider: 'work',
-      name: 'boe-order',
+      name: 'staging-order',
     }), 'export_curl');
-    assert.equal(expCurl.curl, "-H 'X-TT-Env: boe_v1'");
+    assert.equal(expCurl.curl, "-H 'X-Canary-Env: staging_v1'");
 
     const emptyActive = checkSuccess(await call('browser_headers', {
       op: 'set_manual_active',

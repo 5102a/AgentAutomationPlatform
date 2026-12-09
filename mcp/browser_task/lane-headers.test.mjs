@@ -60,10 +60,10 @@ test('resolveLaneHeadersWithProfiles reads per-provider Header Profiles, merges 
       activeProfile: null,
       profiles: [
         {
-          name: 'boe-order',
+          name: 'staging-order',
           enabled: true,
           headers: [
-            { name: 'X-TT-Env', value: 'boe_v1', enabled: true },
+            { name: 'X-Canary-Env', value: 'staging_v1', enabled: true },
             { name: 'X-Off', value: 'ignored', enabled: false },
           ],
         },
@@ -73,12 +73,12 @@ test('resolveLaneHeadersWithProfiles reads per-provider Header Profiles, merges 
       configFile,
       browserProviders: [{ name: 'work', enabled: true }],
       legacyLanePresets: { legacy: { headers: { 'x-legacy': '1' } } },
-      lanePreset: 'boe-order',
+      lanePreset: 'staging-order',
       laneHeaders: { 'x-extra': 'yes' },
     });
     assert.equal(resolved.provider, 'work');
-    assert.equal(resolved.lanePreset, 'boe-order');
-    assert.deepEqual(resolved.headers, { 'x-extra': 'yes', 'x-tt-env': 'boe_v1' });
+    assert.equal(resolved.lanePreset, 'staging-order');
+    assert.deepEqual(resolved.headers, { 'x-extra': 'yes', 'x-canary-env': 'staging_v1' });
 
     const legacy = await resolveLaneHeadersWithProfiles({
       configFile,

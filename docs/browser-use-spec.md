@@ -41,7 +41,7 @@
 
 配对浏览器保存截图时优先采用 Chrome 的快速无损 PNG 编码。慢截图可临时启动低分辨率 screencast 帮助后台标签出帧，结束后立即停止。已录屏的任务复用自己的出帧路径。大图的模型预览从已保存的 PNG 转码，转码失败时返回原图路径和预览不可用的提示。
 
-`browser_task` 通过进程内轻量 Agent Loop（`InMemoryTransport` 直连 Stagehand 工具并自动折叠较早轮次的完整 DOM 快照与历史截图）驱动，默认内循环模型为 `deepseek-v4.1-flash` 且**默认关闭思考**（`thinking: { type: "disabled" }`），零外部 CLI 子进程冷启动开销。配对 Chrome 宿主层对多标签并发启用重命令错峰闸门（对 `open`、`Page.navigate`、`Page.captureScreenshot`、`Accessibility.getFullAXTree` 限流错峰，轻命令与模型推理全并行）。
+`browser_task` 通过进程内轻量 Agent Loop（`InMemoryTransport` 直连 Stagehand 工具并自动折叠较早轮次的完整 DOM 快照与历史截图）驱动，支持任意 Anthropic Messages API 兼容端点（默认 `claude-sonnet-4-5`，可通过 `AAP_GATEWAY_URL`/`ANTHROPIC_BASE_URL`、`AAP_MODEL` 或 `local.json` 覆盖，默认关闭思考并在上游不支持 `thinking` 参数时自动回退），零外部 CLI 子进程冷启动开销。配对 Chrome 宿主层对多标签并发启用重命令错峰闸门（对 `open`、`Page.navigate`、`Page.captureScreenshot`、`Accessibility.getFullAXTree` 限流错峰，轻命令与模型推理全并行）。
 
 标注操作复用已经捕获的 PNG 提供预览。超出内联大小上限时，回执提供保存路径和实际标注信息。
 
@@ -71,5 +71,5 @@
      - **跨端验收状态**：Core/MCP/扩展/Native Host 全链保持三端同构；Windows 已完成全量能力单测与 65 条端到端 Case 实机验收；macOS 与 Linux 已通过 POSIX 路径/启动器/清单单测校验，待在对应实机运行同一回归命令签收。
      - **Shadow DOM & Iframe 跨文档穿透**：`page.snapshot({ includeIframes: true })`、多层 `//` Shadow DOM 与 `iframe[n]/html...` XPath 穿透、`deepElementFromPoint`、`composedPath()` 事件反重定向、`ownerDocument`/`defaultView` 跨 Realm 兼容。
      - **后台无干扰按键兜底**：保持原 Chrome 窗口层级不变的后台 Tab 中，若 CDP `Input.dispatchKeyEvent` 未送达目标元素，自动以标准 DOM `KeyboardEvent` 兜底派发。
-     - **高并发无干扰隔离**：`mode: "readonly"` 无锁并发、Chrome 扩展 `onCreated` 并发竞态防护与跨任务活跃 Tab 关闭保护、`stagehand-native-host` 100 并发 Tab 支持。
+     - **高并发无干扰隔离与状态外置无残留收敛**：`mode: "readonly"` 无锁并发、Chrome 扩展 `onCreated` 并发竞态防护（含 `noopener` 分组继承子标签追踪）与跨任务活跃 Tab 关闭保护、`stagehand-native-host` 100 并发 Tab + WebSocket `ping/pong` 心跳防半开僵死；扩展侧将托管 Tab 账本与用户手动激活时间外置到 `chrome.storage.local`（`aapManagedTabsV1`），并在每次新自动化任务开启（`open`）、重连握手与 30s `alarm` 中按外部事实源（Chrome 原生 `tabs`/`tabGroups`/`debugger.getTargets`/`declarativeNetRequest.getSessionRules` + Native Host 权威 `activeTaskIds`）执行无状态幂等对账，自动清扫 SW 重启/热更新/进程强杀及跨版本历史遗留的静默 `AAP` 标签、孤儿 Debugger 附加态与过期 scoped DNR 规则；**5 分钟手动激活保护窗**确保用户在 5 分钟内手动切到过的自动标签不被自动关闭，5 分钟未再激活后由下一次自动化任务或周期对账自动清理；`keepOpen: true` 自动移出 `AAP` 分组且用户拖出分组自动解除托管防误杀，Popup 提供闲置 AAP 标签一键清理，MCP `server.mjs` 在 `SIGTERM`/`SIGINT`/`stdin end` 时优雅等待 `tabPool.closeAll()` 收口。
      - **只读 DOM/样式查询与轻量走查**：`query({ selector, includeShadow, includeStyles })` 支持盒模型/溢出/颜色对比度检测，配合 `annotate`（支持 ID / CSS selector / box）完成前端明显缺陷标注截图（允许 95%–99% 设计稿渲染容差）。

@@ -1398,12 +1398,22 @@ export async function withBatchDeadline(signal, command) {
   }
 }
 
+function createTimeoutAbort(ms) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(
+    () => ctrl.abort(Object.assign(new Error(`Timed out after ${ms}ms`), { name: 'TimeoutError' })),
+    ms,
+  );
+  return { signal: ctrl.signal, clear: () => clearTimeout(timer) };
+}
+
 async function captureFailureContext(page, signal) {
   if (!page || typeof page.evaluate !== 'function') return undefined;
   if (signal?.aborted && signal.reason?.name !== 'TimeoutError') return undefined;
+  const timeout = createTimeoutAbort(350);
   try {
     const snap = await withBatchDeadline(
-      AbortSignal.timeout(350),
+      timeout.signal,
       () => page.evaluate(extractInteractiveMapInPage, { maxElements: 25 }),
     );
     if (snap && typeof snap === 'object' && Array.isArray(snap.elements)) {
@@ -1415,6 +1425,9 @@ async function captureFailureContext(page, signal) {
       };
     }
   } catch {}
+  finally {
+    timeout.clear();
+  }
   return undefined;
 }
 
@@ -1858,9 +1871,8 @@ export async function runBrowserBatch(
       }
 
       const beforeUrl = step.waitForNavigation ? await readLivePageUrl() : page.url();
-      const stepSignal = step.op === 'wait' && step.timeoutMs
-        ? AbortSignal.any([signal, AbortSignal.timeout(step.timeoutMs)])
-        : signal;
+      const stepTimeout = step.op === 'wait' && step.timeoutMs ? createTimeoutAbort(step.timeoutMs) : null;
+      const stepSignal = stepTimeout ? AbortSignal.any([signal, stepTimeout.signal]) : signal;
       let probe = false;
       const isReadOnlyStep = READ_ONLY_OPS.has(step.op);
       const hasDeepOrFrame = Boolean(step.frame || (typeof step.selector === 'string' && step.selector.includes('>>>')));
@@ -1871,6 +1883,7 @@ export async function runBrowserBatch(
       const fastMissingMs = (index === 0 && !mutated && step.op !== 'wait' && !expectsAsyncRead) ? 1_200 : 0;
       let firstMissingAt = 0;
 
+      try {
       while (true) {
         stepSignal.throwIfAborted();
         const canDispatch = !isReadOnlyStep && !probe;
@@ -1995,6 +2008,9 @@ export async function runBrowserBatch(
         }
         probe = !isReadOnlyStep;
         await delay(20, undefined, { signal: stepSignal });
+      }
+      } finally {
+        stepTimeout?.clear();
       }
     }
 

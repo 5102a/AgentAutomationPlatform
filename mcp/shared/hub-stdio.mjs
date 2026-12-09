@@ -6,6 +6,7 @@ import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { resolveBrowserConfigPath, resolveComputerConfigPath } from './aap-paths.mjs';
+import { resolveSharedGatewayConfig } from './gateway-auth.mjs';
 import { PROVIDER_NAME_RE, readProviderHeaderStore, summarizeHeaderStoreForMcp } from './header-profiles.mjs';
 import { normalizeRouteTemplate } from './recipe-compiler.mjs';
 import { buildGrantScopeSummary } from './state-kernel.mjs';
@@ -73,8 +74,8 @@ export const ADVANCED_TOPICS = {
   'browser.lane': {
     summary: '在 browser_task 的 advanced（或 browser_batch）中通过 lanePreset / laneHeaders 注入泳道请求头；各 Chrome Profile 的 Header Profile 组与插件面板双向同步，可通过 browser_headers 管理（切 Profile 激活/一键启停/单条开关/空配置/JSON与cURL导入导出），且 MCP 任务 Tab 始终忽略插件手动配置',
     example: {
-      browserTask: { lanePreset: 'boe-order', laneHeaders: { 'x-lane': 'dev-1' } },
-      browserHeaders: { op: 'upsert', provider: 'work', name: 'boe-order', headers: [{ name: 'x-tt-env', value: 'boe_v1', enabled: true }] },
+      browserTask: { lanePreset: 'staging-order', laneHeaders: { 'x-lane': 'dev-1' } },
+      browserHeaders: { op: 'upsert', provider: 'work', name: 'staging-order', headers: [{ name: 'x-canary-env', value: 'staging-1', enabled: true }] },
     },
   },
   'browser.video': {
@@ -400,16 +401,18 @@ export async function runHubElicitationFlow({
 }
 
 async function resolveConfiguredGatewayUrl(env) {
+  let mergedCfg = {};
   for (const cfgPath of [resolveBrowserConfigPath(env), resolveComputerConfigPath(env)]) {
     try {
       const raw = await readFile(cfgPath, 'utf8');
       const parsed = JSON.parse(raw);
-      if (typeof parsed?.gatewayUrl === 'string' && parsed.gatewayUrl.trim()) {
-        return parsed.gatewayUrl.trim();
+      if (parsed && typeof parsed === 'object') {
+        mergedCfg = { ...parsed, ...mergedCfg };
       }
     } catch {}
   }
-  return (env?.AAP_GATEWAY_URL || '').trim() || 'http://127.0.0.1:18082/v1/messages';
+  const { gatewayUrl } = resolveSharedGatewayConfig({ config: mergedCfg, env });
+  return gatewayUrl;
 }
 
 /**

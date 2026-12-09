@@ -73,12 +73,13 @@ test('batch stops on an uncertain write and never dispatches later actions', asy
 
 test('batch deadline interrupts a pending read', async () => {
   const page = { url: () => start, evaluate: () => new Promise(() => {}) };
-  const keepAlive = setTimeout(() => {}, 200);
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(Object.assign(new Error('Timeout'), { name: 'TimeoutError' })), 30);
   try {
-    await assert.rejects(runBrowserBatch(page, [{ op: 'read', selector: 'output' }], start, AbortSignal.timeout(30)),
+    await assert.rejects(runBrowserBatch(page, [{ op: 'read', selector: 'output' }], start, ctrl.signal),
       error => /BATCH_TIMEOUT_OR_CANCELLED/.test(error.message) && error.batch.effect === 'not_dispatched');
   } finally {
-    clearTimeout(keepAlive);
+    clearTimeout(timer);
   }
 });
 

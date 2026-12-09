@@ -51,13 +51,13 @@ export async function runDoctorChecks(
 
   // 1. Node 版本检查
   const nodeVer = process.versions.node;
-  const [major = 0, minor = 0, patch = 0] = nodeVer.split('.').map(n => Number.parseInt(n, 10) || 0);
-  const nodeOk = major === 26 && (minor > 13 || (minor === 13 && patch >= 1));
+  const [major = 0, minor = 0] = nodeVer.split('.').map(n => Number.parseInt(n, 10) || 0);
+  const nodeOk = major > 22 || (major === 22 && minor >= 18);
   checks.push({
     id: 'node',
     status: nodeOk ? 'ok' : 'fail',
     summary: `Node v${nodeVer}`,
-    ...(nodeOk ? {} : { fixHint: '需要 Node >=26.13.1 <27' }),
+    ...(nodeOk ? {} : { fixHint: '需要 Node >=22.18.0（支持原生 node:sqlite 与内置 TS 执行）' }),
   });
 
   // 2. CLI 独立垫片与激活快照
@@ -308,22 +308,33 @@ export async function runDoctorChecks(
     });
   }
 
-  // 11. L2 内部小模型网关可达性（非阻断：优先读取 local.json 真实 gatewayUrl，再回退 AAP_GATEWAY_URL/默认）
+  // 11. L2 子模型网关状态（可选：仅配置 L2 端点或凭据时探测连通性；未配置时 L0/L1 零模型工具照常完全可用）
   const gwMod = await loadSharedModule<GatewayAuthModule>('gateway-auth.mjs', env).catch(() => null);
   if (gwMod) {
-    const computerCfg = await readJsonSafe<{ gatewayUrl?: string }>(resolveComputerConfigPath(env));
-    const configuredGw = [browserConfig?.gatewayUrl, computerCfg?.gatewayUrl, env.AAP_GATEWAY_URL]
-      .find(v => typeof v === 'string' && v.trim().length > 0)?.trim();
-    const gatewayUrl = configuredGw || 'http://127.0.0.1:18082/v1/messages';
-    const gw = await gwMod.probeL2Gateway({ gatewayUrl }).catch(() => ({ available: false, gatewayUrl, reason: 'probe_error' }));
-    checks.push({
-      id: 'l2-gateway',
-      status: gw.available ? 'ok' : 'warn',
-      summary: gw.available
-        ? `L2 本地模型网关在线（${gw.gatewayUrl}）`
-        : 'L2 本地模型网关未运行（L0/L1 零模型工具与确定性 Recipe 仍完全可用）',
-      detail: gw.gatewayUrl,
-    });
+    const computerCfg = await readJsonSafe<Record<string, unknown>>(resolveComputerConfigPath(env));
+    const mergedCfg = { ...(computerCfg ?? {}), ...(browserConfig ?? {}) };
+    const resolved = gwMod.resolveSharedGatewayConfig({ config: mergedCfg, env });
+    if (!resolved.configured) {
+      checks.push({
+        id: 'l2-gateway',
+        status: 'ok',
+        summary: 'L2 子模型未配置（L0/L1 零模型工具与确定性 Recipe 已完全可用）',
+        detail: `${resolved.gatewayUrl} (${resolved.model})`,
+        fixHint: '如需启用 browser_task / desktop_task 自治闭环，请设置 ANTHROPIC_API_KEY 或在 local.json 配置 gatewayUrl',
+      });
+    } else {
+      const gw = await gwMod.probeL2Gateway({ gatewayUrl: resolved.gatewayUrl, env })
+        .catch(() => ({ available: false, gatewayUrl: resolved.gatewayUrl, reason: 'probe_error' }));
+      checks.push({
+        id: 'l2-gateway',
+        status: gw.available ? 'ok' : 'warn',
+        summary: gw.available
+          ? `L2 模型端点可达（${gw.gatewayUrl} / ${resolved.model}）`
+          : `L2 模型端点暂不可达（${gw.gatewayUrl}；L0/L1 零模型工具仍完全可用）`,
+        detail: gw.gatewayUrl,
+        ...(gw.available ? {} : { fixHint: '检查 ANTHROPIC_BASE_URL / AAP_GATEWAY_URL / local.json 网络连通性' }),
+      });
+    }
   }
 
   const ok = checks.every(item => item.status !== 'fail');

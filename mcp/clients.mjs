@@ -2,7 +2,7 @@ import { readFile, readdir, stat } from 'node:fs/promises';
 import { basename, dirname, join, resolve } from 'node:path';
 import { atomicWriteText } from './shared/atomic-fs.mjs';
 
-export const clients = ['codex', 'claude', 'pi', 'omp', 'antigravity', 'dsh'];
+export const clients = ['claude', 'claude-desktop', 'codex', 'cursor', 'windsurf', 'vscode', 'antigravity', 'pi', 'omp'];
 
 async function exists(target, type) {
   const info = await stat(target).catch(error => {
@@ -20,11 +20,22 @@ async function profiles(home, directory, filename) {
   return paths.filter((_, index) => present[index]).sort();
 }
 
-export async function clientFiles(home, requested) {
+function resolveAppConfigPath(home, platform, env, { darwin, win32, linux }) {
+  if (platform === 'darwin') return join(home, 'Library/Application Support', darwin);
+  if (platform === 'win32') {
+    const appData = env?.APPDATA?.trim() || join(home, 'AppData', 'Roaming');
+    return join(appData, win32);
+  }
+  const xdgConfig = env?.XDG_CONFIG_HOME?.trim() || join(home, '.config');
+  return join(xdgConfig, linux);
+}
+
+export async function clientFiles(home, requested, platform = process.platform, env = process.env) {
   const files = [];
   for (const client of requested === 'all' ? clients : [requested]) {
     let paths;
     let format = 'json';
+    let rootKey = 'mcpServers';
     if (client === 'codex') {
       format = 'toml';
       const userProfiles = (await profiles(home, '.codex', 'config.toml'))
@@ -35,24 +46,37 @@ export async function clientFiles(home, requested) {
       if (await exists(join(home, '.claude'), 'dir') || await exists(join(home, '.claude.json'), 'file')) {
         paths.unshift(join(home, '.claude.json'));
       }
-    } else if (client === 'dsh') {
-      format = 'dsh';
-      paths = await profiles(home, '.dsh/profiles', 'cordis.patch.yml');
+    } else if (client === 'claude-desktop') {
+      paths = [resolveAppConfigPath(home, platform, env, {
+        darwin: 'Claude/claude_desktop_config.json',
+        win32: 'Claude/claude_desktop_config.json',
+        linux: 'Claude/claude_desktop_config.json',
+      })];
+    } else if (client === 'vscode') {
+      rootKey = 'servers';
+      paths = [resolveAppConfigPath(home, platform, env, {
+        darwin: 'Code/User/mcp.json',
+        win32: 'Code/User/mcp.json',
+        linux: 'Code/User/mcp.json',
+      })];
     } else {
       const locations = {
-        pi: '.pi/agent/mcp.json', omp: '.omp/agent/mcp.json',
+        cursor: '.cursor/mcp.json',
+        windsurf: '.codeium/windsurf/mcp_config.json',
+        pi: '.pi/agent/mcp.json',
+        omp: '.omp/agent/mcp.json',
         antigravity: '.gemini/config/mcp_config.json',
       };
       paths = [join(home, locations[client])];
     }
     const found = [];
     for (const file of paths) {
-      if (await exists(dirname(file), 'dir')) found.push({ client, file, format });
+      if (await exists(dirname(file), 'dir')) found.push({ client, file, format, rootKey });
     }
     if (requested !== 'all' && !found.length) throw new Error(`找不到 ${client} 的用户配置目录。`);
     files.push(...found);
   }
-  if (!files.length) throw new Error('没有找到支持的 CLI Agent 用户配置。');
+  if (!files.length) throw new Error('没有找到支持的 AI 客户端用户配置目录。请先安装任一支持的客户端，或运行 `aap mcp config aap` 获取标准 MCP JSON 手动配置。');
   return files;
 }
 
@@ -252,42 +276,31 @@ function pruneLegacyManagedServers(target, output, servers) {
   if (!legacyNames.length) return output;
 
   if (target.format === 'json') {
+    const key = target.rootKey || (target.client === 'vscode' ? 'servers' : 'mcpServers');
     const data = JSON.parse(output.trim() || '{}');
-    if (!data || typeof data !== 'object' || Array.isArray(data) || !data.mcpServers || typeof data.mcpServers !== 'object') {
+    if (!data || typeof data !== 'object' || Array.isArray(data) || !data[key] || typeof data[key] !== 'object') {
       return output;
     }
     let changed = false;
     for (const name of legacyNames) {
-      if (Object.hasOwn(data.mcpServers, name) && isManagedLegacyEntry(name, data.mcpServers[name])) {
-        delete data.mcpServers[name];
+      if (Object.hasOwn(data[key], name) && isManagedLegacyEntry(name, data[key][name])) {
+        delete data[key][name];
         changed = true;
       }
     }
     return changed ? JSON.stringify(data, null, 2) + '\n' : output;
   }
 
-  if (target.format === 'toml') {
-    let next = output;
-    for (const name of legacyNames) {
-      const mainPattern = new RegExp(`^\\[mcp_servers\\.${escape(name)}\\][ \\t]*\\r?\\n[\\s\\S]*?(?=^\\[|$(?![\\s\\S]))`, 'm');
-      const match = mainPattern.exec(next);
-      if (!match || !isManagedLegacyEntry(name, readStdioBlock(match[0]))) continue;
-      next = next.replace(match[0], '');
-      const subPattern = new RegExp(`^\\[mcp_servers\\.${escape(name)}\\.[^\\]]+\\][ \\t]*\\r?\\n[\\s\\S]*?(?=^\\[|$(?![\\s\\S]))`, 'gm');
-      next = next.replace(subPattern, '');
-    }
-    return next.replace(/^\r?\n+/, '').replace(/\r?\n{3,}/g, '\n\n').trimEnd() + '\n';
-  }
-
   let next = output;
   for (const name of legacyNames) {
-    const id = 'mcp-' + name.replaceAll('_', '-');
-    const pattern = new RegExp(`(?:\\r?\\n)*^- insert:\\r?\\n    - id: ${escape(id)}\\r?\\n      name: '@deepseek-ai/dsh-mcp-client'\\r?\\n      config:\\r?\\n        serverName: ${escape(name)}\\r?\\n        transport: stdio\\r?\\n        command: [^\\r\\n]+\\r?\\n        args: [^\\r\\n]+\\r?\\n?`, 'm');
-    const match = pattern.exec(next);
+    const mainPattern = new RegExp(`^\\[mcp_servers\\.${escape(name)}\\][ \\t]*\\r?\\n[\\s\\S]*?(?=^\\[|$(?![\\s\\S]))`, 'm');
+    const match = mainPattern.exec(next);
     if (!match || !isManagedLegacyEntry(name, readStdioBlock(match[0]))) continue;
     next = next.replace(match[0], '');
+    const subPattern = new RegExp(`^\\[mcp_servers\\.${escape(name)}\\.[^\\]]+\\][ \\t]*\\r?\\n[\\s\\S]*?(?=^\\[|$(?![\\s\\S]))`, 'gm');
+    next = next.replace(subPattern, '');
   }
-  return next.trimEnd() + '\n';
+  return next.replace(/^\r?\n+/, '').replace(/\r?\n{3,}/g, '\n\n').trimEnd() + '\n';
 }
 
 export function renderClient(target, before, servers) {
@@ -296,18 +309,20 @@ export function renderClient(target, before, servers) {
     const refuse = () => { throw new Error(`MCP ${name} 已有独立配置或重复注册，保留原配置：${target.file}`); };
     const owns = previous => approvedReplacement(previous, entry);
     if (target.format === 'json') {
+      const key = target.rootKey || (target.client === 'vscode' ? 'servers' : 'mcpServers');
       const data = JSON.parse(output.trim() || '{}');
       if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('客户端配置应为 JSON 对象。');
-      data.mcpServers ??= {};
-      if (!data.mcpServers || typeof data.mcpServers !== 'object' || Array.isArray(data.mcpServers)) {
-        throw new Error('mcpServers 应为 JSON 对象。');
+      data[key] ??= {};
+      if (!data[key] || typeof data[key] !== 'object' || Array.isArray(data[key])) {
+        throw new Error(`${key} 应为 JSON 对象。`);
       }
-      const current = Object.hasOwn(data.mcpServers, name);
-      if (current && !owns(data.mcpServers[name])) refuse();
-      const settings = current ? data.mcpServers[name] : undefined;
-      const timeout = target.client === 'pi' ? { timeout: 130 }
-        : target.client === 'antigravity' ? { timeoutSeconds: 130 } : {};
-      data.mcpServers[name] = { ...timeout, ...settings, ...spec };
+      const current = Object.hasOwn(data[key], name);
+      if (current && !owns(data[key][name])) refuse();
+      const settings = current ? data[key][name] : undefined;
+      const clientExtras = target.client === 'pi' ? { timeout: 130 }
+        : target.client === 'antigravity' ? { timeoutSeconds: 130 }
+        : target.client === 'vscode' ? { type: 'stdio' } : {};
+      data[key][name] = { ...clientExtras, ...settings, ...spec };
       output = JSON.stringify(data, null, 2) + '\n';
     } else if (target.format === 'toml') {
       const pattern = new RegExp(`^\\[mcp_servers\\.${escape(name)}\\][ \\t]*\\r?\\n[\\s\\S]*?(?=^\\[|$(?![\\s\\S]))`, 'm');
@@ -320,17 +335,7 @@ export function renderClient(target, before, servers) {
           + `[mcp_servers.${name}]\ncommand = ${JSON.stringify(spec.command)}\nargs = ${JSON.stringify(spec.args)}\nstartup_timeout_sec = 20\ntool_timeout_sec = 130\n`;
       }
     } else {
-      const id = 'mcp-' + name.replaceAll('_', '-');
-      const pattern = new RegExp(`^    - id: ${escape(id)}\\r?\\n      name: '@deepseek-ai/dsh-mcp-client'\\r?\\n      config:\\r?\\n        serverName: ${escape(name)}\\r?\\n        transport: stdio\\r?\\n        command: [^\\r\\n]+\\r?\\n        args: [^\\r\\n]+`, 'm');
-      const match = pattern.exec(output);
-      if (match) {
-        if (!owns(readStdioBlock(match[0]))) refuse();
-        output = output.replace(match[0], block => updateBlock(block, spec));
-      } else {
-        if (new RegExp(`^\\s*- id: ${escape(id)}\\s*$`, 'm').test(output)) refuse();
-        output = output.replace(/^\[\][ \t]*\r?\n?/m, '').trimEnd()
-          + `\n\n- insert:\n    - id: ${id}\n      name: '@deepseek-ai/dsh-mcp-client'\n      config:\n        serverName: ${name}\n        transport: stdio\n        command: ${JSON.stringify(spec.command)}\n        args: ${JSON.stringify(spec.args)}\n`;
-      }
+      throw new Error(`不支持的客户端配置格式：${target.format}`);
     }
   }
   return pruneLegacyManagedServers(target, output, servers);

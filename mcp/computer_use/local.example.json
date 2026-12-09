@@ -1,6 +1,5 @@
 {
-  "credentialSettings": "/Users/<user>/.local/share/aap/mcp/computer_use/secrets/gateway.json",
-  "gatewayUrl": "http://127.0.0.1:18082/v1/messages",
-  "model": "deepseek-v4.1-flash",
-  "modelRoute": "deepseek-v4.1-flash"
+  "_comment": "All fields are optional. Save to ~/.local/share/aap/mcp/computer_use/local.json (or set AAP_COMPUTER_USE_CONFIG).",
+  "gatewayUrl": "https://api.anthropic.com/v1/messages",
+  "model": "claude-sonnet-4-5"
 }

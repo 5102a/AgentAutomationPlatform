@@ -78,13 +78,17 @@ export async function evaluateWhenReady(evaluate, { retries = 4, delayMs = 120, 
   for (let attempt = 0; attempt <= retries; attempt += 1) {
     try {
       if (!timeoutMs) return await evaluate();
-      return await Promise.race([
-        evaluate(),
-        new Promise((_, reject) => {
-          const timer = setTimeout(() => reject(Object.assign(new Error('probe timed out'), { probeTimeout: true })), timeoutMs);
-          timer.unref?.();
-        }),
-      ]);
+      let timer;
+      try {
+        return await Promise.race([
+          evaluate(),
+          new Promise((_, reject) => {
+            timer = setTimeout(() => reject(Object.assign(new Error('probe timed out'), { probeTimeout: true })), timeoutMs);
+          }),
+        ]);
+      } finally {
+        clearTimeout(timer);
+      }
     } catch (error) {
       lastError = error;
       if (error?.probeTimeout) {

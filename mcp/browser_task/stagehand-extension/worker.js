@@ -1,8 +1,20 @@
 const HOST = 'com.aap.stagehand';
 const GROUP_TITLE = 'AAP';
 const tabs = new Map();
+const MANAGED_TABS_KEY = 'aapManagedTabsV1';
+const MANAGED_TABS_SCHEMA = 'aap.managed-tabs';
+const OFFLINE_REAP_GRACE_MS = 10_000;
+const MANUAL_ACTIVATION_GRACE_MS = 5 * 60_000;
+const PROGRAMMATIC_ACTIVATION_SUPPRESS_MS = 1_500;
 const firstScopedRuleId = 1_000_000_000;
 let nextScopedRuleId = firstScopedRuleId;
+let managedTabsChain = Promise.resolve();
+let reconcileChain = Promise.resolve();
+let lastDisconnectAt = 0;
+let lastKnownHostActiveTaskIds = null;
+const programmaticActivations = new Map();
+let programmaticCreateInFlight = 0;
+const forceClosingTabs = new Set();
 const MANUAL_RULE_ID = 200_000_000;
 const MANUAL_RULE_ID_MAX = 299_999_999;
 const MANUAL_STORAGE_KEY = 'aapHeaderProfilesV1';
@@ -211,6 +223,492 @@ function resolveHeaderReqReply(message) {
   clearTimeout(pending.timer);
   if (message.error) pending.reject(new Error(message.error));
   else pending.resolve(message);
+}
+
+function markProgrammaticActivation(tabId) {
+  if (!Number.isInteger(tabId) || tabId < 0) return;
+  const now = Date.now();
+  programmaticActivations.set(tabId, now);
+  if (programmaticActivations.size > 64) {
+    for (const [id, ts] of programmaticActivations) {
+      if (now - ts > PROGRAMMATIC_ACTIVATION_SUPPRESS_MS * 4) programmaticActivations.delete(id);
+    }
+  }
+}
+
+function wasProgrammaticActivation(tabId, now = Date.now()) {
+  if (programmaticCreateInFlight > 0) return true;
+  const ts = programmaticActivations.get(tabId);
+  if (ts === undefined) return false;
+  if (now - ts <= PROGRAMMATIC_ACTIVATION_SUPPRESS_MS) return true;
+  programmaticActivations.delete(tabId);
+  return false;
+}
+
+function normalizeManagedTabsLedger(input) {
+  const out = { schema: MANAGED_TABS_SCHEMA, version: 1, tabs: {} };
+  const rawTabs = input && typeof input === 'object' && input.tabs && typeof input.tabs === 'object' ? input.tabs : null;
+  if (!rawTabs) return out;
+  for (const [key, item] of Object.entries(rawTabs)) {
+    if (!item || typeof item !== 'object') continue;
+    const tabId = Number(item.tabId ?? key);
+    const taskId = typeof item.taskId === 'string' && item.taskId.trim() ? item.taskId.trim() : '';
+    if (!Number.isInteger(tabId) || tabId < 0 || !taskId) continue;
+    const lastManualActivatedAt = Number(item.lastManualActivatedAt);
+    out.tabs[String(tabId)] = {
+      tabId,
+      taskId,
+      isMain: item.isMain !== false,
+      kind: 'auto',
+      ...(Number.isInteger(item.windowId) ? { windowId: item.windowId } : {}),
+      openedAt: Number.isFinite(Number(item.openedAt)) ? Number(item.openedAt) : Date.now(),
+      ...(Number.isFinite(lastManualActivatedAt) && lastManualActivatedAt > 0 ? { lastManualActivatedAt } : {}),
+    };
+  }
+  return out;
+}
+
+async function readManagedTabsLedger() {
+  if (!chrome.storage?.local || typeof chrome.storage.local.get !== 'function') {
+    return normalizeManagedTabsLedger(null);
+  }
+  const data = await chrome.storage.local.get(MANAGED_TABS_KEY).catch(() => ({}));
+  return normalizeManagedTabsLedger(data?.[MANAGED_TABS_KEY]);
+}
+
+function mutateManagedTabsLedger(mutator) {
+  if (!chrome.storage?.local || typeof chrome.storage.local.get !== 'function' || typeof chrome.storage.local.set !== 'function') {
+    return Promise.resolve(normalizeManagedTabsLedger(null));
+  }
+  const run = async () => {
+    const ledger = await readManagedTabsLedger();
+    const changed = mutator(ledger);
+    if (changed !== false) {
+      await chrome.storage.local.set({ [MANAGED_TABS_KEY]: ledger }).catch(() => {});
+    }
+    return ledger;
+  };
+  managedTabsChain = managedTabsChain.catch(() => {}).then(run);
+  return managedTabsChain;
+}
+
+function recordManagedTab({ tabId, taskId, isMain = true, windowId, lastManualActivatedAt }) {
+  if (!Number.isInteger(tabId) || tabId < 0 || typeof taskId !== 'string' || !taskId.trim()) {
+    return Promise.resolve();
+  }
+  return mutateManagedTabsLedger(ledger => {
+    const existing = ledger.tabs[String(tabId)];
+    const prevManualAt = Number(existing?.lastManualActivatedAt);
+    const nextManualAt = Number.isFinite(Number(lastManualActivatedAt)) && Number(lastManualActivatedAt) > 0
+      ? Number(lastManualActivatedAt)
+      : (Number.isFinite(prevManualAt) && prevManualAt > 0 ? prevManualAt : undefined);
+    ledger.tabs[String(tabId)] = {
+      tabId,
+      taskId: taskId.trim(),
+      isMain: Boolean(isMain),
+      kind: 'auto',
+      ...(Number.isInteger(windowId) ? { windowId } : (Number.isInteger(existing?.windowId) ? { windowId: existing.windowId } : {})),
+      openedAt: Number.isFinite(Number(existing?.openedAt)) ? Number(existing.openedAt) : Date.now(),
+      ...(nextManualAt ? { lastManualActivatedAt: nextManualAt } : {}),
+    };
+    return true;
+  });
+}
+
+function recordManualTabActivation(tabId, { windowId, at = Date.now() } = {}) {
+  if (!Number.isInteger(tabId) || tabId < 0) return Promise.resolve();
+  return mutateManagedTabsLedger(ledger => {
+    const existing = ledger.tabs[String(tabId)];
+    ledger.tabs[String(tabId)] = {
+      tabId,
+      taskId: existing?.taskId || '__manual_grace__',
+      isMain: existing ? existing.isMain !== false : true,
+      kind: 'auto',
+      ...(Number.isInteger(windowId) ? { windowId } : (Number.isInteger(existing?.windowId) ? { windowId: existing.windowId } : {})),
+      openedAt: Number.isFinite(Number(existing?.openedAt)) ? Number(existing.openedAt) : at,
+      lastManualActivatedAt: at,
+    };
+    return true;
+  });
+}
+
+function resolveManualActivatedAt(entry, tabInfo, now, graceMs = MANUAL_ACTIVATION_GRACE_MS) {
+  const recorded = Number(entry?.lastManualActivatedAt);
+  if (Number.isFinite(recorded) && recorded > 0) return recorded;
+  // 兼容升级前遗留在 AAP 分组里的旧标签：若当前正处于聚焦且 Chrome lastAccessed 在 5 分钟内，也给予保护
+  const accessed = Number(tabInfo?.lastAccessed);
+  if (tabInfo?.active === true && Number.isFinite(accessed) && accessed > 0 && (now - accessed) < graceMs) {
+    return accessed;
+  }
+  return 0;
+}
+
+function forgetManagedTabs(tabIds) {
+  const cleanIds = [...new Set((Array.isArray(tabIds) ? tabIds : [tabIds]).filter(id => Number.isInteger(id) && id >= 0))];
+  if (cleanIds.length === 0) return Promise.resolve();
+  return mutateManagedTabsLedger(ledger => {
+    let changed = false;
+    for (const id of cleanIds) {
+      if (Object.hasOwn(ledger.tabs, String(id))) {
+        delete ledger.tabs[String(id)];
+        changed = true;
+      }
+    }
+    return changed;
+  });
+}
+
+async function ungroupTabsSafely(tabIds) {
+  if (typeof chrome.tabs?.ungroup !== 'function') return;
+  const cleanIds = [...new Set((Array.isArray(tabIds) ? tabIds : [tabIds]).filter(id => Number.isInteger(id) && id >= 0))];
+  if (cleanIds.length === 0) return;
+  await chrome.tabs.ungroup(cleanIds.length === 1 ? cleanIds[0] : cleanIds).catch(() => {});
+}
+
+async function queryAapGroupTabs() {
+  const groupIds = new Set();
+  const groupTabs = new Map();
+  if (!chrome.tabGroups || typeof chrome.tabGroups.query !== 'function') {
+    return { supported: false, groupIds, groupTabs };
+  }
+  const groups = await chrome.tabGroups.query({ title: GROUP_TITLE }).catch(() => []);
+  for (const g of Array.isArray(groups) ? groups : []) {
+    if (Number.isInteger(g?.id) && g.id >= 0) groupIds.add(g.id);
+  }
+  if (groupIds.size > 0 && typeof chrome.tabs?.query === 'function') {
+    for (const gid of groupIds) {
+      const list = await chrome.tabs.query({ groupId: gid }).catch(() => []);
+      for (const t of Array.isArray(list) ? list : []) {
+        if (Number.isInteger(t?.id) && t.id >= 0) groupTabs.set(t.id, t);
+      }
+    }
+  }
+  return { supported: true, groupIds, groupTabs };
+}
+
+function delayMs(ms) {
+  if (typeof setTimeout !== 'function') return Promise.resolve();
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+/**
+ * 无弹窗防阻塞关闭标签（绕过页面 beforeunload "离开此网站？" 拦截，绝不永久卡死对账链）：
+ * 1. 若标签有真实网页且尚未附着 debugger，先短暂附着并开启 Page 域，让 Chrome 把 beforeunload 路由给 CDP 静默 accept；
+ * 2. 尝试清理可能已提前弹出的原生弹窗，再执行带超时保护的 chrome.tabs.remove；
+ * 3. 若仍被顽固 beforeunload 拦截，通过 CDP Page.crash 销毁阻塞 renderer 后再关闭，彻底根治卡死与弹窗阻塞。
+ */
+async function forceRemoveTab(tabId, { alreadyAttached = false, skipAttach = false, verifyRemoval = false, url = '' } = {}) {
+  if (!Number.isInteger(tabId) || tabId < 0 || typeof chrome.tabs?.remove !== 'function') return false;
+  forceClosingTabs.add(tabId);
+  let tempAttached = false;
+  try {
+    let tabUrl = url;
+    if (!skipAttach && !tabUrl && typeof chrome.tabs?.get === 'function') {
+      const info = await chrome.tabs.get(tabId).catch(() => null);
+      if (!info) return true;
+      tabUrl = info.url || info.pendingUrl || '';
+    }
+    const isRealPage = Boolean(tabUrl) && tabUrl !== 'about:blank' && !tabUrl.startsWith('chrome://') && !tabUrl.startsWith('chrome-extension://');
+    if (!alreadyAttached && !skipAttach && isRealPage
+        && chrome.debugger && typeof chrome.debugger.attach === 'function' && typeof chrome.debugger.sendCommand === 'function') {
+      try {
+        await chrome.debugger.attach({ tabId }, '1.3');
+        tempAttached = true;
+      } catch {}
+    }
+    const hasDebugger = alreadyAttached || tempAttached;
+    if (tempAttached) {
+      await chrome.debugger.sendCommand({ tabId }, 'Page.enable').catch(() => {});
+      await chrome.debugger.sendCommand({ tabId }, 'Page.handleJavaScriptDialog', { accept: true }).catch(() => {});
+    }
+
+    const canTimeGuard = isRealPage && typeof setTimeout === 'function' && typeof clearTimeout === 'function';
+    const tryRemove = async () => {
+      const removePromise = chrome.tabs.remove(tabId).then(
+        () => ({ ok: true }),
+        async error => {
+          if (typeof chrome.tabs?.get === 'function' && !(await chrome.tabs.get(tabId).catch(() => null))) {
+            return { ok: true };
+          }
+          return { ok: false, error };
+        },
+      );
+      if (!canTimeGuard) return await removePromise;
+      let removeTimer = null;
+      try {
+        return await Promise.race([
+          removePromise,
+          new Promise(resolve => {
+            removeTimer = setTimeout(() => resolve({ ok: false, timedOut: true }), 2500);
+          }),
+        ]);
+      } finally {
+        if (removeTimer !== null) clearTimeout(removeTimer);
+      }
+    };
+
+    const first = await tryRemove();
+    if (first.ok && (!verifyRemoval || !isRealPage)) return true;
+    const aliveAfterFirst = !first.ok
+      || (isRealPage && typeof chrome.tabs?.get === 'function' && Boolean(await chrome.tabs.get(tabId).catch(() => null)));
+    if (!aliveAfterFirst) return true;
+
+    // 第一次关闭被 beforeunload 或现存模态弹窗阻塞：尝试静默 accept，仍存活则 Page.crash 销毁阻塞 renderer 再关
+    if (isRealPage && hasDebugger && chrome.debugger && typeof chrome.debugger.sendCommand === 'function') {
+      await chrome.debugger.sendCommand({ tabId }, 'Page.handleJavaScriptDialog', { accept: true }).catch(() => {});
+      await delayMs(150);
+      const aliveAfterAccept = typeof chrome.tabs?.get === 'function'
+        ? Boolean(await chrome.tabs.get(tabId).catch(() => null))
+        : false;
+      if (!aliveAfterAccept) return true;
+      await chrome.debugger.sendCommand({ tabId }, 'Page.crash').catch(() => {});
+      await delayMs(150);
+      const second = await tryRemove();
+      if (second.ok) {
+        const aliveAfterCrash = typeof chrome.tabs?.get === 'function'
+          ? Boolean(await chrome.tabs.get(tabId).catch(() => null))
+          : false;
+        if (!aliveAfterCrash) return true;
+      }
+    }
+    if (first.error) throw first.error;
+    return false;
+  } finally {
+    if (tempAttached) {
+      await chrome.debugger?.detach?.({ tabId }).catch?.(() => {});
+    }
+    forceClosingTabs.delete(tabId);
+  }
+}
+
+async function inspectManagedTabsStatus({ now = Date.now(), manualGraceMs = MANUAL_ACTIVATION_GRACE_MS } = {}) {
+  const liveTabIds = new Set(collectManagedTabIds());
+  const { supported: groupSupported, groupIds, groupTabs } = await queryAapGroupTabs();
+  const ledger = await readManagedTabsLedger();
+  const residualIds = new Set();
+  const protectedIds = new Set();
+  for (const [idStr, entry] of Object.entries(ledger.tabs)) {
+    const tabId = Number(entry.tabId ?? idStr);
+    if (liveTabIds.has(tabId)) continue;
+    let info = groupTabs.get(tabId) ?? null;
+    if (typeof chrome.tabs?.get === 'function') {
+      info = await chrome.tabs.get(tabId).catch(() => null);
+      if (!info) continue;
+      if (groupSupported && !groupIds.has(info.groupId) && info.url !== 'about:blank') continue;
+    }
+    residualIds.add(tabId);
+    const manualAt = resolveManualActivatedAt(entry, info, now, manualGraceMs);
+    if (manualAt > 0 && (now - manualAt) < manualGraceMs) protectedIds.add(tabId);
+  }
+  for (const [tabId, info] of groupTabs.entries()) {
+    if (liveTabIds.has(tabId)) continue;
+    residualIds.add(tabId);
+    const manualAt = resolveManualActivatedAt(ledger.tabs[String(tabId)], info, now, manualGraceMs);
+    if (manualAt > 0 && (now - manualAt) < manualGraceMs) protectedIds.add(tabId);
+  }
+  return {
+    activeTaskCount: tabs.size,
+    liveTabCount: liveTabIds.size,
+    aapGroupTabCount: groupTabs.size,
+    residualTabCount: residualIds.size,
+    protectedTabCount: protectedIds.size,
+    residualTabIds: [...residualIds].sort((a, b) => a - b),
+    protectedTabIds: [...protectedIds].sort((a, b) => a - b),
+  };
+}
+
+/**
+ * 无状态最终一致性对账器（Reconciler）：
+ * 仅依赖外部事实源（chrome.storage.local 托管账本、Chrome 原生 tabs/tabGroups/debugger/DNR 状态、Native Host 活跃任务列表），
+ * 即使 SW 休眠重启、扩展跨版本热更新或 Native Host 崩溃，也能幂等收敛所有残留副作用：
+ * 1) 5 分钟手动激活保护窗：用户手动切到过自动化 Tab 后 5 分钟内不自动清理，直到 5 分钟无手动激活后在下一次自动化任务/周期对账时自动关闭；
+ * 2) 关闭已结束/脱管任务的自动打开 Tab（含 AAP 分组内跨版本遗留的过期静默标签）；
+ * 3) 释放残留的本扩展 chrome.debugger 附加及 Fetch/Emulation/Header 副作用；
+ * 4) 清理孤儿 scoped DNR 规则并同步手动 Header 排除列表。
+ */
+function reconcileExternalState({
+  activeTaskIds,
+  forceGroupSweep = false,
+  allowOfflineReap = false,
+  manualGraceMs = MANUAL_ACTIVATION_GRACE_MS,
+  now = Date.now(),
+} = {}) {
+  const run = async () => {
+    await managedTabsChain.catch(() => {});
+    const hasAuthoritativeHostList = Array.isArray(activeTaskIds);
+    if (hasAuthoritativeHostList) {
+      lastKnownHostActiveTaskIds = activeTaskIds.filter(id => typeof id === 'string' && id.trim());
+    }
+    const canReapTabs = hasAuthoritativeHostList || allowOfflineReap || forceGroupSweep;
+    const activeTaskSet = new Set([
+      ...tabs.keys(),
+      ...(hasAuthoritativeHostList ? activeTaskIds : []),
+    ]);
+    const liveTabIds = new Set(collectManagedTabIds());
+    const { supported: groupSupported, groupIds, groupTabs } = await queryAapGroupTabs();
+    const closedTabIds = [];
+    const protectedTabIds = [];
+    const detachedDebuggers = [];
+    const removedDnrRules = [];
+    const pruneFromLedger = [];
+
+    // 1. 先检查孤儿 Debugger 归属并清理其页面副作用（若对应标签将在第 2 步关闭，则暂保留 debugger 供 forceRemoveTab 静默绕过 beforeunload）
+    const orphanDebuggerTabs = new Set();
+    if (chrome.debugger && typeof chrome.debugger.getTargets === 'function') {
+      const targets = await chrome.debugger.getTargets().catch(() => []);
+      for (const target of Array.isArray(targets) ? targets : []) {
+        if (target?.attached !== true || !Number.isInteger(target.tabId) || target.tabId < 0) continue;
+        if (liveTabIds.has(target.tabId)) continue;
+        let owned = false;
+        if (typeof chrome.debugger.sendCommand === 'function') {
+          try {
+            await chrome.debugger.sendCommand({ tabId: target.tabId }, 'Network.setExtraHTTPHeaders', { headers: {} });
+            owned = true;
+          } catch {}
+        }
+        if (owned) {
+          await chrome.debugger.sendCommand({ tabId: target.tabId }, 'Page.stopScreencast').catch(() => {});
+          await chrome.debugger.sendCommand({ tabId: target.tabId }, 'Fetch.disable').catch(() => {});
+          await chrome.debugger.sendCommand({ tabId: target.tabId }, 'Emulation.clearDeviceMetricsOverride').catch(() => {});
+          await chrome.debugger.sendCommand({ tabId: target.tabId }, 'Emulation.setEmulatedMedia', { features: [] }).catch(() => {});
+          orphanDebuggerTabs.add(target.tabId);
+        }
+      }
+    }
+
+    // 2. 托管 Tab 账本 + AAP 分组跨版本无状态对账（尊重 5 分钟手动激活保护窗）
+    const ledger = await readManagedTabsLedger();
+    const toRemove = new Map();
+    const consideredTabs = new Set();
+
+    for (const [idStr, entry] of Object.entries(ledger.tabs)) {
+      const tabId = Number(entry.tabId ?? idStr);
+      consideredTabs.add(tabId);
+      if (liveTabIds.has(tabId)) continue;
+      if (entry.taskId && activeTaskSet.has(entry.taskId)) continue;
+      if (entry.taskId === '__aap_group_orphan__' && activeTaskSet.size > 0 && !forceGroupSweep) continue;
+      const tabInfo = typeof chrome.tabs?.get === 'function'
+        ? await chrome.tabs.get(tabId).catch(() => null)
+        : (groupTabs.get(tabId) ?? { id: tabId, groupId: -1, url: '' });
+      if (!tabInfo) {
+        pruneFromLedger.push(tabId);
+        continue;
+      }
+      const inAapGroup = groupSupported && Number.isInteger(tabInfo.groupId) && groupIds.has(tabInfo.groupId);
+      const isBlankUnfinished = tabInfo.url === 'about:blank' || tabInfo.pendingUrl === 'about:blank';
+      if (groupSupported && !inAapGroup && !isBlankUnfinished && !orphanDebuggerTabs.has(tabId)) {
+        // 用户已将该 Tab 拖出 AAP 分组，或浏览器重启后 tabId 被新普通页复用：解除托管绝不误关
+        pruneFromLedger.push(tabId);
+        continue;
+      }
+      if (!forceGroupSweep) {
+        const manualAt = resolveManualActivatedAt(entry, tabInfo, now, manualGraceMs);
+        if (manualAt > 0 && (now - manualAt) < manualGraceMs) {
+          protectedTabIds.push(tabId);
+          continue;
+        }
+      }
+      if (canReapTabs) {
+        toRemove.set(tabId, tabInfo.url || tabInfo.pendingUrl || '');
+      }
+    }
+
+    // 跨版本外置兜底：所有位于 AAP 分组内、无活跃任务归属、且最近 5 分钟未手动激活的标签（含老版本升级前历史残留）一并自动收敛
+    for (const [tabId, tabInfo] of groupTabs.entries()) {
+      if (liveTabIds.has(tabId) || consideredTabs.has(tabId)) continue;
+      if (!forceGroupSweep) {
+        const manualAt = resolveManualActivatedAt(null, tabInfo, now, manualGraceMs);
+        if (manualAt > 0 && (now - manualAt) < manualGraceMs) {
+          protectedTabIds.push(tabId);
+          continue;
+        }
+      }
+      if (orphanDebuggerTabs.has(tabId) || forceGroupSweep || canReapTabs) {
+        toRemove.set(tabId, tabInfo?.url || tabInfo?.pendingUrl || '');
+      }
+    }
+
+    if (toRemove.size > 0 && typeof chrome.tabs?.remove === 'function') {
+      await Promise.all([...toRemove.entries()].map(async ([tabId, url]) => {
+        try {
+          const closed = await forceRemoveTab(tabId, {
+            alreadyAttached: orphanDebuggerTabs.has(tabId),
+            verifyRemoval: true,
+            url,
+          });
+          if (closed) {
+            closedTabIds.push(tabId);
+            pruneFromLedger.push(tabId);
+            if (orphanDebuggerTabs.has(tabId)) detachedDebuggers.push(tabId);
+          }
+        } catch {
+          const stillThere = typeof chrome.tabs?.get === 'function'
+            ? await chrome.tabs.get(tabId).catch(() => null)
+            : null;
+          if (!stillThere) {
+            pruneFromLedger.push(tabId);
+          }
+        }
+      }));
+    }
+
+    // 对未被关闭（如处于 5 分钟手动保护窗或已拖出分组）的孤儿 Debugger 标签执行 detach
+    for (const tabId of orphanDebuggerTabs) {
+      if (closedTabIds.includes(tabId)) continue;
+      if (chrome.debugger && typeof chrome.debugger.detach === 'function') {
+        await chrome.debugger.detach({ tabId }).catch(() => {});
+        detachedDebuggers.push(tabId);
+      }
+    }
+
+    if (pruneFromLedger.length > 0) {
+      await forgetManagedTabs(pruneFromLedger);
+    }
+
+    // 3. DNR Scoped Lane 规则无状态收敛 + 推进 nextScopedRuleId 防止 SW 重启后 ID 冲突
+    if (dnr && typeof dnr.getSessionRules === 'function' && typeof dnr.updateSessionRules === 'function') {
+      const rules = await dnr.getSessionRules().catch(() => []);
+      let maxScopedId = nextScopedRuleId - 1;
+      const staleRuleIds = [];
+      for (const rule of Array.isArray(rules) ? rules : []) {
+        if (!Number.isInteger(rule?.id)) continue;
+        if (rule.id >= firstScopedRuleId) {
+          if (rule.id > maxScopedId) maxScopedId = rule.id;
+          const ruleTabs = Array.isArray(rule.condition?.tabIds) ? rule.condition.tabIds : [];
+          const stillOwned = ruleTabs.some(tid => liveTabIds.has(tid));
+          if (!stillOwned) staleRuleIds.push(rule.id);
+        } else if (rule.id >= MANUAL_RULE_ID && rule.id <= MANUAL_RULE_ID_MAX) {
+          activeManualRuleInstalled = true;
+        }
+      }
+      if (maxScopedId >= nextScopedRuleId) nextScopedRuleId = maxScopedId + 1;
+      if (staleRuleIds.length > 0) {
+        await dnr.updateSessionRules({ removeRuleIds: staleRuleIds }).catch(() => {});
+        removedDnrRules.push(...staleRuleIds);
+      }
+      await syncManualHeaderRulesIfActive().catch(() => {});
+    }
+
+    const tabStatus = await inspectManagedTabsStatus({ now, manualGraceMs }).catch(() => ({
+      activeTaskCount: tabs.size,
+      liveTabCount: liveTabIds.size,
+      aapGroupTabCount: 0,
+      residualTabCount: 0,
+      protectedTabCount: 0,
+      residualTabIds: [],
+      protectedTabIds: [],
+    }));
+    broadcastPopupMessage({ type: 'tabs_status_push', status: tabStatus });
+    return {
+      closedTabIds: closedTabIds.sort((a, b) => a - b),
+      protectedTabIds: protectedTabIds.sort((a, b) => a - b),
+      detachedDebuggers: detachedDebuggers.sort((a, b) => a - b),
+      removedDnrRules: removedDnrRules.sort((a, b) => a - b),
+      status: tabStatus,
+    };
+  };
+  reconcileChain = reconcileChain.catch(() => {}).then(run);
+  return reconcileChain;
 }
 
 // Session rules outlive a service worker restart, but the task map does not.
@@ -629,9 +1127,16 @@ async function removeTaskTabs(tab) {
   }
   const ids = [tab.id, ...[...tab.popups].filter(id => !otherTaskTabIds.has(id))];
   try {
-    await Promise.all(ids.map(id => chrome.tabs.remove(id).catch(async error => {
-      if (await chrome.tabs.get(id).catch(() => null)) throw error;
-    })));
+    await Promise.all(ids.map(async id => {
+      const alreadyAttached = Boolean(tab.attachedTabs?.has(id));
+      const closed = await forceRemoveTab(id, {
+        alreadyAttached,
+        skipAttach: !tab.ready,
+      });
+      if (!closed) {
+        throw new Error(`Could not close task tab ${id}.`);
+      }
+    }));
   } catch (error) {
     if (!tab.laneHeaders) throw error;
     await chrome.debugger.detach({ tabId: tab.id }).catch(() => {});
@@ -658,11 +1163,49 @@ function closeTab(task, keepOpen = false) {
         }
       }
       const attachedList = [...(tab.attachedTabs ?? [tab.id])];
-      if (tab.keepOpen) {
+      const ownedTabIds = [...new Set([tab.id, ...tab.popups, ...attachedList].filter(id => Number.isInteger(id) && id >= 0))];
+      let manualGraceIds = [];
+      let manualGraceMap = new Map();
+      if (!tab.keepOpen && tab.ready) {
+        const ledger = await readManagedTabsLedger();
+        const now = Date.now();
+        for (const tid of ownedTabIds) {
+          const entry = ledger.tabs[String(tid)];
+          const manualAt = Number(entry?.lastManualActivatedAt);
+          if (Number.isFinite(manualAt) && manualAt > 0 && (now - manualAt) < MANUAL_ACTIVATION_GRACE_MS) {
+            manualGraceIds.push(tid);
+            manualGraceMap.set(tid, manualAt);
+          }
+        }
+      }
+      const keepAnyOnFinish = tab.keepOpen || manualGraceIds.length > 0;
+      if (keepAnyOnFinish) {
+        const preserveSet = new Set(tab.keepOpen ? ownedTabIds : manualGraceIds);
+        const detachTargets = tab.keepOpen ? attachedList : attachedList.filter(tid => preserveSet.has(tid));
         try {
+          if (tab.recording) {
+            const stopId = tab.recordingTabId ?? tab.activeTabId ?? tab.id;
+            if (stopId !== undefined) {
+              await chrome.debugger.sendCommand({ tabId: stopId }, 'Page.stopScreencast').catch(() => {});
+            }
+            tab.recording = false;
+          }
+          if (Array.isArray(tab.mockRoutes) && tab.mockRoutes.length > 0) {
+            for (const tid of detachTargets) {
+              await chrome.debugger.sendCommand({ tabId: tid }, 'Fetch.disable').catch(() => {});
+            }
+          }
+          if (tab.deviceMetricsOverrides?.size > 0) {
+            for (const tid of detachTargets) {
+              if (tab.deviceMetricsOverrides.has(tid)) {
+                await chrome.debugger.sendCommand({ tabId: tid }, 'Emulation.clearDeviceMetricsOverride').catch(() => {});
+                tab.deviceMetricsOverrides.delete(tid);
+              }
+            }
+          }
           if (tab.laneHeaders && !tab.laneUrlPrefixes) {
             await Promise.allSettled([...tab.children.values()].map(child => child.installing));
-            for (const tid of attachedList) {
+            for (const tid of detachTargets) {
               await Promise.all([undefined, ...tab.children.keys()].map(async sessionId => {
                 try {
                   await chrome.debugger.sendCommand(sessionTarget(tid, sessionId), 'Network.setExtraHTTPHeaders', { headers: {} });
@@ -672,18 +1215,41 @@ function closeTab(task, keepOpen = false) {
               }));
             }
           }
-          for (const tid of attachedList) {
+          for (const tid of detachTargets) {
             await chrome.debugger.detach({ tabId: tid }).catch(() => {});
           }
-          if (tab.keepOpen) return;
+          if (tab.keepOpen) {
+            await ungroupTabsSafely(ownedTabIds);
+            await forgetManagedTabs(ownedTabIds);
+            return;
+          }
+          // 5 分钟内被用户手动激活过的自动标签：断开 CDP 后留在 AAP 分组与账本中，等待 5 分钟窗口过期后由下一次自动化任务/对账自动清理
+          const removeIds = ownedTabIds.filter(tid => !preserveSet.has(tid));
+          if (removeIds.length > 0) {
+            await Promise.all(removeIds.map(id => forceRemoveTab(id, { alreadyAttached: Boolean(tab.attachedTabs?.has(id)) }).catch(() => {})));
+            await forgetManagedTabs(removeIds);
+          }
+          for (const tid of manualGraceIds) {
+            await recordManagedTab({
+              tabId: tid,
+              taskId: '__manual_grace__',
+              isMain: tid === tab.id,
+              windowId: tab.windowId,
+              lastManualActivatedAt: manualGraceMap.get(tid),
+            });
+          }
+          return;
         } catch (error) {
           if (!tab.laneHeaders) throw error;
           await removeTaskTabs(tab);
+          await forgetManagedTabs(ownedTabIds);
           throw new Error('Could not verify lane header cleanup before keeping the task tab.');
         }
       }
       await removeTaskTabs(tab);
+      await forgetManagedTabs(ownedTabIds);
       if (tab.foreground && Number.isInteger(tab.previousActiveTabId) && tab.previousActiveTabId !== tab.id) {
+        markProgrammaticActivation(tab.previousActiveTabId);
         await chrome.tabs.update?.(tab.previousActiveTabId, { active: true }).catch?.(() => {});
       }
     } finally {
@@ -710,7 +1276,11 @@ function connect() {
     port.onMessage.addListener(message => {
       if (message.type === 'status') {
         reconnectAttempt = 0;
+        lastDisconnectAt = 0;
         state = message;
+        if (Array.isArray(message.activeTaskIds)) {
+          void reconcileExternalState({ activeTaskIds: message.activeTaskIds }).catch(() => {});
+        }
         if (message.autoApproveProvider && !headlessAutoApproved && native === port) {
           headlessAutoApproved = true;
           void identity().then(async data => {
@@ -723,6 +1293,11 @@ function connect() {
           return;
         }
         resolve();
+      } else if (message.type === 'reconcile_tabs') {
+        void reconcileExternalState({
+          activeTaskIds: Array.isArray(message.activeTaskIds) ? message.activeTaskIds : [],
+          forceGroupSweep: message.forceGroupSweep === true,
+        }).catch(() => {});
       } else if (message.type === 'request') void respond(port, message);
       else if (message.type === 'mock_eval_reply') resolveMockEvalReply(message);
       else if (message.type === 'header_profiles_reply') resolveHeaderReqReply(message);
@@ -772,6 +1347,7 @@ function connect() {
     port.onDisconnect.addListener(() => {
       if (native !== port) return;
       native = undefined;
+      lastDisconnectAt = Date.now();
       clearPendingMockEvals('Native host disconnected.');
       clearPendingHeaderReqs('Native host disconnected.');
       manualHeaderState.activeTasks = [];
@@ -785,7 +1361,7 @@ function connect() {
     void Promise.all([identity(), scopedRulesReady]).then(([data, scopedLanes]) => {
       if (native === port) port.postMessage({
         type: 'hello', ...data,
-        laneHeaders: true, mockRoutes: true, mockRouteHandlers: true, foreground: true, multiTab: true, dialogs: true, downloadEvents: true, headerProfiles: true,
+        laneHeaders: true, mockRoutes: true, mockRouteHandlers: true, foreground: true, multiTab: true, dialogs: true, downloadEvents: true, headerProfiles: true, tabReconciler: true,
         ...(scopedLanes && { laneUrlPrefixes: true }),
       });
     });
@@ -807,7 +1383,12 @@ let reconnectAttempt = 0;
 let reconnectTimer = null;
 function scheduleReconnect() {
   if (reconnectTimer || typeof setTimeout !== 'function') return;
-  if (reconnectAttempt >= RECONNECT_DELAYS_MS.length) return;
+  if (reconnectAttempt >= RECONNECT_DELAYS_MS.length) {
+    if (!native && tabs.size === 0) {
+      void reconcileExternalState({ activeTaskIds: [], allowOfflineReap: true }).catch(() => {});
+    }
+    return;
+  }
   const delay = RECONNECT_DELAYS_MS[reconnectAttempt];
   reconnectAttempt += 1;
   reconnectTimer = setTimeout(() => {
@@ -933,7 +1514,7 @@ async function nudgeFrameForCapture(target, method, params, tab, targetTabId) {
     }
   };
 }
-async function respond(port, { id, op, task, method, params, sessionId, keepOpen, laneHeaders, laneUrlPrefixes, mockRoutes, foreground, dialogPolicy, downloadDir, tabId: requestedTabId, url: requestedUrl, action, promptText, quality: requestedQuality, maxWidth: requestedMaxWidth, maxHeight: requestedMaxHeight }) {
+async function respond(port, { id, op, task, method, params, sessionId, keepOpen, laneHeaders, laneUrlPrefixes, mockRoutes, foreground, dialogPolicy, downloadDir, tabId: requestedTabId, url: requestedUrl, action, promptText, quality: requestedQuality, maxWidth: requestedMaxWidth, maxHeight: requestedMaxHeight, activeTaskIds: requestedActiveTaskIds, forceGroupSweep }) {
   try {
     let result = {};
     if (op === 'open') {
@@ -976,9 +1557,17 @@ async function respond(port, { id, op, task, method, params, sessionId, keepOpen
           const activeTabs = await chrome.tabs.query({ windowId, active: true }).catch(() => []);
           if (activeTabs?.[0]?.id !== undefined) tab.previousActiveTabId = activeTabs[0].id;
         }
-        const opened = await chrome.tabs.create({ windowId, url: 'about:blank', active: isForeground });
+        let opened;
+        if (isForeground) programmaticCreateInFlight += 1;
+        try {
+          opened = await chrome.tabs.create({ windowId, url: 'about:blank', active: isForeground });
+          if (isForeground && opened?.id !== undefined) markProgrammaticActivation(opened.id);
+        } finally {
+          if (isForeground) programmaticCreateInFlight = Math.max(0, programmaticCreateInFlight - 1);
+        }
         tab.id = opened.id;
         tab.activeTabId = opened.id;
+        void recordManagedTab({ tabId: opened.id, taskId: task, isMain: true, windowId });
         return windowId;
       })();
       try {
@@ -994,6 +1583,10 @@ async function respond(port, { id, op, task, method, params, sessionId, keepOpen
         const { targetInfo } = await chrome.debugger.sendCommand({ tabId }, 'Target.getTargetInfo');
         requireActive();
         tab.ready = true;
+        // 每次新自动化任务启动时触发一次 5 分钟手动激活窗口检查，自动清理已超过 5 分钟未手动激活的闲置 AAP 标签
+        if (Array.isArray(requestedActiveTaskIds)) {
+          void reconcileExternalState({ activeTaskIds: requestedActiveTaskIds }).catch(() => {});
+        }
         result = { targetInfo, networkObserved: Boolean(tab.networkEnabledTabs?.has(tabId)) };
       } catch (error) {
         await closeTab(task).catch(() => {});
@@ -1042,6 +1635,7 @@ async function respond(port, { id, op, task, method, params, sessionId, keepOpen
         tab.recordingTabId = targetTabId;
       }
       if (tab.foreground) {
+        markProgrammaticActivation(targetTabId);
         await chrome.tabs.update?.(targetTabId, { active: true }).catch?.(() => {});
       }
       result = {
@@ -1088,14 +1682,23 @@ async function respond(port, { id, op, task, method, params, sessionId, keepOpen
       const mainInfo = await chrome.tabs.get(tab.id).catch(() => null);
       if (!mainInfo) throw new Error('Main task tab no longer exists.');
       const deferNavForRules = Boolean(tab.laneUrlPrefixes) || hasActiveManualHeaders();
-      const created = await chrome.tabs.create({
-        windowId: mainInfo.windowId,
-        url: deferNavForRules ? 'about:blank' : requestedUrl || 'about:blank',
-        active: Boolean(tab.foreground),
-        openerTabId: tab.id,
-      });
+      const activateChild = Boolean(tab.foreground);
+      let created;
+      if (activateChild) programmaticCreateInFlight += 1;
+      try {
+        created = await chrome.tabs.create({
+          windowId: mainInfo.windowId,
+          url: deferNavForRules ? 'about:blank' : requestedUrl || 'about:blank',
+          active: activateChild,
+          openerTabId: tab.id,
+        });
+        if (activateChild && created?.id !== undefined) markProgrammaticActivation(created.id);
+      } finally {
+        if (activateChild) programmaticCreateInFlight = Math.max(0, programmaticCreateInFlight - 1);
+      }
       if (created?.id === undefined) throw new Error('Could not open child tab.');
       tab.popups.add(created.id);
+      void recordManagedTab({ tabId: created.id, taskId: task, isMain: false, windowId: created.windowId ?? mainInfo.windowId });
       if (created.windowId !== undefined) void groupTaskTab(created.id, created.windowId);
       let opened = created;
       if (deferNavForRules) {
@@ -1164,6 +1767,11 @@ async function respond(port, { id, op, task, method, params, sessionId, keepOpen
           }
         }
       }
+    } else if (op === 'sweep_tabs') {
+      result = await reconcileExternalState({
+        activeTaskIds: Array.isArray(requestedActiveTaskIds) ? requestedActiveTaskIds : [],
+        forceGroupSweep: forceGroupSweep === true,
+      });
     } else if (op === 'reload') {
       if (tabs.size > 0) throw new Error('Active browser tasks are running; retry reload after tasks complete.');
       if (native === port) send({ type: 'reply', id, result: { reloading: true } });
@@ -1198,6 +1806,11 @@ function withoutLaneHeaders(headers, laneHeaders) {
 }
 
 chrome.debugger.onEvent.addListener(({ tabId, sessionId }, method, params) => {
+  if (method === 'Page.javascriptDialogOpening' && forceClosingTabs.has(tabId)) {
+    const target = sessionTarget(tabId, sessionId);
+    void chrome.debugger.sendCommand(target, 'Page.handleJavaScriptDialog', { accept: true }).catch(() => {});
+    return;
+  }
   for (const [task, tab] of tabs) {
     const belongsToTask = tab.id === tabId || tab.attachedTabs?.has(tabId);
     if (!belongsToTask) continue;
@@ -1220,8 +1833,11 @@ chrome.debugger.onEvent.addListener(({ tabId, sessionId }, method, params) => {
     }
     if (method === 'Page.javascriptDialogOpening') {
       const target = sessionTarget(tabId, sessionId);
-      const handler = tab.nextDialog ?? { accept: tab.dialogPolicy !== 'dismiss' };
-      tab.nextDialog = null;
+      const isBeforeUnloadOnClose = params?.type === 'beforeunload' && Boolean(tab.closing);
+      const handler = isBeforeUnloadOnClose
+        ? { accept: true }
+        : (tab.nextDialog ?? { accept: tab.dialogPolicy !== 'dismiss' });
+      if (!isBeforeUnloadOnClose) tab.nextDialog = null;
       const handleParams = {
         accept: handler.accept !== false,
         ...(handler.promptText !== undefined ? { promptText: handler.promptText } : {}),
@@ -1581,26 +2197,106 @@ function disconnected(tabId, reason = 'unknown') {
   }
 }
 chrome.tabs.onCreated.addListener(tab => {
-  if (tab.openerTabId === undefined) return;
-  for (const [taskId, task] of tabs) {
-    if (task.id === undefined) continue;
-    if (task.id === tab.openerTabId || task.popups.has(tab.openerTabId)) {
-      task.popups.add(tab.id);
-      void syncManualHeaderRulesIfActive().catch(() => {});
-      if (tab.id !== undefined && tab.windowId !== undefined) void groupTaskTab(tab.id, tab.windowId);
-      if (tab.id !== undefined && task.laneUrlPrefixes) {
-        void installScopedLaneHeaders(task, tab.id).catch(() => {});
+  if (tab.openerTabId !== undefined) {
+    for (const [taskId, task] of tabs) {
+      if (task.id === undefined) continue;
+      if (task.id === tab.openerTabId || task.popups.has(tab.openerTabId)) {
+        task.popups.add(tab.id);
+        void recordManagedTab({ tabId: tab.id, taskId, isMain: false, windowId: tab.windowId ?? task.windowId });
+        void syncManualHeaderRulesIfActive().catch(() => {});
+        if (tab.id !== undefined && tab.windowId !== undefined) void groupTaskTab(tab.id, tab.windowId);
+        if (tab.id !== undefined && task.laneUrlPrefixes) {
+          void installScopedLaneHeaders(task, tab.id).catch(() => {});
+        }
+        send({
+          type: 'event',
+          task: taskId,
+          method: 'AAP.childTabOpened',
+          params: { tabId: tab.id, monitored: Boolean(task.networkEnabledTabs?.has(tab.id)) },
+        });
+        return;
       }
-      send({
-        type: 'event',
-        task: taskId,
-        method: 'AAP.childTabOpened',
-        params: { tabId: tab.id, monitored: Boolean(task.networkEnabledTabs?.has(tab.id)) },
-      });
     }
+    return;
+  }
+  // 兜底追踪 rel="noopener" / 跨域重定向在 AAP 分组内新开的无 openerTabId 子标签
+  if (Number.isInteger(tab?.id) && tab.id >= 0 && Number.isInteger(tab?.groupId) && tab.groupId >= 0
+      && typeof chrome.tabGroups?.get === 'function') {
+    const knownLive = collectManagedTabIds();
+    if (knownLive.includes(tab.id)) return;
+    void chrome.tabGroups.get(tab.groupId).then(group => {
+      if (group?.title !== GROUP_TITLE) return;
+      if (collectManagedTabIds().includes(tab.id)) return;
+      const sameWindowTasks = [];
+      for (const [taskId, task] of tabs) {
+        if (!task.closing && task.id !== undefined && (task.windowId === undefined || task.windowId === tab.windowId)) {
+          sameWindowTasks.push([taskId, task]);
+        }
+      }
+      if (sameWindowTasks.length === 1) {
+        const [taskId, task] = sameWindowTasks[0];
+        task.popups.add(tab.id);
+        void recordManagedTab({ tabId: tab.id, taskId, isMain: false, windowId: tab.windowId ?? task.windowId });
+        void syncManualHeaderRulesIfActive().catch(() => {});
+        if (task.laneUrlPrefixes) void installScopedLaneHeaders(task, tab.id).catch(() => {});
+        send({
+          type: 'event',
+          task: taskId,
+          method: 'AAP.childTabOpened',
+          params: { tabId: tab.id, monitored: Boolean(task.networkEnabledTabs?.has(tab.id)) },
+        });
+      } else if (sameWindowTasks.length > 1) {
+        void recordManagedTab({ tabId: tab.id, taskId: '__aap_group_orphan__', isMain: false, windowId: tab.windowId });
+      }
+    }).catch(() => {});
   }
 });
+if (chrome.tabs?.onActivated && typeof chrome.tabs.onActivated.addListener === 'function') {
+  chrome.tabs.onActivated.addListener(activeInfo => {
+    const tabId = activeInfo?.tabId;
+    if (!Number.isInteger(tabId) || tabId < 0) return;
+    if (wasProgrammaticActivation(tabId)) return;
+    const windowId = Number.isInteger(activeInfo?.windowId) ? activeInfo.windowId : undefined;
+    if (collectManagedTabIds().includes(tabId)) {
+      void recordManualTabActivation(tabId, { windowId });
+      return;
+    }
+    void (async () => {
+      const ledger = await readManagedTabsLedger();
+      if (Object.hasOwn(ledger.tabs, String(tabId))) {
+        await recordManualTabActivation(tabId, { windowId });
+        return;
+      }
+      if (typeof chrome.tabs?.get === 'function' && typeof chrome.tabGroups?.get === 'function') {
+        const info = await chrome.tabs.get(tabId).catch(() => null);
+        if (info && Number.isInteger(info.groupId) && info.groupId >= 0) {
+          const group = await chrome.tabGroups.get(info.groupId).catch(() => null);
+          if (group?.title === GROUP_TITLE) {
+            await recordManualTabActivation(tabId, { windowId: info.windowId ?? windowId });
+          }
+        }
+      }
+    })().catch(() => {});
+  });
+}
+if (chrome.tabs?.onUpdated && typeof chrome.tabs.onUpdated.addListener === 'function') {
+  chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
+    if (changeInfo?.groupId === undefined) return;
+    if (collectManagedTabIds().includes(tabId)) return;
+    if (changeInfo.groupId < 0) {
+      // 用户主动把标签拖出 AAP 分组：解除自动回收托管，防止误关
+      void forgetManagedTabs([tabId]);
+      return;
+    }
+    if (typeof chrome.tabGroups?.get === 'function') {
+      void chrome.tabGroups.get(changeInfo.groupId).then(group => {
+        if (group?.title !== GROUP_TITLE) void forgetManagedTabs([tabId]);
+      }).catch(() => {});
+    }
+  });
+}
 chrome.tabs.onRemoved.addListener(tabId => {
+  void forgetManagedTabs([tabId]);
   for (const [taskId, task] of tabs) {
     const hadPopup = task.popups.delete(tabId);
     task.attachedTabs?.delete(tabId);
@@ -1670,6 +2366,24 @@ if (chrome.downloads?.onChanged && typeof chrome.downloads.onChanged.addListener
 chrome.runtime.onMessage.addListener((request, sender, reply) => {
   if (sender.url !== chrome.runtime.getURL('pair.html')) return;
   void (async () => {
+    if (request.type === 'tabs_status') {
+      const status = await inspectManagedTabsStatus();
+      return { ok: true, status };
+    }
+    if (request.type === 'cleanup_idle_tabs') {
+      const result = await reconcileExternalState({
+        activeTaskIds: Array.isArray(lastKnownHostActiveTaskIds) ? lastKnownHostActiveTaskIds : [...tabs.keys()],
+        forceGroupSweep: true,
+        allowOfflineReap: true,
+      });
+      return {
+        ok: true,
+        closedCount: result.closedTabIds.length,
+        detachedCount: result.detachedDebuggers.length,
+        removedDnrCount: result.removedDnrRules.length,
+        status: result.status,
+      };
+    }
     if (request.type === 'headers_get') {
       await manualHeadersReady;
       await connect();
@@ -1770,5 +2484,15 @@ chrome.runtime.onMessage.addListener((request, sender, reply) => {
 });
 chrome.runtime.onInstalled.addListener(() => void connect());
 chrome.runtime.onStartup.addListener(() => void connect());
-chrome.alarms.onAlarm.addListener(alarm => { if (alarm.name === 'aap-reconnect') void connect(); });
+chrome.alarms.onAlarm.addListener(alarm => {
+  if (alarm.name !== 'aap-reconnect') return;
+  if (native) {
+    send({ type: 'status' });
+    return;
+  }
+  void connect();
+  if (tabs.size === 0 && (lastDisconnectAt === 0 || Date.now() - lastDisconnectAt >= OFFLINE_REAP_GRACE_MS)) {
+    void reconcileExternalState({ activeTaskIds: [], allowOfflineReap: true }).catch(() => {});
+  }
+});
 void chrome.alarms.create('aap-reconnect', { periodInMinutes: 0.5 });

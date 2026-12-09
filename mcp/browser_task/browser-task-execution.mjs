@@ -38,7 +38,12 @@ export async function verifyDownloadArtifacts(directory, downloads, startedAt, s
 }
 
 export async function runBrowserTaskWithinDeadline(root, run, args, signal, budget, stateOptions = {}) {
-  const budgetSignal = AbortSignal.timeout(budget.budgetMs);
+  const budgetCtrl = new AbortController();
+  const budgetTimer = setTimeout(
+    () => budgetCtrl.abort(Object.assign(new Error('Task budget exceeded.'), { name: 'TimeoutError' })),
+    budget.budgetMs,
+  );
+  const budgetSignal = budgetCtrl.signal;
   const deadline = AbortSignal.any([signal, budgetSignal]);
   const status = {};
   let onAbort;
@@ -85,6 +90,7 @@ export async function runBrowserTaskWithinDeadline(root, run, args, signal, budg
   try {
     return await Promise.race([runPromise, cancelled]);
   } finally {
+    clearTimeout(budgetTimer);
     deadline.removeEventListener('abort', onAbort);
   }
 }

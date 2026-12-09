@@ -14,12 +14,12 @@
 ```text
 aap mcp list [--json]
 aap mcp config <aap|aap_browser_use|aap_computer_use>
-aap mcp install aap --client <codex|claude|pi|omp|antigravity|dsh|all> [--json]
+aap mcp install aap --client <claude|claude-desktop|codex|cursor|windsurf|vscode|antigravity|pi|omp|all> [--json]
 aap mcp install --all --client <Agent|all> [--json]
 aap mcp serve <名称>
 ```
 
-- `aap` 对应统一精简外骨骼入口 [mcp/hub.mjs](../mcp/hub.mjs)（9 核心工具 / `<4.5KB` Schema，浏览器统一暴露 L2 `browser_task` 默认 `deepseek-v4.1-flash`，保留桌面外骨骼与 `aap_recipe`/`aap_trace`/`aap_guide`/`aap_resume`，含 progress/cancel 透传与无状态 Elicitation，按需显式安装）。
+- `aap` 对应统一精简外骨骼入口 [mcp/hub.mjs](../mcp/hub.mjs)（10 核心工具 / `<5KB` Schema，浏览器统一暴露 L2 `browser_task` + `browser_headers`，保留桌面外骨骼与 `aap_recipe`/`aap_trace`/`aap_guide`/`aap_resume`，含 progress/cancel 透传与无状态 Elicitation，按需显式安装）。
 - `--all` 安装标准双肢体 `aap_browser_use` 与 `aap_computer_use`。
 - 所有注册默认经 [mcp/supervisor.mjs](../mcp/supervisor.mjs) 挂载，支持零断连热重载与坏版本自动回滚。
 
@@ -30,7 +30,7 @@ aap doctor [--fix] [--gc] [--dry-run] [--json]
 ```
 
 检查并自愈：
-1. Node 版本（`>=26.13.1 <27`）与独立 CLI 垫片状态；
+1. Node 版本（`>=22.18.0`）与独立 CLI 垫片状态；
 2. `updates/current/mcp` 固定热重载指针与 `.generation`；
 3. Chrome Native Host 固定路径与在线扩展 `/ready` 探活；
 4. Windows `aap-desktop-helper.exe` 可用性与 GitHub Releases 凭据链；

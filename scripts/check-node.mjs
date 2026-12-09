@@ -2,12 +2,8 @@
 /**
  * Node 版本前置守卫（零第三方依赖）。
  *
- * 为什么需要单独一步：`pnpm test` 用的是 `node --test --test-isolation=none`，
- * 该选项在 Node 22 上直接报 `bad option`——报错信息指向"未知参数"而不是"版本不对"，
- * 很容易被误当成脚本坏了。这里在跑任何门禁之前先给一句可执行的结论。
- *
- * 版本区间只认 `package.json` 的 `engines.node`（`>=A.B.C <D` 形式），不另写一份，
- * 避免守卫与声明漂移。
+ * 版本区间只认 `package.json` 的 `engines.node`（支持 `>=A.B.C` 或 `>=A.B.C <D`），
+ * 确保运行环境具备原生 `node:sqlite` 与默认开启的 TypeScript 类型擦除能力（Node >=22.18.0）。
  */
 import { readFileSync } from 'node:fs';
 
@@ -42,9 +38,9 @@ console.error(
   [
     `当前 Node 为 v${current}，项目要求 ${range}（见 package.json 的 engines.node 与 .node-version）。`,
     tooOld
-      ? `低于最低版本：\`node --test --test-isolation=none\` 等选项在旧版本上不存在，报错会表现为 "bad option" 而不是版本问题。`
+      ? `低于最低版本：AAP 依赖 Node ${minimum}+ 原生 \`node:sqlite\` 与内置 TypeScript 支持。`
       : `高于允许区间：构建与测试只在登记区间内验证过。`,
-    `修复：\`nvm install ${minimum} && nvm use ${minimum}\`（或任意 ${range} 内的版本）后重跑。`,
+    `修复：\`nvm install ${minimum} && nvm use ${minimum}\`（或任意满足 ${range} 的版本）后重跑。`,
   ].join('\n'),
 );
 process.exit(1);

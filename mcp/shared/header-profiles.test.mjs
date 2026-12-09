@@ -31,13 +31,13 @@ test('per-provider header store persists atomically and isolates Chrome profiles
 
     const savedWork = await writeProviderHeaderStore(configFile, 'work', {
       masterEnabled: true,
-      activeProfile: 'boe-order',
+      activeProfile: 'staging-order',
       profiles: [
         {
-          name: 'boe-order',
+          name: 'staging-order',
           enabled: true,
           headers: [
-            { name: 'X-TT-Env', value: 'boe_v1', enabled: true },
+            { name: 'X-Canary-Env', value: 'staging_v1', enabled: true },
             { name: 'X-Debug', value: '1', enabled: false },
           ],
         },
@@ -53,8 +53,8 @@ test('per-provider header store persists atomically and isolates Chrome profiles
 
     const loadedWork = await readProviderHeaderStore(configFile, 'work');
     assert.equal(loadedWork.profiles.length, 1);
-    assert.equal(loadedWork.profiles[0].name, 'boe-order');
-    assert.deepEqual(getEffectiveManualHeaders(loadedWork), [{ name: 'x-tt-env', value: 'boe_v1' }]);
+    assert.equal(loadedWork.profiles[0].name, 'staging-order');
+    assert.deepEqual(getEffectiveManualHeaders(loadedWork), [{ name: 'x-canary-env', value: 'staging_v1' }]);
 
     // 切换到空配置或关一键总开关时均零注入
     assert.deepEqual(getEffectiveManualHeaders({ ...loadedWork, activeProfileId: null }), []);
@@ -128,17 +128,17 @@ test('JSON export/import supports standard v1, redaction, merge/replace, and loc
 
 test('cURL parser extracts headers across Bash/Windows formats and filters browser noise', () => {
   const bashCurl = `curl 'https://erp.example.com/api/orders' \\
-    -H 'x-tt-env: boe_checkout_v4' \\
-    --header "x-use-boe: 1" \\
+    -H 'x-canary-env: staging_checkout_v4' \\
+    --header "x-use-staging: 1" \\
     -H $'x-note: hello' \\
     -H 'user-agent: Mozilla/5.0' \\
     -H 'sec-ch-ua: "Chromium"' \\
     -H 'host: evil.example'`;
   const parsed = parseCurlHeaders(bashCurl);
   const byName = new Map(parsed.map(x => [x.lower, x]));
-  assert.equal(byName.get('x-tt-env')?.value, 'boe_checkout_v4');
-  assert.equal(byName.get('x-tt-env')?.recommended, true);
-  assert.equal(byName.get('x-use-boe')?.value, '1');
+  assert.equal(byName.get('x-canary-env')?.value, 'staging_checkout_v4');
+  assert.equal(byName.get('x-canary-env')?.recommended, true);
+  assert.equal(byName.get('x-use-staging')?.value, '1');
   assert.equal(byName.get('x-note')?.value, 'hello');
   assert.equal(byName.get('user-agent')?.isNoise, true);
   assert.equal(byName.get('user-agent')?.recommended, false);
@@ -147,11 +147,11 @@ test('cURL parser extracts headers across Bash/Windows formats and filters brows
 
   const exported = exportProfileAsCurl({
     headers: [
-      { name: 'x-tt-env', value: "boe'test", enabled: true },
+      { name: 'x-canary-env', value: "stage'test", enabled: true },
       { name: 'x-disabled', value: '0', enabled: false },
     ],
   });
-  assert.equal(exported, `-H 'x-tt-env: boe'\\''test'`);
+  assert.equal(exported, `-H 'x-canary-env: stage'\\''test'`);
 
   const exportedWithUrl = exportProfileAsCurl({
     headers: [{ name: 'x-lane', value: 'dev', enabled: true }],

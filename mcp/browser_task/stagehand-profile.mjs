@@ -8,7 +8,7 @@ export async function createStagehandRuntime(cdpUrl) {
     verbose: 0,
     disableAPI: true,
     llmClient: {
-      modelName: 'deepseek-v4.1-flash',
+      modelName: 'aap-managed-llm',
       async createChatCompletion() {
         throw new Error('Use the AAP agent model for inference.');
       },

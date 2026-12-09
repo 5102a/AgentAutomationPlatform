@@ -79,10 +79,10 @@ test('原有 selectSession 行为保持不变', () => {
 
 test('enterprise SSO authOrigins allowed and unconfigured auth redirects throw AUTH_REDIRECT_REQUIRED', () => {
   const ssoProviders = [
-    { name: 'corp', default: true, origins: ['https://lark-devops.bytedance.net'], authOrigins: ['https://id.custom-sso.example'] },
+    { name: 'corp', default: true, origins: ['https://devops.acme.example'], authOrigins: ['https://id.custom-sso.example'] },
   ];
-  const session = selectSession('https://lark-devops.bytedance.net/dashboard', 'existing', undefined, ssoProviders);
-  assert.doesNotThrow(() => assertAllowedPage('https://accounts.feishu.cn/accounts/page/login', session.origins));
+  const session = selectSession('https://devops.acme.example/dashboard', 'existing', undefined, ssoProviders);
+  assert.doesNotThrow(() => assertAllowedPage('https://accounts.acme.example/accounts/page/login', session.origins));
   assert.doesNotThrow(() => assertAllowedPage('https://id.custom-sso.example/oauth2/authorize', session.origins));
   assert.equal(isAuthRedirectUrl('https://sso.other-corp.com/login'), true);
   assert.throws(

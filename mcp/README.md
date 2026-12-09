@@ -13,7 +13,7 @@ aap mcp serve aap_browser_use
 
 - `list` 列出登记服务及其版本号（来自 `mcp.json` 的 `version` 字段），可加 `--json`。
 - 统一版本升级与回滚：使用 `aap update check` / `aap update` / `aap update rollback` 可联动 GitHub Releases（或 `--source local|git`）一次性校验并升级 CLI、MCP、Chrome 扩展与 Native Messaging 宿主；更新扩展后会自动通过本机 Native Host 触发在线扩展的 `chrome.runtime.reload()`（扩展固定同步目录为 `~/.local/share/aap/updates/extensions/stagehand/current`）。
-- `install` 可传多个名称，或用 `--all`。省略 `--client` 时只准备服务依赖。指定客户端时也写入其用户 MCP 配置。支持 `codex`、`claude`、`pi`、`omp`、`antigravity`、`dsh`。传 `all` 会处理已找到的客户端配置。修改前备份文件，已有独立同名配置会报错。
+- `install` 可传多个名称，或用 `--all`。省略 `--client` 时只准备服务依赖。指定客户端时也写入其用户 MCP 配置。支持 `claude`、`claude-desktop`、`codex`、`cursor`、`windsurf`、`vscode`、`antigravity`、`pi`、`omp`。传 `all` 会处理已找到的客户端配置。修改前备份文件，已有独立同名配置会报错。
 - `config` 输出可直接粘贴的 stdio 连接配置。Windows 配置使用 `pythonw.exe` 转发 stdio。先运行 `install` 准备依赖。
 - `serve` 让已准备好的服务使用当前进程的 stdin 和 stdout，供 Agent 作为 MCP 命令直接启动。
 - 从源码仓库可用 `pnpm aap ...`。独立垫片中的 CLI 自动从 `~/.local/share/aap/updates/current/mcp` 读取此目录，也可通过绝对路径 `AAP_MCP_ROOT` 指定可信目录。
@@ -30,12 +30,12 @@ MCP 服务标识为 `aap_browser_use`，源码在 [browser_task](browser_task/mc
 | `browser_extract` | 无 | `~0.2–0.6s` | 单页只读提取标题、正文文本与 CSS 选择器结果（支持登录态、`waitFor` SPA 就绪等待、`laneHeaders`、组合条件与可编程 `mockRoutes`、`viewport`/`colorScheme` 与运行时诊断） | 严格只读，不做点击/填表交互、不截图 |
 | `browser_inspect` | 无 | `~0.3–0.7s` | UI 验收、编号 Bug 标注、无损 PNG / `fullPage` 长截图 / `clipSelector` 局部截图（支持 `waitFor` SPA 就绪等待、`laneHeaders`、组合条件与可编程 `mockRoutes`、`viewport`/`colorScheme` 与运行时诊断） | 单页视觉检查与标注，不做多步交互 |
 | `browser_batch` | 无 | `< 2s` | 按给定的 CSS 选择器顺序执行点击、填值、选择和读取（接入策略门禁与 `aap recipe`） | 配对 Chrome 单标签、同源执行，首错停止 |
-| `browser_task` | 有（默认 `deepseek-v4.1-flash`，关闭思考） | `~5–20s` | 多步自治操作（填表/筛选/跳转/文件上传下载/原生弹窗/多标签页/显式等待/DevTools 调试/页面内动态录屏 `recordVideo`/自动巡检并标注 Bug） | 简单读取用 `browser_extract`，确定性标注截图用 `browser_inspect` |
+| `browser_task` | 有（Anthropic Messages 兼容，默认 `claude-sonnet-4-5`） | `~5–20s` | 多步自治操作（填表/筛选/跳转/文件上传下载/原生弹窗/多标签页/显式等待/DevTools 调试/页面内动态录屏 `recordVideo`/自动巡检并标注 Bug） | 简单读取用 `browser_extract`，确定性标注截图用 `browser_inspect` |
 | `browser_headers` | 无 | `< 50ms` | 按 Chrome Profile 独立管理多套 Header Profile（增删改、一键启停、单条 Header 开关、切空配置、JSON 导入导出、cURL 导入导出），与插件面板实时同步 | 仅管理纯 Header 规则；手动配置与开关仅作用于非 MCP 普通标签页 |
 | `browser_guide` | 无 | 实时 | 页面元素高亮引导（零注入请人类亲手完成敏感/登录步骤） | 仅引导标注，不代点 |
 | `browser_trace` | 无 | 本机文件读取 | 按 `traceId` 读取单次详细轨迹，或省略 `traceId` 从 `traces/index.jsonl` 列表回捞最近 `browser_task` / `browser_extract` / `browser_inspect` / `browser_batch` 轨迹（支持按工具/仅失败过滤） | 只读本机记录 |
 
-浏览器执行工具在已配对 Chrome Profile 下将任务标签页收敛到 **`AAP` 蓝色标签分组**，任务完成后自动关闭自己打开的标签页；支持 `keepOpen` 的工具可永久保留任务页供人工查看（会断开 CDP），而 `browser_task` / `browser_extract` / `browser_batch` / `browser_inspect` 均共享常驻 Tab 会话池：传入 `keepSession: true` 或自定义 `sessionTtlMs`（**默认 `180000`ms = 180 秒**，支持 **`5000`–`7200000`ms = 5 秒–2 小时**）后保留活跃 Tab 与 CDP 会话并返回 `sessionId`/`sessionTtlMs`/`sessionExpiresAt`，后续调用传 `sessionId`（可省略 `startUrl`）零重载原地复用页面 DOM、`sessionStorage` 与进行中的上传进度，并在空闲到期或显式传 `keepSession: false` 时自动关闭回收（Supervisor 自动按常驻租约推迟空闲休眠）。`browser_task` 支持按任务复杂度自动预判超时预算 + 活进度看门狗，并返回毫秒级耗时拆解 `timings`。模型默认通过本机 AsterGate（`http://127.0.0.1:18082/v1/messages`）调用 DeepSeek V4.1 Flash 并**默认关闭思考**，也可在 `local.json` 中通过可选字段 `gatewayUrl`、`model`、`modelRoute` 覆盖。
+浏览器执行工具在已配对 Chrome Profile 下将任务标签页收敛到 **`AAP` 蓝色标签分组**，任务完成后自动关闭自己打开的标签页；支持 `keepOpen` 的工具可永久保留任务页供人工查看（会断开 CDP），而 `browser_task` / `browser_extract` / `browser_batch` / `browser_inspect` 均共享常驻 Tab 会话池：传入 `keepSession: true` 或自定义 `sessionTtlMs`（**默认 `180000`ms = 180 秒**，支持 **`5000`–`7200000`ms = 5 秒–2 小时**）后保留活跃 Tab 与 CDP 会话并返回 `sessionId`/`sessionTtlMs`/`sessionExpiresAt`，后续调用传 `sessionId`（可省略 `startUrl`）零重载原地复用页面 DOM、`sessionStorage` 与进行中的上传进度，并在空闲到期或显式传 `keepSession: false` 时自动关闭回收（Supervisor 自动按常驻租约推迟空闲休眠）。`browser_task` 支持按任务复杂度自动预判超时预算 + 活进度看门狗，并返回毫秒级耗时拆解 `timings`。L2 自治子模型走标准 Anthropic Messages API（默认 `https://api.anthropic.com/v1/messages` + `claude-sonnet-4-5`），支持 `ANTHROPIC_API_KEY` / `ANTHROPIC_BASE_URL` / `AAP_GATEWAY_URL` / `AAP_MODEL` 环境变量或 `local.json` 的 `gatewayUrl`、`model`、`modelRoute` 自由覆盖（兼容官方 API、OpenRouter、LiteLLM 与任意自建本地网关）。
 
 `browser_batch` 接收 `startUrl`、可选 `provider`、最多 20 个 `steps` 和可选总超时。每步传 `op` 与唯一的 CSS `selector`。`fill` 适用于文本输入框和文本域，`select` 按原生单选下拉框的 `value` 选择，`read` 可用 `text` 等待可见文本精确匹配。预期改变 URL 的点击设置 `waitForNavigation: true`。调用返回逐步结果、耗时和清理回执。失败回执包含 `completedSteps`、失败步骤与 `effect`，效果未知时先核对页面状态再重试。有业务副作用的提交沿用 `browser_task` 的 `operation` 对账路径。普通配对 `browser_task` 在掌握唯一选择器后可以复用相同执行器，将完整动作和读取校验合并到一个模型回合。
 
@@ -49,7 +49,7 @@ MCP 服务标识为 `aap_browser_use`，源码在 [browser_task](browser_task/mc
 
 Stagehand 配对会话遇到较大的页面快照时，会优先返回唯一的主内容区及其元素 ID。需要操作全局菜单或查看其他区域时，内部 Agent 可以请求 `snapshot({full:true})`。可用 `run({follow: 链接 ID})` 在当前标签页直接打开已观察并核对过的站内链接，得到新页面快照。点击普通链接时也会短暂等待实际导航。
 
-操作默认显示虚拟光标。点击过程中不会描绘交互元素边框，UI 截图标注仍可显式请求。DeepSeek V4.1 Flash 使用单独的浏览器系统提示词，按已观察状态取证、批量操作和恢复失败。
+操作默认显示虚拟光标。点击过程中不会描绘交互元素边框，UI 截图标注仍可显式请求。L2 子模型使用单独的浏览器系统提示词，按已观察状态取证、批量操作和恢复失败。
 
 ### 单任务并发
 
@@ -134,7 +134,7 @@ MCP 服务标识为 `aap_computer_use`，源码在 [computer_use](computer_use/m
 | `desktop_inspect` | 无 | 截取全屏、指定窗口或 `region` 局部区域 PNG/JPEG，支持 `annotations` 编号 UI 缺陷标注 + 提取含 `toggleState`/`isSelected`/`rangeValue` 的语义无障碍控件树 | 单次只读检查与验收标注，不做交互 |
 | `desktop_act` | 无 | 执行单步确定性键鼠、滚动、快捷键、剪贴板读写（`clipboard_read`/`clipboard_write`）、窗口生命周期（`move/resize/minimize/maximize/restore/close_window`）或后台 UIA 动作（支持窗口焦点锁、策略护栏与敏感弹窗拦截） | 供上层 Agent 精确单步驱动 |
 | `desktop_batch` | 无 | 按给定步骤或命名配方（`aap recipe`）批量执行确定性桌面动作，首错即停，零 VLM 往返 | 确定性重复步骤 |
-| `desktop_task` | 有（默认固定 `deepseek-v4.1-flash`） | 多步自治桌面任务：支持 `groundingMode`（`auto`/`a11y`/`vision`/`hybrid`）、Windows/macOS 原生 OCR、顶部可感知状态浮窗与手动退出（按钮或 `Ctrl+Alt+F12`）、多屏切换（`switch_display`）、桌面图标操作（`show_desktop`）、连续轨迹绘制（`drag_path`）、按键长按与扫描码（`key_hold`）、纯视觉变化等待（`wait_for`）、`clipboard`、`window_manage`、`annotate`、`recordVideo` 录屏及敏感窗口护栏 | 简单查看用 `desktop_windows` / `desktop_inspect` |
+| `desktop_task` | 有（Anthropic Messages 兼容，默认 `claude-sonnet-4-5`） | 多步自治桌面任务：支持 `groundingMode`（`auto`/`a11y`/`vision`/`hybrid`）、Windows/macOS 原生 OCR、顶部可感知状态浮窗与手动退出（按钮或 `Ctrl+Alt+F12`）、多屏切换（`switch_display`）、桌面图标操作（`show_desktop`）、连续轨迹绘制（`drag_path`）、按键长按与扫描码（`key_hold`）、纯视觉变化等待（`wait_for`）、`clipboard`、`window_manage`、`annotate`、`recordVideo` 录屏及敏感窗口护栏 | 简单查看用 `desktop_windows` / `desktop_inspect` |
 | `desktop_guide` | 无 | 在目标屏幕区域渲染高亮引导框（零注入请人类亲手点击/输入） | 仅视觉引导，不触发键鼠 |
 | `desktop_trace` | 无 | 按 `traceId` 查询脱敏动作轨迹与耗时拆解，或省略 `traceId` 从 `traces/index.jsonl` 列表回捞最近 `desktop_task`/`desktop_batch`/`desktop_inspect`/`desktop_act`/`desktop_windows`/`desktop_guide` 轨迹（支持按工具/仅失败过滤） | 只读本机记录，不记录输入明文 |
 
@@ -143,6 +143,6 @@ MCP 服务标识为 `aap_computer_use`，源码在 [computer_use](computer_use/m
 - **构建 Rust Helper**：`cd mcp/computer_use/helper && cargo build --release`（支持通过 `AAP_COMPUTER_HELPER_BIN` 覆盖路径）。
 - **独立 AAP 身份发包（macOS）**：运行 `node mcp/computer_use/scripts/bundle-macos-app.mjs` 可将 Helper 封装为无 Dock 图标的 `AAP Desktop Helper.app`（`CFBundleIdentifier: com.aap.desktop-helper`），支持通过 `AAP_MACOS_SIGN_IDENTITY` 签名，便于发包后以 AAP 独立名义授权。
 - **多屏、后台静默与自适应精度**：`desktop_task` 默认启用 `background: true`（优先 `AXPress` / `AXSetValue` 后台直驱，必要时 L2 微借用自动归还光标与焦点）与 `fidelity: "auto"`（按 A11y 密度、窗口尺寸、失败升级与局部 `region` 放大自动在 `fast` 768px JPEG / `balanced` 1280px JPEG+标尺 / `high` 1600px PNG 三档切换），并支持 `act_batch` 批量动作减少模型往返。
-- **本机配置**：独立读取 `~/.local/share/aap/mcp/computer_use/local.json`（可通过 `AAP_COMPUTER_USE_CONFIG` 覆写，参考 [配置示例](computer_use/local.example.json)），模型默认固定为 `deepseek-v4.1-flash`。
+- **本机配置**：可选读取 `~/.local/share/aap/mcp/computer_use/local.json`（可通过 `AAP_COMPUTER_USE_CONFIG` 覆写，参考 [配置示例](computer_use/local.example.json)）及 `ANTHROPIC_API_KEY` / `ANTHROPIC_BASE_URL` / `AAP_GATEWAY_URL` / `AAP_MODEL` 环境变量（L0/L1 零模型工具无需配置即可使用）。
 - **macOS 一键授权引导**：运行 `node mcp/computer_use/setup-macos.mjs --wait`（或直接在客户端内调用 `desktop_windows({ promptPermissions: true })`）。服务会通过 macOS 官方 `AXIsProcessTrustedWithOptions` 与 `CGRequestScreenCaptureAccess` 自动将当前宿主应用注册到「辅助功能」与「屏幕录制」列表并打开对应系统设置页，无需手动查找二进制路径，拨动开关即可。
 - **端到端离线回归**：运行 `pnpm run test:computer-mcp`（测试文件 [computer-task.e2e.test.mjs](computer_use/test/computer-task.e2e.test.mjs)），覆盖全套工具、VLM 闭环、截图裁剪、焦点锁、敏感弹窗拦截与脱敏轨迹。

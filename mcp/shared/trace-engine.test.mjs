@@ -86,7 +86,7 @@ test('Hub 统一 Trace 覆盖所有工具、透传 parentTraceId 并支持 aap_t
   const hub = createAapHub({
     kernel,
     env,
-    probeGateway: async () => ({ available: true, gatewayUrl: 'http://127.0.0.1:18082/v1/messages' }),
+    probeGateway: async () => ({ available: true, gatewayUrl: 'http://127.0.0.1:19999/v1/messages' }),
     callDownstream: async (kind, toolName, _args, ctx) => {
       receivedDownstreamMetas.push({ kind, toolName, meta: ctx.meta });
       const childTrace = await createUnifiedTrace({

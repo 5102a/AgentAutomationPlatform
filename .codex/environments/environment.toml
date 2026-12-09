@@ -9,9 +9,6 @@ script = '''
 $ErrorActionPreference = "Stop"
 $pythonw = (Get-Command pythonw.exe -CommandType Application | Select-Object -First 1 -ExpandProperty Source)
 $node = $env:AAP_NODE_EXE
-if (!$node -and $env:CODEX_SOURCE_TREE_PATH) {
-    $node = Get-ChildItem -Path (Join-Path $env:CODEX_SOURCE_TREE_PATH ".local/node-v26*/node.exe") -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
-}
 if (!$node) { $node = (Get-Command node.exe -CommandType Application | Select-Object -First 1 -ExpandProperty Source) }
 $pnpm = (Get-Command pnpm.cmd -CommandType Application | Select-Object -First 1 -ExpandProperty Source)
 $pnpmCli = Join-Path (Split-Path $pnpm) "node_modules/pnpm/bin/pnpm.cjs"

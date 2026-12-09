@@ -61,12 +61,37 @@ const initialHeavyConcurrency = resolveHeavyConcurrency(
 );
 const heavyGate = createHeavyCommandGate({ maxConcurrent: initialHeavyConcurrency });
 const sockets = new WebSocketServer({ noServer: true, maxPayload: 16 * 1024 * 1024 });
+const WS_HEARTBEAT_INTERVAL_MS = (() => {
+  const raw = Number(process.env.AAP_STAGEHAND_WS_HEARTBEAT_MS);
+  if (Number.isFinite(raw) && raw >= 200) return Math.round(raw);
+  return 15_000;
+})();
 let paired, instance, closing = false, nextId = 0;
 let supportsLaneHeaders = false;
 let supportsLaneUrlPrefixes = false;
 let supportsMockRoutes = false;
 let supportsMockRouteHandlers = false;
 let supportsHeaderProfiles = false;
+let supportsTabReconciler = false;
+
+function listActiveTaskIds() {
+  const ids = [];
+  for (const t of tasks.values()) {
+    if (!t.detached && !t.finish) ids.push(t.id);
+  }
+  return ids;
+}
+
+function pushReconcileTabs({ forceGroupSweep = false } = {}) {
+  if (!supportsTabReconciler || closing) return;
+  try {
+    send({
+      type: 'reconcile_tabs',
+      activeTaskIds: listActiveTaskIds(),
+      ...(forceGroupSweep ? { forceGroupSweep: true } : {}),
+    });
+  } catch {}
+}
 
 function buildActiveMcpTasksSummary() {
   const list = [];
@@ -128,6 +153,7 @@ function status(message, options = {}) {
     message,
     canApprove,
     canUnpair,
+    activeTaskIds: listActiveTaskIds(),
     ...(candidates ? { candidates } : {}),
     ...(overview ? { overview } : {}),
     ...(autoApproveProvider ? { autoApproveProvider } : {}),
@@ -294,12 +320,17 @@ function sameSecret(left, right) {
 function disconnectTasks() {
   for (const task of tasks.values()) {
     clearTimeout(task.timer);
-    if (task.lane && !task.detached) void extension('close', task.id).catch(() => {});
+    if (task.wsHeartbeat) {
+      clearInterval(task.wsHeartbeat);
+      task.wsHeartbeat = null;
+    }
+    if (!task.detached) void extension('close', task.id).catch(() => {});
     task.detached = true;
     task.socket?.terminate();
   }
   tasks.clear();
   pushMcpActiveHeaders();
+  pushReconcileTabs();
   // 扩展断开意味着这些任务全部作废：迟到应答与墓碑一并清掉，不留悬空引用。
   lateByTask.clear();
   timedOutRequests.clear();
@@ -314,6 +345,7 @@ async function handleNative(message) {
     supportsMockRoutes = message.mockRoutes === true;
     supportsMockRouteHandlers = supportsMockRoutes && message.mockRouteHandlers === true;
     supportsHeaderProfiles = message.headerProfiles === true;
+    supportsTabReconciler = message.tabReconciler === true;
     for (const candidate of providers) {
       const candidateFiles = nativeFiles(configFile, candidate.name);
       const saved = await readState(candidateFiles.pairing);
@@ -781,6 +813,10 @@ async function closeTask(task, keepOpen) {
   return task.finish ??= (async () => {
     if (task.lane && !task.target) keepOpen = false;
     clearTimeout(task.timer);
+    if (task.wsHeartbeat) {
+      clearInterval(task.wsHeartbeat);
+      task.wsHeartbeat = null;
+    }
     if (task.recording?.active) {
       task.recording.active = false;
       clearTimeout(task.recording.timer);
@@ -790,10 +826,14 @@ async function closeTask(task, keepOpen) {
       if (!task.detached) await extension('close', task.id, { keepOpen });
       return { status: task.cleanupUnverified ? 'unverified' : keepOpen && !task.detached ? 'kept' : 'closed' };
     } catch {
+      task.cleanupUnverified = true;
       return { status: 'unverified' };
     } finally {
       tasks.delete(task.id);
       pushMcpActiveHeaders();
+      if (task.cleanupUnverified && !keepOpen) {
+        pushReconcileTabs();
+      }
       // 任务结束就没人会再来核对它的迟到应答了，必须就地清掉，否则长跑进程会一直攒。
       lateByTask.delete(task.id);
       for (const [id, tomb] of timedOutRequests) {
@@ -1007,7 +1047,21 @@ const server = createServer(async (req, res) => {
         ...(supportsMockRoutes && { mockRoutes: true }),
         ...(supportsMockRouteHandlers && { mockRouteHandlers: true }),
         ...(supportsHeaderProfiles && { headerProfiles: true }),
+        ...(supportsTabReconciler && { tabReconciler: true }),
+        activeTasks: listActiveTaskIds().length,
         heavyGate: heavyGate.stats() });
+    }
+    if (req.method === 'POST' && req.url === '/tabs/sweep') {
+      const body = await readJsonBody(req, 4096).catch(() => ({}));
+      const forceGroupSweep = body?.forceGroupSweep === true;
+      if (!supportsTabReconciler) {
+        return reply(res, 200, { ok: true, supported: false, closedTabIds: [], detachedDebuggers: [], removedDnrRules: [] });
+      }
+      const result = await extension('sweep_tabs', 'tabs-sweep', {
+        activeTaskIds: listActiveTaskIds(),
+        forceGroupSweep,
+      });
+      return reply(res, 200, { ok: true, supported: true, ...result });
     }
     if (req.method === 'GET' && req.url === '/header-profiles') {
       const store = await readProviderHeaderStore(configFile, provider.name);
@@ -1087,6 +1141,7 @@ const server = createServer(async (req, res) => {
         const { targetInfo, networkObserved } = await extension('open', id, {
           background: !foreground,
           foreground,
+          ...(supportsTabReconciler && { activeTaskIds: listActiveTaskIds() }),
           ...(dialogPolicy && { dialogPolicy }),
           ...(downloadDir && { downloadDir }),
           ...(laneHeaders && { laneHeaders }),
@@ -1260,8 +1315,39 @@ server.on('upgrade', (req, socket, head) => {
   sockets.handleUpgrade(req, socket, head, ws => {
     clearTimeout(task.timer);
     task.socket = ws;
+    task.wsAlive = true;
+    ws.on('pong', () => { task.wsAlive = true; });
+    task.wsHeartbeat = setInterval(() => {
+      if (task.finish || ws.readyState !== 1) {
+        clearInterval(task.wsHeartbeat);
+        task.wsHeartbeat = null;
+        return;
+      }
+      if (!task.wsAlive) {
+        clearInterval(task.wsHeartbeat);
+        task.wsHeartbeat = null;
+        try { ws.terminate(); } catch {}
+        void closeTask(task, false);
+        return;
+      }
+      task.wsAlive = false;
+      try {
+        ws.ping();
+      } catch {
+        clearInterval(task.wsHeartbeat);
+        task.wsHeartbeat = null;
+        void closeTask(task, false);
+      }
+    }, WS_HEARTBEAT_INTERVAL_MS);
+    task.wsHeartbeat.unref?.();
     ws.on('error', () => {});
-    ws.on('close', () => void closeTask(task, false));
+    ws.on('close', () => {
+      if (task.wsHeartbeat) {
+        clearInterval(task.wsHeartbeat);
+        task.wsHeartbeat = null;
+      }
+      void closeTask(task, false);
+    });
     ws.on('message', async data => {
       let command;
       try {
@@ -1293,6 +1379,7 @@ async function listen(record) {
   if (supportsHeaderProfiles) {
     await pushHeaderStoreToExtension().catch(() => {});
   }
+  pushReconcileTabs();
 }
 
 let pending = Buffer.alloc(0), tail = Promise.resolve();
@@ -1312,10 +1399,26 @@ async function stop() {
   closing = true;
   for (const request of requests.values()) { clearTimeout(request.deadline); request.reject(new Error('Extension disconnected.')); }
   requests.clear();
-  for (const task of tasks.values()) { clearTimeout(task.timer); task.detached = true; task.socket?.terminate(); }
+  for (const task of tasks.values()) {
+    clearTimeout(task.timer);
+    if (task.wsHeartbeat) {
+      clearInterval(task.wsHeartbeat);
+      task.wsHeartbeat = null;
+    }
+    task.detached = true;
+    task.socket?.terminate();
+  }
   tasks.clear();
   lateByTask.clear();
   timedOutRequests.clear();
+  if (files?.endpoint) {
+    try {
+      const currentEndpoint = await readState(files.endpoint);
+      if (currentEndpoint?.instance === instance) {
+        await rm(files.endpoint, { force: true });
+      }
+    } catch {}
+  }
   server.closeAllConnections();
   server.close();
 }

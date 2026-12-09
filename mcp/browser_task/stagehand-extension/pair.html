@@ -126,6 +126,12 @@
     </div>
   </section>
 
+  <!-- 闲置/残留 AAP 标签兜底清理条（无残留时自动隐藏） -->
+  <div class="residual-strip hidden" id="residual-strip">
+    <span id="residual-text" class="residual-text">检测到 0 个闲置 AAP 标签</span>
+    <button type="button" class="chip-btn" id="btn-cleanup-tabs">一键清理</button>
+  </div>
+
   <!-- 底部 MCP 实时任务联动状态条 -->
   <footer class="mcp-strip hidden" id="mcp-strip">
     <div class="mcp-strip-head">
@@ -186,7 +192,7 @@
         <span>从 cURL 导入 Header</span>
         <button type="button" class="del-btn" data-close="modal-curl">✕</button>
       </div>
-      <textarea id="curl-input" class="code-area" style="min-height:84px" placeholder="粘贴 curl ... -H 'x-tt-env: boe_xxx' ..."></textarea>
+      <textarea id="curl-input" class="code-area" style="min-height:84px" placeholder="粘贴 curl ... -H 'x-canary-env: staging-1' ..."></textarea>
       <div class="sub-note">仅提取 Header，自动过滤浏览器托管噪音头：</div>
       <div class="curl-preview-list" id="curl-preview-list"></div>
       <div class="modal-foot">

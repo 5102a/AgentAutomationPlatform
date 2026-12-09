@@ -4,10 +4,15 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { resolveComputerConfigPath } from '../shared/aap-paths.mjs';
 import { readVersionedJson } from '../shared/atomic-fs.mjs';
-import { resolveSharedGatewayAuthToken } from '../shared/gateway-auth.mjs';
+import {
+  DEFAULT_ANTHROPIC_GATEWAY_URL,
+  DEFAULT_L2_MODEL,
+  resolveSharedGatewayAuthToken,
+  resolveSharedGatewayConfig,
+} from '../shared/gateway-auth.mjs';
 
-export const DEFAULT_MODEL = 'deepseek-v4.1-flash';
-export const DEFAULT_GATEWAY_URL = 'http://127.0.0.1:18082/v1/messages';
+export const DEFAULT_MODEL = DEFAULT_L2_MODEL;
+export const DEFAULT_GATEWAY_URL = DEFAULT_ANTHROPIC_GATEWAY_URL;
 
 const MODULE_ROOT = path.dirname(fileURLToPath(import.meta.url));
 
@@ -18,7 +23,7 @@ function asTrimmedString(value) {
 /**
  * 加载 computer_use 本地配置：
  * - 读取 AAP_COMPUTER_USE_CONFIG 或 <AAP_DATA_DIR>/mcp/computer_use/local.json（经 atomic-fs 版本化容错读）；
- * - 模型默认固定为 deepseek-v4.1-flash（可在 local.json 显式覆盖）。
+ * - 支持标准环境变量（AAP_GATEWAY_URL / ANTHROPIC_BASE_URL、AAP_MODEL / ANTHROPIC_MODEL）与 local.json 覆写。
  */
 export async function loadComputerConfig(env = process.env) {
   const configFile = resolveComputerConfigPath(env);
@@ -27,9 +32,13 @@ export async function loadComputerConfig(env = process.env) {
     throw new Error(`Invalid computer_use local.json (${res.code}): ${res.error}`);
   }
   const merged = res.data ?? {};
-  const model = asTrimmedString(merged.model) || DEFAULT_MODEL;
-  const route = asTrimmedString(merged.modelRoute) || model;
-  const gatewayUrl = asTrimmedString(merged.gatewayUrl) || DEFAULT_GATEWAY_URL;
+  const { model, route, gatewayUrl } = resolveSharedGatewayConfig({
+    config: merged,
+    env,
+    defaultUrl: DEFAULT_GATEWAY_URL,
+    defaultModel: DEFAULT_MODEL,
+    label: 'computer_use gatewayUrl',
+  });
   const stateDir = path.dirname(configFile);
 
   return {
@@ -56,7 +65,7 @@ export async function resolveGatewayAuthToken(config, env = process.env, signal)
     env,
     envKeys: ['AAP_COMPUTER_USE_AUTH_TOKEN', 'AAP_GATEWAY_AUTH_TOKEN'],
     signal,
-    missingMessage: 'Gateway credential missing. Configure credentialSettings or gatewayAuthToken in computer_use/local.json.',
+    missingMessage: 'Gateway credential missing. Set ANTHROPIC_API_KEY / AAP_GATEWAY_AUTH_TOKEN, or configure credentialSettings / gatewayAuthToken in computer_use/local.json.',
   });
 }
 

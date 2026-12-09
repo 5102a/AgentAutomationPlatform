@@ -60,7 +60,8 @@ export interface TraceIndexModule {
 }
 
 export interface GatewayAuthModule {
-  probeL2Gateway(opts?: { gatewayUrl?: string; timeoutMs?: number }): Promise<{ available: boolean; host?: string; port?: number; gatewayUrl: string; reason?: string }>;
+  probeL2Gateway(opts?: { gatewayUrl?: string; timeoutMs?: number; env?: NodeJS.ProcessEnv }): Promise<{ available: boolean; host?: string; port?: number; gatewayUrl: string; reason?: string }>;
+  resolveSharedGatewayConfig(opts?: { config?: Record<string, unknown>; env?: NodeJS.ProcessEnv }): { gatewayUrl: string; model: string; route: string; configured: boolean; hasCredential: boolean };
 }
 
 export interface StateKernelModule {

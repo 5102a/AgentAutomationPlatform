@@ -467,6 +467,7 @@ export async function runInProcessBrowserAgent({
     let consecutiveErrorTurns = 0;
     let lastLoopGuardTurn = -10;
     let promptCacheEnabled = process.env.AAP_DISABLE_PROMPT_CACHE !== '1';
+    let disableThinkingSupported = true;
 
     for (let turn = 0; turn < maxTurns; turn += 1) {
       signal?.throwIfAborted();
@@ -479,7 +480,7 @@ export async function runInProcessBrowserAgent({
       const sendTurn = async (turnMaxTokens, upgraded = false) => {
         modelRequests += 1;
         const started = performance.now();
-        const invokeGateway = async useCache => {
+        const invokeGateway = async (useCache, sendThinking) => {
           const cachedReq = applyPromptCacheBreakpoints({
             systemPrompt,
             anthropicTools,
@@ -494,7 +495,7 @@ export async function runInProcessBrowserAgent({
             messages: cachedReq.messages,
             tools: cachedReq.tools,
             maxTokens: turnMaxTokens,
-            thinking: { type: 'disabled' },
+            ...(sendThinking ? { thinking: { type: 'disabled' } } : {}),
             stream: true,
             signal,
             onProgress: () => onProgress?.(false),
@@ -502,11 +503,15 @@ export async function runInProcessBrowserAgent({
         };
         let res;
         try {
-          res = await invokeGateway(promptCacheEnabled);
+          res = await invokeGateway(promptCacheEnabled, disableThinkingSupported);
         } catch (err) {
-          if (promptCacheEnabled && err?.status === 400 && /cache_control|ephemeral/i.test(String(err?.message || ''))) {
-            promptCacheEnabled = false;
-            res = await invokeGateway(false);
+          const errMsg = String(err?.message || '');
+          const cacheRejected = promptCacheEnabled && err?.status === 400 && /cache_control|ephemeral/i.test(errMsg);
+          const thinkingRejected = disableThinkingSupported && err?.status === 400 && /thinking/i.test(errMsg);
+          if (cacheRejected || thinkingRejected) {
+            if (cacheRejected) promptCacheEnabled = false;
+            if (thinkingRejected) disableThinkingSupported = false;
+            res = await invokeGateway(promptCacheEnabled, disableThinkingSupported);
           } else {
             throw err;
           }

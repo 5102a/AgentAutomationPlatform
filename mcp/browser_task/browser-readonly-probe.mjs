@@ -384,7 +384,6 @@ export async function evaluateExpressionWithTimeout(page, expression, timeoutMs,
     timer = setTimeout(() => {
       reject(Object.assign(new Error(`${errorCode}: Script evaluation exceeded ${timeoutMs}ms timeout.`), { code: errorCode, name: 'TimeoutError' }));
     }, timeoutMs);
-    timer.unref?.();
   });
   try {
     return await Promise.race([

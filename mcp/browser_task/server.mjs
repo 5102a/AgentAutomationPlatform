@@ -17,6 +17,7 @@ import {
   estimateTaskBudget,
   parseBrowserTaskOutput,
   resolveDefaultChrome,
+  resolveDefaultPythonw,
   resolveGatewayConfig,
   resolveSubprocessCommand,
 } from './platform.mjs';
@@ -59,10 +60,10 @@ import {
 
 const root = path.dirname(fileURLToPath(import.meta.url));
 const configFile = resolveBrowserConfigPath(process.env);
-const config = JSON.parse(await readFile(configFile, 'utf8'));
+const config = (await readState(configFile)) ?? {};
 const recoveryRoot = path.join(path.dirname(configFile), 'browser-recovery');
-const { model, gatewayUrl: gateway, route } = resolveGatewayConfig(config);
-const chromeExecutable = config.chromeExecutable || resolveDefaultChrome();
+const { model, gatewayUrl: gateway, route } = resolveGatewayConfig(config, process.env);
+const chromeExecutable = config.chromeExecutable || process.env.AAP_CHROME?.trim() || resolveDefaultChrome();
 const tools = ['snapshot', 'query', 'audit', 'diagnostics', 'devtools', 'recording', 'guide', 'run', 'screenshot', 'annotate'].map(name => 'mcp__stagehand__' + name);
 const readTools = tools.filter(name => !name.endsWith('__annotate'));
 const mcpVersion = JSON.parse(await readFile(path.join(root, 'mcp.json'), 'utf8')).version;
@@ -120,7 +121,7 @@ async function resolveAuthToken(signal, latestConfig = config) {
     envKeys: ['AAP_GATEWAY_AUTH_TOKEN'],
     signal,
     requireGatewayUrlForEmptyAuth: true,
-    missingMessage: 'Gateway credential missing. Configure credentialSettings or gatewayAuthToken in local.json.',
+    missingMessage: 'Gateway credential missing. Set ANTHROPIC_API_KEY / AAP_GATEWAY_AUTH_TOKEN, or configure credentialSettings / gatewayAuthToken in browser_task/local.json.',
   });
 }
 
@@ -1013,16 +1014,17 @@ async function runBrowserTask({ goal, startUrl, sessionId, keepSession, sessionT
     if (existing) {
       browser = createStagehandPairedBrowser(existing, signal);
     } else {
+      const effectivePythonw = latestConfig.pythonw || config.pythonw || resolveDefaultPythonw(process.env);
       const launch = resolveSubprocessCommand(
         process.execPath, [path.join(root, 'stagehand-win.mjs'), ...(readOnly ? ['--aap-read-only'] : [])],
-        { pythonw: config.pythonw, bridge },
+        { pythonw: effectivePythonw, bridge },
       );
       browser = createIsolatedStagehandBrowser(launch, {
         cwd: workspace, startUrl, signal, readOnly, progress, guard, trace,
         env: {
           ...baseEnv,
           BENCH_CHROME: isolatedChromeExecutable,
-          ...(config.pythonw ? { BROWSER_TASK_PYTHONW: config.pythonw, BROWSER_TASK_BRIDGE: bridge } : {}),
+          ...(effectivePythonw ? { BROWSER_TASK_PYTHONW: effectivePythonw, BROWSER_TASK_BRIDGE: bridge } : {}),
           BENCH_CHROME_DATA: path.join(workspace, 'chrome'),
           ...(readOnly && { AAP_BROWSER_READ_START_URL: startUrl }),
           ...(laneHeaders && { [laneHeadersEnv]: JSON.stringify(laneHeaders) }),
@@ -1071,11 +1073,12 @@ async function runBrowserTask({ goal, startUrl, sessionId, keepSession, sessionT
       rejectCancelled = reject;
       if (signal.aborted) reject(signal.reason);
     });
+    const activeGateway = resolveGatewayConfig(latestConfig, process.env);
     const runLoop = runInProcessBrowserAgent({
       mcpServer: browser.server,
-      gatewayUrl: gateway,
+      gatewayUrl: activeGateway.gatewayUrl || gateway,
       authToken,
-      model: route,
+      model: activeGateway.route || route,
       maxRetainedImages,
       initialImages: loadedRefImages,
       systemPrompt: resolvedSystemPrompt,
@@ -1569,14 +1572,37 @@ registerDirectBrowserTools({
   tabPool,
 });
 
+let shutdownPromise = null;
+function shutdownBrowserServer(exitCode = null) {
+  shutdownPromise ??= (async () => {
+    tasks.abort();
+    await Promise.race([
+      tabPool.closeAll().catch(() => {}),
+      new Promise(resolve => {
+        const timer = setTimeout(resolve, 1200);
+        timer.unref?.();
+      }),
+    ]);
+    destroySharedMessageAgents();
+    await server.close().catch(() => {});
+  })();
+  if (exitCode !== null) {
+    void shutdownPromise.finally(() => process.exit(exitCode));
+  }
+  return shutdownPromise;
+}
+
 server.server.onclose = () => {
-  tasks.abort();
-  destroySharedMessageAgents();
+  void shutdownBrowserServer();
 };
 process.stdin.once('end', () => {
-  tasks.abort();
-  destroySharedMessageAgents();
-  void server.close().catch(() => {});
+  void shutdownBrowserServer();
+});
+process.once('SIGINT', () => {
+  void shutdownBrowserServer(0);
+});
+process.once('SIGTERM', () => {
+  void shutdownBrowserServer(0);
 });
 
 /**

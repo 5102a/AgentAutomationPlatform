@@ -219,8 +219,8 @@ test('loadComputerConfig handles non-string values safely and resolveHelperComma
   t.after(() => rm(dir, { recursive: true, force: true }));
   const cfgPath = path.join(dir, 'local.json');
   await writeFile(cfgPath, JSON.stringify({ model: 123, gatewayUrl: false, helperBinary: path.join(dir, 'missing-bin.exe') }), 'utf8');
-  const cfg = await loadComputerConfig({ ...process.env, AAP_COMPUTER_USE_CONFIG: cfgPath });
-  assert.equal(cfg.model, 'deepseek-v4.1-flash');
+  const cfg = await loadComputerConfig({ AAP_COMPUTER_USE_CONFIG: cfgPath });
+  assert.equal(cfg.model, 'claude-sonnet-4-5');
   assert.throws(() => resolveHelperCommand(cfg, {}), /does not exist/);
 });
 

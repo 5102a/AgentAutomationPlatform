@@ -1,9 +1,14 @@
-import { existsSync, readdirSync } from 'node:fs';
+import { existsSync, readdirSync, statSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
+import {
+  DEFAULT_ANTHROPIC_GATEWAY_URL,
+  DEFAULT_L2_MODEL,
+  resolveSharedGatewayConfig,
+} from '../shared/gateway-auth.mjs';
 
-export const DEFAULT_MODEL = 'deepseek-v4.1-flash';
-export const DEFAULT_GATEWAY_URL = 'http://127.0.0.1:18082/v1/messages';
+export const DEFAULT_MODEL = DEFAULT_L2_MODEL;
+export const DEFAULT_GATEWAY_URL = DEFAULT_ANTHROPIC_GATEWAY_URL;
 
 const STRIPPED_ENV_KEY = /^(ANTHROPIC_|CLAUDE_|DEEPSEEK_|BROWSERBASE_|STAGEHAND_|OPENAI_|OPENROUTER_|.*_PROXY$)/i;
 
@@ -54,6 +59,29 @@ export function resolveSafeTmpDir(platform = process.platform, env = process.env
 }
 
 /**
+ * Windows 下自动探测 pythonw.exe（优先显式配置 / AAP_PYTHONW，其次扫描 PATH 并跳过 Microsoft Store 0 字节占位符）。
+ */
+export function resolveDefaultPythonw(env = process.env, platform = process.platform, exists = existsSync) {
+  if (platform !== 'win32') return null;
+  const clean = v => String(v || '').trim().replace(/^"+|"+$/g, '');
+  const configured = clean(env.AAP_PYTHONW);
+  const dirs = (env.PATH ?? env.Path ?? '').split(path.win32.delimiter).map(clean).filter(Boolean);
+  const candidates = configured ? [configured] : dirs.map(dir => path.win32.join(dir, 'pythonw.exe'));
+  for (const candidate of candidates) {
+    if (!path.win32.isAbsolute(candidate) || path.win32.basename(candidate).toLowerCase() !== 'pythonw.exe') continue;
+    if (!configured && /[\\/]Microsoft[\\/]WindowsApps[\\/]/i.test(candidate)) continue;
+    if (!exists(candidate)) continue;
+    try {
+      const info = statSync(candidate);
+      if (info.isFile() && info.size > 0) return candidate;
+    } catch {
+      return candidate;
+    }
+  }
+  return null;
+}
+
+/**
  * 按平台封装子进程启动命令：
  * - Windows 经 `pythonw.exe stdio.pyw` 转发，杜绝弹出控制台窗口；
  * - macOS / Linux 直接执行目标程序，无需 `pythonw`。
@@ -61,12 +89,13 @@ export function resolveSafeTmpDir(platform = process.platform, env = process.env
 export function resolveSubprocessCommand(
   command,
   args,
-  { platform = process.platform, pythonw, bridge } = {},
+  { platform = process.platform, pythonw, bridge, env = process.env } = {},
 ) {
   if (platform === 'win32') {
-    if (!pythonw) throw new Error('Windows requires pythonw in browser_task local.json.');
+    const resolvedPythonw = pythonw || resolveDefaultPythonw(env, platform);
+    if (!resolvedPythonw) throw new Error('Windows requires pythonw.exe (set AAP_PYTHONW or configure pythonw in browser_task/local.json).');
     if (!bridge) throw new Error('Windows requires stdio.pyw bridge path.');
-    return { command: pythonw, args: [bridge, command, ...args] };
+    return { command: resolvedPythonw, args: [bridge, command, ...args] };
   }
   return { command, args: [...args] };
 }
@@ -207,21 +236,18 @@ export function resolveDefaultChrome(
 }
 
 /**
- * 解析本机网关与模型配置（默认保持 AsterGate + DeepSeek V4.1 Flash 口径，
- * 同时允许通过 `gatewayUrl` / `model` / `modelRoute` 覆盖）。
+ * 解析 L2 模型网关与模型配置：
+ * - 支持标准 Anthropic Messages 兼容端点与环境变量（AAP_GATEWAY_URL / ANTHROPIC_BASE_URL、AAP_MODEL / ANTHROPIC_MODEL）；
+ * - 也完整兼容通过 local.json 的 `gatewayUrl` / `model` / `modelRoute` 指向自建或本地代理网关。
  */
-export function resolveGatewayConfig(config = {}) {
-  const model = (config.model ?? '').trim() || DEFAULT_MODEL;
-  const gatewayUrl = (config.gatewayUrl ?? '').trim() || DEFAULT_GATEWAY_URL;
-  const parsed = new URL(gatewayUrl);
-  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    throw new Error(`Unsupported browser_task gatewayUrl protocol: ${parsed.protocol}`);
-  }
-  if (parsed.username || parsed.password) {
-    throw new Error('browser_task gatewayUrl must not embed credentials.');
-  }
-  const route = (config.modelRoute ?? '').trim() || model;
-  return { model, gatewayUrl, route };
+export function resolveGatewayConfig(config = {}, env = process.env) {
+  return resolveSharedGatewayConfig({
+    config,
+    env,
+    defaultUrl: DEFAULT_GATEWAY_URL,
+    defaultModel: DEFAULT_MODEL,
+    label: 'browser_task gatewayUrl',
+  });
 }
 
 /**

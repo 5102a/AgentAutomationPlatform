@@ -4,10 +4,16 @@
 
 ## 在新的本机环境启动
 
-AAP 无需启动任何后台常驻服务或数据库。准备 Node.js `>=26.13.1 <27`、pnpm `11.22.0`（Windows 另需 `pythonw.exe` 保证后台无黑框）：
+AAP 无需启动任何后台常驻服务或数据库。准备 Node.js `>=22.18.0`、pnpm（Windows 另需 `pythonw.exe` 保证后台无黑框）：
 
 ```text
 pnpm install --frozen-lockfile --ignore-scripts
+pnpm run setup
+```
+
+或分步执行：
+
+```text
 pnpm run build
 pnpm aap update --source local --client all --json
 pnpm aap doctor --fix --gc --json
@@ -55,6 +61,6 @@ aap mcp install aap --client all --json
 
 | 平台 | 运行前置 | 隐藏执行与隔离方式 | 当前验证状态 |
 | --- | --- | --- | --- |
-| Windows | Node 26.x、Chrome、`pythonw.exe`、`.NET`（按需编译 `aap-desktop-helper.exe`） | [scripts/windows.pyw](../scripts/windows.pyw) + [mcp/stdio.pyw](../mcp/stdio.pyw) + `windowsHide: true` + Win32 Job Object | 实机验证（全量单测、Browser Benchmark、热切重载与 `windows-tree.test.ts` 通过） |
-| macOS | Node 26.x、Chrome、辅助功能与录屏权限 | 原生 POSIX 进程组隔离 + `aap-desktop-helper` | 协议层单测已覆盖，真机按变更补验 |
-| Linux | Node 26.x、Chrome / 隔离无头浏览器、X11/Wayland 桌面工具 | 原生 POSIX 进程组隔离 | 协议层与无头路径单测已覆盖，桌面真机按需补验 |
+| Windows | Node `>=22.18.0`、Chrome、`pythonw.exe`、`.NET`（按需编译 `aap-desktop-helper.exe`） | [scripts/windows.pyw](../scripts/windows.pyw) + [mcp/stdio.pyw](../mcp/stdio.pyw) + `windowsHide: true` + Win32 Job Object | 实机验证（全量单测、Browser Benchmark、热切重载与 `windows-tree.test.ts` 通过） |
+| macOS | Node `>=22.18.0`、Chrome、辅助功能与录屏权限 | 原生 POSIX 进程组隔离 + `aap-desktop-helper` | 协议层单测与真实 Chrome 实机验证通过 |
+| Linux | Node `>=22.18.0`、Chrome / 隔离无头浏览器、X11/Wayland 桌面工具 | 原生 POSIX 进程组隔离 | 协议层与无头路径单测已覆盖，桌面真机按需补验 |

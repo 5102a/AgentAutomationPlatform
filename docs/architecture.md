@@ -8,13 +8,13 @@ AAP 是任意 Personal Agent（Claude Code、Codex、T3 Code、Pi、OMP、Antigr
 
 1. **L0 永不断连边界层**：
    - [mcp/supervisor.mjs](../mcp/supervisor.mjs)：按需 stdio 监督器，监控 `.generation` 与 `mcp/shared/`，热切升级零断连，新版握手失败或 60s 内连续崩溃 3 次自动拉黑并回滚上一稳定版。
-   - [mcp/hub.mjs](../mcp/hub.mjs)：统一精简外骨骼 MCP 入口（`aap`），纯 `node:*` 零第三方依赖，仅暴露 10 个核心工具（`<5KB` Schema，45ms 冷启动；浏览器统一暴露 L2 `browser_task` 默认 `deepseek-v4.1-flash` 并内嵌零 LLM 确定性配方快路径与漂移自动回退自愈，配合 `browser_headers` 管理每 Chrome Profile 独立 Header Profile，保留桌面外骨骼与 `aap_recipe`/`aap_trace`/`aap_guide`/`aap_resume`），支持纯 MCP 配方编译沉淀、progress/cancel 透明透传、动态超时与无状态 MCP Elicitation 人机确认。
+   - [mcp/hub.mjs](../mcp/hub.mjs)：统一精简外骨骼 MCP 入口（`aap`），纯 `node:*` 零第三方依赖，仅暴露 10 个核心工具（`<5KB` Schema，45ms 冷启动；浏览器统一暴露 L2 `browser_task`（Anthropic Messages 兼容，默认 `claude-sonnet-4-5`，可按需覆盖）并内嵌零 LLM 确定性配方快路径与漂移自动回退自愈，配合 `browser_headers` 管理每 Chrome Profile 独立 Header Profile，保留桌面外骨骼与 `aap_recipe`/`aap_trace`/`aap_guide`/`aap_resume`），支持纯 MCP 配方编译沉淀、progress/cancel 透明透传、动态超时与无状态 MCP Elicitation 人机确认。
    - [src/cli/index.ts](../src/cli/index.ts)：极简纯本机 CLI（6 个命令域：`mcp`、`doctor`、`update`、`recipe`、`trace`、`version`）。
 2. **平面一：无状态执行平面（Crash-Only · 原生多并发）**：
    - 隔离无头浏览器只读提取、确定性批处理（`browser_batch` / `desktop_batch`）、安全护栏纯函数、无还原窗桌面只读感知、VLM 推理与媒体转码。
    - 崩溃或超时直接强杀进程树（[scripts/windows.pyw](../scripts/windows.pyw) Win32 Job Object `tree-argv`），不落库、不上写锁。
 3. **平面二：极小有状态舱壁层（物理分治四原语）**：
-   - **强事务信任根**：[mcp/shared/state-kernel.mjs](../mcp/shared/state-kernel.mjs)（`~/.local/share/aap/state/aap.db`，Node 26 原生 `node:sqlite` WAL，硬顶 ≤ 5 张表：`operations`、`approvals`、`recipes`、`policy_rules`、`kv_meta`；损坏自动 `.corrupt.<ts>` 隔离重建）。
+   - **强事务信任根**：[mcp/shared/state-kernel.mjs](../mcp/shared/state-kernel.mjs)（`~/.local/share/aap/state/aap.db`，Node.js `>=22.18.0` 原生 `node:sqlite` WAL，硬顶 ≤ 5 张表：`operations`、`approvals`、`recipes`、`policy_rules`、`kv_meta`；损坏自动 `.corrupt.<ts>` 隔离重建）。
    - **跨进程物理互斥**：[mcp/shared/cross-process-lease.mjs](../mcp/shared/cross-process-lease.mjs)（OS 文件租约锁 + `bootBucket` + 写入宽限防 TOCTOU + 死 PID 自动回收，覆盖 `desktop:physical`、`desktop:clipboard`、`browser-op`、`browser-route`、`mcp:install`、`update:lifecycle`）。
    - **低频配置与发版指针**：[mcp/shared/atomic-fs.mjs](../mcp/shared/atomic-fs.mjs) + [src/cli/update-engine.ts](../src/cli/update-engine.ts)（`fsync+rename` + `.last-good` 备份 + `{schemaVersion, minReaderVersion}` 双向兼容，支持随时 `aap update` ↔ `aap update rollback`）。
    - **高频轨迹与媒体产物**：[mcp/shared/trace-engine.mjs](../mcp/shared/trace-engine.mjs) + [mcp/shared/trace-index.mjs](../mcp/shared/trace-index.mjs) + [mcp/shared/artifact-gc.mjs](../mcp/shared/artifact-gc.mjs)（Hub / Browser / Desktop / Runtime 全工具统一因果链 `parentTraceId`、自动根因诊断与优化分析、按 ID 分片 Append-Only JSONL + TTL/条数/字节三锁滚动 GC）。

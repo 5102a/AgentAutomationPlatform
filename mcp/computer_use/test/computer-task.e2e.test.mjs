@@ -293,7 +293,7 @@ test('aap_computer_use end-to-end: windows, inspect, act, VLM task loop, focus g
   }));
   const mockHelper = await writeMockHelper(workDir, stateFile);
 
-  // Fake Anthropic /v1/messages server asserting fixed model deepseek-v4.1-flash
+  // Fake Anthropic /v1/messages server asserting default model claude-sonnet-4-5
   const receivedModels = [];
   const receivedTools = [];
   let turn = 0;
@@ -439,7 +439,7 @@ test('aap_computer_use end-to-end: windows, inspect, act, VLM task loop, focus g
     assert.equal(taskRes.structuredContent.actions[1].mode, 'background_ax');
     assert.equal(taskRes.structuredContent.modelRequests, 2);
     assert.deepEqual(receivedTools[1], ['finish']);
-    assert.deepEqual(receivedModels, ['deepseek-v4.1-flash', 'deepseek-v4.1-flash']);
+    assert.deepEqual(receivedModels, ['claude-sonnet-4-5', 'claude-sonnet-4-5']);
 
     // 5. desktop_trace verifies sanitized text AND structured step timing/count summary
     const traceRes = await client.callTool({

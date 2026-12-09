@@ -206,7 +206,7 @@ export async function install(servers, client, env = process.env) {
     waitTimeoutMs: 5_000,
     env,
   }, async () => {
-    const targets = client ? await clientFiles(home, client) : [];
+    const targets = client ? await clientFiles(home, client, process.platform, env) : [];
     const entries = client ? await Promise.all(servers.map(async server => ({
       ...server,
       spec: (await config(server, env)).mcpServers[server.name],
