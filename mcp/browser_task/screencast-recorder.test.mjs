@@ -15,13 +15,17 @@ test('normalizeRecordVideo validates boolean, object, bounds, and absolute dir',
   assert.equal(basic.maxDurationMs, 120_000);
   assert.equal(basic.format, 'auto');
   assert.equal(basic.quality, 'high');
+  assert.equal(basic.trimIdle, true);
+  assert.equal(basic.maxIdleGapMs, 1500);
   assert.equal(basic.dir, def);
 
-  const custom = normalizeRecordVideo({ maxDurationMs: 45_000, format: 'mp4', quality: 'ultra', aspectRatio: '16:9', speed: 2 }, def);
+  const custom = normalizeRecordVideo({ maxDurationMs: 45_000, format: 'mp4', quality: 'ultra', aspectRatio: '16:9', speed: 2, trimIdle: false, maxIdleGapMs: 800 }, def);
   assert.equal(custom.maxDurationMs, 45_000);
   assert.equal(custom.format, 'mp4');
   assert.equal(custom.quality, 'ultra');
   assert.equal(custom.speed, 2);
+  assert.equal(custom.trimIdle, false);
+  assert.equal(custom.maxIdleGapMs, 800);
   assert.deepEqual(custom.targetViewport, { width: 1280, height: 720 });
 
   assert.equal(resolveRecordingQuality('standard').maxWidth, 1280);
@@ -46,6 +50,9 @@ test('normalizeRecordVideo validates boolean, object, bounds, and absolute dir',
   assert.throws(() => normalizeRecordVideo({ dir: 'relative/path' }, def), /absolute/);
   assert.throws(() => normalizeRecordVideo({ aspectRatio: 'bad' }, def), /aspectRatio/);
   assert.throws(() => normalizeRecordVideo({ quality: '4k' }, def), /quality/);
+  assert.throws(() => normalizeRecordVideo({ maxIdleGapMs: 100 }, def), /maxIdleGapMs/);
+  assert.throws(() => normalizeRecordVideo({ maxIdleGapMs: 99_999 }, def), /maxIdleGapMs/);
+  assert.equal(normalizeRecordVideo({ maxIdleGapMs: 0 }, def).maxIdleGapMs, 0);
 });
 
 test('encodeRecordingFrames generates html replay without external tools and mp4 when ffmpeg is available', async () => {
@@ -199,6 +206,77 @@ test('paired recording controller keeps action markers without mixing captureScr
     const staticSaved = await staticCtrl.finalize();
     assert.ok(staticSaved, 'static page fallback must still produce a valid recording');
     assert.equal(staticSaved.frames, 1, 'static fallback uses the homogeneous start anchor screenshot');
+  } finally {
+    await rm(work, { recursive: true, force: true });
+  }
+});
+
+test('encodeRecordingFrames compacts a 41s recording with long dead stretches into a tight active clip by default and honors trimIdle=false', async () => {
+  const work = await mkdtemp(path.join(tmpdir(), 'aap-rec-trim-'));
+  try {
+    const { mkdir } = await import('node:fs/promises');
+    const outDir = path.join(work, 'out');
+    const makeFrames = async sub => {
+      const dir = path.join(work, sub);
+      await mkdir(dir, { recursive: true });
+      const specs = [
+        ['f0.jpg', 100_000, 40_000],
+        ['f1.jpg', 112_000, 40_050],
+        ['f2.jpg', 114_000, 48_000],
+        ['f3.jpg', 116_000, 56_000],
+        ['f4.jpg', 128_000, 64_000],
+        ['f5.jpg', 130_000, 72_000],
+        ['f6.jpg', 141_000, 72_060],
+      ];
+      const list = [];
+      for (const [name, ts, size] of specs) {
+        const file = path.join(dir, name);
+        await writeFile(file, Buffer.alloc(size, 0x41));
+        list.push({ file, timestampMs: ts });
+      }
+      return { dir, list };
+    };
+    const markers = [
+      { tag: 'start', offsetMs: 0, timestampMs: 100_000 },
+      { tag: 'pre', op: 'click', offsetMs: 14_000, timestampMs: 114_000 },
+      { tag: 'post', op: 'fill', offsetMs: 16_000, timestampMs: 116_000 },
+      { tag: 'pre', op: 'click', offsetMs: 28_000, timestampMs: 128_000 },
+      { tag: 'post', op: 'click', offsetMs: 30_000, timestampMs: 130_000 },
+      { tag: 'end', offsetMs: 41_000, timestampMs: 141_000 },
+    ];
+
+    const a = await makeFrames('trim-on');
+    const trimmed = await encodeRecordingFrames({
+      frames: a.list,
+      framesDir: a.dir,
+      outDir,
+      format: 'html',
+      speed: 'auto',
+      trimIdle: true,
+      maxIdleGapMs: 1500,
+      maxDurationMs: 120_000,
+      markers,
+    });
+    assert.equal(trimmed.trimIdle, true);
+    assert.equal(trimmed.speed, 1, 'compacted clip under 18s should play at natural 1x speed');
+    assert.equal(trimmed.frames, 7, 'process frames including opening/ending anchors must be kept rather than chopped out');
+    assert.ok(trimmed.rawDurationMs >= 41_000);
+    assert.ok(trimmed.durationMs >= 8_000 && trimmed.durationMs <= 10_500, `expected smooth buffered clip ~9s, got ${trimmed.durationMs}ms`);
+    assert.ok(trimmed.trimmedIdleMs >= 31_000);
+
+    const b = await makeFrames('trim-off');
+    const raw = await encodeRecordingFrames({
+      frames: b.list,
+      framesDir: b.dir,
+      outDir,
+      format: 'html',
+      speed: 1,
+      trimIdle: false,
+      maxDurationMs: 120_000,
+      markers,
+    });
+    assert.equal(raw.trimIdle, false);
+    assert.ok(raw.durationMs >= 41_000, `trimIdle=false must preserve full 41s duration, got ${raw.durationMs}ms`);
   } finally {
     await rm(work, { recursive: true, force: true });
   }

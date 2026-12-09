@@ -8,7 +8,7 @@ import test from 'node:test';
 import { clearAapRuntimeVersionCache, getCachedAapRuntimeVersion, resolveAapRuntimeVersion } from './aap-version.mjs';
 import { resolveSharedGatewayAuthToken } from './gateway-auth.mjs';
 import { readTailJsonlEntries } from './trace-index.mjs';
-import { buildFrameDurations, resolveUniformSpeed } from './video-encoder.mjs';
+import { buildFrameDurations, compactFrameTimeline, resolveUniformSpeed } from './video-encoder.mjs';
 import { callAnthropicMessages, destroySharedMessageAgents } from './messages-client.mjs';
 import { pruneExpiredArtifacts } from './artifact-gc.mjs';
 
@@ -80,6 +80,115 @@ test('video-encoder uniform speed and frame durations stay deterministic', () =>
   assert.equal(timed[0].durMs, 6000);
   assert.equal(timed[1].durMs, 5000);
   assert.equal(timed[2].durMs, 400);
+});
+
+test('compactFrameTimeline and maxIdleGapMs preserve action buffers and process checkpoints while smoothly compressing 41s LLM-thinking pauses', () => {
+  const frames = [
+    // 12s head wait with opening screen + blinking-cursor micro-jitter (< 300B delta on ~80KB frames)
+    { file: 'h0.jpg', timestampMs: 0, bytes: 80_000 },
+    { file: 'h1.jpg', timestampMs: 3_000, bytes: 80_120 },
+    { file: 'h2.jpg', timestampMs: 6_500, bytes: 79_980 },
+    { file: 'h3.jpg', timestampMs: 10_000, bytes: 80_090 },
+    // Active burst 1: 12s..17s (real UI changes)
+    { file: 'a1.jpg', timestampMs: 12_000, bytes: 85_000 },
+    { file: 'a2.jpg', timestampMs: 13_500, bytes: 92_000 },
+    { file: 'a3.jpg', timestampMs: 15_000, bytes: 98_000 },
+    { file: 'a4.jpg', timestampMs: 17_000, bytes: 103_000 },
+    // 10s mid-task LLM thinking pause with 6 nearly-static frames (tests checkpoint sampling + excess folding)
+    { file: 'm1.jpg', timestampMs: 18_800, bytes: 103_150 },
+    { file: 'm2.jpg', timestampMs: 20_200, bytes: 103_040 },
+    { file: 'm3.jpg', timestampMs: 21_800, bytes: 102_990 },
+    { file: 'm4.jpg', timestampMs: 23_200, bytes: 103_110 },
+    { file: 'm5.jpg', timestampMs: 24_600, bytes: 103_020 },
+    { file: 'm6.jpg', timestampMs: 25_600, bytes: 103_090 },
+    // Active burst 2: 27s..29.5s + post-action async animation until 31.2s
+    { file: 'b1.jpg', timestampMs: 27_000, bytes: 112_000 },
+    { file: 'b2.jpg', timestampMs: 28_500, bytes: 118_000 },
+    { file: 'b3.jpg', timestampMs: 29_500, bytes: 125_000 },
+    { file: 'anim1.jpg', timestampMs: 30_400, bytes: 131_000 },
+    { file: 'anim2.jpg', timestampMs: 31_200, bytes: 137_000 },
+    // 9.8s dead tail while LLM writes final summary
+    { file: 't1.jpg', timestampMs: 34_500, bytes: 137_100 },
+    { file: 't2.jpg', timestampMs: 38_000, bytes: 136_950 },
+    { file: 't3.jpg', timestampMs: 41_000, bytes: 137_080 },
+  ];
+  const markers = [
+    { tag: 'start', timestampMs: 0 },
+    { tag: 'pre', op: 'click', timestampMs: 12_000 },
+    { tag: 'post', op: 'fill', timestampMs: 17_000 },
+    { tag: 'pre', op: 'click', timestampMs: 27_000 },
+    { tag: 'post', op: 'click', timestampMs: 29_500 },
+    { tag: 'end', timestampMs: 41_000 },
+  ];
+
+  const compacted = compactFrameTimeline(frames, { markers, trimIdle: true, maxIdleGapMs: 1500 });
+  assert.equal(compacted.usedMarkers, true);
+  assert.ok(compacted.trimmedHeadMs >= 10_000, `expected >=10s head compressed, got ${compacted.trimmedHeadMs}`);
+  assert.ok(compacted.trimmedTailMs >= 8_000, `expected >=8s tail compressed, got ${compacted.trimmedTailMs}`);
+  assert.ok(compacted.compressedIdleMs >= 26_000, `expected >=26s total idle compressed, got ${compacted.compressedIdleMs}`);
+  assert.equal(compacted.compressedIdleZones, 3, 'head, mid, and tail thinking stretches should each be compressed');
+  // Opening frame, intermediate thinking checkpoints, post-action animation, and final frame are ALL kept (not deleted!)
+  assert.ok(compacted.frames.some(f => f.file === 'h0.jpg'), 'opening frame must be preserved so viewer sees initial state');
+  const keptMid = compacted.frames.filter(f => f.file.startsWith('m'));
+  assert.equal(keptMid.length, 3, 'mid-task thinking stretch must keep 3 evenly spaced process checkpoints');
+  assert.ok(compacted.droppedIdleFrames >= 3, 'excess redundant frames beyond checkpoints should be folded');
+  assert.ok(compacted.frames.some(f => f.file === 'anim2.jpg'), 'genuine post-action animation must be preserved');
+  assert.ok(compacted.frames.some(f => f.file === 't3.jpg'), 'final frame must be preserved with calm ending settle');
+
+  // Auto speed on compressed <18s clip stays 1x so actions never look abnormally fast
+  const { timed, effectiveSpeed } = buildFrameDurations(compacted.frames, 'auto', { minFrameMs: 20, maxIdleGapMs: 1500 });
+  assert.equal(effectiveSpeed, 1, 'compacted clip under 18s must stay at natural 1x speed');
+  const totalMs = timed.reduce((s, x) => s + x.durMs, 0);
+  assert.ok(totalMs >= 12_000 && totalMs <= 16_000, `41s recording should compress smoothly to ~14s buffered clip, got ${totalMs}ms`);
+  // Action burst 1 protected edge (a3->a4 = 2000ms) stays full 2000ms (not clipped down to 1500ms!)
+  const a3Idx = compacted.frames.findIndex(f => f.file === 'a3.jpg');
+  assert.equal(timed[a3Idx].durMs, 2000, 'protected action interval must keep exact original 2000ms pacing');
+  // Final frame gets comfortable ~1100ms hold instead of abrupt cut
+  assert.ok(timed.at(-1).durMs >= 900, `final frame hold must be >=900ms, got ${timed.at(-1).durMs}`);
+  // Head thinking buffer is compressed to ~1.5s rather than erased to 0
+  const a1Idx = compacted.frames.findIndex(f => f.file === 'a1.jpg');
+  const headDur = timed.slice(0, a1Idx).reduce((s, x) => s + x.durMs, 0);
+  assert.ok(headDur >= 1300 && headDur <= 1600, `head thinking buffer should compress to ~1.5s, got ${headDur}ms`);
+
+  // No-marker fallback (e.g. manual mode or desktop_task) also compresses head/mid/tail static stretches while keeping checkpoints
+  const noMarker = compactFrameTimeline(frames, { markers: [], trimIdle: true, maxIdleGapMs: 1500 });
+  assert.equal(noMarker.usedMarkers, false);
+  assert.ok(noMarker.trimmedHeadMs >= 10_000);
+  assert.ok(noMarker.trimmedTailMs >= 8_000);
+  assert.ok(noMarker.frames.some(f => f.file === 'h0.jpg'));
+  assert.ok(noMarker.frames.filter(f => f.file.startsWith('m')).length === 3);
+
+  // Late async API result arriving 6.5s after final action is NEVER chopped off, and cumulative streaming during wait is preserved
+  const asyncFrames = [
+    { file: 'p0.jpg', timestampMs: 1000, bytes: 100_000 },
+    { file: 'p1.jpg', timestampMs: 1400, bytes: 106_000 },
+    // Slow streaming update during a 7s quiet zone (+500B per step -> +1600B cumulative at p4)
+    { file: 'p2.jpg', timestampMs: 3200, bytes: 106_500 },
+    { file: 'p3.jpg', timestampMs: 4200, bytes: 107_000 },
+    { file: 'p4.jpg', timestampMs: 5200, bytes: 107_600 },
+    { file: 'p5.jpg', timestampMs: 8500, bytes: 112_000 },
+    // Late async toast arrives 6.5s after last action (8500 -> 15000)
+    { file: 'wait.jpg', timestampMs: 11_800, bytes: 112_050 },
+    { file: 'late-toast.jpg', timestampMs: 15_000, bytes: 120_500 },
+    { file: 'tail.jpg', timestampMs: 28_000, bytes: 120_550 },
+  ];
+  const asyncMarkers = [
+    { tag: 'post', op: 'click', timestampMs: 1400 },
+    { tag: 'post', op: 'click', timestampMs: 8500 },
+  ];
+  const asyncCompacted = compactFrameTimeline(asyncFrames, { markers: asyncMarkers, trimIdle: true, maxIdleGapMs: 1500 });
+  assert.ok(asyncCompacted.frames.some(f => f.file === 'p4.jpg'), 'cumulative progressive delta during wait must be kept');
+  assert.ok(asyncCompacted.frames.some(f => f.file === 'late-toast.jpg'), 'late async result 6.5s after last action must still be preserved');
+  assert.ok(asyncCompacted.frames.some(f => f.file === 'tail.jpg'), 'trailing settle anchor must be kept');
+  assert.ok(asyncCompacted.compressedIdleMs >= 14_000, `long wait + tail summary should compress cleanly, got ${asyncCompacted.compressedIdleMs}`);
+
+  // Explicit opt-out keeps full raw frames untouched
+  const raw = compactFrameTimeline(frames, { markers, trimIdle: false });
+  assert.equal(raw.frames.length, frames.length);
+  assert.equal(raw.compressedIdleMs, 0);
+  const capZero = compactFrameTimeline(frames, { markers, trimIdle: true, maxIdleGapMs: 0 });
+  assert.equal(capZero.frames.length, frames.length);
+  assert.equal(capZero.compressedIdleMs, 0);
 });
 
 test('resolveAapRuntimeVersion resolves env > state.json > package.json and caches cleanly', async t => {

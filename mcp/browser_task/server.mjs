@@ -215,6 +215,8 @@ const recordVideoSchema = z.union([
     format: z.enum(['auto', 'mp4', 'webm', 'html']).optional().describe('Output format: auto (mp4 if ffmpeg available, else html), mp4, webm, or html.'),
     quality: z.enum(['standard', 'high', 'ultra']).optional().describe('Recording video quality preset: standard (720p compact), high (default, 1080p HiDPI crisp text), or ultra (2K 1440p near-lossless).'),
     speed: z.union([z.literal('auto'), z.number().min(0.25).max(8)]).optional().describe('Uniform playback speed for the entire video: "auto" (default; automatically 1x when humanize is enabled) or a fixed multiplier 0.25..8.'),
+    trimIdle: z.boolean().optional().describe('Smoothly compress long LLM-thinking pauses while preserving action boundary buffers and intermediate process frames (default true; set false for raw wall-clock video).'),
+    maxIdleGapMs: z.number().int().refine(v => v === 0 || (v >= 300 && v <= 15_000), '0 or 300..15000').optional().describe('Target compressed duration in ms for each long thinking/idle stretch when trimIdle is enabled (default 1500; 0 disables compression).'),
     showCursor: z.boolean().optional().describe('Show virtual cursor and click highlight ring in the recording (default true).'),
     showActionHud: z.boolean().optional().describe('Show current action HUD: left/right click indicator and pressed keyboard keys (default true).'),
     aspectRatio: z.string().trim().min(1).max(20).optional().describe('Recording aspect ratio: "auto" (match page), "16:9", "16:10", "4:3", "1:1", "9:16", or custom "W:H".'),
@@ -1277,7 +1279,7 @@ async function runBrowserTask({ goal, startUrl, sessionId, keepSession, sessionT
       usage: result.usage,
       timings: output.timings,
       ...(diagnosticsCounts && { diagnosticsCounts }),
-      ...(recording && { recording: { format: recording.format, frames: recording.frames, durationMs: recording.durationMs, speed: recording.speed } }),
+      ...(recording && { recording: { format: recording.format, frames: recording.frames, durationMs: recording.durationMs, ...(recording.rawDurationMs !== undefined ? { rawDurationMs: recording.rawDurationMs } : {}), ...(recording.trimmedIdleMs > 0 ? { trimmedIdleMs: recording.trimmedIdleMs } : {}), speed: recording.speed } }),
       tabCleanup: tabCleanup?.status,
     });
     if (trace) {

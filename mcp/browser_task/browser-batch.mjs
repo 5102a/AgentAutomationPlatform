@@ -1454,9 +1454,11 @@ export async function runBrowserBatch(
         if (typeof page.goto !== 'function') {
           throw new Error('BATCH_GOTO_UNSUPPORTED: Current browser page adapter does not support goto.');
         }
+        if (recording?.isActive?.()) await recording.captureKeyframe(page, 'pre', { op: 'goto' }).catch(() => {});
         await withBatchDeadline(signal, () => page.goto(step.url, {
           waitUntil: step.waitUntil || 'domcontentloaded',
         }));
+        if (recording?.isActive?.()) await recording.captureKeyframe(page, 'post', { op: 'goto' }).catch(() => {});
         const landedUrl = page.url();
         if (!isOriginAllowed(landedUrl, origin, allowCrossOrigin, allowedOrigins)) {
           throw new Error(stepErrors.outside);
@@ -1638,6 +1640,7 @@ export async function runBrowserBatch(
               ...(Array.isArray(allowedOrigins) ? { allowedOrigins } : {}),
             })).catch(() => null);
             if (locRes?.status === 'ok' && locRes.geo) {
+              if (recording?.isActive?.()) await recording.captureKeyframe(page, 'pre', { op: 'scroll' }).catch(() => {});
               if (step.intoView !== false && !locRes.geo.inViewport && Math.abs(locRes.geo.neededDeltaY) >= 24) {
                 await withBatchDeadline(signal, () => activeHumanize.smoothScroll({ deltaY: locRes.geo.neededDeltaY }));
               }
@@ -1650,17 +1653,20 @@ export async function runBrowserBatch(
                 }));
               }
               await activeHumanize.postActionPause(0.7);
+              if (recording?.isActive?.()) await recording.captureKeyframe(page, 'post', { op: 'scroll' }).catch(() => {});
               output.push({ op: 'scroll' });
               await onStep?.({ stepIndex: index + 1, step, ok: true });
               index += 1;
               continue;
             }
           } else {
+            if (recording?.isActive?.()) await recording.captureKeyframe(page, 'pre', { op: 'scroll' }).catch(() => {});
             await withBatchDeadline(signal, () => activeHumanize.smoothScroll({
               deltaX: step.deltaX ?? 0,
               deltaY: step.deltaY ?? 600,
             }));
             await activeHumanize.postActionPause(0.7);
+            if (recording?.isActive?.()) await recording.captureKeyframe(page, 'post', { op: 'scroll' }).catch(() => {});
             output.push({ op: 'scroll' });
             await onStep?.({ stepIndex: index + 1, step, ok: true });
             index += 1;

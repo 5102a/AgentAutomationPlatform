@@ -2,7 +2,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { z } from 'zod';
-import { encodeRecordingFrames, normalizeClipRect, resolveRecordingQuality } from './screencast-recorder.mjs';
+import { DEFAULT_MAX_IDLE_GAP_MS, encodeRecordingFrames, normalizeClipRect, resolveRecordingQuality } from './screencast-recorder.mjs';
 import { measureClipSelectorInPage } from './safe-scroll.mjs';
 
 export function createPairedRecordingController({ config, getActiveSession }) {
@@ -56,6 +56,8 @@ export function createPairedRecordingController({ config, getActiveSession }) {
     const format = overrides.format ?? baseCfg.format ?? 'auto';
     const qualityPreset = resolveRecordingQuality(overrides.quality ?? baseCfg.quality ?? 'high');
     const speed = overrides.speed ?? baseCfg.speed ?? 'auto';
+    const trimIdle = overrides.trimIdle !== undefined ? overrides.trimIdle : (baseCfg.trimIdle !== false);
+    const maxIdleGapMs = overrides.maxIdleGapMs ?? baseCfg.maxIdleGapMs ?? DEFAULT_MAX_IDLE_GAP_MS;
     const showCursor = overrides.showCursor !== undefined ? overrides.showCursor : (baseCfg.showCursor !== false);
     const showActionHud = overrides.showActionHud !== undefined ? overrides.showActionHud : (baseCfg.showActionHud !== false);
     const outDir = baseCfg.dir;
@@ -96,6 +98,8 @@ export function createPairedRecordingController({ config, getActiveSession }) {
       quality: qualityPreset.name,
       jpegQuality: qualityPreset.jpegQuality,
       speed,
+      trimIdle,
+      maxIdleGapMs,
       showCursor,
       showActionHud,
       outDir,
@@ -150,6 +154,8 @@ export function createPairedRecordingController({ config, getActiveSession }) {
         format: state.format,
         quality: state.quality,
         speed: state.speed,
+        trimIdle: state.trimIdle,
+        maxIdleGapMs: state.maxIdleGapMs,
         maxDurationMs: state.maxDurationMs,
         truncatedByLimit: stopped?.truncatedByLimit,
         clip: state.clip,
@@ -189,6 +195,8 @@ export function registerPairedRecordingTool({ server, handle, recording, toolTim
       format: z.enum(['auto', 'mp4', 'webm', 'html']).optional().describe('Optional video format override.'),
       quality: z.enum(['standard', 'high', 'ultra']).optional().describe('Optional recording quality preset: standard (720p compact), high (default, 1080p HiDPI crisp text), or ultra (2K 1440p near-lossless).'),
       speed: z.union([z.literal('auto'), z.number().min(0.25).max(8)]).optional().describe('Uniform playback speed for the entire clip ("auto", or 0.25..8x).'),
+      trimIdle: z.boolean().optional().describe('Automatically trim dead head/tail pauses and compress frozen LLM-thinking gaps (default true).'),
+      maxIdleGapMs: z.number().int().refine(v => v === 0 || (v >= 300 && v <= 15_000), '0 or 300..15000').optional().describe('Max playback hold ms for a single frozen gap when trimIdle is enabled (default 1200; 0 disables gap cap).'),
       showCursor: z.boolean().optional().describe('Show virtual cursor arrow and click ring in the recording (default true).'),
       showActionHud: z.boolean().optional().describe('Show left/right click badge and keyboard key HUD in the recording (default true).'),
     },
@@ -206,7 +214,7 @@ export function registerPairedRecordingTool({ server, handle, recording, toolTim
       return text(JSON.stringify(info));
     }
     if (input.action === 'start') {
-      const hasOverride = Boolean(input.clipSelector || input.clip || input.maxDurationMs || input.format || input.quality || input.speed !== undefined);
+      const hasOverride = Boolean(input.clipSelector || input.clip || input.maxDurationMs || input.format || input.quality || input.speed !== undefined || input.trimIdle !== undefined || input.maxIdleGapMs !== undefined);
       if (state && !hasOverride) {
         toolTimings.push({ tool: 'recording', action: 'start:already_active', totalMs: Math.round(performance.now() - t0) });
         return text(JSON.stringify({ started: true, alreadyActive: true, clip: state.clip ?? null, quality: state.quality, maxDurationMs: state.maxDurationMs }));
@@ -219,6 +227,8 @@ export function registerPairedRecordingTool({ server, handle, recording, toolTim
         ...(input.format ? { format: input.format } : {}),
         ...(input.quality ? { quality: input.quality } : {}),
         ...(input.speed !== undefined ? { speed: input.speed } : {}),
+        ...(input.trimIdle !== undefined ? { trimIdle: input.trimIdle } : {}),
+        ...(input.maxIdleGapMs !== undefined ? { maxIdleGapMs: input.maxIdleGapMs } : {}),
         ...(input.showCursor !== undefined ? { showCursor: input.showCursor } : {}),
         ...(input.showActionHud !== undefined ? { showActionHud: input.showActionHud } : {}),
       });

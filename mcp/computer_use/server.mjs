@@ -121,6 +121,8 @@ const recordVideoSchema = z.union([
     dir: z.string().max(500).optional().describe('Absolute output directory for recordings.'),
     format: z.enum(['auto', 'mp4', 'webm', 'html']).optional(),
     speed: z.union([z.literal('auto'), z.number().min(0.25).max(8)]).optional().describe('Uniform playback speed multiplier ("auto" or 0.25..8).'),
+    trimIdle: z.boolean().optional().describe('Smoothly compress long LLM-thinking pauses while keeping boundary buffers and intermediate process checkpoints (default true).'),
+    maxIdleGapMs: z.number().int().refine(v => v === 0 || (v >= 300 && v <= 15_000), '0 or 300..15000').optional().describe('Target compressed duration in ms for each long thinking/idle stretch when trimIdle is enabled (default 1500; 0 disables compression).'),
     showCursor: z.boolean().optional().describe('Show synchronized virtual cursor & click ring (default true).'),
     showActionHud: z.boolean().optional().describe('Show current action / key HUD pill (default true).'),
     region: regionSchema.optional().describe('Optional 0-1000 normalized sub-region to record.'),

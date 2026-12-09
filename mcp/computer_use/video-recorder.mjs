@@ -1,7 +1,10 @@
 import path from 'node:path';
 import {
+  DEFAULT_MAX_IDLE_GAP_MS,
   DEFAULT_MAX_RECORDING_MS,
+  MAX_IDLE_GAP_MS,
   MAX_RECORDING_MS,
+  MIN_IDLE_GAP_MS,
   MIN_RECORDING_MS,
   encodeFrameSequence,
   resolveUniformSpeed,
@@ -30,6 +33,8 @@ export function normalizeDesktopRecordVideo(input, defaultDir) {
       dir: defaultDir,
       format: 'auto',
       speed: 'auto',
+      trimIdle: true,
+      maxIdleGapMs: DEFAULT_MAX_IDLE_GAP_MS,
       showCursor: true,
       showActionHud: true,
     };
@@ -58,6 +63,11 @@ export function normalizeDesktopRecordVideo(input, defaultDir) {
     }
   }
   const speed = rawSpeed === 'auto' ? 'auto' : Number(rawSpeed);
+  const trimIdle = input.trimIdle !== false;
+  const maxIdleGapMs = input.maxIdleGapMs === undefined ? DEFAULT_MAX_IDLE_GAP_MS : Number(input.maxIdleGapMs);
+  if (!Number.isInteger(maxIdleGapMs) || (maxIdleGapMs !== 0 && (maxIdleGapMs < MIN_IDLE_GAP_MS || maxIdleGapMs > MAX_IDLE_GAP_MS))) {
+    throw new Error(`recordVideo.maxIdleGapMs must be 0 or an integer between ${MIN_IDLE_GAP_MS} and ${MAX_IDLE_GAP_MS}.`);
+  }
   const showCursor = input.showCursor !== false;
   const showActionHud = input.showActionHud !== false;
   const region = normalizeRegionRect(input.region);
@@ -72,6 +82,8 @@ export function normalizeDesktopRecordVideo(input, defaultDir) {
     dir,
     format,
     speed,
+    trimIdle,
+    maxIdleGapMs,
     showCursor,
     showActionHud,
     maxDimension,
@@ -85,6 +97,8 @@ export async function encodeDesktopRecording({
   outDir,
   format = 'auto',
   speed = 'auto',
+  trimIdle = true,
+  maxIdleGapMs = DEFAULT_MAX_IDLE_GAP_MS,
   maxDurationMs = DEFAULT_MAX_RECORDING_MS,
   truncatedByLimit = false,
 }) {
@@ -103,6 +117,8 @@ export async function encodeDesktopRecording({
     vfFilter,
     format,
     speed,
+    trimIdle,
+    maxIdleGapMs,
     minFrameMs: 40,
     fallbackMs: 250,
     crfH264: '23',

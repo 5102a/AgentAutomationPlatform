@@ -9,6 +9,9 @@ const execFileAsync = promisify(execFile);
 export const DEFAULT_MAX_RECORDING_MS = 120_000;
 export const MIN_RECORDING_MS = 5_000;
 export const MAX_RECORDING_MS = 300_000;
+export const DEFAULT_MAX_IDLE_GAP_MS = 1_500;
+export const MIN_IDLE_GAP_MS = 300;
+export const MAX_IDLE_GAP_MS = 15_000;
 
 let cachedFfmpeg;
 let cachedVfrFlag;
@@ -98,27 +101,294 @@ export async function resolveVfrFlag(ffmpeg) {
   return cachedVfrFlag;
 }
 
+export function resolveUniformSpeedFromSpan(spanMs, speed = 'auto') {
+  if (typeof speed === 'number' && Number.isFinite(speed)) return speed;
+  const span = Math.max(0, Number(spanMs) || 0);
+  if (span >= 35_000) return 2.5;
+  if (span >= 18_000) return 2;
+  if (span >= 10_000) return 1.5;
+  return 1;
+}
+
 export function resolveUniformSpeed(frames, speed = 'auto') {
   if (typeof speed === 'number' && Number.isFinite(speed)) return speed;
   if (!Array.isArray(frames) || frames.length < 2) return 1;
   const rawSpanMs = Math.max(0, frames[frames.length - 1].timestampMs - frames[0].timestampMs);
-  if (rawSpanMs >= 35_000) return 2.5;
-  if (rawSpanMs >= 18_000) return 2;
-  if (rawSpanMs >= 10_000) return 1.5;
-  return 1;
+  return resolveUniformSpeedFromSpan(rawSpanMs, speed);
 }
 
-export function buildFrameDurations(frames, speed = 'auto', { minFrameMs = 40, fallbackMs = 250 } = {}) {
-  const effectiveSpeed = resolveUniformSpeed(frames, speed);
+/**
+ * 零依赖快速判断相邻两帧是否存在显著视觉变化：
+ * - 真实 720p/1080p JPEG 帧遇到点击、弹窗、滚动、打字、内容渲染时体积变化通常 >= 1.0% 且 >= 1KB；
+ * - 静态页上仅光标闪烁或心跳重绘通常变化 < 0.5%，用于识别 LLM 思考期的静态空转段。
+ * - 若帧体积未知，保守视为“有变化”，绝不误伤有效画面。
+ */
+export function isSignificantVisualDelta(prev, cur) {
+  if (!prev || !cur) return true;
+  const a = Number(prev.bytes);
+  const b = Number(cur.bytes);
+  if (!Number.isFinite(a) || !Number.isFinite(b) || a <= 0 || b <= 0) return true;
+  const diff = Math.abs(b - a);
+  const maxB = Math.max(a, b, 1);
+  if (maxB < 2000) return diff / maxB >= 0.05;
+  return diff >= 1000 && (diff / maxB) >= 0.01;
+}
+
+/**
+ * 保留动作边界缓冲并平滑压缩模型思考空档（不粗暴删掉过程画面）：
+ * 1. 动作边界保护：为每个动作（含 pre->post 执行区间）留出前缓冲（默认 1.0s）与后缓冲（默认 1.5s，末尾动作 2.0s），
+ *    缓冲窗口内 100% 保留原始帧率与自然节奏，避免动作显得突兀或异常加速。
+ * 2. 全片显著视觉变化保护：开场页面加载、中段异步渲染、延迟弹窗等所有显著画面变化均强制作为锚点保留。
+ * 3. 模型思考/静帧平滑压缩：超出 maxIdleGapMs（默认 1.5s）的长思考/等待区段不会直接裁成 0ms，
+ *    而是保留起止帧及按时间均匀采样的过程检查点（最多 3 帧），再按比例平滑压缩到目标缓冲时长内，
+ *    既消掉几十秒死等，又保证观众完整看到页面过渡与过程状态。
+ */
+export function compactFrameTimeline(frames, {
+  markers = null,
+  trimIdle = true,
+  maxIdleGapMs = DEFAULT_MAX_IDLE_GAP_MS,
+  preActionBufferMs = 1000,
+  postActionBufferMs = 1500,
+  tailPostActionBufferMs = 2000,
+  tailIdleCapMs = null,
+  maxIdleCheckpoints = 3,
+} = {}) {
+  const emptyStats = list => ({
+    frames: list,
+    trimmedHeadMs: 0,
+    trimmedTailMs: 0,
+    compressedIdleMs: 0,
+    compressedIdleZones: 0,
+    droppedIdleFrames: 0,
+    usedMarkers: false,
+  });
+  if (!Array.isArray(frames) || frames.length === 0) return emptyStats([]);
+  const sorted = [...frames].sort((a, b) => a.timestampMs - b.timestampMs);
+  const capMs = Number.isFinite(Number(maxIdleGapMs)) && Number(maxIdleGapMs) > 0
+    ? Math.round(Number(maxIdleGapMs))
+    : 0;
+  if (!trimIdle || capMs <= 0 || sorted.length <= 2) return emptyStats(sorted);
+
+  const firstFrameTs = sorted[0].timestampMs;
+  const lastFrameTs = sorted[sorted.length - 1].timestampMs;
+  const alignedMarkers = Array.isArray(markers)
+    ? markers
+      .filter(m => m && m.tag !== 'start' && m.tag !== 'end' && Number.isFinite(Number(m.timestampMs)))
+      .map(m => ({ ...m, timestampMs: Number(m.timestampMs) }))
+      .filter(m => m.timestampMs >= firstFrameTs - 60_000 && m.timestampMs <= lastFrameTs + 60_000)
+      .sort((a, b) => a.timestampMs - b.timestampMs)
+    : [];
+  const usedMarkers = alignedMarkers.length > 0;
+  const hasAllBytes = sorted.every(f => Number.isFinite(Number(f.bytes)) && Number(f.bytes) > 0);
+  if (!usedMarkers && !hasAllBytes) return emptyStats(sorted);
+
+  // 1. 构建动作保护窗口（成对 pre->post 视为同一连续执行段，头尾各留舒适边界缓冲）
+  const protectedWindows = [];
+  if (usedMarkers) {
+    let i = 0;
+    while (i < alignedMarkers.length) {
+      const m = alignedMarkers[i];
+      let spanStart = m.timestampMs;
+      let spanEnd = m.timestampMs;
+      let nextIdx = i + 1;
+      if (
+        m.tag === 'pre'
+        && nextIdx < alignedMarkers.length
+        && alignedMarkers[nextIdx].tag === 'post'
+        && alignedMarkers[nextIdx].timestampMs - m.timestampMs <= 15_000
+      ) {
+        spanEnd = alignedMarkers[nextIdx].timestampMs;
+        nextIdx += 1;
+      }
+      const isLastSpan = nextIdx >= alignedMarkers.length;
+      const postBuf = isLastSpan ? Math.max(postActionBufferMs, tailPostActionBufferMs) : postActionBufferMs;
+      const winStart = spanStart - preActionBufferMs;
+      const winEnd = spanEnd + postBuf;
+      const prev = protectedWindows[protectedWindows.length - 1];
+      if (prev && winStart <= prev.end) {
+        prev.end = Math.max(prev.end, winEnd);
+      } else {
+        protectedWindows.push({ start: winStart, end: winEnd });
+      }
+      i = nextIdx;
+    }
+  }
+  const inProtectedWindow = (tA, tB) => {
+    for (const w of protectedWindows) {
+      if (tA >= w.start && tB <= w.end) return true;
+    }
+    return false;
+  };
+
+  // 2. 用累计锚点识别全片显著视觉变化帧，任何真实页面渲染/弹窗/流式变化都作为不可丢失边界
+  const isChanged = new Array(sorted.length).fill(false);
+  isChanged[0] = true;
+  if (hasAllBytes) {
+    let anchor = sorted[0];
+    for (let i = 1; i < sorted.length; i++) {
+      if (isSignificantVisualDelta(anchor, sorted[i])) {
+        isChanged[i] = true;
+        anchor = sorted[i];
+      }
+    }
+  }
+
+  // 3. 动作保护窗口内及短间隔真实视觉跳变保持 100% 原速；其余静帧/思考段归入可平滑压缩区
+  const maxProtectedGapMs = Math.max(capMs, 2500);
+  const edgeProtected = new Array(sorted.length - 1).fill(false);
+  for (let i = 1; i < sorted.length; i++) {
+    const tA = sorted[i - 1].timestampMs;
+    const tB = sorted[i].timestampMs;
+    const gap = Math.max(0, tB - tA);
+    if (inProtectedWindow(tA, tB) && gap <= maxProtectedGapMs) {
+      edgeProtected[i - 1] = true;
+    } else if (isChanged[i - 1] && isChanged[i] && gap <= capMs) {
+      edgeProtected[i - 1] = true;
+    }
+  }
+
+  // 4. 合并连续思考/等待边（遇到显著变化帧或保护边立即断开），保留过程检查点并平滑压缩时长
+  const effectiveTailCapMs = tailIdleCapMs !== null && Number.isFinite(Number(tailIdleCapMs)) && Number(tailIdleCapMs) > 0
+    ? Math.round(Number(tailIdleCapMs))
+    : Math.min(capMs, 1000);
+  const out = [{ ...sorted[0], timestampMs: firstFrameTs }];
+  let cursorTs = firstFrameTs;
+  let trimmedHeadMs = 0;
+  let trimmedTailMs = 0;
+  let compressedIdleMs = 0;
+  let compressedIdleZones = 0;
+  let droppedIdleFrames = 0;
+
+  let idx = 0;
+  while (idx < sorted.length - 1) {
+    if (edgeProtected[idx]) {
+      const gap = Math.max(0, sorted[idx + 1].timestampMs - sorted[idx].timestampMs);
+      out[out.length - 1].idleProtected = true;
+      cursorTs += gap;
+      out.push({ ...sorted[idx + 1], timestampMs: cursorTs });
+      idx += 1;
+      continue;
+    }
+    const startIdx = idx;
+    let endIdx = idx + 1;
+    while (endIdx < sorted.length - 1 && !edgeProtected[endIdx] && !isChanged[endIdx]) {
+      endIdx += 1;
+    }
+    const rawSpan = Math.max(0, sorted[endIdx].timestampMs - sorted[startIdx].timestampMs);
+    const isPureTrailingStatic = endIdx === sorted.length - 1 && !isChanged[endIdx];
+    const targetCap = isPureTrailingStatic ? effectiveTailCapMs : capMs;
+
+    if (rawSpan <= targetCap) {
+      for (let k = startIdx + 1; k <= endIdx; k++) {
+        const stepGap = Math.max(0, sorted[k].timestampMs - sorted[k - 1].timestampMs);
+        cursorTs += stepGap;
+        out.push({ ...sorted[k], timestampMs: cursorTs });
+      }
+    } else {
+      const savedMs = rawSpan - targetCap;
+      compressedIdleMs += savedMs;
+      compressedIdleZones += 1;
+      if (usedMarkers) {
+        if (sorted[endIdx].timestampMs <= alignedMarkers[0].timestampMs) trimmedHeadMs += savedMs;
+        if (sorted[startIdx].timestampMs >= alignedMarkers[alignedMarkers.length - 1].timestampMs) trimmedTailMs += savedMs;
+      } else {
+        if (startIdx === 0) trimmedHeadMs += savedMs;
+        if (endIdx === sorted.length - 1) trimmedTailMs += savedMs;
+      }
+
+      const interiorCount = endIdx - startIdx - 1;
+      const checkpointBudget = isPureTrailingStatic
+        ? Math.min(2, Math.max(0, Math.floor(targetCap / 350) - 1))
+        : Math.min(maxIdleCheckpoints, Math.max(0, Math.floor(targetCap / 350) - 1));
+      const keptInterior = [];
+      if (interiorCount > 0 && checkpointBudget > 0) {
+        if (interiorCount <= checkpointBudget) {
+          for (let k = startIdx + 1; k < endIdx; k++) keptInterior.push(k);
+        } else {
+          const chosen = new Set();
+          for (let c = 1; c <= checkpointBudget; c++) {
+            const targetTs = sorted[startIdx].timestampMs + (rawSpan * c) / (checkpointBudget + 1);
+            let bestK = -1;
+            let bestDist = Infinity;
+            for (let k = startIdx + 1; k < endIdx; k++) {
+              if (chosen.has(k)) continue;
+              const dist = Math.abs(sorted[k].timestampMs - targetTs);
+              if (dist < bestDist) {
+                bestDist = dist;
+                bestK = k;
+              }
+            }
+            if (bestK !== -1) chosen.add(bestK);
+          }
+          keptInterior.push(...[...chosen].sort((a, b) => a - b));
+        }
+      }
+      droppedIdleFrames += Math.max(0, interiorCount - keptInterior.length);
+
+      const segmentIndices = [startIdx, ...keptInterior, endIdx];
+      const baseStartRaw = sorted[startIdx].timestampMs;
+      const baseStartOut = cursorTs;
+      const scale = targetCap / rawSpan;
+      for (let s = 1; s < segmentIndices.length; s++) {
+        const k = segmentIndices[s];
+        const mappedOffset = s === segmentIndices.length - 1
+          ? targetCap
+          : Math.max(1, Math.round((sorted[k].timestampMs - baseStartRaw) * scale));
+        cursorTs = Math.max(cursorTs + 1, baseStartOut + mappedOffset);
+        out.push({ ...sorted[k], timestampMs: cursorTs });
+      }
+    }
+    idx = endIdx;
+  }
+
+  return {
+    frames: out,
+    trimmedHeadMs: Math.round(trimmedHeadMs),
+    trimmedTailMs: Math.round(trimmedTailMs),
+    compressedIdleMs: Math.round(compressedIdleMs),
+    compressedIdleZones,
+    droppedIdleFrames,
+    usedMarkers,
+  };
+}
+
+export function buildFrameDurations(frames, speed = 'auto', { minFrameMs = 40, fallbackMs = 250, maxIdleGapMs = 0 } = {}) {
+  const capMs = Number.isFinite(Number(maxIdleGapMs)) && Number(maxIdleGapMs) > 0 ? Math.round(Number(maxIdleGapMs)) : 0;
+  let effectiveSpeed;
+  if (capMs > 0 && Array.isArray(frames) && frames.length >= 2) {
+    let activeSpanMs = 0;
+    for (let i = 0; i < frames.length - 1; i++) {
+      const rawGap = Math.max(minFrameMs, frames[i + 1].timestampMs - frames[i].timestampMs);
+      activeSpanMs += frames[i].idleProtected ? rawGap : Math.min(rawGap, capMs);
+    }
+    // 开启空闲压缩后视频本身已较紧凑，使用更温和的自动倍速阶梯（<18s 保持 1x 原速），避免动作看起来异常偏快
+    if (typeof speed === 'number' && Number.isFinite(speed)) {
+      effectiveSpeed = speed;
+    } else if (activeSpanMs >= 35_000) {
+      effectiveSpeed = 2;
+    } else if (activeSpanMs >= 18_000) {
+      effectiveSpeed = 1.5;
+    } else {
+      effectiveSpeed = 1;
+    }
+  } else {
+    effectiveSpeed = resolveUniformSpeed(frames, speed);
+  }
   const timed = [];
   for (let i = 0; i < frames.length; i++) {
     const cur = frames[i];
     const next = frames[i + 1];
     const isLast = i === frames.length - 1;
     const rawGap = next ? Math.max(minFrameMs, next.timestampMs - cur.timestampMs) : 700;
-    const durMs = isLast
-      ? Math.max(400, Math.round(700 / Math.min(2, effectiveSpeed)))
-      : Math.max(minFrameMs, Math.round(rawGap / effectiveSpeed));
+    let durMs;
+    if (isLast) {
+      durMs = capMs > 0
+        ? Math.max(900, Math.round(1100 / Math.min(2, effectiveSpeed)))
+        : Math.max(400, Math.round(700 / Math.min(2, effectiveSpeed)));
+    } else {
+      const scaled = Math.max(minFrameMs, Math.round(rawGap / effectiveSpeed));
+      durMs = capMs > 0 && !cur.idleProtected ? Math.min(scaled, capMs) : scaled;
+    }
     timed.push({ file: cur.file, durMs: Number.isFinite(durMs) ? durMs : fallbackMs });
   }
   return { timed, effectiveSpeed };
@@ -189,6 +459,9 @@ export async function encodeFrameSequence({
   speed = 'auto',
   minFrameMs = 40,
   fallbackMs = 250,
+  trimIdle = false,
+  maxIdleGapMs = DEFAULT_MAX_IDLE_GAP_MS,
+  markers = null,
   crfH264 = '23',
   presetH264 = 'veryfast',
   crfVp9 = '32',
@@ -200,8 +473,39 @@ export async function encodeFrameSequence({
     return null;
   }
   await mkdir(outDir, { recursive: true });
-  const { timed, effectiveSpeed } = buildFrameDurations(frames, speed, { minFrameMs, fallbackMs });
+  const rawSorted = [...frames].sort((a, b) => a.timestampMs - b.timestampMs);
+  const rawDurationMs = rawSorted.length >= 2
+    ? Math.max(0, Math.round(rawSorted[rawSorted.length - 1].timestampMs - rawSorted[0].timestampMs)) + 700
+    : 700;
+  let activeFrames = rawSorted;
+  let effectiveCapMs = 0;
+  let compactedStats = { trimmedHeadMs: 0, trimmedTailMs: 0, compressedIdleMs: 0, compressedIdleZones: 0, droppedIdleFrames: 0, usedMarkers: false };
+  if (trimIdle) {
+    effectiveCapMs = Number.isFinite(Number(maxIdleGapMs)) && Number(maxIdleGapMs) > 0
+      ? Math.round(Number(maxIdleGapMs))
+      : 0;
+    if (effectiveCapMs > 0) {
+      const enriched = await Promise.all(rawSorted.map(async f => {
+        if (Number.isFinite(Number(f.bytes)) && Number(f.bytes) > 0) return f;
+        const st = await stat(f.file).catch(() => null);
+        return st ? { ...f, bytes: st.size } : f;
+      }));
+      const compacted = compactFrameTimeline(enriched, {
+        markers,
+        trimIdle: true,
+        maxIdleGapMs: effectiveCapMs,
+      });
+      activeFrames = compacted.frames;
+      compactedStats = compacted;
+    }
+  }
+  const { timed, effectiveSpeed } = buildFrameDurations(activeFrames, speed, {
+    minFrameMs,
+    fallbackMs,
+    maxIdleGapMs: effectiveCapMs,
+  });
   const totalDurationMs = timed.reduce((sum, item) => sum + item.durMs, 0);
+  const trimmedIdleMs = trimIdle ? Math.max(0, Math.round(rawDurationMs - totalDurationMs)) : 0;
   const stamp = new Date().toISOString().replace(/[:.]/g, '-');
   const baseName = `${filePrefix}-${stamp}-${randomUUID().slice(0, 6)}`;
   const ffmpeg = format === 'html' ? null : await resolveFfmpeg();
@@ -266,8 +570,13 @@ export async function encodeFrameSequence({
     return {
       path: outPath,
       format: targetFormat,
-      frameCount: frames.length,
+      frameCount: activeFrames.length,
+      rawFrameCount: rawSorted.length,
       durationMs: Math.round(totalDurationMs),
+      rawDurationMs: Math.round(rawDurationMs),
+      trimmedIdleMs,
+      trimIdle: Boolean(trimIdle),
+      ...(compactedStats.droppedIdleFrames > 0 ? { droppedIdleFrames: compactedStats.droppedIdleFrames } : {}),
       speed: effectiveSpeed,
       bytes: info.size,
     };

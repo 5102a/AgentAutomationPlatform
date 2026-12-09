@@ -327,6 +327,8 @@ export async function runDesktopAgentTask({
       outDir: recConfig.dir,
       format: recConfig.format,
       speed: recConfig.speed,
+      trimIdle: recConfig.trimIdle,
+      maxIdleGapMs: recConfig.maxIdleGapMs,
       maxDurationMs: recConfig.maxDurationMs,
       truncatedByLimit: recState.truncatedByLimit,
     });

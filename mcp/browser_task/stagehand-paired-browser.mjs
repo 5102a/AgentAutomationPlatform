@@ -1323,15 +1323,19 @@ export function createStagehandPairedBrowser(config, signal) {
       if (tab.action === 'open') {
         if (!tab.url) throw new Error('tab.url is required when tab.action is "open".');
         assertAllowedPage(tab.url, config.origins);
+        if (recording.isActive()) await recording.captureKeyframe(page, 'pre', { op: 'tab:open' });
         const created = await activeSession.openTab(tab.url);
         await new Promise(r => setTimeout(r, 350));
+        if (recording.isActive()) await recording.captureKeyframe(page, 'post', { op: 'tab:open' });
         toolTimings.push({ tool: 'run', mode: 'tab:open', totalMs: Math.round(performance.now() - t0) });
         return text(JSON.stringify({ opened: created }));
       }
       if (!Number.isInteger(tab.tabId)) throw new Error('tab.tabId is required when tab.action is "switch".');
       latest = undefined;
+      if (recording.isActive()) await recording.captureKeyframe(page, 'pre', { op: 'tab:switch' });
       const switched = await activeSession.switchTab(tab.tabId);
       await new Promise(resolve => setTimeout(resolve, 250));
+      if (recording.isActive()) await recording.captureKeyframe(page, 'post', { op: 'tab:switch' });
       const newUrl = await currentUrl(page);
       assertAllowedPage(newUrl, config.origins);
       const snap = await takeSnapshot(page);
@@ -1347,6 +1351,7 @@ export function createStagehandPairedBrowser(config, signal) {
     }
     if (history !== undefined) {
       latest = undefined;
+      if (recording.isActive()) await recording.captureKeyframe(page, 'pre', { op: `history:${history}` });
       if (history === 'back') await page.evaluate(() => window.history.back());
       else if (history === 'forward') await page.evaluate(() => window.history.forward());
       else await page.evaluate(() => window.location.reload());
@@ -1354,6 +1359,7 @@ export function createStagehandPairedBrowser(config, signal) {
       const newUrl = await currentUrl(page);
       assertAllowedPage(newUrl, config.origins);
       if (wait !== undefined) await executeWaitCondition(page, wait);
+      if (recording.isActive()) await recording.captureKeyframe(page, 'post', { op: `history:${history}` });
       const snap = await takeSnapshot(page);
       const sideEvents = await formatRecentSideEvents();
       toolTimings.push({ tool: 'run', mode: wait ? `history:${history}+wait` : `history:${history}`, totalMs: Math.round(performance.now() - t0), snapshotMs: snap.ms, snapshotChars: snap.formattedTree.length });
@@ -1367,6 +1373,7 @@ export function createStagehandPairedBrowser(config, signal) {
       if (new URL(url).username || new URL(url).password) throw new Error('URL credentials are not accepted.');
       assertAllowedPage(url, config.origins);
       latest = undefined;
+      if (recording.isActive()) await recording.captureKeyframe(page, 'pre', { op: 'goto' });
       await navigateWithHealing(page, url, {
         timeoutMs: 35_000,
         readState: () => page.evaluate(STANDARD_PROBE),
@@ -1376,6 +1383,7 @@ export function createStagehandPairedBrowser(config, signal) {
       assertAllowedPage(await currentUrl(page), config.origins);
       const navigationWaitMs = Math.round(performance.now() - tNavigation);
       if (wait !== undefined) await executeWaitCondition(page, wait);
+      if (recording.isActive()) await recording.captureKeyframe(page, 'post', { op: 'goto' });
       const snap = await takeSnapshot(page);
       const cleanNavUrl = sanitizeReplayUrl(snap.url);
       if (cleanNavUrl) await config.trace?.record('page_navigated', { url: cleanNavUrl }).catch(() => {});
@@ -1398,6 +1406,7 @@ export function createStagehandPairedBrowser(config, signal) {
         Array.isArray(a.keys) && a.keys.some(k => /^(?:enter|return|space| )$/i.test(String(k || '').trim())),
       );
       const activeHumanize = getHumanize(page);
+      if (recording.isActive()) await recording.captureKeyframe(page, 'pre', { op: 'keys' });
       for (const action of actions) {
         if (action.op !== 'keys') continue;
         const pause = action.delayMs ?? (activeHumanize ? Math.round(110 / activeHumanize.config.speed) : 80);
@@ -1413,6 +1422,7 @@ export function createStagehandPairedBrowser(config, signal) {
       } else if (hasTriggerKey) {
         await waitForPostActionQuiescence();
       }
+      if (recording.isActive()) await recording.captureKeyframe(page, 'post', { op: 'keys' });
       const snap = await takeSnapshot(page);
       setPostUrl(snap.url);
       const sideEvents = await formatRecentSideEvents();
@@ -1461,6 +1471,7 @@ export function createStagehandPairedBrowser(config, signal) {
       const action = actions[i];
       if (action.op === 'keys') {
         const activeHumanize = getHumanize(page);
+        if (recording.isActive()) await recording.captureKeyframe(page, 'pre', { op: 'keys' });
         const pause = action.delayMs ?? (activeHumanize ? Math.round(110 / activeHumanize.config.speed) : 80);
         for (const key of action.keys) {
           if (activeHumanize) await activeHumanize.showKeyPress(key);
@@ -1468,6 +1479,7 @@ export function createStagehandPairedBrowser(config, signal) {
           if (pause > 0) await new Promise(resolve => setTimeout(resolve, pause));
           executed += 1;
         }
+        if (recording.isActive()) await recording.captureKeyframe(page, 'post', { op: 'keys' });
         continue;
       }
       if (isCoordinatePointerOp(action.op)) {
@@ -1504,7 +1516,9 @@ export function createStagehandPairedBrowser(config, signal) {
         const objectId = evalRes?.result?.objectId;
         if (!objectId) throw new Error(`TARGET_UNAVAILABLE (${executed} actions dispatched): Target "${action.id}" is not a file input.`);
         try {
+          if (recording.isActive()) await recording.captureKeyframe(page, 'pre', { op: 'upload' });
           await page.sendCDP('DOM.setFileInputFiles', { files: action.files, objectId });
+          if (recording.isActive()) await recording.captureKeyframe(page, 'post', { op: 'upload' });
         } finally {
           await page.sendCDP('Runtime.releaseObject', { objectId }).catch(() => {});
         }

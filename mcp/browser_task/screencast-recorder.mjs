@@ -1,15 +1,21 @@
 import path from 'node:path';
 import {
+  DEFAULT_MAX_IDLE_GAP_MS,
   DEFAULT_MAX_RECORDING_MS,
+  MAX_IDLE_GAP_MS,
   MAX_RECORDING_MS,
+  MIN_IDLE_GAP_MS,
   MIN_RECORDING_MS,
   encodeFrameSequence,
   resolveFfmpeg,
 } from '../shared/video-encoder.mjs';
 
 export {
+  DEFAULT_MAX_IDLE_GAP_MS,
   DEFAULT_MAX_RECORDING_MS,
+  MAX_IDLE_GAP_MS,
   MAX_RECORDING_MS,
+  MIN_IDLE_GAP_MS,
   MIN_RECORDING_MS,
   resolveFfmpeg,
 };
@@ -119,6 +125,8 @@ export function normalizeRecordVideo(input, defaultDir) {
       format: 'auto',
       quality: 'high',
       speed: 'auto',
+      trimIdle: true,
+      maxIdleGapMs: DEFAULT_MAX_IDLE_GAP_MS,
       showCursor: true,
       showActionHud: true,
     };
@@ -148,6 +156,11 @@ export function normalizeRecordVideo(input, defaultDir) {
     }
   }
   const speed = rawSpeed === 'auto' ? 'auto' : Number(rawSpeed);
+  const trimIdle = input.trimIdle !== false;
+  const maxIdleGapMs = input.maxIdleGapMs === undefined ? DEFAULT_MAX_IDLE_GAP_MS : Number(input.maxIdleGapMs);
+  if (!Number.isInteger(maxIdleGapMs) || (maxIdleGapMs !== 0 && (maxIdleGapMs < MIN_IDLE_GAP_MS || maxIdleGapMs > MAX_IDLE_GAP_MS))) {
+    throw new Error(`recordVideo.maxIdleGapMs must be 0 or an integer between ${MIN_IDLE_GAP_MS} and ${MAX_IDLE_GAP_MS}.`);
+  }
   const showCursor = input.showCursor !== false;
   const showActionHud = input.showActionHud !== false;
   const aspectRatio = input.aspectRatio || 'auto';
@@ -162,6 +175,8 @@ export function normalizeRecordVideo(input, defaultDir) {
     format,
     quality,
     speed,
+    trimIdle,
+    maxIdleGapMs,
     showCursor,
     showActionHud,
     aspectRatio,
@@ -171,7 +186,7 @@ export function normalizeRecordVideo(input, defaultDir) {
   };
 }
 
-export async function encodeRecordingFrames({ frames, framesDir, outDir, format = 'auto', quality = 'high', speed = 'auto', maxDurationMs, truncatedByLimit = false, clip, viewport, markers }) {
+export async function encodeRecordingFrames({ frames, framesDir, outDir, format = 'auto', quality = 'high', speed = 'auto', trimIdle = true, maxIdleGapMs = DEFAULT_MAX_IDLE_GAP_MS, maxDurationMs, truncatedByLimit = false, clip, viewport, markers }) {
   const qualityPreset = resolveRecordingQuality(quality);
   let vfFilter = 'pad=ceil(iw/2)*2:ceil(ih/2)*2';
   if (clip && viewport?.width > 0 && viewport?.height > 0) {
@@ -196,6 +211,9 @@ export async function encodeRecordingFrames({ frames, framesDir, outDir, format 
     speed,
     minFrameMs: 20,
     fallbackMs: 200,
+    trimIdle,
+    maxIdleGapMs,
+    markers,
     crfH264: qualityPreset.crfH264,
     presetH264: qualityPreset.presetH264,
     crfVp9: qualityPreset.crfVp9,
@@ -237,7 +255,11 @@ export async function encodeRecordingFrames({ frames, framesDir, outDir, format 
     format: encoded.format,
     quality: qualityPreset.name,
     frames: encoded.frameCount,
+    ...(encoded.rawFrameCount !== undefined && encoded.rawFrameCount !== encoded.frameCount ? { rawFrames: encoded.rawFrameCount } : {}),
     durationMs: encoded.durationMs,
+    ...(encoded.rawDurationMs !== undefined ? { rawDurationMs: encoded.rawDurationMs } : {}),
+    ...(encoded.trimmedIdleMs > 0 ? { trimmedIdleMs: encoded.trimmedIdleMs } : {}),
+    trimIdle: encoded.trimIdle,
     speed: encoded.speed,
     bytes: encoded.bytes,
     maxDurationMs,

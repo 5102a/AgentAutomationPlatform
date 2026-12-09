@@ -78,9 +78,9 @@ export const ADVANCED_TOPICS = {
     },
   },
   'browser.video': {
-    summary: '在 browser_task / desktop_task 的 advanced.recordVideo 中开启录屏（支持 quality: "standard" | "high"(默认 1080p HiDPI) | "ultra"(2K 1440p)）；浏览器同时支持 advanced.humanize 开启拟人演示模式（曲线鼠标轨迹+虚拟光标水波纹+逐字打字+平滑滚动，支持 demo/natural/slow 预设，搭配 advanced.recipe 可零 LLM 停顿直录丝滑高清演示视频）',
+    summary: '在 browser_task / desktop_task 的 advanced.recordVideo 中开启录屏（支持 quality: "standard" | "high"(默认 1080p HiDPI) | "ultra"(2K 1440p)，默认 trimIdle: true 保留动作前后缓冲与过程画面并将长模型思考停顿平滑压缩至 ~1.5s，可设 trimIdle: false 保留原速墙钟）；浏览器同时支持 advanced.humanize 开启拟人演示模式（曲线鼠标轨迹+虚拟光标水波纹+逐字打字+平滑滚动，支持 demo/natural/slow 预设，搭配 advanced.recipe 可零 LLM 停顿直录丝滑高清演示视频）',
     example: {
-      recordVideo: { mode: 'auto', format: 'mp4', quality: 'high', speed: 1, aspectRatio: '16:9' },
+      recordVideo: { mode: 'auto', format: 'mp4', quality: 'high', speed: 1, trimIdle: true, maxIdleGapMs: 1500, aspectRatio: '16:9' },
       humanize: { preset: 'demo', cursor: true, typing: true, scrolling: true, pacing: true, speed: 1 },
     },
   },

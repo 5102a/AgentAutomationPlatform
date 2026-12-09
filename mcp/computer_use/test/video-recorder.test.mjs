@@ -24,12 +24,16 @@ test('normalizeDesktopRecordVideo defaults and validation', () => {
   assert.equal(def.enabled, true);
   assert.equal(def.mode, 'auto');
   assert.equal(def.speed, 'auto');
+  assert.equal(def.trimIdle, true);
+  assert.equal(def.maxIdleGapMs, 1500);
   assert.equal(def.showCursor, true);
   assert.equal(def.showActionHud, true);
 
   const custom = normalizeDesktopRecordVideo({
     mode: 'manual',
     speed: 1.5,
+    trimIdle: false,
+    maxIdleGapMs: 900,
     showCursor: false,
     showActionHud: true,
     maxDurationMs: 20_000,
@@ -37,11 +41,14 @@ test('normalizeDesktopRecordVideo defaults and validation', () => {
   }, 'C:\\tmp');
   assert.equal(custom.mode, 'manual');
   assert.equal(custom.speed, 1.5);
+  assert.equal(custom.trimIdle, false);
+  assert.equal(custom.maxIdleGapMs, 900);
   assert.equal(custom.showCursor, false);
   assert.deepEqual(custom.region, { x: 100, y: 100, width: 600, height: 500 });
 
   assert.throws(() => normalizeDesktopRecordVideo({ speed: 20 }, 'C:\\tmp'));
   assert.throws(() => normalizeDesktopRecordVideo({ mode: 'bad' }, 'C:\\tmp'));
+  assert.throws(() => normalizeDesktopRecordVideo({ maxIdleGapMs: 150 }, 'C:\\tmp'));
   assert.throws(() => normalizeRegionRect('bad'));
 });
 
