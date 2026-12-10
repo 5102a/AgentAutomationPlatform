@@ -13,6 +13,7 @@ import {
 
 export const DEFAULT_MODEL = DEFAULT_L2_MODEL;
 export const DEFAULT_GATEWAY_URL = DEFAULT_ANTHROPIC_GATEWAY_URL;
+export const MACOS_AX_DEPTH = 12;
 
 const MODULE_ROOT = path.dirname(fileURLToPath(import.meta.url));
 

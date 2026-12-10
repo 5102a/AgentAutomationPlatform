@@ -143,8 +143,8 @@ MCP 服务标识为 `aap_computer_use`，源码在 [computer_use](computer_use/m
 ### 配置与构建
 
 - **构建 Rust Helper**：`cd mcp/computer_use/helper && cargo build --release`（支持通过 `AAP_COMPUTER_HELPER_BIN` 覆盖路径）。
-- **独立 AAP 身份发包（macOS）**：运行 `node mcp/computer_use/scripts/bundle-macos-app.mjs` 可将 Helper 封装为无 Dock 图标的 `AAP Desktop Helper.app`（`CFBundleIdentifier: com.aap.desktop-helper`），支持通过 `AAP_MACOS_SIGN_IDENTITY` 签名，便于发包后以 AAP 独立名义授权。
+- **macOS Helper 打包**：`node mcp/computer_use/scripts/bundle-macos-app.mjs` 可生成 `AAP Desktop Helper.app`（`com.aap.desktop-helper`）并通过 `AAP_MACOS_SIGN_IDENTITY` 签名。具体授权对象以实际启动链的 macOS 归属为准。
 - **多屏、后台静默与自适应精度**：`desktop_task` 默认启用 `background: true`（优先 `AXPress` / `AXSetValue` 后台直驱，必要时 L2 微借用自动归还光标与焦点）与 `fidelity: "auto"`（按 A11y 密度、窗口尺寸、失败升级与局部 `region` 放大自动在 `fast` 768px JPEG / `balanced` 1280px JPEG+标尺 / `high` 1600px PNG 三档切换），并支持 `act_batch` 批量动作减少模型往返。
 - **本机配置**：可选读取 `~/.local/share/aap/mcp/computer_use/local.json`（可通过 `AAP_COMPUTER_USE_CONFIG` 覆写，参考 [配置示例](computer_use/local.example.json)）及 `ANTHROPIC_API_KEY` / `ANTHROPIC_BASE_URL` / `AAP_GATEWAY_URL` / `AAP_MODEL` 环境变量（L0/L1 零模型工具无需配置即可使用）。
-- **macOS 一键授权引导**：运行 `node mcp/computer_use/setup-macos.mjs --wait`（或直接在客户端内调用 `desktop_windows({ promptPermissions: true })`）。服务会通过 macOS 官方 `AXIsProcessTrustedWithOptions` 与 `CGRequestScreenCaptureAccess` 自动将当前宿主应用注册到「辅助功能」与「屏幕录制」列表并打开对应系统设置页，无需手动查找二进制路径，拨动开关即可。
+- **macOS 授权引导与回验**见 [桌面权限步骤](../docs/computer-use-spec.md#macos-桌面权限)。从实际使用的 MCP 客户端发起，逐项读取并请求权限，由用户在系统设置操作。
 - **端到端离线回归**：运行 `pnpm run test:computer-mcp`（测试文件 [computer-task.e2e.test.mjs](computer_use/test/computer-task.e2e.test.mjs)），覆盖全套工具、VLM 闭环、截图裁剪、焦点锁、敏感弹窗拦截与脱敏轨迹。

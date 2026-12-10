@@ -20,13 +20,22 @@
 
 | 工具 | 内部子模型 | 能力与新增特性 |
 | --- | --- | --- |
-| `desktop_windows` | 无 | 查询多屏拓扑、DPI、可见窗口、前景应用与系统权限；写入统一 Trace 索引 |
+| `desktop_windows` | 无 | 查询多屏拓扑、DPI、可见窗口、前景应用与系统权限。macOS 上显式传 `promptPermissions: true` 请求下一项权限。写入统一 Trace 索引。 |
 | `desktop_inspect` | 无 | 全屏/单窗截屏 + 语义 A11y 树（含 `toggleState`/`isSelected`/`expandCollapseState`/`rangeValue`），支持 `includeOcr`（Windows 原生 `Windows.Media.Ocr` / macOS Vision OCR）、`region`（0..1000 裁剪）与 `annotations`（编号 `bug`/`warning`/`ok`/`info` 标注） |
 | `desktop_act` | 无 | 单步确定性动作，支持键鼠、剪贴板（`clipboard_read`/`clipboard_write`）、窗口生命周期（`move/resize/minimize/maximize/restore/close_window`）、连续绘画与游戏原语（`drag_path`/`mouse_down`/`mouse_up`/`mouse_move_relative`/`key_down`/`key_up`/`key_hold`+`useScanCode`）、桌面显露（`show_desktop`）及纯视觉等待（`wait_for_settle`/`wait_for_visual`），接入 `state-kernel.mjs` 策略拦截与幂等账本 |
 | `desktop_batch` | 无 | 按给定步骤序列或已沉淀命名配方（`aap recipe`）零模型批处理执行确定性动作，首错即停并接入策略门禁与幂等账本 |
 | `desktop_task` | 有（Anthropic Messages 兼容，默认 `claude-sonnet-4-5`） | 自治闭环，支持 `groundingMode: "auto" \| "a11y" \| "vision" \| "hybrid"`、`showIndicator`（默认 `true`，顶部置顶状态条 + 红色「停止退出」按钮 + 全局 `Ctrl+Alt+F12` 随时手动中断）、多屏切换（`switch_display`）、`show_desktop`、`drag_path`、`key_hold`、`mouse_move_relative`、`wait_for`（含 `visual_change`/`visual_settle`）、`clipboard`、`window_manage`、`annotate`、`recordVideo` |
 | `desktop_guide` | 无 | 屏幕高亮引导（零注入请人类亲手点击/输入敏感或受限步骤，支持 `show`/`clear`） |
 | `desktop_trace` | 无 | 传入 `traceId` 读取单次脱敏事件与耗时拆解；**省略 `traceId`** 从 `traces/index.jsonl` 列表回捞最近轨迹（支持 `tool` 与 `onlyFailed` 过滤） |
+
+### macOS 桌面权限
+
+1. 在实际使用 AAP 的同一客户端运行 `aap_discover({ topic: "windows" })`，独立 Computer Use MCP 使用 `desktop_windows({})`。分别查看 `permissions.accessibilityTrusted` 和 `permissions.screenRecordingGranted`。这一步只做权限预检。
+2. 用户明确要开始引导时，在同一调用上加 `promptPermissions: true`。两项都缺时先请求「辅助功能」。辅助功能就绪后再次显式调用，请求「屏幕与系统音频录制」。每次使用 macOS 原生请求，随后按需打开对应设置页。
+3. 由用户在「系统设置 → 隐私与安全性」开启 macOS 提示或对应列表中确认的应用。Orca Agents 桌面路径实测两项权限均归属 Orca 的 `com.stablyai.orca`，它与正式安装的 Orca 共用签名身份。其他宿主以各自的系统提示和列表为准。
+4. 每次修改后去掉 `promptPermissions`，在同一客户端回验。开关已开但结果仍为 `false` 时，重连原 MCP 客户端再验。macOS 如提示退出并重新打开应用，先按提示操作，再重连并回验。辅助功能可以用 AX-only 检查验证，录屏可以用一次截图验证。
+
+也可从目标启动环境运行 `node mcp/computer_use/setup-macos.mjs --wait`，等待辅助功能生效后继续引导缺失的录屏权限。终端和 MCP 客户端可能被系统归属为不同应用。
 
 ## 3. 动态录屏（`recordVideo`）契约
 
@@ -40,6 +49,8 @@
 - 编码器：优先调用本机 `ffmpeg`（`windowsHide: true`）输出 `+faststart` H.264 MP4；无 `ffmpeg` 时自动降级输出自包含 HTML 帧回放页。
 
 ## 4. 三端适配与验收状态
+
+macOS 的窗口定向 AX 读取和动作覆盖同一遍历深度。显式窗口输入以 AX 焦点和可验证的窗口归属为准，同进程的工具栏或其他窗口不能替代目标窗口。
 
 | 平台 | Helper 实现 | 前置条件 | 当前验收状态 |
 | --- | --- | --- | --- |

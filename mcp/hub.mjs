@@ -60,6 +60,7 @@ export const HUB_TOOLS = [
         query: { type: 'string' },
         includeArchived: { type: 'boolean' },
         limit: { type: 'integer' },
+        promptPermissions: { type: 'boolean', description: 'macOS only with topic=windows.' },
       },
     },
   },

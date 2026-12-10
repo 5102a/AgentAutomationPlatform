@@ -35,6 +35,21 @@ test('follows only a proven owned non-sensitive foreground window', () => {
   }
 });
 
+test('macOS window-bound input blocks a fullscreen toolbar and another profile in the same Chrome process', () => {
+  const target = { windowId: 10, pid: 20, appName: 'Google Chrome', title: '扩展程序' };
+  const toolbar = { windowId: 11, pid: 20, appName: 'Google Chrome', bounds: { height: 41 } };
+  const otherProfile = { windowId: 12, pid: 20, appName: 'Google Chrome', title: 'Other profile' };
+  const sheet = { windowId: 13, pid: 20, appName: 'Google Chrome', ownerWindowId: target.windowId };
+  const guard = focusedWindowId => checkWindowGuard({
+    platform: 'darwin', windows: [toolbar, otherProfile, target, sheet], focusedWindowId,
+  }, { targetWindowId: target.windowId, targetApp: target.appName });
+  assert.equal(guard(target.windowId).ok, true);
+  assert.equal(guard(sheet.windowId).ok, true);
+  assert.equal(guard(toolbar.windowId).code, 'TARGET_WINDOW_CHANGED');
+  assert.equal(guard(otherProfile.windowId).code, 'TARGET_WINDOW_CHANGED');
+  assert.equal(guard(null).code, 'TARGET_WINDOW_CHANGED');
+});
+
 test('checkWindowGuard allows same-PID and same-app child window transitions while blocking sensitive or other apps', () => {
   const samePidSnap = {
     focusedApp: 'Feishu',

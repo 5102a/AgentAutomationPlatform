@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { mkdir, open, readFile, rm } from 'node:fs/promises';
 import path from 'node:path';
-import { getDesktopPlatformCapabilities } from './platform.mjs';
+import { MACOS_AX_DEPTH, getDesktopPlatformCapabilities } from './platform.mjs';
 import {
   HUMAN_INTERRUPT_THRESHOLD_PX,
   checkFocusScope,
@@ -443,7 +443,7 @@ export async function runDesktopAgentTask({
       try {
         a11y = await helper.call('accessibility_tree', {
           ...(resolvedWinId !== undefined ? { windowId: resolvedWinId } : {}),
-          maxDepth: 10,
+          maxDepth: winSnap.platform === 'darwin' ? MACOS_AX_DEPTH : 10,
           maxNodes: 120,
         }, { signal: deadline });
         if ((a11y?.elements?.length ?? 0) === 0) {
@@ -1635,7 +1635,7 @@ export async function runDesktopAgentTask({
             } else {
               const a11y = await helper.call('accessibility_tree', {
                 ...(effectiveWindowId !== undefined ? { windowId: effectiveWindowId } : {}),
-                maxDepth: 10,
+                maxDepth: latestWinSnap?.platform === 'darwin' ? MACOS_AX_DEPTH : 10,
                 maxNodes: 150,
               }, { signal: deadline }).catch(() => null);
               const hay = (a11y?.elements || [])

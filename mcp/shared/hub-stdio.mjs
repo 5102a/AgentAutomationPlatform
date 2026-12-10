@@ -108,6 +108,7 @@ export const ADVANCED_TOPICS = {
   },
   'desktop.advanced': {
     summary: 'desktop_batch 支持 click/double_click/right_click/drag/scroll/type_text/hotkey/key_hold(useScanCode)/ax_press/ax_set_value/focus_app/clipboard_read/clipboard_write/wait',
+    macosPermissions: '用 aap_discover({ topic: "windows" }) 只读回验两项权限。用户明确要开始授权引导时传 promptPermissions: true，每次请求一项缺失权限。由用户操作系统设置。',
     example: {
       steps: [
         { action: 'focus_app', appName: 'Notepad' },
@@ -429,7 +430,7 @@ export async function handleHubDiscoverTool({
   invokeDownstream,
   okJson,
 }) {
-  const { topic, domain, origin, query, includeArchived = false, limit = 10 } = args || {};
+  const { topic, domain, origin, query, includeArchived = false, limit = 10, promptPermissions } = args || {};
   if (topic === 'browser.lane') {
     const configFile = resolveBrowserConfigPath(env);
     let localCfg = null;
@@ -456,7 +457,10 @@ export async function handleHubDiscoverTool({
   }
   if (topic && ADVANCED_TOPICS[topic]) return okJson({ topic, ...ADVANCED_TOPICS[topic] });
   if (topic === 'profiles') return await invokeDownstream('browser', 'browser_profiles', {}, ctx);
-  if (topic === 'windows') return await invokeDownstream('desktop', 'desktop_windows', {}, ctx);
+  if (topic === 'windows') {
+    return await invokeDownstream('desktop', 'desktop_windows',
+      promptPermissions === true ? { promptPermissions } : {}, ctx);
+  }
   if (topic === 'policies') {
     return okJson({
       approvalPolicyMode: kernel.getApprovalPolicyMode(env),

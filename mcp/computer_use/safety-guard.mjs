@@ -209,7 +209,10 @@ function resolveFocusedAndTarget(windowSnapshot, targetWindowId) {
  */
 export function checkSensitiveWindow(windowSnapshot, { targetWindowId } = {}) {
   const { focused, target } = resolveFocusedAndTarget(windowSnapshot, targetWindowId);
-  const sensitiveWindow = focused?.sensitive ? focused : (target?.sensitive ? target : null);
+  const foregroundCandidate = focused ?? (windowSnapshot?.platform === 'darwin'
+    ? windowSnapshot.windows?.find(w => windowSnapshot.focusedPid == null || w.pid === windowSnapshot.focusedPid)
+    : null);
+  const sensitiveWindow = foregroundCandidate?.sensitive ? foregroundCandidate : (target?.sensitive ? target : null);
   if (sensitiveWindow) {
     return {
       ok: false,
@@ -247,7 +250,6 @@ export function checkFocusScope(windowSnapshot, { targetApp, targetWindowId } = 
       };
     }
     if (focused.windowId !== targetWindowId) {
-      // 同 PID 或同应用名的子窗口/弹窗/Sheet 切换属于同一应用上下文内流转，不误杀；敏感弹窗已由 checkSensitiveWindow 拦截。
       const samePid = typeof target?.pid === 'number' && target.pid > 0 && focused.pid === target.pid;
       const targetAppNorm = stripExeSuffix(target?.appName).toLowerCase();
       const focusedAppRaw = String(focused.appName || windowSnapshot?.focusedApp || '').trim();
@@ -256,7 +258,10 @@ export function checkFocusScope(windowSnapshot, { targetApp, targetWindowId } = 
       const matchesAllowedApp = allowedList.length === 0
         ? true
         : (Boolean(focusedAppRaw) && allowedList.some(wanted => matchesAppName(focusedAppRaw, wanted)));
-      if ((samePid || sameAppName) && matchesAllowedApp) {
+      const allowedTransition = windowSnapshot?.platform === 'darwin'
+        ? Boolean(findOwnedForegroundWindow(windowSnapshot, target))
+        : samePid || sameAppName;
+      if (allowedTransition && matchesAllowedApp) {
         return {
           ok: true,
           focused,

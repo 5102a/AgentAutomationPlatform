@@ -461,6 +461,14 @@ test('aap hub exposes compact <=6KB tool surface, strips goto on browser recipe 
   assert.ok(emitted.some(m => m.method === 'elicitation/create'));
   assert.equal(calls.at(-1).args.dryRun, false);
   assert.ok(calls.at(-1).args.approvalId);
+
+  for (const [args, expected] of [[{}, {}], [{ promptPermissions: false }, {}], [{ promptPermissions: true }, { promptPermissions: true }]]) {
+    await hub.handleJsonRpc({
+      jsonrpc: '2.0', id: 201, method: 'tools/call',
+      params: { name: 'aap_discover', arguments: { topic: 'windows', ...args } },
+    });
+    assert.deepEqual(calls.at(-1), { kind: 'desktop', toolName: 'desktop_windows', args: expected });
+  }
 });
 
 test('Trace -> Recipe compiler handles real browser/desktop traces, unique placeholders, normalized coords, assertions and pure MCP compile_from_trace', async t => {

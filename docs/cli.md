@@ -22,6 +22,7 @@ aap mcp serve <名称>
 - `aap` 对应统一精简外骨骼入口 [mcp/hub.mjs](../mcp/hub.mjs)（10 核心工具 / `<5KB` Schema，浏览器统一暴露 L2 `browser_task` + `browser_headers`，保留桌面外骨骼与 `aap_recipe`/`aap_trace`/`aap_guide`/`aap_resume`，含 progress/cancel 透传与无状态 Elicitation，按需显式安装）。
 - `--all` 安装标准双肢体 `aap_browser_use` 与 `aap_computer_use`。
 - 所有注册默认经 [mcp/supervisor.mjs](../mcp/supervisor.mjs) 挂载，支持零断连热重载与坏版本自动回滚。
+- macOS 桌面权限从实际使用的 MCP 客户端发起引导并回验。操作步骤见 [macOS 桌面权限](computer-use-spec.md#macos-桌面权限)。
 
 ## 2. `aap doctor` — 全链路体检、僵死锁自愈与滚动 GC
 

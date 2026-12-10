@@ -9,6 +9,7 @@ import { runDesktopAgentTask } from './agent-loop.mjs';
 import { boundsToNormalizedBox } from './tools-schema.mjs';
 import { HelperClient } from './helper-client.mjs';
 import {
+  MACOS_AX_DEPTH,
   getDesktopPlatformCapabilities,
   loadComputerConfig,
   resolveGatewayAuthToken,
@@ -352,10 +353,10 @@ async function runDesktopPolicyAndLedgerGate({
 // 1. desktop_windows: 纯只读列出显示器、窗口、前景应用与系统权限状态（可选一键唤起系统授权页）
 server.registerTool('desktop_windows', {
   title: 'Desktop Windows & Permissions',
-  description: 'Check OS accessibility/screen-recording permissions, active displays, visible windows, focused app, and pointer location. Set promptPermissions=true on macOS to register the host app in System Settings and open the privacy pane automatically.',
+  description: 'Check accessibility and screen-recording permissions, displays, windows, focus and pointer. On macOS, promptPermissions=true requests the next missing permission. Omit it for a read-only recheck.',
   inputSchema: {
     appFilter: z.string().max(120).optional().describe('Optional case-insensitive substring filter on appName or window title.'),
-    promptPermissions: z.boolean().optional().describe('If true and permissions are missing on macOS, trigger the native macOS permission registration prompt and open System Settings.'),
+    promptPermissions: z.boolean().optional().describe('Explicitly request the next missing macOS permission and open its privacy pane. Accessibility comes first when both are missing. The user grants permission in macOS.'),
   },
 }, async ({ appFilter, promptPermissions = false }, extra) => {
   const started = performance.now();
@@ -375,7 +376,12 @@ server.registerTool('desktop_windows', {
           w.appName?.toLowerCase().includes(needle) || w.title?.toLowerCase().includes(needle))
       : list.windows;
     const elapsedMs = Math.round(performance.now() - started);
-    await trace.record('desktop_windows', { appFilter, windowCount: windows.length, focusedApp: list.focusedApp, elapsedMs });
+    await trace.record('desktop_windows', {
+      appFilter, windowCount: windows.length, focusedApp: list.focusedApp, elapsedMs,
+      promptPermissions,
+      accessibilityTrusted: health.accessibilityTrusted,
+      screenRecordingGranted: health.screenRecordingGranted,
+    });
     await appendDesktopTraceIndex(config.traceRoot, {
       traceId: trace.id,
       ...traceCtx,
@@ -516,10 +522,11 @@ server.registerTool('desktop_inspect', {
       try {
         accessibility = await helper.call('accessibility_tree', {
           ...(resolvedWindowId !== undefined ? { windowId: resolvedWindowId } : {}),
-          maxDepth: 8,
+          maxDepth: platform === 'darwin' ? MACOS_AX_DEPTH : 8,
           maxNodes: 150,
         });
       } catch (axErr) {
+        if (platform === 'darwin' && axErr.code === 'WINDOW_NOT_FOUND') throw axErr;
         accessibility = { error: axErr.message };
       }
     }
@@ -809,6 +816,7 @@ server.registerTool('desktop_act', {
       delete params.refocusIfNeeded;
       delete params.operationId;
       delete params.approvalId;
+      if (isBackgroundAx && params.windowId === undefined) params.windowId = input.targetWindowId;
 
       if (input.coordinateSpace === 'normalized') {
         const refBounds = resolveNormalizedBounds(winSnap, {
@@ -1022,6 +1030,7 @@ server.registerTool('desktop_batch', {
 
         const params = { ...step };
         delete params.coordinateSpace;
+        if (BACKGROUND_AX_ACTIONS.has(step.action) && params.windowId === undefined) params.windowId = targetWindowId;
         const refBounds = resolveNormalizedBounds(winSnap, {
           windowId: step.windowId,
           targetWindowId,

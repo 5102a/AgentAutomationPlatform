@@ -58,6 +58,7 @@ node mcp/computer_use/benchmarks/run.mjs --pass-k 3 --check-baseline
 
 ## 实机回归注意事项
 
+- **macOS 授权引导**：用实际 MCP 客户端运行 `aap_discover({ topic: "windows" })` 或 `desktop_windows({})`，分别核验 AX 与录屏。仅在用户明确请求时传 `promptPermissions: true`，系统开关由用户决定。授权后回到同一客户端去掉该参数回验，见 [桌面权限步骤](../../../docs/computer-use-spec.md#macos-桌面权限)。
 - **禁止并行跑两套 Benchmark**：防止 Chrome 与桌面应用争抢前台焦点。
 - **Windows UIPI 检查**：跑 Computer Use 65 条前确认前台无管理员权限（`TokenElevation=1`）全屏窗口占用，否则非提权 Helper 会触发 `FOREGROUND_LOCKED_BY_ELEVATED_WINDOW`。
 - **禁止特化拟合**：任何 Benchmark 失败修复必须基于通用机制，不得针对具体测试用例 ID 或固定标题写特判。

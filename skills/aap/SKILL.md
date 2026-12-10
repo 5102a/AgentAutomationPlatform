@@ -26,6 +26,8 @@ description: AAP（Personal Agent 物理外骨骼与确定性执行外挂）路�
 
 ---
 
+**macOS 桌面权限**：先用 `aap_discover({ topic: "windows" })` 或独立 MCP 的 `desktop_windows({})` 分别回读 AX 和录屏授权。用户明确要引导时才加 `promptPermissions: true`，每次仅请求下一项缺失权限，两项都缺时先辅助功能。由用户为 macOS 识别的应用授权，再从同一客户端去掉该参数回验。系统提示重开应用时，重开后重连原 MCP 并回验。
+
 ## 二、安全护栏与人机接力铁律（严禁绕过）
 
 1. **写操作防双写**：带业务副作用的提交/付款/发布务必传入稳定 `operationId`（`operation.id`）。一旦返回 `RECONCILIATION_REQUIRED` 或 `effect: "unknown"`，**绝不允许自动重试**——先只读核验权威终态，无法确认则带截图问人类。

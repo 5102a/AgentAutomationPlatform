@@ -1,8 +1,15 @@
 #import <Foundation/Foundation.h>
+#import <AppKit/AppKit.h>
 #import <Vision/Vision.h>
 #import <ImageIO/ImageIO.h>
 #import <stdlib.h>
 #import <string.h>
+
+int aap_macos_frontmost_pid(void) {
+    @autoreleasepool {
+        return NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier;
+    }
+}
 
 char *aap_macos_ocr_image_file(const char *image_path, int max_items) {
     if (image_path == NULL) return NULL;

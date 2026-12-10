@@ -40,8 +40,14 @@ rl.on('line', line => {
   const req = JSON.parse(trimmed);
   const state = readState();
   let result;
-  if (req.method === 'health') {
-    result = { platform: state.platform || 'win32', accessibilityTrusted: true, screenRecordingGranted: true, ready: true, hints: [] };
+  if (req.method === 'health' || req.method === 'request_permissions') {
+    if (req.method === 'request_permissions') {
+      state.permissionRequests = [...(state.permissionRequests ?? []), req.params];
+      writeState(state);
+    }
+    const accessibilityTrusted = state.accessibilityTrusted ?? true;
+    const screenRecordingGranted = state.screenRecordingGranted ?? true;
+    result = { platform: state.platform || 'win32', accessibilityTrusted, screenRecordingGranted, ready: accessibilityTrusted && screenRecordingGranted, hints: [] };
   } else if (req.method === 'overlay_show') {
     state.overlayShown = (state.overlayShown || 0) + 1;
     state.overlayVisible = true;
@@ -134,6 +140,10 @@ rl.on('line', line => {
       } : {}),
     };
   } else if (req.method === 'accessibility_tree') {
+    if (state.platform === 'darwin' && req.params?.windowId !== undefined && !state.windows.some(w => w.windowId === req.params.windowId)) {
+      process.stdout.write(JSON.stringify({ id: req.id, ok: false, error: { code: 'WINDOW_NOT_FOUND', message: 'Target window is no longer visible' } }) + '\\n');
+      return;
+    }
     result = {
       pid: 101,
       appName: 'Calculator',
@@ -278,6 +288,57 @@ test('resolveAdaptiveCaptureSpec selects fast / balanced / high automatically wi
     resolveAdaptiveCaptureSpec({ fidelity: 'auto', a11yCount: 10, hasRegion: true }),
     { tier: 'high', format: 'png', maxDimension: 1600, drawGrid: true, gridDivisions: 20 },
   );
+});
+
+test('macOS permission recheck is read-only and AX-only inspection fails for a missing explicit window', async t => {
+  const workDir = await mkdtemp(path.join(tmpdir(), 'aap-cu-permissions-'));
+  const stateFile = path.join(workDir, 'state.json');
+  const initial = { platform: 'darwin', accessibilityTrusted: false, screenRecordingGranted: false, windows: [] };
+  await writeFile(stateFile, JSON.stringify(initial));
+  const mockHelper = await writeMockHelper(workDir, stateFile);
+  const client = new Client({ name: 'computer-use-permissions-test', version: '1.0.0' });
+  t.after(async () => {
+    await client.close();
+    await rm(workDir, { recursive: true, force: true });
+  });
+  await client.connect(new StdioClientTransport({
+    command: process.execPath,
+    args: [ENTRY],
+    env: {
+      ...process.env,
+      AAP_DATA_DIR: workDir,
+      AAP_COMPUTER_USE_CONFIG: path.join(workDir, 'local.json'),
+      AAP_COMPUTER_HELPER_BIN: mockHelper,
+    },
+  }));
+
+  const windows = async args => {
+    const result = await client.callTool({ name: 'desktop_windows', arguments: args });
+    assert.equal(result.isError, undefined);
+    return result.structuredContent.permissions;
+  };
+  const readState = async () => JSON.parse(await readFile(stateFile, 'utf8'));
+
+  const before = await windows({});
+  assert.equal(before.accessibilityTrusted, false);
+  assert.equal(before.screenRecordingGranted, false);
+  assert.equal((await readState()).permissionRequests, undefined);
+  await windows({ promptPermissions: true });
+  const afterRequest = await readState();
+  assert.deepEqual(afterRequest.permissionRequests, [{ openSettings: true }]);
+
+  await writeFile(stateFile, JSON.stringify({ ...afterRequest, accessibilityTrusted: true }));
+  const recheck = await windows({ promptPermissions: false });
+  assert.equal(recheck.accessibilityTrusted, true);
+  assert.equal(recheck.screenRecordingGranted, false);
+  assert.equal(recheck.ready, false);
+  assert.deepEqual((await readState()).permissionRequests, [{ openSettings: true }]);
+
+  const vanished = await client.callTool({ name: 'desktop_inspect', arguments: {
+    windowId: 501, includeAccessibility: true, includeScreenshot: false,
+  } });
+  assert.equal(vanished.isError, true);
+  assert.equal(vanished.structuredContent.error.code, 'WINDOW_NOT_FOUND');
 });
 
 test('aap_computer_use end-to-end: windows, inspect, act, VLM task loop, focus guard, human takeover, and sanitized trace', async () => {

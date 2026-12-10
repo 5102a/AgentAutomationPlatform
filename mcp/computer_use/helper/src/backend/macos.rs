@@ -89,6 +89,7 @@ const K_CG_EVENT_FLAG_MASK_COMMAND: u64 = 0x0010_0000;
 
 #[link(name = "CoreFoundation", kind = "framework")]
 extern "C" {
+    fn aap_macos_frontmost_pid() -> i32;
     static kCFBooleanTrue: CFTypeRef;
     static kCFTypeDictionaryKeyCallBacks: c_void;
     static kCFTypeDictionaryValueCallBacks: c_void;
@@ -168,6 +169,7 @@ extern "C" {
 
 #[link(name = "ApplicationServices", kind = "framework")]
 extern "C" {
+    static kAXTrustedCheckOptionPrompt: CFStringRef;
     fn AXIsProcessTrusted() -> bool;
     fn AXIsProcessTrustedWithOptions(options: CFDictionaryRef) -> bool;
     fn AXUIElementCreateSystemWide() -> AXUIElementRef;
@@ -490,67 +492,91 @@ fn ax_size(elem: AXUIElementRef, attr: &str) -> Option<CGSize> {
     if ok { Some(sz) } else { None }
 }
 
-/// 在同应用多窗口/多屏场景下，从 AXWindows 中按几何位置与标题精准匹配目标 windowId 对应的 AXWindow。
-fn resolve_ax_window(
-    app_elem: AXUIElementRef,
-    target_bounds: Option<Rect>,
-    target_title: Option<&str>,
-) -> Option<CfGuard> {
-    if let Some(wins) = ax_copy_attr(app_elem, "AXWindows") {
-        let count = unsafe { CFArrayGetCount(wins.as_ptr()) };
-        if count > 0 {
-            let mut best_ptr: Option<AXUIElementRef> = None;
-            let mut best_score = f64::INFINITY;
-            for i in 0..count.min(32) {
-                let win = unsafe { CFArrayGetValueAtIndex(wins.as_ptr(), i) };
-                if win.is_null() {
-                    continue;
-                }
-                if let Some(tb) = target_bounds {
-                    if let (Some(p), Some(s)) = (ax_point(win, "AXPosition"), ax_size(win, "AXSize"))
-                    {
-                        let dist = (p.x - tb.x).abs()
-                            + (p.y - tb.y).abs()
-                            + (s.width - tb.width).abs()
-                            + (s.height - tb.height).abs();
-                        if dist < best_score {
-                            best_score = dist;
-                            best_ptr = Some(win);
-                        }
-                        continue;
-                    }
-                }
-                if let Some(tt) = target_title {
-                    if !tt.is_empty() {
-                        let t = ax_copy_attr(win, "AXTitle")
-                            .and_then(|g| cf_to_string(g.as_ptr()))
-                            .unwrap_or_default();
-                        if t == tt {
-                            best_ptr = Some(win);
-                            break;
-                        }
-                    }
-                }
-            }
-            let chosen = best_ptr.or_else(|| {
-                let first = unsafe { CFArrayGetValueAtIndex(wins.as_ptr(), 0) };
-                if first.is_null() { None } else { Some(first) }
-            });
-            if let Some(ptr) = chosen {
-                return CfGuard::new(unsafe { CFRetain(ptr) });
-            }
-        }
-    }
-    ax_copy_attr(app_elem, "AXFocusedWindow")
+fn ax_bounds(elem: AXUIElementRef) -> Option<Rect> {
+    let pos = ax_point(elem, "AXPosition")?;
+    let size = ax_size(elem, "AXSize")?;
+    Some(Rect {
+        x: pos.x,
+        y: pos.y,
+        width: size.width,
+        height: size.height,
+    })
 }
 
-fn focused_pid_via_ax() -> Option<i32> {
+fn ax_title(elem: AXUIElementRef) -> String {
+    ax_copy_attr(elem, "AXTitle")
+        .and_then(|value| cf_to_string(value.as_ptr()))
+        .unwrap_or_default()
+}
+
+fn same_window_title(a: &str, b: &str) -> bool {
+    a == b || [" - ", " — "].iter().any(|separator| {
+        a.strip_prefix(b).is_some_and(|tail| tail.starts_with(separator))
+            || b.strip_prefix(a).is_some_and(|tail| tail.starts_with(separator))
+    })
+}
+
+fn unique_window_match<T: Copy>(
+    bounds: Rect,
+    title: &str,
+    candidates: impl IntoIterator<Item = (T, Rect, String)>,
+) -> Option<T> {
+    let mut matches = candidates.into_iter().filter(|(_, candidate, candidate_title)| {
+        [
+            (bounds.x, candidate.x),
+            (bounds.y, candidate.y),
+            (bounds.width, candidate.width),
+            (bounds.height, candidate.height),
+        ]
+        .into_iter()
+        .all(|(a, b)| (a - b).abs() <= 2.0)
+            && (title.is_empty()
+                || candidate_title.is_empty()
+                || same_window_title(title, candidate_title))
+    });
+    let (first, _, _) = matches.next()?;
+    matches.next().is_none().then_some(first)
+}
+
+fn resolve_ax_window(
+    app_elem: AXUIElementRef,
+    target: Option<&WindowInfo>,
+) -> Option<CfGuard> {
+    let Some(target) = target else {
+        return ax_copy_attr(app_elem, "AXFocusedWindow");
+    };
+    let windows = ax_copy_attr(app_elem, "AXWindows")?;
+    let count = unsafe { CFArrayGetCount(windows.as_ptr()) };
+    let candidates = (0..count).filter_map(|i| {
+        let window = unsafe { CFArrayGetValueAtIndex(windows.as_ptr(), i) };
+        if window.is_null() {
+            return None;
+        }
+        Some((window, ax_bounds(window)?, ax_title(window)))
+    });
+    let matched = unique_window_match(target.bounds, &target.title, candidates)?;
+    CfGuard::new(unsafe { CFRetain(matched) })
+}
+
+fn focused_app_via_ax() -> Option<(i32, CfGuard)> {
     let sys = CfGuard::new(unsafe { AXUIElementCreateSystemWide() })?;
     let app = ax_copy_attr(sys.as_ptr(), "AXFocusedApplication")?;
     let mut pid: i32 = 0;
     let err = unsafe { AXUIElementGetPid(app.as_ptr(), &mut pid) };
-    if err == 0 && pid > 0 { Some(pid) } else { None }
+    (err == 0 && pid > 0).then_some((pid, app))
 }
+
+fn frontmost_app() -> Option<(i32, CfGuard)> {
+    focused_app_via_ax().or_else(|| {
+        let pid = unsafe { aap_macos_frontmost_pid() };
+        if pid <= 0 {
+            return None;
+        }
+        Some((pid, CfGuard::new(unsafe { AXUIElementCreateApplication(pid) })?))
+    })
+}
+
+const MAX_AX_DEPTH: usize = 12;
 
 fn is_sensitive_window(app_name: &str, title: &str) -> bool {
     let app_l = app_name.to_ascii_lowercase();
@@ -916,6 +942,59 @@ fn is_interesting_role(role: &str) -> bool {
     )
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Permission {
+    Accessibility,
+    ScreenRecording,
+}
+
+impl Permission {
+    fn next_missing(health: &HealthResult) -> Option<Self> {
+        if !health.accessibility_trusted {
+            Some(Self::Accessibility)
+        } else if !health.screen_recording_granted {
+            Some(Self::ScreenRecording)
+        } else {
+            None
+        }
+    }
+
+    fn settings(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Accessibility => ("Accessibility", "Privacy_Accessibility"),
+            Self::ScreenRecording => ("Screen & System Audio Recording", "Privacy_ScreenCapture"),
+        }
+    }
+
+    fn request(self) -> Result<(), HelperError> {
+        match self {
+            Self::Accessibility => {
+                let keys = [unsafe { kAXTrustedCheckOptionPrompt }];
+                let values = [unsafe { kCFBooleanTrue }];
+                let options = CfGuard::new(unsafe {
+                    CFDictionaryCreate(
+                        std::ptr::null(),
+                        keys.as_ptr(),
+                        values.as_ptr(),
+                        1,
+                        &kCFTypeDictionaryKeyCallBacks as *const c_void,
+                        &kCFTypeDictionaryValueCallBacks as *const c_void,
+                    )
+                })
+                .ok_or_else(|| HelperError {
+                    code: "PERMISSION_REQUEST_FAILED".to_string(),
+                    message: "Could not prepare the macOS Accessibility request.".to_string(),
+                })?;
+                unsafe { AXIsProcessTrustedWithOptions(options.as_ptr()) };
+            }
+            Self::ScreenRecording => {
+                unsafe { CGRequestScreenCaptureAccess() };
+            }
+        }
+        Ok(())
+    }
+}
+
 impl DesktopBackend for MacosBackend {
     fn health(&self) -> Result<HealthResult, HelperError> {
         let accessibility_trusted = unsafe { AXIsProcessTrusted() };
@@ -923,13 +1002,19 @@ impl DesktopBackend for MacosBackend {
         let mut hints = Vec::new();
         if !accessibility_trusted {
             hints.push(
-                "Grant Accessibility permission to your terminal/Node host in System Settings -> Privacy & Security -> Accessibility."
+                "For Accessibility, use System Settings -> Privacy & Security -> Accessibility and select the app macOS identifies for this request."
                     .to_string(),
             );
         }
         if !screen_recording_granted {
             hints.push(
-                "Grant Screen Recording permission to your terminal/Node host in System Settings -> Privacy & Security -> Screen & System Audio Recording."
+                "For Screen Recording, use System Settings -> Privacy & Security -> Screen & System Audio Recording and select the app macOS identifies for this request."
+                    .to_string(),
+            );
+        }
+        if !hints.is_empty() {
+            hints.push(
+                "Recheck without prompting from the same client after enabling the app macOS identified. If the setting is enabled and the check is still false, reconnect that MCP client and recheck. If macOS asks you to quit and reopen the app, do that before reconnecting."
                     .to_string(),
             );
         }
@@ -946,69 +1031,40 @@ impl DesktopBackend for MacosBackend {
         &self,
         params: RequestPermissionsParams,
     ) -> Result<HealthResult, HelperError> {
-        let mut accessibility_trusted = unsafe { AXIsProcessTrusted() };
-        if !accessibility_trusted {
-            if let Some(key) = cf_str("AXTrustedCheckOptionPrompt") {
-                let keys = [key.as_ptr()];
-                let values = [unsafe { kCFBooleanTrue }];
-                if let Some(dict) = CfGuard::new(unsafe {
-                    CFDictionaryCreate(
-                        std::ptr::null(),
-                        keys.as_ptr(),
-                        values.as_ptr(),
-                        1,
-                        &kCFTypeDictionaryKeyCallBacks as *const c_void,
-                        &kCFTypeDictionaryValueCallBacks as *const c_void,
-                    )
-                }) {
-                    accessibility_trusted = unsafe { AXIsProcessTrustedWithOptions(dict.as_ptr()) };
-                }
+        let before = self.health()?;
+        let Some(permission) = Permission::next_missing(&before) else {
+            return Ok(before);
+        };
+
+        permission.request()?;
+        let mut current = self.health()?;
+        let (pane, anchor) = permission.settings();
+        current.hints.insert(0, format!("Requested {pane} through macOS."));
+
+        if params.open_settings && Permission::next_missing(&current) == Some(permission) {
+            let opened = Command::new("/usr/bin/open")
+                .arg(format!("x-apple.systempreferences:com.apple.preference.security?{anchor}"))
+                .status()
+                .is_ok_and(|status| status.success());
+            if !opened {
+                current.hints.push(format!(
+                    "Could not open System Settings. Open Privacy & Security -> {pane} manually."
+                ));
             }
         }
-
-        let mut screen_recording_granted = unsafe { CGPreflightScreenCaptureAccess() };
-        if !screen_recording_granted {
-            screen_recording_granted = unsafe { CGRequestScreenCaptureAccess() };
-        }
-
-        if params.open_settings {
-            if !accessibility_trusted {
-                let _ = Command::new("/usr/bin/open")
-                    .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
-                    .status();
-            } else if !screen_recording_granted {
-                let _ = Command::new("/usr/bin/open")
-                    .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")
-                    .status();
-            }
-        }
-
-        let mut hints = Vec::new();
-        if !accessibility_trusted {
-            hints.push(
-                "Prompted macOS Accessibility registration. Toggle on your host app in System Settings -> Privacy & Security -> Accessibility."
+        if permission == Permission::Accessibility && !current.screen_recording_granted {
+            current.hints.push(
+                "After Accessibility is granted, explicitly request permissions again from the same client to request Screen Recording."
                     .to_string(),
             );
         }
-        if !screen_recording_granted {
-            hints.push(
-                "Prompted macOS Screen Recording registration. Toggle on your host app in System Settings -> Privacy & Security -> Screen & System Audio Recording (may require restarting the host app)."
-                    .to_string(),
-            );
-        }
-
-        Ok(HealthResult {
-            platform: "darwin".to_string(),
-            accessibility_trusted,
-            screen_recording_granted,
-            ready: accessibility_trusted && screen_recording_granted,
-            hints,
-        })
+        Ok(current)
     }
 
     fn list_windows(&self) -> Result<ListWindowsResult, HelperError> {
         let displays = list_displays_internal();
-        let mut focused_pid = focused_pid_via_ax();
+        let focused_ax = frontmost_app();
+        let focused_pid = focused_ax.as_ref().map(|(pid, _)| *pid);
         let list_guard = CfGuard::new(unsafe {
             CGWindowListCopyWindowInfo(
                 K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY | K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS,
@@ -1022,8 +1078,6 @@ impl DesktopBackend for MacosBackend {
 
         let count = unsafe { CFArrayGetCount(list_guard.as_ptr()) };
         let mut windows = Vec::new();
-        let mut focused_app = None;
-        let mut focused_window_id = None;
 
         for idx in 0..count {
             let dict = unsafe { CFArrayGetValueAtIndex(list_guard.as_ptr(), idx) };
@@ -1055,12 +1109,6 @@ impl DesktopBackend for MacosBackend {
             if app_name.is_empty() {
                 continue;
             }
-            let is_focused_app = focused_pid.map(|fp| fp == pid).unwrap_or(false);
-            let focused = is_focused_app && focused_window_id.is_none();
-            if focused {
-                focused_app = Some(app_name.clone());
-                focused_window_id = Some(window_id);
-            }
             let sensitive = is_sensitive_window(&app_name, &title);
             let win_bounds = Rect {
                 x: cg_rect.origin.x,
@@ -1087,19 +1135,22 @@ impl DesktopBackend for MacosBackend {
                 title,
                 bounds: win_bounds,
                 display_id,
-                focused,
+                focused: false,
                 sensitive,
             });
         }
 
-        // Fallback when AX is not yet granted or returns empty: frontmost layer-0 window is index 0
-        if focused_window_id.is_none() {
-            if let Some(first) = windows.first_mut() {
-                first.focused = true;
-                focused_app = Some(first.app_name.clone());
-                focused_pid = Some(first.pid);
-                focused_window_id = Some(first.window_id);
-            }
+        let focused_window_id = focused_ax.and_then(|(pid, app)| {
+            let window = ax_copy_attr(app.as_ptr(), "AXFocusedWindow")?;
+            let candidates = windows.iter().filter(|candidate| candidate.pid == pid).map(|candidate| {
+                (candidate.window_id, candidate.bounds, candidate.title.clone())
+            });
+            unique_window_match(ax_bounds(window.as_ptr())?, &ax_title(window.as_ptr()), candidates)
+        });
+        let focused_app = windows.iter().find(|window| Some(window.pid) == focused_pid)
+            .map(|window| window.app_name.clone());
+        if let Some(window) = windows.iter_mut().find(|window| Some(window.window_id) == focused_window_id) {
+            window.focused = true;
         }
 
         Ok(ListWindowsResult {
@@ -1184,6 +1235,14 @@ impl DesktopBackend for MacosBackend {
             }
             (display.bounds, args)
         };
+
+        if !unsafe { CGPreflightScreenCaptureAccess() } {
+            return Err(HelperError {
+                code: "CAPTURE_FAILED".to_string(),
+                message: "Screen Recording permission is missing. Check permissions from the same client with desktop_windows (Hub: aap_discover with topic=windows) or explicitly request them with promptPermissions=true."
+                    .to_string(),
+            });
+        }
 
         let stamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -1350,7 +1409,16 @@ impl DesktopBackend for MacosBackend {
 
         let list = self.list_windows()?;
         let target_win = if let Some(wid) = params.window_id {
-            list.windows.iter().find(|w| w.window_id == wid).cloned()
+            Some(
+                list.windows
+                    .iter()
+                    .find(|w| w.window_id == wid)
+                    .cloned()
+                    .ok_or_else(|| HelperError {
+                        code: "WINDOW_NOT_FOUND".to_string(),
+                        message: format!("Window {wid} was not found among visible windows."),
+                    })?,
+            )
         } else if let Some(pid) = params.pid {
             list.windows.iter().find(|w| w.pid == pid).cloned()
         } else {
@@ -1361,9 +1429,8 @@ impl DesktopBackend for MacosBackend {
                 .cloned()
         };
 
-        let pid = params
-            .pid
-            .or_else(|| target_win.as_ref().map(|w| w.pid))
+        let pid = target_win.as_ref().map(|w| w.pid)
+            .or(params.pid)
             .or(list.focused_pid)
             .ok_or_else(|| HelperError {
                 code: "NO_TARGET_WINDOW".to_string(),
@@ -1379,11 +1446,13 @@ impl DesktopBackend for MacosBackend {
         )?;
         enable_manual_accessibility(app_elem.as_ptr());
 
-        let root_win = resolve_ax_window(
-            app_elem.as_ptr(),
-            target_win.as_ref().map(|w| w.bounds),
-            target_win.as_ref().map(|w| w.title.as_str()),
-        );
+        let root_win = resolve_ax_window(app_elem.as_ptr(), target_win.as_ref());
+        if params.window_id.is_some() && root_win.is_none() {
+            return Err(HelperError {
+                code: "A11Y_WINDOW_NOT_FOUND".to_string(),
+                message: "Could not uniquely match the requested window to an AX window.".to_string(),
+            });
+        }
 
         let root_ptr = root_win
             .as_ref()
@@ -1411,7 +1480,7 @@ impl DesktopBackend for MacosBackend {
             .and_then(|g| cf_to_string(g.as_ptr()))
             .or_else(|| target_win.as_ref().map(|w| w.title.clone()));
 
-        let max_depth = params.max_depth.clamp(1, 12);
+        let max_depth = params.max_depth.clamp(1, MAX_AX_DEPTH);
         let max_nodes = params.max_nodes.clamp(10, 300);
 
         let mut elements = Vec::new();
@@ -1872,9 +1941,14 @@ impl DesktopBackend for MacosBackend {
                 } else {
                     list.windows.iter().find(|w| w.focused).cloned()
                 };
-                let pid = params
-                    .pid
-                    .or_else(|| target_win.as_ref().map(|w| w.pid))
+                if params.window_id.is_some() && target_win.is_none() {
+                    return Err(HelperError {
+                        code: "NO_TARGET_WINDOW".to_string(),
+                        message: "The requested accessibility window is no longer visible.".to_string(),
+                    });
+                }
+                let pid = target_win.as_ref().map(|w| w.pid)
+                    .or(params.pid)
                     .ok_or_else(|| HelperError {
                         code: "NO_TARGET_WINDOW".to_string(),
                         message: "No matching window found for background AX action.".to_string(),
@@ -1886,11 +1960,13 @@ impl DesktopBackend for MacosBackend {
                         message: format!("Failed to create AXUIElement for pid {pid}."),
                     },
                 )?;
-                let root_win = resolve_ax_window(
-                    app_elem.as_ptr(),
-                    target_win.as_ref().map(|w| w.bounds),
-                    target_win.as_ref().map(|w| w.title.as_str()),
-                );
+                let root_win = resolve_ax_window(app_elem.as_ptr(), target_win.as_ref());
+                if params.window_id.is_some() && root_win.is_none() {
+                    return Err(HelperError {
+                        code: "A11Y_WINDOW_NOT_FOUND".to_string(),
+                        message: "Could not uniquely match the requested window to an AX window.".to_string(),
+                    });
+                }
                 let root_ptr = root_win
                     .as_ref()
                     .map(|g| g.as_ptr())
@@ -1953,7 +2029,7 @@ impl DesktopBackend for MacosBackend {
                         }
                     }
 
-                    if depth < 10 {
+                    if depth < MAX_AX_DEPTH {
                         if let Some(children) = ax_copy_attr(node, "AXChildren") {
                             let count = unsafe { CFArrayGetCount(children.as_ptr()) };
                             let arr_ptr = children.as_ptr();
@@ -2113,6 +2189,43 @@ impl DesktopBackend for MacosBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selects_a_single_missing_permission_and_its_settings_pane() {
+        let mut health = HealthResult {
+            platform: "darwin".to_string(),
+            accessibility_trusted: false,
+            screen_recording_granted: false,
+            ready: false,
+            hints: Vec::new(),
+        };
+        assert_eq!(Permission::next_missing(&health), Some(Permission::Accessibility));
+        health.screen_recording_granted = true;
+        assert_eq!(Permission::next_missing(&health), Some(Permission::Accessibility));
+        health.screen_recording_granted = false;
+        health.accessibility_trusted = true;
+        assert_eq!(Permission::next_missing(&health), Some(Permission::ScreenRecording));
+        health.screen_recording_granted = true;
+        assert_eq!(Permission::next_missing(&health), None);
+        assert_eq!(Permission::Accessibility.settings().1, "Privacy_Accessibility");
+        assert_eq!(Permission::ScreenRecording.settings().1, "Privacy_ScreenCapture");
+    }
+
+    #[test]
+    fn matches_focused_window_without_guessing_from_full_screen_toolbar_order() {
+        let main = Rect { x: 281.0, y: -992.0, width: 1920.0, height: 992.0 };
+        let toolbar = Rect { y: -1080.0, height: 41.0, ..main };
+        let other_profile = Rect { x: 833.0, y: 159.0, width: 1728.0, height: 958.0 };
+        let candidates = [
+            (1, toolbar, String::new()),
+            (2, other_profile, "扩展程序".into()),
+            (3, main, "扩展程序".into()),
+        ];
+        assert_eq!(unique_window_match(main, "扩展程序 - Google Chrome - 超 (纯净)", candidates.clone()), Some(3));
+        assert_eq!(unique_window_match(main, "", [(1, toolbar, String::new())]), None);
+        assert_eq!(unique_window_match(main, "", [(2, main, String::new()), (3, main, String::new())]), None);
+        assert_eq!(unique_window_match(main, "扩展程序", [(3, main, "其他资料".into())]), None);
+    }
 
     #[test]
     fn maps_common_keys_and_modifiers() {

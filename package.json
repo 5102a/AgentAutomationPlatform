@@ -1,6 +1,6 @@
 {
   "name": "agent-automation-platform",
-  "version": "0.1.112",
+  "version": "0.1.113",
   "description": "Cross-host physical exoskeleton for personal AI agents: real authenticated Browser Use, native Desktop Computer Use, zero-LLM deterministic recipes, and idempotent safety guardrails.",
   "license": "MIT",
   "keywords": [
