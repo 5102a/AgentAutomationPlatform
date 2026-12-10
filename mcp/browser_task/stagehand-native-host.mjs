@@ -18,6 +18,7 @@ import { planTabRecovery, recreatedTabError, runTabRecovery } from './stagehand-
 import { createHeavyCommandGate, resolveHeavyConcurrency } from './stagehand-heavy-gate.mjs';
 import { deliverDownloadedFile } from './stagehand-download-delivery.mjs';
 import { classifyNetworkSideEffect } from './web-dry-run.mjs';
+import { createExtensionModuleHost } from './stagehand-extension-modules.mjs';
 
 function stripUrlQueryForDiagnostics(rawUrl) {
   if (typeof rawUrl !== 'string' || !rawUrl.trim()) return '';
@@ -73,6 +74,7 @@ let supportsMockRoutes = false;
 let supportsMockRouteHandlers = false;
 let supportsHeaderProfiles = false;
 let supportsTabReconciler = false;
+let extensionModules;
 
 function listActiveTaskIds() {
   const ids = [];
@@ -309,6 +311,11 @@ function extension(op, task, args = {}) {
     });
   });
 }
+
+extensionModules = createExtensionModuleHost({
+  root: process.env.AAP_EXTENSION_MODULES_DIR || path.join(path.dirname(configFile), 'extension-modules'),
+  call: (op, task, args) => extension(op, task, args),
+});
 function sendCdp(task, message) {
   if (task.socket?.readyState === 1) task.socket.send(JSON.stringify(message));
 }
@@ -579,6 +586,7 @@ async function handleNative(message) {
   const task = tasks.get(message.task);
   if (!task) return;
   if (message.type === 'event') {
+    void extensionModules.emit(task.id, message.method, message.params).catch(() => {});
     if (message.method === 'AAP.screencastFrame') {
       const rec = task.recording;
       if (rec && rec.active && typeof message.params?.data === 'string') {
@@ -1048,6 +1056,7 @@ const server = createServer(async (req, res) => {
         ...(supportsMockRouteHandlers && { mockRouteHandlers: true }),
         ...(supportsHeaderProfiles && { headerProfiles: true }),
         ...(supportsTabReconciler && { tabReconciler: true }),
+        extensionModules: true,
         activeTasks: listActiveTaskIds().length,
         heavyGate: heavyGate.stats() });
     }
@@ -1082,6 +1091,18 @@ const server = createServer(async (req, res) => {
       if (tasks.size > 0) return reply(res, 409, { error: 'Active browser tasks are running; retry reload later.' });
       const result = await extension('reload', 'extension-reload');
       return reply(res, 200, { ok: true, provider: provider.name, ...result });
+    }
+    if (req.method === 'GET' && req.url === '/extension-modules') {
+      return reply(res, 200, { ok: true, modules: await extensionModules.reload() });
+    }
+    if (req.method === 'POST' && req.url === '/extension-modules/reload') {
+      return reply(res, 200, { ok: true, modules: await extensionModules.reload() });
+    }
+    const moduleCall = req.url?.match(/^\/extension-modules\/([A-Za-z0-9._-]+)\/([A-Za-z][A-Za-z0-9_]{0,63})$/);
+    if (req.method === 'POST' && moduleCall) {
+      const input = await readJsonBody(req, 1024 * 1024).catch(() => null);
+      const result = await extensionModules.invoke(decodeURIComponent(moduleCall[1]), decodeURIComponent(moduleCall[2]), input);
+      return reply(res, 200, { ok: true, result });
     }
     if (req.method === 'POST' && req.url === '/heavy-concurrency') {
       const body = await readJsonBody(req, 4096).catch(() => null);

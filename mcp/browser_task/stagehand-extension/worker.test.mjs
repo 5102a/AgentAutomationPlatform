@@ -48,6 +48,35 @@ test('task opens in an inactive tab and filters front activation', async () => {
   assert.equal(created.length, 1);
 });
 
+test('Fetch commands are limited to tasks opened for extension modules', async () => {
+  const replies = [];
+  const commands = [];
+  const event = { addListener() {} };
+  const port = { postMessage: reply => replies.push(reply) };
+  const chrome = {
+    tabs: { onCreated: event, onRemoved: event, create: async () => ({ id: 7, windowId: 3 }), remove: async () => {} },
+    debugger: {
+      onEvent: event, onDetach: event, attach: async () => {}, detach: async () => {},
+      sendCommand: async (_target, method) => {
+        commands.push(method);
+        return { targetInfo: { targetId: 'page', type: 'page' } };
+      },
+    },
+    windows: { getLastFocused: async () => ({ id: 3 }) },
+    runtime: { onMessage: event, onInstalled: event, onStartup: event },
+    alarms: { onAlarm: event, create() {} },
+  };
+  const source = await readFile(new URL('./worker.js', import.meta.url), 'utf8');
+  const respond = runInNewContext(source + '\nnative = port; respond;', { chrome, port });
+  await respond(port, { id: 1, task: 'normal', op: 'open' });
+  await respond(port, { id: 2, task: 'normal', op: 'command', method: 'Fetch.enable' });
+  assert.match(replies[1]?.error, /Command unavailable/);
+  await respond(port, { id: 3, task: 'module', op: 'open', extensionEvents: true });
+  await respond(port, { id: 4, task: 'module', op: 'command', method: 'Fetch.enable', params: { patterns: [] } });
+  assert.equal(replies[3]?.error, undefined);
+  assert.ok(commands.includes('Fetch.enable'));
+});
+
 test('reload op rejects while tasks are active and invokes chrome.runtime.reload when idle', async () => {
   const replies = [];
   let reloaded = false;

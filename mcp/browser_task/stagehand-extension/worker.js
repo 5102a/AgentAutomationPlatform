@@ -1514,7 +1514,7 @@ async function nudgeFrameForCapture(target, method, params, tab, targetTabId) {
     }
   };
 }
-async function respond(port, { id, op, task, method, params, sessionId, keepOpen, laneHeaders, laneUrlPrefixes, mockRoutes, foreground, dialogPolicy, downloadDir, tabId: requestedTabId, url: requestedUrl, action, promptText, quality: requestedQuality, maxWidth: requestedMaxWidth, maxHeight: requestedMaxHeight, activeTaskIds: requestedActiveTaskIds, forceGroupSweep }) {
+async function respond(port, { id, op, task, method, params, sessionId, keepOpen, laneHeaders, laneUrlPrefixes, mockRoutes, extensionEvents, foreground, dialogPolicy, downloadDir, tabId: requestedTabId, url: requestedUrl, action, promptText, quality: requestedQuality, maxWidth: requestedMaxWidth, maxHeight: requestedMaxHeight, activeTaskIds: requestedActiveTaskIds, forceGroupSweep }) {
   try {
     let result = {};
     if (op === 'open') {
@@ -1529,6 +1529,7 @@ async function respond(port, { id, op, task, method, params, sessionId, keepOpen
         laneUrlPrefixes,
         scopedInstalls: new Map(),
         mockRoutes,
+        extensionEvents: extensionEvents === true,
         requestCache: new Map(),
         foreground: isForeground,
         dialogPolicy: dialogPolicy === 'dismiss' ? 'dismiss' : 'accept',
@@ -1729,7 +1730,8 @@ async function respond(port, { id, op, task, method, params, sessionId, keepOpen
     } else if (op === 'command') {
       const tab = tabs.get(task);
       if (!tab || tab.closing || sessionId && !tab.children.has(sessionId)) throw new Error('Task tab session is unavailable');
-      if ((!allowed.test(method) && !allowedNetworkMethods.has(method)) || denied.has(method)) {
+      if ((!allowed.test(method) && !allowedNetworkMethods.has(method)
+          && !(tab.extensionEvents && method.startsWith('Fetch.'))) || denied.has(method)) {
         throw new Error('Command unavailable in this task tab: ' + method);
       }
       const targetTabId = tab.activeTabId ?? tab.id;

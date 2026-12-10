@@ -61,7 +61,11 @@ test('resolveSubprocessCommand runs directly on darwin/linux and wraps with pyth
   });
 
   assert.throws(
-    () => resolveSubprocessCommand('node.exe', ['server.mjs'], { platform: 'win32', bridge: 'C:\\stdio.pyw' }),
+    () => resolveSubprocessCommand('node.exe', ['server.mjs'], {
+      platform: 'win32',
+      bridge: 'C:\\stdio.pyw',
+      env: {},
+    }),
     /pythonw/,
   );
 });

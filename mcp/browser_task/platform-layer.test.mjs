@@ -132,7 +132,7 @@ test('Windows 上原生命令经 pythonw + stdio 桥转发，不用 shell 字符
 
 test('Windows 缺少 pythonw 或 bridge 时明确报错，而不是静默回退', () => {
   assert.throws(
-    () => resolveSubprocessCommand('taskkill', [], { platform: 'win32' }),
+    () => resolveSubprocessCommand('taskkill', [], { platform: 'win32', env: {} }),
     /pythonw/,
     '缺 pythonw 应当直接报错，避免弹出控制台窗口',
   );

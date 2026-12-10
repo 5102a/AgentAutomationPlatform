@@ -6,10 +6,11 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { runInNewContext } from 'node:vm';
 
 const WORKER_URL = new URL('./worker.js', import.meta.url);
-const HOST_PATH = new URL('../stagehand-native-host.mjs', import.meta.url).pathname;
+const HOST_PATH = fileURLToPath(new URL('../stagehand-native-host.mjs', import.meta.url));
 
 function createChromeEnvironment() {
   let nextTabId = 100;
