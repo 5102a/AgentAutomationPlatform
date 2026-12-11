@@ -58,12 +58,18 @@ const FORBIDDEN_EVAL_HARDCODE_PATTERNS = [
   { label: 'Computer Use 评测靶场硬编码', regex: /\b(?:AapBenchmarkFixture|AAP-CLIP-9527|WorkflowFixture)\b/ },
 ];
 
-// 开源防隐私泄漏与反特化静态红线：生产运行时与扩展 UI 严禁硬编码私有局域网地址、个人绝对路径或明文密钥
+// 开源防隐私泄漏与反特化静态红线：生产运行时与扩展 UI 严禁硬编码私有局域网地址、个人绝对路径或明文密钥；
+// 维护者可在被 .gitignore 忽略的 .aap-denylist.local.txt 中追加本机私有禁用字面量（每行一条，# 开头为注释）。
 const FORBIDDEN_PRIVATE_COUPLING_PATTERNS = [
   { label: '私有局域网 IP/URL 硬编码', regex: /(?:https?:\/\/(?:192\.168\.\d{1,3}\.\d{1,3}|10\.\d{1,3}\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})|\b192\.168\.(?!0\.0\b|1\.0\b)\d{1,3}\.\d{1,3}\b)/i },
   { label: '个人本机绝对路径硬编码', regex: /(?:\/Users\/(?!<user>|alice|tester|dev\b)[a-zA-Z0-9._-]{2,}\/|C:\\?Users\\?(?!<user>|alice|tester|dev\b)[a-zA-Z0-9._-]{2,}[\\/])/i },
   { label: '明文私钥或生产凭据硬编码', regex: /(?:-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----|\b(?:ghp_[A-Za-z0-9]{30,}|sk-ant-api03-[A-Za-z0-9_-]{20,})\b)/ },
 ];
+
+const DESTRUCTIVE_DDL_PATTERN = /\b(?:DROP\s+TABLE|DROP\s+COLUMN|TRUNCATE(?:\s+TABLE)?)\b/i;
+const DESTRUCTIVE_DDL_EXEMPT_TAG = 'aap-allow-destructive-ddl';
+const LOCAL_DENYLIST_FILE = '.aap-denylist.local.txt';
+const DIRECT_DB_WRITE_CALL_PATTERN = /\b(?:writeFileSync|writeFile|appendFileSync|appendFile|rmSync|rm|unlinkSync|unlink|openSync|createWriteStream)\s*\(/;
 
 const REQUIRED_PRODUCT_SKILL_TOKENS = [
   'browser_profiles',
@@ -440,10 +446,22 @@ async function checkExoskeletonRedlines(root, report) {
     }
     const kernelPath = join(sharedDir, 'state-kernel.mjs');
     if (await exists(kernelPath)) {
-      const kernelSrc = stripComments(await readFile(kernelPath, 'utf8'));
+      const rawKernelSrc = await readFile(kernelPath, 'utf8');
+      const kernelSrc = stripComments(rawKernelSrc);
       const tableMatches = kernelSrc.match(/\bCREATE\s+(?:TEMP(?:ORARY)?\s+)?TABLE\b/gi) ?? [];
       if (tableMatches.length > MAX_STATE_KERNEL_TABLES) {
         report(`mcp/shared/state-kernel.mjs 定义了 ${tableMatches.length} 张表，超过硬红线（<= ${MAX_STATE_KERNEL_TABLES}）`);
+      }
+      // 破坏性 DDL 静态拦截：禁止 DROP TABLE / DROP COLUMN / TRUNCATE（除非显式声明受控迁移豁免标签）
+      const rawLines = rawKernelSrc.split(/\r?\n/);
+      const cleanLines = kernelSrc.split(/\r?\n/);
+      for (let i = 0; i < cleanLines.length; i += 1) {
+        const ddlMatch = DESTRUCTIVE_DDL_PATTERN.exec(cleanLines[i]);
+        if (!ddlMatch) continue;
+        const rawWindow = `${rawLines[i - 1] ?? ''}\n${rawLines[i] ?? ''}`;
+        if (!rawWindow.includes(DESTRUCTIVE_DDL_EXEMPT_TAG)) {
+          report(`mcp/shared/state-kernel.mjs:${i + 1} 触发破坏性 DDL 红线：检测到 "${ddlMatch[0]}"（需采用无损增列迁移，或标注 ${DESTRUCTIVE_DDL_EXEMPT_TAG} 受控豁免）`);
+        }
       }
     }
   }
@@ -565,7 +583,18 @@ async function checkMcpAndProductSkillSync(root, report) {
   return checked;
 }
 
+async function loadLocalDenylistTerms(root) {
+  const file = join(root, LOCAL_DENYLIST_FILE);
+  const raw = await readFile(file, 'utf8').catch(() => null);
+  if (!raw) return [];
+  return raw
+    .split(/\r?\n/)
+    .map(line => line.trim())
+    .filter(line => line && !line.startsWith('#'));
+}
+
 async function checkAntiEvalOverfittingRedlines(root, report) {
+  const localDenyTerms = await loadLocalDenylistTerms(root);
   const prodDirs = [
     join(root, 'src', 'cli'),
     join(root, 'mcp', 'shared'),
@@ -617,6 +646,28 @@ async function checkAntiEvalOverfittingRedlines(root, report) {
       const match = rule.regex.exec(source);
       if (match) {
         report(`${rel} 触发开源防泄漏/反特化红线（${rule.label}）：检测到私有耦合标识 "${match[0]}"，请改用通用配置或环境变量`);
+      }
+    }
+    if (localDenyTerms.length > 0) {
+      const lower = source.toLowerCase();
+      for (const term of localDenyTerms) {
+        if (lower.includes(term.toLowerCase())) {
+          report(`${rel} 触发本地防泄漏黑名单（${LOCAL_DENYLIST_FILE}）：检测到受禁词条 "${term}"`);
+        }
+      }
+    }
+    // 内核防旁路与破坏性 DDL 静态拦截（仅 state-kernel.mjs 允许直接操作 node:sqlite / aap.db）
+    if (/\.(?:m?js|cjs|ts)$/i.test(file) && rel !== 'mcp/shared/state-kernel.mjs') {
+      const specs = specifiers(source);
+      const clean = stripComments(source);
+      if (specs.includes('node:sqlite') || /\bDatabaseSync\b/.test(clean)) {
+        report(`${rel} 触发状态内核防旁路红线：除 mcp/shared/state-kernel.mjs 外，生产模块严禁直接导入 node:sqlite 或调用 DatabaseSync`);
+      }
+      if (rel !== 'mcp/shared/aap-paths.mjs' && /\baap\.db\b/.test(clean) && DIRECT_DB_WRITE_CALL_PATTERN.test(clean)) {
+        report(`${rel} 触发状态内核防旁路红线：生产模块严禁直接写入或删除 aap.db，必须通过 state-kernel.mjs 封装访问`);
+      }
+      if (/\b(?:sqlite|CREATE\s+TABLE|ALTER\s+TABLE)\b/i.test(clean) && DESTRUCTIVE_DDL_PATTERN.test(clean)) {
+        report(`${rel} 触发破坏性 DDL 红线：非内核生产模块严禁执行 DROP TABLE / DROP COLUMN / TRUNCATE`);
       }
     }
   }

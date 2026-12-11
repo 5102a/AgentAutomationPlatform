@@ -1,6 +1,7 @@
 .local/
 .env
 .env.bak*
+.aap-denylist.local.txt
 /aap.service.json
 node_modules/
 dist/

@@ -21,6 +21,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
         with:
+          persist-credentials: false
           fetch-depth: 0
 
       - name: Setup pnpm
@@ -32,13 +33,15 @@ jobs:
           node-version: '24'
           cache: 'pnpm'
 
-      - name: Install dependencies
-        run: pnpm install --frozen-lockfile --ignore-scripts
+      - name: Install root & MCP sub-package dependencies
+        run: |
+          pnpm install --frozen-lockfile --ignore-scripts
+          pnpm run setup:deps
 
       - name: Build, typecheck & static gates
         run: |
-          pnpm build
-          pnpm check
+          pnpm run build
+          pnpm run check
           pnpm run check:docs
           pnpm run check:harness
 

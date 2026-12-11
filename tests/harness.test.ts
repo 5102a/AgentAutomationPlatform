@@ -188,13 +188,41 @@ test('guardrail rejects benchmark site or task-ID hardcoding in production MCP r
     assert.match(cliBlocked.output, /触发反过拟合红线/);
     await rm(badCli, { force: true });
 
-    // 开源防泄漏与反特化红线：严禁在生产源码中硬编码私有局域网 IP/URL 或个人绝对路径
+    // 开源防泄漏与反特化红线：严禁在生产源码中硬编码私有局域网 IP/URL、个人绝对路径或本地黑名单受禁词条
     const badLeak = join(folder, 'mcp', 'browser_task', 'private-leak.mjs');
     await writeFile(badLeak, 'export const gw = "http://192.168.31.99/api/v1";\nexport const p = "C:\\\\Users\\\\john_doe\\\\secret.txt";\n', 'utf8');
     const leakBlocked = await runHarness(folder);
     assert.notEqual(leakBlocked.code, 0, leakBlocked.output);
     assert.match(leakBlocked.output, /触发开源防泄漏\/反特化红线/);
     await rm(badLeak, { force: true });
+
+    // 可选本地防泄漏黑名单 .aap-denylist.local.txt 生效
+    const localDenyPath = join(folder, '.aap-denylist.local.txt');
+    const badCustom = join(folder, 'mcp', 'browser_task', 'custom-deny.mjs');
+    await writeFile(localDenyPath, '# local custom denylist\nsecret-internal-gateway.invalid\n', 'utf8');
+    await writeFile(badCustom, 'export const host = "https://secret-internal-gateway.invalid";\n', 'utf8');
+    const denyBlocked = await runHarness(folder);
+    assert.notEqual(denyBlocked.code, 0, denyBlocked.output);
+    assert.match(denyBlocked.output, /触发本地防泄漏黑名单/);
+    await rm(badCustom, { force: true });
+    await rm(localDenyPath, { force: true });
+
+    // 状态内核防旁路红线：非 state-kernel.mjs 生产模块严禁直接导入 node:sqlite / DatabaseSync
+    const badBypass = join(folder, 'mcp', 'browser_task', 'bypass-db.mjs');
+    await writeFile(badBypass, "import { DatabaseSync } from 'node:sqlite';\nexport const open = () => new DatabaseSync(':memory:');\n", 'utf8');
+    const bypassBlocked = await runHarness(folder);
+    assert.notEqual(bypassBlocked.code, 0, bypassBlocked.output);
+    assert.match(bypassBlocked.output, /触发状态内核防旁路红线/);
+    await rm(badBypass, { force: true });
+
+    // 破坏性 DDL 红线：state-kernel.mjs 严禁无豁免执行 DROP TABLE / DROP COLUMN
+    const kernelPath = join(folder, 'mcp', 'shared', 'state-kernel.mjs');
+    const origKernel = await readFile(kernelPath, 'utf8');
+    await writeFile(kernelPath, `${origKernel}\nconst BAD_MIG = 'DROP TABLE recipes;';\n`, 'utf8');
+    const ddlBlocked = await runHarness(folder);
+    assert.notEqual(ddlBlocked.code, 0, ddlBlocked.output);
+    assert.match(ddlBlocked.output, /触发破坏性 DDL 红线/);
+    await writeFile(kernelPath, origKernel, 'utf8');
 
     const restored = await runHarness(folder);
     assert.equal(restored.code, 0, restored.output);

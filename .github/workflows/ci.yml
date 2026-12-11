@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -19,6 +20,9 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: ${{ github.event_name == 'pull_request' && 0 || 1 }}
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
@@ -29,21 +33,19 @@ jobs:
           node-version: ${{ matrix.node }}
           cache: 'pnpm'
 
-      - name: Install dependencies
-        run: pnpm install --frozen-lockfile --ignore-scripts
-
-      - name: Build & Typecheck
+      - name: Install root & MCP sub-package dependencies
         run: |
-          pnpm run build
-          pnpm run check
+          pnpm install --frozen-lockfile --ignore-scripts
+          pnpm run setup:deps
 
-      - name: Docs & Architectural Harness Gates
+      - name: Security audit (MCP production dependencies)
         run: |
-          pnpm run check:docs
-          pnpm run check:harness
+          npm --prefix mcp/browser_task audit --omit=dev --audit-level=high
+          npm --prefix mcp/computer_use audit --omit=dev --audit-level=high
 
-      - name: Run CLI, Harness & Update Tests
-        run: pnpm test
+      - name: Meta-gate check (PR governance & anti-bypass)
+        if: github.event_name == 'pull_request'
+        run: node scripts/check-meta-gate.mjs --base "origin/${{ github.base_ref }}"
 
-      - name: Run Shared & MCP Unit Suites
-        run: pnpm run test:mcp-unit
+      - name: Run unified verification suite
+        run: pnpm run verify

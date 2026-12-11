@@ -166,15 +166,11 @@ aap recipe list --json                 # Manage compiled zero-LLM deterministic 
 
 ```bash
 pnpm install --frozen-lockfile --ignore-scripts
-npm ci --prefix mcp/browser_task --ignore-scripts
-npm ci --prefix mcp/computer_use --ignore-scripts
-pnpm run build
-pnpm run check
-pnpm run check:docs
-pnpm run check:harness
-pnpm test
-pnpm run test:mcp-unit
+pnpm run setup:deps
+pnpm run verify
 ```
+
+`pnpm run setup:deps` installs locked MCP sub-package dependencies (`mcp/browser_task` and `mcp/computer_use`) with `--ignore-scripts`. `pnpm run verify` runs `check:node`, `build`, `check`, `check:docs`, `check:harness`, `test`, and `test:mcp-unit` in one reproducible command.
 
 ---
 

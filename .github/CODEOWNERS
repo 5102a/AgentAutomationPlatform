@@ -1,0 +1,25 @@
+# Default repository owner
+* @5102a
+
+# State & Safety Kernel (High-Risk Core — Strict Review Required)
+/mcp/shared/state-kernel.mjs @5102a
+/mcp/shared/cross-process-lease.mjs @5102a
+/mcp/shared/atomic-fs.mjs @5102a
+/mcp/hub.mjs @5102a
+/mcp/supervisor.mjs @5102a
+/mcp/browser_task/browser-task-guard.mjs @5102a
+/mcp/browser_task/web-dry-run.mjs @5102a
+/mcp/computer_use/safety-guard.mjs @5102a
+
+# Harness, Meta-Gate & CI Governance (Independent Governance Commits Only)
+/scripts/check-harness.mjs @5102a
+/scripts/check-meta-gate.mjs @5102a
+/scripts/check-docs.mjs @5102a
+/scripts/aap-bundle.mjs @5102a
+/.github/ @5102a
+/docs/control-partition.md @5102a
+/docs/harness.md @5102a
+
+# CLI & Release Engine
+/src/cli/ @5102a
+/package.json @5102a

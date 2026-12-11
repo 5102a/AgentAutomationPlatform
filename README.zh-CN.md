@@ -107,15 +107,11 @@ aap mcp config aap
 
 ```bash
 pnpm install --frozen-lockfile --ignore-scripts
-npm ci --prefix mcp/browser_task --ignore-scripts
-npm ci --prefix mcp/computer_use --ignore-scripts
-pnpm run build
-pnpm run check
-pnpm run check:docs
-pnpm run check:harness
-pnpm test
-pnpm run test:mcp-unit
+pnpm run setup:deps
+pnpm run verify
 ```
+
+`pnpm run setup:deps` 负责按锁文件安装 `mcp/browser_task` 与 `mcp/computer_use` 依赖（`--ignore-scripts`）；`pnpm run verify` 串联 `check:node`、`build`、`check`、`check:docs`、`check:harness`、`test` 与 `test:mcp-unit` 一键验收。
 
 ---
 

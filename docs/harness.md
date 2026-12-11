@@ -1,8 +1,8 @@
 # 工程 Harness 与上下文地图
 
-[知识库入口](README.md) · [现行架构](architecture.md) · [Agent 工作方法](agent-workflow.md) · [操作手册](operations.md)
+[知识库入口](README.md) · [控制分区与风险路由](control-partition.md) · [现行架构](architecture.md) · [Agent 工作方法](agent-workflow.md) · [操作手册](operations.md)
 
-本页定义 AAP 仓库的静态架构红线、按任务类型的读取地图与必须通过的验收命令。所有红线均由 [scripts/check-harness.mjs](../scripts/check-harness.mjs) 与 [scripts/check-docs.mjs](../scripts/check-docs.mjs) 在 CI 与本地强制执行。
+本页定义 AAP 仓库的静态架构红线、按任务类型的读取地图与必须通过的验收命令。所有红线均由 [scripts/check-harness.mjs](../scripts/check-harness.mjs)、[scripts/check-meta-gate.mjs](../scripts/check-meta-gate.mjs) 与 [scripts/check-docs.mjs](../scripts/check-docs.mjs) 在 CI 与本地强制执行。
 
 ## 一、五条不可逾越的架构简洁性红线
 
@@ -37,10 +37,8 @@
 ## 五、标准交付验收命令
 
 ```text
-pnpm run build
-pnpm run check
-pnpm run check:docs
-pnpm run check:harness
-pnpm test
-pnpm run test:mcp-unit
+pnpm run setup:deps
+pnpm run verify
 ```
+
+等价于依次执行：`check:node` → `build` → `check` → `check:docs` → `check:harness` → `test` → `test:mcp-unit`。PR 门禁还会自动运行 `node scripts/check-meta-gate.mjs --base origin/<base>` 校验防改闸与断言不退化。

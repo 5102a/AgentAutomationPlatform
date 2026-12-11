@@ -2291,6 +2291,154 @@ test('Hub browser_task forwards resident tab sessionId/keepSession/sessionTtlMs 
   } finally {
     await hub?.close().catch(() => {});
     kernel?.close?.();
-    await rm(dir, { recursive: true, force: true }).catch(() => {});
+    await rm(dir, { recursive: true, force: true });
   }
+});
+
+test('state-kernel historical schema snapshot upgrade and backup/restore round-trip preserve zero data loss', async t => {
+  const { copyFile } = await import('node:fs/promises');
+  const { DatabaseSync } = await import('node:sqlite');
+  const dir = await mkdtemp(path.join(tmpdir(), 'aap-kernel-snapshot-'));
+  const dbPath = path.join(dir, 'aap.db');
+  const backupPath = path.join(dir, 'aap.backup.db');
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  // 1. 构造历史旧版 aap.db 快照（不含 recipes JIT 扩展列与 approvals.grant_scope_json）并灌入历史业务行
+  const legacyDb = new DatabaseSync(dbPath);
+  legacyDb.exec(`
+    CREATE TABLE operations (
+      operation_id TEXT PRIMARY KEY,
+      domain TEXT NOT NULL,
+      target TEXT NOT NULL DEFAULT '',
+      binding_hash TEXT NOT NULL DEFAULT '',
+      state TEXT NOT NULL,
+      effect TEXT NOT NULL DEFAULT 'not_dispatched',
+      trace_id TEXT NOT NULL DEFAULT '',
+      late_replies_json TEXT NOT NULL DEFAULT '[]',
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
+    CREATE TABLE approvals (
+      approval_id TEXT PRIMARY KEY,
+      operation_id TEXT NOT NULL,
+      kind TEXT NOT NULL,
+      action_summary TEXT NOT NULL,
+      snapshot_hash TEXT NOT NULL DEFAULT '',
+      screenshot_path TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL,
+      decision TEXT NOT NULL DEFAULT '',
+      expires_at INTEGER NOT NULL,
+      created_at INTEGER NOT NULL,
+      decided_at INTEGER
+    );
+    CREATE TABLE recipes (
+      name TEXT PRIMARY KEY,
+      domain TEXT NOT NULL,
+      description TEXT NOT NULL DEFAULT '',
+      params_schema_json TEXT NOT NULL DEFAULT '{}',
+      steps_json TEXT NOT NULL,
+      assertions_json TEXT NOT NULL DEFAULT '[]',
+      version INTEGER NOT NULL DEFAULT 1,
+      success_count INTEGER NOT NULL DEFAULT 0,
+      failure_streak INTEGER NOT NULL DEFAULT 0,
+      disabled INTEGER NOT NULL DEFAULT 0,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
+    CREATE TABLE policy_rules (
+      rule_id TEXT PRIMARY KEY,
+      domain TEXT NOT NULL,
+      match_pattern TEXT NOT NULL,
+      action TEXT NOT NULL,
+      risk_level TEXT NOT NULL DEFAULT 'high',
+      description TEXT NOT NULL DEFAULT '',
+      enabled INTEGER NOT NULL DEFAULT 1,
+      updated_at INTEGER NOT NULL
+    );
+    CREATE TABLE kv_meta (
+      key TEXT PRIMARY KEY,
+      value_json TEXT NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
+  `);
+  const legacyTs = 1730000000000;
+  legacyDb.prepare(
+    'INSERT INTO operations VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+  ).run('op-legacy-01', 'browser', 'https://legacy.example.test/pay', 'bind_legacy', 'applied', 'applied', 'tr_01', '[{"status":200}]', legacyTs, legacyTs);
+  legacyDb.prepare(
+    'INSERT INTO approvals VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+  ).run('apr-legacy-01', 'op-legacy-01', 'sensitive_action', 'Legacy payment approval', 'snap_legacy', '', 'consumed', 'approve_once', legacyTs + 600_000, legacyTs, legacyTs + 1000);
+  legacyDb.prepare(
+    'INSERT INTO recipes VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+  ).run('legacy-checkout', 'browser', 'Historical checkout recipe', '{}', JSON.stringify([{ op: 'click', selector: '#confirm' }]), '[]', 2, 7, 0, 0, legacyTs, legacyTs);
+  legacyDb.close();
+
+  // 2. 使用当前 StateKernel 打开历史快照，验证无损升级与历史业务数据 100% 完整可读
+  const upgraded = openStateKernel({ dbPath });
+  const health = upgraded.inspectHealth();
+  assert.equal(health.ok, true);
+  assert.equal(health.tableCount, 5);
+  assert.equal(health.recoveredFromCorruption, false);
+
+  const opBefore = upgraded.getOperation('op-legacy-01');
+  assert.equal(opBefore?.effect, 'applied');
+  assert.equal(opBefore?.bindingHash, 'bind_legacy');
+  const aprBefore = upgraded.getApproval('apr-legacy-01');
+  assert.equal(aprBefore?.status, 'consumed');
+  assert.equal(aprBefore?.actionSummary, 'Legacy payment approval');
+  const recBefore = upgraded.getRecipe('legacy-checkout');
+  assert.equal(recBefore?.version, 2);
+  assert.equal(recBefore?.successCount, 7);
+  assert.deepEqual(recBefore?.steps, [{ op: 'click', selector: '#confirm' }]);
+  assert.equal(recBefore?.archived, false);
+
+  // 验证升级后的表结构已补齐新列（无损 ADD COLUMN）
+  upgraded.close();
+  const verifyColsDb = new DatabaseSync(dbPath);
+  const recipeCols = new Set(verifyColsDb.prepare('PRAGMA table_info(recipes)').all().map(c => c.name));
+  const approvalCols = new Set(verifyColsDb.prepare('PRAGMA table_info(approvals)').all().map(c => c.name));
+  assert.ok(recipeCols.has('origin') && recipeCols.has('skeleton_hash') && recipeCols.has('archived'));
+  assert.ok(approvalCols.has('grant_scope_json'));
+  verifyColsDb.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+  verifyColsDb.close();
+
+  // 3. 双恢复演练 A：备份 -> 变更后从备份精确回滚 -> 验证历史数据零丢失
+  await copyFile(dbPath, backupPath);
+  const mutated = openStateKernel({ dbPath });
+  mutated.saveRecipe({ name: 'temp-rollout-recipe', domain: 'desktop', steps: [{ action: 'click', x: 10, y: 20 }] });
+  assert.ok(mutated.getRecipe('temp-rollout-recipe'));
+  mutated.close();
+
+  // 清理 WAL/SHM 后还原备份
+  await rm(`${dbPath}-wal`, { force: true });
+  await rm(`${dbPath}-shm`, { force: true });
+  await copyFile(backupPath, dbPath);
+
+  const restoredA = openStateKernel({ dbPath });
+  assert.equal(restoredA.getRecipe('temp-rollout-recipe'), null);
+  assert.equal(restoredA.getOperation('op-legacy-01')?.effect, 'applied');
+  assert.equal(restoredA.getApproval('apr-legacy-01')?.status, 'consumed');
+  assert.equal(restoredA.getRecipe('legacy-checkout')?.successCount, 7);
+  restoredA.close();
+
+  // 4. 双恢复演练 B：模拟磁盘坏库 -> 自动隔离 .corrupt.* 重建 -> 再次从备份恢复全部历史记录
+  await rm(`${dbPath}-wal`, { force: true });
+  await rm(`${dbPath}-shm`, { force: true });
+  await writeFile(dbPath, 'CORRUPT_SQLITE_BYTES_FOR_RECOVERY_DRILL', 'utf8');
+  const quarantined = openStateKernel({ dbPath });
+  assert.equal(quarantined.inspectHealth().recoveredFromCorruption, true);
+  assert.equal(quarantined.getRecipe('legacy-checkout'), null);
+  quarantined.close();
+  const dirFiles = await readdir(dir);
+  assert.ok(dirFiles.some(name => name.includes('.corrupt.')), 'corrupt DB must be quarantined rather than silently deleted');
+
+  await rm(`${dbPath}-wal`, { force: true });
+  await rm(`${dbPath}-shm`, { force: true });
+  await copyFile(backupPath, dbPath);
+  const restoredB = openStateKernel({ dbPath });
+  assert.equal(restoredB.inspectHealth().recoveredFromCorruption, false);
+  assert.equal(restoredB.getOperation('op-legacy-01')?.traceId, 'tr_01');
+  assert.equal(restoredB.getApproval('apr-legacy-01')?.decision, 'approve_once');
+  assert.equal(restoredB.getRecipe('legacy-checkout')?.version, 2);
+  restoredB.close();
 });
