@@ -1,0 +1,97 @@
+# AAP Computer Use 能力规格与端到端评测规范
+
+[返回知识库](README.md) · [MCP 目录](../mcp/README.md) · [Browser Use 能力规格](browser-use-spec.md)
+
+## 1. 定位与边界
+
+`aap_computer_use`（源码位于 [mcp/computer_use](../mcp/computer_use/mcp.json)）面向**本机原生桌面应用与跨应用 GUI 自动化**，与面向浏览器的 `aap_browser_use` 互补。
+
+核心设计原则（对齐 Browser Use 演进路线）：
+1. **无头/零编译工具链原生后端**：Node.js MCP 协议层 + 常驻 NDJSON over stdio 原生 Helper（Windows 使用内置 `.NET Framework 4.x csc.exe` 编译 [DesktopHelper.cs](../mcp/computer_use/helper-win/DesktopHelper.cs)；macOS 使用 Rust Helper [protocol.rs](../mcp/computer_use/helper/src/protocol.rs)；Linux 沿用同一协议契约）。
+2. **后台优先、语义优先**：优先基于 UI Automation / Accessibility 语义树读取控件状态（`toggleState`、`isSelected`、`expandCollapseState`、`rangeValue`、`automationId`）并用 `ax_press` / `ax_set_value`（含 `RangeValuePattern`）静默驱动，必要时再回退物理键鼠。
+3. **平台感知**：自动识别 `win32` / `darwin` / `linux`，在系统提示词与快捷键示例上区分 `ctrl` 与 `cmd`。
+4. **验收产物齐备**：支持 `desktop_inspect` / `annotate` 编号 UI 缺陷标注 PNG、归一化 `region` ROI 局部裁剪，以及 `recordVideo` 窗口/区域动态录屏（整段恒定倍速 MP4/HTML 回放 + 同帧同步虚拟光标/点击光圈 + 可配置操作/按键 HUD）。
+5. **全链路统一 Trace 回捞**：`desktop_windows`、`desktop_inspect`、`desktop_act`、`desktop_batch`、`desktop_task`、`desktop_guide` 统一落盘明细 `.jsonl` 并通过 `mcp/shared/trace-index.mjs` 追加写入 `traces/index.jsonl`，支持 `desktop_trace` 按 `traceId` 读取或省略 `traceId` 按工具/失败筛选回捞。
+
+## 2. MCP 工具契约（7 项核心工具）
+
+- **并发隔离与健壮性**：`desktop_task`（非只读）与物理键鼠 `desktop_act` 通过服务端桌面独占互斥租约串行保护（超时返回结构化 `DESKTOP_BUSY`），Windows 原生 Helper 按 `windowId` 分桶隔离 `A11yCache`（跨窗口 `desktop_inspect` 不清空在途任务控件引用），单次 UIA 遍历受时间预算保护并在无缩放/无叠加截屏时走免重绘快速编码；
+- **流式 VLM、进度心跳与统一自愈**：`desktop_task` 复用 `mcp/shared/messages-client.mjs`（SSE 流式、首事件/空闲超时、429/5xx 退避重试），每步及周期发送 `notifications/progress` 心跳，错误回执统一携带 `recovery: { mode, action }`。
+
+| 工具 | 内部子模型 | 能力与新增特性 |
+| --- | --- | --- |
+| `desktop_windows` | 无 | 查询多屏拓扑、DPI、可见窗口、前景应用与系统权限。macOS 上显式传 `promptPermissions: true` 请求下一项权限。写入统一 Trace 索引。 |
+| `desktop_inspect` | 无 | 全屏/单窗截屏 + 语义 A11y 树（含 `toggleState`/`isSelected`/`expandCollapseState`/`rangeValue`），支持 `includeOcr`（Windows 原生 `Windows.Media.Ocr` / macOS Vision OCR）、`region`（0..1000 裁剪）与 `annotations`（编号 `bug`/`warning`/`ok`/`info` 标注） |
+| `desktop_act` | 无 | 单步确定性动作，支持键鼠、剪贴板（`clipboard_read`/`clipboard_write`）、窗口生命周期（`move/resize/minimize/maximize/restore/close_window`）、连续绘画与游戏原语（`drag_path`/`mouse_down`/`mouse_up`/`mouse_move_relative`/`key_down`/`key_up`/`key_hold`+`useScanCode`）、桌面显露（`show_desktop`）及纯视觉等待（`wait_for_settle`/`wait_for_visual`），接入 `state-kernel.mjs` 策略拦截与幂等账本 |
+| `desktop_batch` | 无 | 按给定步骤序列或已沉淀命名配方（`aap recipe`）零模型批处理执行确定性动作，首错即停并接入策略门禁与幂等账本 |
+| `desktop_task` | 有（Anthropic Messages 兼容，默认 `claude-sonnet-4-5`） | 自治闭环，支持 `groundingMode: "auto" \| "a11y" \| "vision" \| "hybrid"`、`showIndicator`（默认 `true`，顶部置顶状态条 + 红色「停止退出」按钮 + 全局 `Ctrl+Alt+F12` 随时手动中断）、多屏切换（`switch_display`）、`show_desktop`、`drag_path`、`key_hold`、`mouse_move_relative`、`wait_for`（含 `visual_change`/`visual_settle`）、`clipboard`、`window_manage`、`annotate`、`recordVideo` |
+| `desktop_guide` | 无 | 屏幕高亮引导（零注入请人类亲手点击/输入敏感或受限步骤，支持 `show`/`clear`） |
+| `desktop_trace` | 无 | 传入 `traceId` 读取单次脱敏事件与耗时拆解；**省略 `traceId`** 从 `traces/index.jsonl` 列表回捞最近轨迹（支持 `tool` 与 `onlyFailed` 过滤） |
+
+### macOS 桌面权限
+
+1. 在实际使用 AAP 的同一客户端运行 `aap_discover({ topic: "windows" })`，独立 Computer Use MCP 使用 `desktop_windows({})`。分别查看 `permissions.accessibilityTrusted` 和 `permissions.screenRecordingGranted`。这一步只做权限预检。
+2. 用户明确要开始引导时，在同一调用上加 `promptPermissions: true`。两项都缺时先请求「辅助功能」。辅助功能就绪后再次显式调用，请求「屏幕与系统音频录制」。每次使用 macOS 原生请求，随后按需打开对应设置页。
+3. 由用户在「系统设置 → 隐私与安全性」开启 macOS 提示或对应列表中确认的应用。Orca Agents 桌面路径实测两项权限均归属 Orca 的 `com.stablyai.orca`，它与正式安装的 Orca 共用签名身份。其他宿主以各自的系统提示和列表为准。
+4. 每次修改后去掉 `promptPermissions`，在同一客户端回验。开关已开但结果仍为 `false` 时，重连原 MCP 客户端再验。macOS 如提示退出并重新打开应用，先按提示操作，再重连并回验。辅助功能可以用 AX-only 检查验证，录屏可以用一次截图验证。
+
+也可从目标启动环境运行 `node mcp/computer_use/setup-macos.mjs --wait`，等待辅助功能生效后继续引导缺失的录屏权限。终端和 MCP 客户端可能被系统归属为不同应用。
+
+## 3. 动态录屏（`recordVideo`）契约
+
+与 `aap_browser_use` 保持同一套用户心智与参数风格：
+- `mode`: `"auto"`（默认，覆盖任务全程）或 `"manual"`（由模型按需调用 `recording({ action: "start" | "stop" | "status" })` 分段录制）。
+- `speed`: `"auto"`（默认按有效活动时长自动挑选 1x / 1.5x / 2x / 2.5x **整段恒定倍速**）或 `0.25..8` 显式倍率，不出现局部忽快忽慢导致动效失真。
+- `trimIdle`（默认 `true`）与 `maxIdleGapMs`（默认 `1500`，允许 `0` 关闭或 `300..15000`）：保留操作前后边界缓冲与显著画面变化，把超长模型思考静帧段保留过程检查点并平滑压缩至 ~1.5s（不粗暴丢弃过程画面，压缩后 `<18s` 保持 1x 原速）；设 `trimIdle: false` 或 `maxIdleGapMs: 0` 可输出原始全时长。
+- `showCursor`（默认 `true`）：在录制帧上**同帧绘制**虚拟鼠标箭头与同步点击波纹光圈（左键蓝、右键紫、双击/拖拽琥珀），彻底消除光标与光圈不同步。
+- `showActionHud`（默认 `true`）：在底部居中显示当前操作与按键胶囊（如 `Left Click`、`Right Click`、`Key: ctrl+k`、`Type: ...`）。
+- `region`（可选）：0..1000 归一化区域裁剪，契合目标窗口或局部区域。
+- 编码器：优先调用本机 `ffmpeg`（`windowsHide: true`）输出 `+faststart` H.264 MP4；无 `ffmpeg` 时自动降级输出自包含 HTML 帧回放页。
+
+## 4. 三端适配与验收状态
+
+macOS 的窗口定向 AX 读取和动作覆盖同一遍历深度。显式窗口输入以 AX 焦点和可验证的窗口归属为准，同进程的工具栏或其他窗口不能替代目标窗口。
+
+| 平台 | Helper 实现 | 前置条件 | 当前验收状态 |
+| --- | --- | --- | --- |
+| Windows | `helper-win/DesktopHelper.cs`（内置 `.NET 4.x csc.exe` 零依赖编译） | 已解锁的交互式桌面会话；操作提权窗口需匹配权限 | Helper 编译、NDJSON 协议、离线全工具 E2E（含录屏/标注/剪贴板/窗口管理/Trace 索引）与 65 条原生 WinForms 真机基准已实机验收 |
+| macOS | `helper/` Rust 二进制（CoreGraphics / AXUIElement / Vision OCR） | 系统「辅助功能」与「屏幕录制」授权 | 基础协议、A11y 统一错误码与剪贴板已实现；窗口管理/标注叠加待 macOS 实机补齐与验收 |
+| Linux | 预留同协议 `DesktopBackend` | X11 / Wayland 桌面会话与 AT-SPI | 待实现与实机验收 |
+
+## 5. 分层端到端基准套件（`mcp/computer_use/benchmarks/`）
+
+题库包含 [65 条 Windows 原生桌面任务](../mcp/computer_use/benchmarks/tasks.json)，覆盖 9 个大类、17 个小类。每个小类均含低、中、高三档，验证 51/51 个分类槽。低档通常验证一个界面动作或状态，中档连接多个操作或状态，高档验证多阶段恢复、跨窗口交接或多份独立证据。
+
+| 大类 | 小类 | 任务示例 |
+| --- | --- | --- |
+| 结构化与视觉感知 | 控件与窗口语义、纯视觉与画布读回 | 分别读出两个窗口的动态参照、在绘图画布识别并标注运行时印记 |
+| 表单与输入控件 | 字段联动与提交、键鼠与界面交互 | 邮箱校验失败后重新提交、日期与容量、父子控件解锁和复位 |
+| 桌面数据操作 | 表格筛选排序与编辑、树形导航与节点维护 | 原生表格排序与非法单元格值恢复、树节点改名并归档 |
+| 文档与本地文件 | 富文本查改与格式、原生文件对话框与保存 | 文档查找、撤销、加粗后保存 RTF、拒绝覆盖源文件后另存 |
+| 异步与状态恢复 | 后台任务等待取消与重试、模态与编辑状态恢复 | 取消在途同步并重试、继续编辑后再次确认放弃草稿 |
+| 窗口、显示与跨窗口协作 | 窗口生命周期与多屏、跨窗口交接与读回 | 最大化、还原与调整边界，跨独立进程交接动态码 |
+| 验收证据与产物 | 截图标注与录屏证据、可落盘产物与综合验收 | 导出真实 CSV、画布图像与截图标注双证据 |
+| 画布与交互场景 | 绘制变更与撤销、视图和连续输入控制 | 画笔颜色、撤销笔迹、画布缩放、原生键盘输入 |
+| 原子操作与安全边界 | 权限取消与只读防护 | 敏感窗口防护、只读文档、审批草稿取消与无文件副作用 |
+
+[原生夹具](../mcp/computer_use/benchmarks/FixtureApp.cs)及[新增工作流窗口](../mcp/computer_use/benchmarks/WorkflowFixture.cs)使用实际 WinForms 控件、Windows 文件对话框、剪贴板和独立窗口。业务输入使用合成数据，每个窗口的文件读写置于自己的临时目录。[运行器](../mcp/computer_use/benchmarks/run.mjs)使用窗口控件事件产生的状态、实际落盘文件、动态读回值、截图格式或窗口边界判定通过。仅模型报告完成无法通过新增用例。
+
+历史 [24 条基线](../mcp/computer_use/benchmarks/baseline.json)保留原始 ID 和评测记录。新增场景当前以 Windows WinForms 为实机入口，macOS 和 Linux 复用任务分类与可观察验收口径，各自的原生场景和实机通过结果需要分别验证。
+
+### 原生窗口与观测契约
+
+Windows Helper 可通过窗口条目的可选字段 `ownerWindowId` 报告实际的窗口所属关系。任务在同一进程的所属模态窗口取得焦点后观察该窗口，关闭后回到原窗口。未报告归属时沿用显式窗口绑定。macOS 的辅助功能及窗口截图由现有原生后端提供，Linux 后端当前仍返回不支持能力，均不借用未经证实的窗口关系。
+
+模型观察的历史控件清单随对应旧截图折叠，同一响应中的最新观察和各动作回执仍保留。动作或观察用尽步骤预算后，只允许根据已有证据调用一次完成确认。
+
+最后一批动作可附带完成答复及精确结果校验。同一窗口的新辅助功能树证实所有条件且至少一项从不满足变为满足时，本地结束任务并省去结束截图。证据不足时仍返回新观察。取证时窗口关闭或切换会重新识别所属窗口并仅重试观察一次，已发出的动作无需重放。Windows 标注截图由原生绘制计数和实际落盘 PNG 共同出具回执。保存标注是最后一项要求时，可用回执直接完成。需要视觉判定或绘制计数缺失时，模型读取同一张落盘图。
+
+常用命令：
+```powershell
+# 1. 离线回归与协议校验（无需解锁桌面）
+pnpm run test:computer-mcp
+node mcp/computer_use/benchmarks/run.mjs --validate-only
+
+# 2. 在已解锁的 Windows 交互式桌面运行真机端到端基准并检查已登记用例
+node mcp/computer_use/benchmarks/run.mjs --pass-k 1 --check-baseline
+```

@@ -1,0 +1,46 @@
+# 工程 Harness 与上下文地图
+
+[知识库入口](README.md) · [现行架构](architecture.md) · [Agent 工作方法](agent-workflow.md) · [操作手册](operations.md)
+
+本页定义 AAP 仓库的静态架构红线、按任务类型的读取地图与必须通过的验收命令。所有红线均由 [scripts/check-harness.mjs](../scripts/check-harness.mjs) 与 [scripts/check-docs.mjs](../scripts/check-docs.mjs) 在 CI 与本地强制执行。
+
+## 一、五条不可逾越的架构简洁性红线
+
+1. **依赖红线**：根 [package.json](../package.json) 严禁引入 `pg`、`fastify`、`@fastify/static`、ORM 或向量库且运行时 `dependencies = 0`；[mcp/shared/](../mcp/shared/) 与 [src/cli/](../src/cli/) 只允许 `node:*` 标准库或相对导入。
+2. **有状态面红线**：权威嵌入式数据库仅限 [mcp/shared/state-kernel.mjs](../mcp/shared/state-kernel.mjs) 单文件 `node:sqlite` WAL 且建表数 `<= 5`；严禁重引入重型服务端或数据库迁移目录。
+3. **AI 上下文税红线**：[skills/aap/SKILL.md](../skills/aap/SKILL.md) 体积 `<= 12 KB`，且必须覆盖当前全部公开 MCP 工具与 CLI 命令域（防上下游漂移）。
+4. **薄 CLI 规模棘轮**：[src/cli/](../src/cli/) 生产代码总行数 `<= 3,800` 行，严禁重造服务端编排或本地记忆库。
+5. **打包同步与零常驻红线**：[scripts/aap-bundle.mjs](../scripts/aap-bundle.mjs) 必须同步包含 `mcp/hub.mjs`、`mcp/supervisor.mjs`、`mcp/shared`、`mcp/catalog.mjs`、`mcp/clients.mjs`；空闲态常驻后台进程为 `0`。
+
+## 二、按任务类型快速导航
+
+| 任务类型 | 先读这些文件 | 必跑验证命令 |
+| --- | --- | --- |
+| 改动 Browser Use / Computer Use MCP | [mcp-and-benchmark](../.agents/skills/mcp-and-benchmark/SKILL.md)、[mcp/README.md](../mcp/README.md)、[browser-use-spec.md](browser-use-spec.md)、[computer-use-spec.md](computer-use-spec.md) | `pnpm run test:mcp-unit`、`pnpm run test:browser-mcp`、`pnpm run test:computer-mcp` |
+| 改动共享可靠性或状态内核 | [mcp/shared/state-kernel.mjs](../mcp/shared/state-kernel.mjs)、[mcp/shared/cross-process-lease.mjs](../mcp/shared/cross-process-lease.mjs)、[mcp/shared/atomic-fs.mjs](../mcp/shared/atomic-fs.mjs)、[mcp/hub.mjs](../mcp/hub.mjs) | `pnpm run test:mcp-unit`、`pnpm run check:harness` |
+| 改动极简 CLI / 热更新 / 体检 | [src/cli/index.ts](../src/cli/index.ts)、[src/cli/update-engine.ts](../src/cli/update-engine.ts)、[src/cli/commands/doctor.ts](../src/cli/commands/doctor.ts) | `pnpm run build && pnpm run check && pnpm test` |
+| 正式发版、本机热切或回滚 | [release-and-rollback](../.agents/skills/release-and-rollback/SKILL.md)、[scripts/aap-bundle.mjs](../scripts/aap-bundle.mjs) | `pnpm run check:docs && pnpm run check:harness && pnpm test` |
+| 改动 Windows 无黑框隐藏链 | [scripts/windows.pyw](../scripts/windows.pyw)、[mcp/stdio.pyw](../mcp/stdio.pyw)、[tests/windows-tree.test.ts](../tests/windows-tree.test.ts) | `pnpm test`（含 `windows-tree.test.ts`） |
+
+## 三、Windows 无控制台执行契约
+
+- 所有 Node 子进程必须设置 `windowsHide: true`，原生程序使用绝对路径与参数数组，禁止经 `cmd.exe` / shell 拼接命令。
+- 需要进程树强杀或无黑框代理时走 [scripts/windows.pyw](../scripts/windows.pyw)（`exec-argv` / `media-argv` / `tree-argv`）或 [mcp/stdio.pyw](../mcp/stdio.pyw)。
+
+## 四、仓库级 Skills 索引
+
+| Skill | 路径 | 职责 |
+| --- | --- | --- |
+| `mcp-and-benchmark` | [.agents/skills/mcp-and-benchmark/SKILL.md](../.agents/skills/mcp-and-benchmark/SKILL.md) | MCP 开发、热重载、无黑框隐藏链与 65+65 Benchmark |
+| `release-and-rollback` | [.agents/skills/release-and-rollback/SKILL.md](../.agents/skills/release-and-rollback/SKILL.md) | 统一打包、GitHub Releases 发版、本机热切与回滚 |
+
+## 五、标准交付验收命令
+
+```text
+pnpm run build
+pnpm run check
+pnpm run check:docs
+pnpm run check:harness
+pnpm test
+pnpm run test:mcp-unit
+```

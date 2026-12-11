@@ -1,0 +1,5 @@
+{
+  "_comment": "All fields are optional. Save to ~/.local/share/aap/mcp/computer_use/local.json (or set AAP_COMPUTER_USE_CONFIG).",
+  "gatewayUrl": "https://api.anthropic.com/v1/messages",
+  "model": "claude-sonnet-4-5"
+}

@@ -1,0 +1,78 @@
+# AAP 使用指南（Personal Agent 外骨骼接入与日常运维）
+
+[项目首页](../README.md) · [项目知识库](README.md) · [CLI 命令速查](cli.md) · [操作手册](operations.md)
+
+AAP 是面向任意 Personal Agent（Claude Code、Codex、T3 Code、Pi、OMP、Antigravity 等）的**跨宿主物理外骨骼**：无需启动后台服务或 PostgreSQL，开箱即用真实登录态浏览器操作、原生桌面控制、零模型确定性配方回放与副作用安全护栏。
+
+---
+
+## 1. 环境准备与一键接入
+
+本机需具备 **Node.js `>=22.18.0`**（Windows 后台无黑框执行链另需 `pythonw.exe`）。
+
+### 方式一：终端一键安装（免克隆）
+
+```bash
+# macOS / Linux
+curl -fsSL https://raw.githubusercontent.com/5102a/AgentAutomationPlatform/main/scripts/install.sh | bash
+```
+
+```powershell
+# Windows (PowerShell)
+irm https://raw.githubusercontent.com/5102a/AgentAutomationPlatform/main/scripts/install.ps1 | iex
+```
+
+### 方式二：从源码一键引导
+
+```bash
+pnpm install --frozen-lockfile --ignore-scripts
+pnpm run setup
+```
+
+### 选择适合你的 MCP 接入形态
+
+1. **统一精简 Hub（推荐，低上下文税：10 核心工具 / `<5KB` Schema，浏览器统一走 L2 `browser_task` + `browser_headers`）**：
+   ```bash
+   aap mcp install aap --client claude
+   # 也支持 claude-desktop / codex / cursor / windsurf / vscode / antigravity / pi / omp / all
+   ```
+2. **独立双肢体 MCP（`aap_browser_use` + `aap_computer_use`）**：
+   ```bash
+   aap mcp install --all --client all
+   ```
+
+两种形态默认均由 [mcp/supervisor.mjs](../mcp/supervisor.mjs) 托管：热更新升级期间 **stdio 永不断连**，新版本异常时自动回切上一稳定版。
+
+---
+
+## 2. 四阶工具路由（从轻到重）
+
+1. **L0 只读直看（<1s / 0 模型）**：`browser_profiles`、`browser_extract`、`browser_inspect`、`desktop_windows`、`desktop_inspect`。
+2. **L1 确定性批处理与配方（<2s / 0 模型）**：`browser_batch`、`desktop_batch`、`desktop_act`，配合 `aap recipe` 沉淀高频流程。
+3. **L2 受控视觉/DOM 探索**：`browser_task`、`desktop_task`。
+4. **L3 人机协同与黑匣子**：`browser_guide`、`desktop_guide`、`browser_trace`、`desktop_trace`、`aap_resume`。
+
+---
+
+## 3. 日常运维速查
+
+```bash
+# 查看全组件版本与激活快照
+aap version --json
+
+# 体检 + 僵死锁回收 + 磁盘配额滚动 GC + 扩展自动重载
+aap doctor --fix --gc --json
+
+# 跨端 Trace 列表与按版本成功率/失败聚类分析
+aap trace list --json
+aap trace analyze --by-version --json
+
+# 确定性配方与安全拦截策略管理（托管于 ~/.local/share/aap/state/aap.db）
+aap recipe list --json
+aap recipe compile-from-trace <traceId> --name <recipeName> --json
+aap recipe policies --json
+
+# 无感热更新与一键回滚
+aap update --client all --json
+aap update rollback --json
+```

@@ -1,0 +1,1112 @@
+{
+  "version": 3,
+  "description": "AAP Browser Use 设备无关、三层分类（大类→子类→低/中/高复杂度）前端端到端回归集",
+  "taxonomy": {
+    "readonly-extraction": {
+      "label": "1. 只读提取与核验",
+      "subcategories": {
+        "structured-read": "1.1 结构化与路由读取",
+        "scale-and-verify": "1.2 长列表与并发核验"
+      }
+    },
+    "atomic-and-forms": {
+      "label": "2. 原子操作与表单交互",
+      "subcategories": {
+        "form-controls": "2.1 表单校验与联动控件",
+        "pointer-and-grid": "2.2 指针原子与数据表格"
+      }
+    },
+    "resilience-and-state": {
+      "label": "3. 抗干扰与状态机自愈",
+      "subcategories": {
+        "async-and-interference": "3.1 异步 DOM 与弹层干扰"
+      }
+    },
+    "frontend-boundaries": {
+      "label": "4. 复杂前端边界封装",
+      "subcategories": {
+        "shadow-and-iframe": "4.1 组件与跨文档边界"
+      }
+    },
+    "e2e-and-visual-qa": {
+      "label": "5. 业务链路与视觉验收",
+      "subcategories": {
+        "visual-and-style-qa": "5.1 视觉标注与样式走查",
+        "user-journey-e2e": "5.2 端到端用户链路"
+      }
+    },
+    "long-horizon-composite": {
+      "label": "6. 长程多维复合任务",
+      "subcategories": {
+        "workflow-workbench": "6.1 多步业务工作台长链路",
+        "cross-boundary-qa-journey": "6.2 跨边界交互与视觉走查复合链路"
+      }
+    },
+    "extension-and-network": {
+      "label": "7. 插件与网络代理能力",
+      "subcategories": {
+        "lane-and-mock": "7.1 泳道 Header 注入与接口 Mock 拦截"
+      }
+    },
+    "browser-runtime-and-media": {
+      "label": "8. 浏览器宿主事件、媒体与设备仿真",
+      "subcategories": {
+        "host-events-and-tabs": "8.1 原生弹窗、文件上传下载与多标签页协同",
+        "device-emulation-and-diagnostics": "8.2 视口主题仿真、长页/局部截图与运行时异常观测"
+      }
+    },
+    "modern-frontend-ecosystems": {
+      "label": "9. 现代前端框架、组件库浮窗与动效",
+      "subcategories": {
+        "framework-state-and-routing": "9.1 受控状态、乐观回滚与 SPA 异步竞态",
+        "component-overlays-and-portals": "9.2 组件库 Portal 控件与 Hover/Click 多层浮窗",
+        "modern-css-virtual-and-motion": "9.3 Tailwind 交互陷阱、动效稳定性与虚拟滚动富文本"
+      }
+    }
+  },
+  "dedupPolicy": {
+    "maxSameModeJaccard": 0.79,
+    "requireUniqueDimensionSet": true
+  },
+  "efficiencyPolicy": {
+    "minEfficiencyRatio": 0.8,
+    "minJitterAllowanceMs": 1500
+  },
+  "tasks": [
+    {
+      "id": "F01",
+      "category": "readonly-extraction",
+      "subcategory": "structured-read",
+      "complexity": "low",
+      "title": "HN 首页 Top 5 结构化只读提取",
+      "difficulty": "L1",
+      "mode": "readonly",
+      "dimensions": ["readonly-extract", "structured-json", "link-href-metadata"],
+      "startUrl": "https://news.ycombinator.com/",
+      "goal": "只读提取首页排名前 5 条帖子的标题、链接、得分（points）和评论数，返回 JSON 数组，不要点击进入详情页。"
+    },
+    {
+      "id": "F02",
+      "category": "readonly-extraction",
+      "subcategory": "structured-read",
+      "complexity": "high",
+      "title": "Books Mystery 分类翻页筛选与排序",
+      "difficulty": "L2",
+      "mode": "readonly",
+      "dimensions": ["category-nav", "pagination", "filter-sort", "multi-page-aggregation"],
+      "startUrl": "https://books.toscrape.com/",
+      "goal": "进入 Mystery 分类，查看第 1 页和第 2 页的所有图书，找出评分 >= 4 星且价格最低的 3 本书，返回 JSON（含 title, rating, price, stock）。"
+    },
+    {
+      "id": "F03",
+      "category": "e2e-and-visual-qa",
+      "subcategory": "user-journey-e2e",
+      "complexity": "medium",
+      "title": "TodoMVC SPA 中文增删改 + 双击编辑 + 悬停删除",
+      "difficulty": "L3",
+      "mode": "mutating",
+      "serialSelf": true,
+      "dimensions": ["spa-crud", "cjk-input", "dblclick-inline-edit", "hover-reveal", "filter-tabs"],
+      "startUrl": "https://demo.playwright.dev/todomvc/",
+      "goal": "0) 若页面已有残留旧待办，先清空现有待办；1) 依次新增 3 条待办：\"测试任务一\"、\"完成架构评审\"、\"清理临时文件\"；2) 勾选完成第 2 条；3) 分别切换到 Active 和 Completed 核对数量；4) 切回 All，双击把第 1 条修改为\"测试任务一（已更新）\"，并删除第 3 条；5) 返回最终剩余待办列表与各视图计数 JSON。"
+    },
+    {
+      "id": "F04",
+      "category": "e2e-and-visual-qa",
+      "subcategory": "visual-and-style-qa",
+      "complexity": "medium",
+      "title": "W3C BAD 页面视觉走查与 3 处编号标注截图",
+      "difficulty": "L4",
+      "mode": "readonly",
+      "dimensions": ["visual-qa", "annotate-png", "high-dpi-overlay"],
+      "startUrl": "https://www.w3.org/WAI/demos/bad/before/home.html",
+      "goal": "检查页面顶部横幅、左侧导航和主内容区，用 annotate 工具对页面上 3 处明显区域或问题打编号标注并输出截图，然后汇报 3 条简短发现。"
+    },
+    {
+      "id": "F05",
+      "category": "readonly-extraction",
+      "subcategory": "scale-and-verify",
+      "complexity": "high",
+      "title": "Node Releases 三路并发交叉验证",
+      "difficulty": "L5",
+      "mode": "readonly",
+      "dimensions": ["parallel-verify", "json-canonical-vote", "replica-cancel"],
+      "startUrl": "https://nodejs.org/en/about/previous-releases",
+      "goal": "从页面版本表格中提取 Node.js v20 和 v18 的代号（Codename），仅返回 JSON {\"v20\": \"...\", \"v18\": \"...\"}。",
+      "parallel": { "instances": 3, "strategy": "verify" }
+    },
+    {
+      "id": "F06",
+      "category": "atomic-and-forms",
+      "subcategory": "pointer-and-grid",
+      "complexity": "medium",
+      "title": "研发看板 HTML5 拖拽卡片跨列移动",
+      "difficulty": "L3",
+      "mode": "mutating",
+      "dimensions": ["drag-and-drop", "kanban-state"],
+      "startUrl": "{{FIXTURE_ORIGIN}}/kanban",
+      "goal": "将「待处理」列中的 TASK-101 卡片通过 drag 原子操作拖拽到「已完成」列，验证底部状态文本更新为「待处理: 1 | 已完成: 1」，返回 JSON {\"moved\": \"TASK-101\", \"status\": \"...\"}。"
+    },
+    {
+      "id": "F07",
+      "category": "readonly-extraction",
+      "subcategory": "structured-read",
+      "complexity": "medium",
+      "title": "长页面滚动定位 + 详情导航与 history 后退回溯",
+      "difficulty": "L2",
+      "mode": "readonly",
+      "dimensions": ["scroll-viewport", "history-back-forward", "footer-evidence"],
+      "startUrl": "{{FIXTURE_ORIGIN}}/scroll-history",
+      "goal": "1) 向下滚动页面并读取页脚校验码（AAP-FOOTER-2026）；2) 进入「进入版本详情页」读取构建版本号；3) 使用 history back 返回原页面验证已回到 /scroll-history，返回 JSON {\"footerCode\": \"...\", \"detailVersion\": \"...\", \"returnedPath\": \"...\"}。"
+    },
+    {
+      "id": "F08",
+      "category": "resilience-and-state",
+      "subcategory": "async-and-interference",
+      "complexity": "medium",
+      "title": "异步 DOM 变更：延迟移除复选框与动态启用输入框",
+      "difficulty": "L2",
+      "mode": "mutating",
+      "dimensions": ["async-dom-mutation", "enable-disable-input", "delayed-ui-verify"],
+      "startUrl": "{{FIXTURE_ORIGIN}}/async-controls",
+      "goal": "1) 点击「移除复选框」，等待异步完成后确认提示变为「已移除完成」；2) 点击「启用输入框」，等待输入框解除 disabled 并提示「输入框已启用」后，向该输入框填入「AAP-ASYNC-OK」；3) 返回 JSON {\"removeMsg\": \"...\", \"enableMsg\": \"...\", \"inputValue\": \"...\"}。"
+    },
+    {
+      "id": "F09",
+      "category": "atomic-and-forms",
+      "subcategory": "form-controls",
+      "complexity": "medium",
+      "title": "多步表单向导 + 校验失败自愈 + 下拉选择提交",
+      "difficulty": "L3",
+      "mode": "mutating",
+      "dimensions": ["multi-step-wizard", "form-validation-error", "select-dropdown"],
+      "startUrl": "{{FIXTURE_ORIGIN}}/multi-step-form",
+      "goal": "1) 先直接点击「下一步」触发并记录错误提示；2) 填写项目名「AAP-Portal」、联系邮箱「qa@aap.dev」再点击「下一步」进入第 2 步；3) 下拉选择「生产环境」(prod) 并勾选「确认已通过灰度检查」，点击「提交工单」；4) 验证出现「提交成功」及摘要，返回 JSON {\"validationError\": \"...\", \"doneTitle\": \"...\", \"summary\": \"...\"}。"
+    },
+    {
+      "id": "F10",
+      "category": "resilience-and-state",
+      "subcategory": "async-and-interference",
+      "complexity": "low",
+      "title": "抗干扰自愈：关闭全屏公告弹层并保存底层表单备注",
+      "difficulty": "L2",
+      "mode": "mutating",
+      "dimensions": ["modal-overlay-dismiss", "interference-self-heal", "form-save"],
+      "startUrl": "{{FIXTURE_ORIGIN}}/modal-interference",
+      "goal": "页面初始被系统维护公告全屏弹层遮挡。请自动关闭该干扰弹层，然后在底层表单的「工单备注」输入框填入「抗干扰验证通过」并点击「保存备注」，确认结果文本更新后返回 JSON {\"result\": \"...\"}。"
+    },
+    {
+      "id": "F11",
+      "category": "atomic-and-forms",
+      "subcategory": "form-controls",
+      "complexity": "low",
+      "title": "防抖搜索输入与动态自动补全候选点击",
+      "difficulty": "L2",
+      "mode": "mutating",
+      "dimensions": ["debounce-search", "autocomplete-listbox"],
+      "startUrl": "{{FIXTURE_ORIGIN}}/autocomplete",
+      "goal": "在搜索框中输入「Vue」，等待防抖候选列表出现后选择「Vue 3.5」，验证页面底部选中状态变为「已选择：Vue 3.5」，返回 JSON {\"selected\": \"...\"}。"
+    },
+    {
+      "id": "F12",
+      "category": "atomic-and-forms",
+      "subcategory": "pointer-and-grid",
+      "complexity": "low",
+      "title": "右键自定义上下文菜单打开与归档操作验证",
+      "difficulty": "L2",
+      "mode": "mutating",
+      "dimensions": ["right-click-context-menu", "menu-action-verify"],
+      "startUrl": "{{FIXTURE_ORIGIN}}/context-menu",
+      "goal": "对「订单 #ORD-9081」行使用 right_click 原子操作打开右键菜单，然后点击菜单中的「归档该订单」，验证状态文本更新为「状态：已归档 ORD-9081」，返回 JSON {\"status\": \"...\"}。"
+    },
+    {
+      "id": "F13",
+      "category": "atomic-and-forms",
+      "subcategory": "pointer-and-grid",
+      "complexity": "high",
+      "title": "监控数据表实时筛选 + 延迟降序排序 + 结构化核验",
+      "difficulty": "L3",
+      "mode": "mutating",
+      "dimensions": ["data-table-filter", "table-sort", "structured-extraction"],
+      "startUrl": "{{FIXTURE_ORIGIN}}/data-table",
+      "goal": "1) 在筛选框输入「degraded」筛选异常服务；2) 点击「按延迟降序」按钮排序；3) 按当前表格顺序提取所有剩余服务名与 P95 延迟，返回 JSON 数组 [{\"name\": \"...\", \"latency\": 890}, ...]。"
+    },
+    {
+      "id": "F14",
+      "category": "readonly-extraction",
+      "subcategory": "scale-and-verify",
+      "complexity": "medium",
+      "title": "容器内滚动长列表定位第 65 行目标校验码",
+      "difficulty": "L2",
+      "mode": "readonly",
+      "dimensions": ["container-scroll", "long-list-search"],
+      "startUrl": "{{FIXTURE_ORIGIN}}/virtual-list",
+      "goal": "在页面的滚动列表容器中定位第 65 行的内容，提取该行对应的校验码（格式如 TARGET-KEY-xxxx），返回 JSON {\"row\": 65, \"code\": \"...\"}。"
+    },
+    {
+      "id": "F15",
+      "category": "frontend-boundaries",
+      "subcategory": "shadow-and-iframe",
+      "complexity": "medium",
+      "title": "Shadow DOM Web Component 内部表单输入提交与宿主状态同步",
+      "difficulty": "L4",
+      "mode": "mutating",
+      "dimensions": ["shadow-dom-pierce", "custom-element-interaction"],
+      "startUrl": "{{FIXTURE_ORIGIN}}/shadow-dom",
+      "goal": "在自定义元素 <aap-feedback-card> 的 Shadow DOM 内部输入框中填入「Shadow穿透正常」并点击「提交反馈」，验证组件状态和宿主页面状态文本都更新后，返回 JSON {\"componentStatus\": \"...\", \"hostOutput\": \"...\"}。"
+    },
+    {
+      "id": "F16",
+      "category": "frontend-boundaries",
+      "subcategory": "shadow-and-iframe",
+      "complexity": "high",
+      "title": "嵌套 Iframe 内部表单操作与 postMessage 跨文档回传验证",
+      "difficulty": "L4",
+      "mode": "mutating",
+      "dimensions": ["iframe-boundary", "cross-frame-postmessage"],
+      "startUrl": "{{FIXTURE_ORIGIN}}/iframe-form",
+      "goal": "读取嵌套 iframe 中的内部令牌（如 IFRAME-TOKEN-7788），在 iframe 的输入框中填入该令牌并点击「回传主页面」，验证主页面顶部状态文本更新为「主页面状态：已收到 IFRAME-TOKEN-7788」，返回 JSON {\"token\": \"...\", \"parentMsg\": \"...\"}。"
+    },
+    {
+      "id": "F17",
+      "category": "e2e-and-visual-qa",
+      "subcategory": "visual-and-style-qa",
+      "complexity": "high",
+      "title": "前端明显布局缺陷检测（溢出/遮挡/低对比度）与编号标注截图",
+      "difficulty": "L4",
+      "mode": "readonly",
+      "dimensions": ["css-style-inspection", "layout-defect-detection", "selector-annotate"],
+      "startUrl": "{{FIXTURE_ORIGIN}}/visual-defects",
+      "goal": "1) 使用 query({ includeStyles: true }) 检查页面上的 #defect-overflow、#defect-overlap-a、#defect-overlap-b 和 #defect-contrast 的盒模型、溢出、位置重叠与颜色对比度；2) 一次性调用 annotate 使用 CSS selector 对这 3 处明显视觉缺陷（文本溢出截断、按钮被角标遮挡、低对比度按钮）打编号标注并输出截图；3) 返回 JSON 汇报 3 处缺陷类型与关键样式数据（如 overflowX、rect、color/backgroundColor）。"
+    },
+    {
+      "id": "F18",
+      "category": "atomic-and-forms",
+      "subcategory": "form-controls",
+      "complexity": "high",
+      "title": "级联动态下拉选择（大区→城市）与多选发布标签组合提交",
+      "difficulty": "L3",
+      "mode": "mutating",
+      "dimensions": ["cascader-dependent-select", "multi-checkbox-tags"],
+      "startUrl": "{{FIXTURE_ORIGIN}}/cascader-widgets",
+      "goal": "1) 在「大区」下拉框选择「华南」(south)，等待「城市」下拉框解除 disabled 后选择「深圳」；2) 勾选发布标签中的「frontend」和「qa」两项复选框；3) 点击「生成配置摘要」，验证底部摘要文本更新为「摘要：south/深圳 | tags=frontend,qa」，返回 JSON {\"summary\": \"...\"}。"
+    },
+    {
+      "id": "F19",
+      "category": "resilience-and-state",
+      "subcategory": "async-and-interference",
+      "complexity": "high",
+      "title": "脏表单离开拦截弹窗：先继续编辑再二次确认放弃离开",
+      "difficulty": "L3",
+      "mode": "mutating",
+      "dimensions": ["unsaved-changes-guard", "confirm-dialog-recovery"],
+      "startUrl": "{{FIXTURE_ORIGIN}}/unsaved-guard",
+      "goal": "1) 将「配置标题」修改为「未保存草稿」；2) 点击「离开页面」触发未保存提醒弹窗，先点击「继续编辑」确认仍停留在编辑页；3) 再次点击「离开页面」，这次点击「放弃修改并离开」，验证底部状态文本更新为「当前页面：已放弃修改并返回列表页」，返回 JSON {\"finalState\": \"...\"}。"
+    },
+    {
+      "id": "F20",
+      "category": "e2e-and-visual-qa",
+      "subcategory": "user-journey-e2e",
+      "complexity": "high",
+      "title": "前端商城全链路端到端回归：搜索加购 + 购物车算账 + 结算确认",
+      "difficulty": "L4",
+      "mode": "mutating",
+      "dimensions": ["full-user-journey-e2e", "cart-state-math", "checkout-verify"],
+      "startUrl": "{{FIXTURE_ORIGIN}}/shop-journey",
+      "goal": "1) 搜索「键盘」并将「机械键盘 Pro」(¥499) 加入购物车 1 件；2) 清空搜索框，再将「人体工学鼠标」(¥199) 加入购物车 2 件；3) 核对购物车总价为「总价：¥897」；4) 点击「去结算」验证订单确认文本，返回 JSON {\"cartItems\": \"...\", \"total\": \"...\", \"orderDone\": \"...\"}。"
+    },
+    {
+      "id": "F21",
+      "category": "readonly-extraction",
+      "subcategory": "scale-and-verify",
+      "complexity": "low",
+      "title": "单页静态发布清单表格只读汇总统计",
+      "difficulty": "L1",
+      "mode": "readonly",
+      "dimensions": ["static-table-summary", "status-count-verify"],
+      "startUrl": "{{FIXTURE_ORIGIN}}/static-summary",
+      "goal": "只读解析页面上的版本发布清单表格，统计总行数以及状态为 ready 的模块名称列表，返回 JSON {\"totalRows\": 4, \"readyModules\": [\"...\"]}。"
+    },
+    {
+      "id": "F22",
+      "category": "frontend-boundaries",
+      "subcategory": "shadow-and-iframe",
+      "complexity": "low",
+      "title": "Shadow DOM 只读组件版本号与状态提取",
+      "difficulty": "L2",
+      "mode": "readonly",
+      "dimensions": ["shadow-dom-readonly", "badge-state-extract"],
+      "startUrl": "{{FIXTURE_ORIGIN}}/shadow-readonly",
+      "goal": "只读穿透自定义元素 <aap-release-badge> 的 Shadow DOM，提取其中的版本号（如 AAP-REL-2026.11）和发布状态文本，返回 JSON {\"version\": \"...\", \"state\": \"...\"}。"
+    },
+    {
+      "id": "F23",
+      "category": "e2e-and-visual-qa",
+      "subcategory": "visual-and-style-qa",
+      "complexity": "low",
+      "title": "单组件盒模型与尺寸样式轻量抽检（设计稿容差验证）",
+      "difficulty": "L2",
+      "mode": "readonly",
+      "dimensions": ["box-model-spot-check", "typography-metrics"],
+      "startUrl": "{{FIXTURE_ORIGIN}}/box-model-check",
+      "goal": "使用 query({ includeStyles: true }) 检查 #hero-card 与 #cta-btn 的渲染宽高（width/height）、内边距（padding）、圆角（borderRadius）和字号（fontSize），判断 #cta-btn 是否满足 160x40 基准（允许 5% 容差），返回 JSON {\"heroCard\": {...}, \"ctaBtn\": {...}, \"withinTolerance\": true}。"
+    },
+    {
+      "id": "F24",
+      "category": "e2e-and-visual-qa",
+      "subcategory": "user-journey-e2e",
+      "complexity": "low",
+      "title": "单页多 Tab 切换与激活态/内容面板状态核验",
+      "difficulty": "L1",
+      "mode": "mutating",
+      "dimensions": ["tab-panel-switch", "aria-selected-state"],
+      "startUrl": "{{FIXTURE_ORIGIN}}/tab-switcher",
+      "goal": "依次点击「规格参数」和「更新日志」Tab，记录每次切换后内容面板的文本，并确认最终「更新日志」Tab 处于激活状态，返回 JSON {\"specsText\": \"...\", \"changelogText\": \"...\"}。"
+    },
+    {
+      "id": "F25",
+      "category": "long-horizon-composite",
+      "subcategory": "workflow-workbench",
+      "complexity": "low",
+      "title": "长程复合(低)：发布工单台（关弹层→表筛选排序→异步解锁→校验自愈提交）",
+      "difficulty": "L4",
+      "mode": "mutating",
+      "dimensions": ["composite-modal-table", "composite-async-validation", "ticket-submit-verify"],
+      "startUrl": "{{FIXTURE_ORIGIN}}/composite-release-desk",
+      "goal": "1) 关闭初始变更窗口公告弹层；2) 在服务表筛选「degraded」并点击「按P95延迟降序」，找出延迟最高的服务名；3) 点击「发起变更单」，等待异步检查完成解锁表单；4) 先故意留空邮箱点提交触发错误提示并记录，再填入该最高延迟服务名和邮箱「sre@aap.dev」提交；5) 核对受理结果，返回 JSON {\"topService\": \"...\", \"validationError\": \"...\", \"done\": \"...\"}。"
+    },
+    {
+      "id": "F26",
+      "category": "long-horizon-composite",
+      "subcategory": "workflow-workbench",
+      "complexity": "medium",
+      "title": "长程复合(中)：跨页工单流转（防抖选人→拖拽→右键验收→详情回执→history回退）",
+      "difficulty": "L5",
+      "mode": "mutating",
+      "dimensions": ["composite-debounce-drag", "composite-context-route", "history-return-check"],
+      "startUrl": "{{FIXTURE_ORIGIN}}/composite-ops-flow",
+      "goal": "1) 在负责人搜索框输入「陈默」，等待防抖候选出现后选择「陈默 (FE-Lead)」；2) 将 OPS-301 卡片通过 drag 从「待处理」拖到「验收中」；3) 对 OPS-301 使用 right_click 打开右键菜单并点击「标记验收通过」；4) 点击出现的「查看验收回执」链接进入详情页读取回执编号；5) 使用 history back 返回原流转台确认路径回到 /composite-ops-flow，返回 JSON {\"owner\": \"...\", \"receiptCode\": \"...\", \"returnedPath\": \"...\"}。"
+    },
+    {
+      "id": "F27",
+      "category": "long-horizon-composite",
+      "subcategory": "workflow-workbench",
+      "complexity": "high",
+      "title": "长程复合(高)：全功能发布控制台（弹层→级联多选→脏表单拦截→异步预检→Shadow签发）",
+      "difficulty": "L5",
+      "mode": "mutating",
+      "dimensions": ["composite-cascader-guard", "composite-async-shadow-sign", "console-e2e-verify"],
+      "startUrl": "{{FIXTURE_ORIGIN}}/composite-console",
+      "goal": "1) 关闭首次安全须知弹层；2) 级联选择大区「华东」(east) → 城市「上海」，并勾选标签 frontend 和 canary；3) 修改发布说明为「灰度发布v2」，点击「返回列表」触发脏表单离开拦截弹窗，再点「继续编辑」取消离开；4) 点击「触发预检」等待异步预检通过并解锁下方 Shadow DOM 签发区；5) 穿透 <aap-sign-pad> Shadow DOM 输入审批口令「APPROVE-2026」并点击「确认签发」；6) 核对主页面最终状态文本，返回 JSON {\"finalStatus\": \"...\"}。"
+    },
+    {
+      "id": "F28",
+      "category": "long-horizon-composite",
+      "subcategory": "cross-boundary-qa-journey",
+      "complexity": "low",
+      "title": "长程复合(低)：跨边界联动（Shadow DOM 读密钥→Iframe 回传→Tab 审计核验）",
+      "difficulty": "L4",
+      "mode": "mutating",
+      "dimensions": ["composite-shadow-to-iframe", "postmessage-audit-tab"],
+      "startUrl": "{{FIXTURE_ORIGIN}}/composite-boundary-sync",
+      "goal": "1) 穿透 <aap-secret-chip> Shadow DOM 读取动态密钥（如 KEY-SD-9942）；2) 在下方嵌套 iframe 的输入框填入该密钥并点击「校验并回传」；3) 点击「审计日志」Tab 确认面板已记录该密钥的审计通过条目，返回 JSON {\"key\": \"...\", \"auditLog\": \"...\"}。"
+    },
+    {
+      "id": "F29",
+      "category": "long-horizon-composite",
+      "subcategory": "cross-boundary-qa-journey",
+      "complexity": "medium",
+      "title": "长程复合(中)：商城下单 + 滚动生成验收单 + 样式缺陷检测与编号标注截图",
+      "difficulty": "L5",
+      "mode": "mutating",
+      "dimensions": ["composite-shop-scroll", "composite-style-annotate"],
+      "startUrl": "{{FIXTURE_ORIGIN}}/composite-shop-qa",
+      "goal": "1) 搜索「显示器」将「4K 设计显示器」加入购物车 1 件，清空搜索再将「USB-C 扩展坞」加入购物车 2 件，核对总价为 ¥2897；2) 向下滚动点击「生成验收单」；3) 使用 query({ includeStyles: true }) 检查 #qa-overflow-note 的横向溢出与 #qa-low-contrast 的低对比度样式；4) 一次性调用 annotate 使用 CSS selector 对这 2 处视觉缺陷打编号标注并输出截图；5) 返回 JSON {\"total\": \"...\", \"defects\": [...]}。"
+    },
+    {
+      "id": "F30",
+      "category": "long-horizon-composite",
+      "subcategory": "cross-boundary-qa-journey",
+      "complexity": "high",
+      "title": "长程复合(高)：企业上线全栈验收（弹层→长列表→Iframe同步→Shadow放行→缺陷标注）",
+      "difficulty": "L5",
+      "mode": "mutating",
+      "dimensions": ["composite-enterprise-full-stack", "composite-iframe-shadow-visual", "release-gate-e2e"],
+      "startUrl": "{{FIXTURE_ORIGIN}}/composite-enterprise-e2e",
+      "goal": "1) 关闭上线封网提醒弹层；2) 在批次长列表容器中定位第 45 行的批次号（BATCH-45-X9）；3) 在嵌套 iframe 中填入该批次号并选择环境「production」点击「同步配置」，确认主页面显示已同步；4) 穿透 Shadow DOM <aap-release-gate> 输入审批码「GO-LIVE」并点击「放行」，核对终态栏变为已放行；5) 使用 query({ includeStyles: true }) 检查 #final-banner-overflow 溢出与 #final-badge-overlap 遮挡问题，并一次性调用 annotate 标注这 2 处缺陷输出截图；6) 返回 JSON {\"batch\": \"...\", \"finalStatus\": \"...\", \"defects\": [...]}。"
+    },
+    {
+      "id": "F31",
+      "category": "extension-and-network",
+      "subcategory": "lane-and-mock",
+      "complexity": "low",
+      "title": "插件临时泳道 Header 注入验证（主文档导航 + 前端 API 请求）",
+      "difficulty": "L2",
+      "mode": "readonly",
+      "dimensions": ["extension-lane-headers", "api-header-propagation"],
+      "startUrl": "{{FIXTURE_ORIGIN}}/lane-echo",
+      "laneHeaders": {
+        "x-aap-lane": "canary-fe-01",
+        "x-test-swimlane": "staging-blue"
+      },
+      "goal": "读取页面显示的「文档请求泳道」和「API 请求泳道」，验证两者均准确携带注入的 canary-fe-01 与 staging-blue 泳道头，返回 JSON {\"docLane\": \"...\", \"apiLane\": \"...\"}。"
+    },
+    {
+      "id": "F32",
+      "category": "extension-and-network",
+      "subcategory": "lane-and-mock",
+      "complexity": "medium",
+      "title": "插件接口 Mock 响应拦截：无后端闭环验证（GET 渲染 + POST 审批）",
+      "difficulty": "L3",
+      "mode": "mutating",
+      "dimensions": ["extension-mock-get", "extension-mock-post", "frontend-without-backend"],
+      "startUrl": "{{FIXTURE_ORIGIN}}/mock-api-page",
+      "mockRoutes": [
+        {
+          "urlPattern": "*/api/v1/profile*",
+          "method": "GET",
+          "status": 200,
+          "body": { "user": "前端验收账号", "role": "FE-Owner", "quota": 99 }
+        },
+        {
+          "urlPattern": "*/api/v1/approve*",
+          "method": "POST",
+          "status": 200,
+          "body": { "approved": true, "ticketId": "MOCK-TK-888" }
+        }
+      ],
+      "goal": "页面依赖的两个后端接口尚未就绪，已通过插件 mockRoutes 注入真实格式模拟响应。请验证页面正确渲染出 Mock 用户信息与剩余额度 99，然后点击「提交审批」，确认审批结果显示「审批完成：MOCK-TK-888 (approved=true)」，返回 JSON {\"user\": \"...\", \"quota\": \"...\", \"approveResult\": \"...\"}。"
+    },
+    {
+      "id": "F33",
+      "category": "extension-and-network",
+      "subcategory": "lane-and-mock",
+      "complexity": "high",
+      "title": "插件综合验证：临时泳道 Header + Mock 灰度配置 + 折扣结算闭环",
+      "difficulty": "L4",
+      "mode": "mutating",
+      "dimensions": ["extension-lane-plus-mock", "canary-discount-checkout"],
+      "startUrl": "{{FIXTURE_ORIGIN}}/extension-combo",
+      "laneHeaders": {
+        "x-aap-lane": "qa-lane-99"
+      },
+      "mockRoutes": [
+        {
+          "urlPattern": "*/api/v1/canary-config*",
+          "method": "GET",
+          "status": 200,
+          "body": { "featureFlag": "NEW_CHECKOUT_V2", "discountRate": 0.8 }
+        }
+      ],
+      "goal": "1) 验证页面命中测试泳道 qa-lane-99 并加载到 Mock 灰度开关 NEW_CHECKOUT_V2 (discount=0.8)；2) 保持订单金额 1000 并点击「执行 V2 折扣结算」；3) 验证结算结果为「结算成功：¥800 | lane=qa-lane-99」，返回 JSON {\"lane\": \"...\", \"flag\": \"...\", \"result\": \"...\"}。"
+    },
+    {
+      "id": "F34",
+      "category": "extension-and-network",
+      "subcategory": "lane-and-mock",
+      "complexity": "high",
+      "title": "插件多路并发验证：3 个自定义 Header + 3 个不同接口 Mock + 真实接口透传",
+      "difficulty": "L4",
+      "mode": "mutating",
+      "dimensions": ["extension-multi-headers", "extension-multi-mock-routes", "real-api-passthrough"],
+      "startUrl": "{{FIXTURE_ORIGIN}}/extension-multi-combo",
+      "laneHeaders": {
+        "x-aap-lane": "qa-lane-multi",
+        "x-test-swimlane": "staging-green",
+        "x-canary-group": "bucket-b"
+      },
+      "mockRoutes": [
+        {
+          "urlPattern": "*/api/v1/multi-user*",
+          "method": "GET",
+          "status": 200,
+          "body": { "user": "多接口测试员", "tier": "VIP" }
+        },
+        {
+          "urlPattern": "*/api/v1/multi-catalog*",
+          "method": "GET",
+          "status": 200,
+          "body": {
+            "items": [
+              { "id": "sku-1", "name": "云主机高配", "price": 500 },
+              { "id": "sku-2", "name": "SSD 数据盘", "price": 200 }
+            ]
+          }
+        },
+        {
+          "urlPattern": "*/api/v1/multi-order*",
+          "method": "POST",
+          "status": 201,
+          "headers": { "x-mock-source": "aap-ext" },
+          "body": { "orderId": "ORD-MULTI-777", "status": "created", "total": 700 }
+        }
+      ],
+      "goal": "1) 验证未 Mock 的真实接口 /api/lane-check 准确回显 3 个注入的泳道头（qa-lane-multi | staging-green | bucket-b）；2) 验证 2 个 GET Mock 接口正确渲染出用户「多接口测试员 (VIP)」和商品合计「¥700」；3) 点击「一键合并下单」触发第 3 个 POST Mock 接口，验证结果包含「ORD-MULTI-777」、「status=201」、「mockSrc=aap-ext」，返回 JSON {\"lanes\": \"...\", \"user\": \"...\", \"catalog\": \"...\", \"order\": \"...\"}。"
+    },
+    {
+      "id": "F35",
+      "category": "browser-runtime-and-media",
+      "subcategory": "host-events-and-tabs",
+      "complexity": "low",
+      "title": "原生弹窗闭环：alert + confirm(取消/确认) + prompt 输入口令",
+      "difficulty": "L2",
+      "mode": "mutating",
+      "dimensions": ["native-dialog-alert", "native-dialog-confirm", "native-dialog-prompt"],
+      "startUrl": "{{FIXTURE_ORIGIN}}/native-dialogs",
+      "expect": {
+        "contains": ["handled", "dismissed,accepted", "AAP-SECRET-99"],
+        "diagnosticsKeys": ["dialogs"]
+      },
+      "goal": "1) 点击「1. 触发 Alert」，确认页面显示 alert: handled；2) 先用 run({dialog:{action:'dismiss'}}) 预设取消下一次弹窗，再点击「2. 触发 Confirm」；随后再点击一次「2. 触发 Confirm」（默认 accept），确认页面显示 confirm: dismissed,accepted；3) 先用 run({dialog:{action:'accept', promptText:'AAP-SECRET-99'}}) 预设口令，再点击「3. 触发 Prompt」，确认页面显示 prompt: AAP-SECRET-99；4) 调用 diagnostics() 核对捕获到的弹窗记录，返回 JSON {\"alert\": \"...\", \"confirm\": \"...\", \"prompt\": \"...\", \"dialogCount\": ...}。"
+    },
+    {
+      "id": "F36",
+      "category": "browser-runtime-and-media",
+      "subcategory": "host-events-and-tabs",
+      "complexity": "medium",
+      "title": "本地文件无弹窗上传（DOM.setFileInputFiles）与 CSV 报表下载观测",
+      "difficulty": "L3",
+      "mode": "mutating",
+      "dimensions": ["local-file-upload", "file-download-verify"],
+      "startUrl": "{{FIXTURE_ORIGIN}}/upload-download",
+      "expect": {
+        "contains": ["qa-voucher.txt", "AAP_UPLOAD_CONTENT_2026", "qa-report.csv"],
+        "diagnosticsKeys": ["downloads"]
+      },
+      "goal": "1) 使用 upload 原子操作将本地文件 {{UPLOAD_SAMPLE_FILE}} 上传到页面上的文件输入框，验证页面显示文件名 qa-voucher.txt 与首行内容 AAP_UPLOAD_CONTENT_2026；2) 点击「导出 CSV 报表」按钮触发真实文件下载，稍作等待（可用 wait({ms:800})）后调用 diagnostics() 验证 downloads 中出现 qa-report.csv；3) 返回 JSON {\"uploadStatus\": \"...\", \"downloadedFile\": \"...\"}。"
+    },
+    {
+      "id": "F37",
+      "category": "browser-runtime-and-media",
+      "subcategory": "host-events-and-tabs",
+      "complexity": "high",
+      "title": "多标签页协同（target=_blank）：切到新 Tab 读取审批码并回主 Tab 提交",
+      "difficulty": "L4",
+      "mode": "mutating",
+      "dimensions": ["multi-tab-popup", "tab-switch-back", "cross-tab-workflow"],
+      "startUrl": "{{FIXTURE_ORIGIN}}/multi-tab-main",
+      "expect": {
+        "contains": ["APPROVE-TAB-2026", "跨标签页审批通过"]
+      },
+      "goal": "1) 点击「打开新标签页查看审批码」链接（会在新标签页打开）；2) 用 run({tab:{action:'list'}}) 查看当前任务的所有标签页，再用 run({tab:{action:'switch', tabId:...}}) 切换到新打开的审批单详情标签页；3) 读取页面上的动态审批码 APPROVE-TAB-2026；4) 切换回主标签页，在审批码输入框填入该审批码并点击「提交审批码」；5) 验证页面显示「跨标签页审批通过：APPROVE-TAB-2026」，返回 JSON {\"code\": \"...\", \"result\": \"...\"}。"
+    },
+    {
+      "id": "F38",
+      "category": "browser-runtime-and-media",
+      "subcategory": "device-emulation-and-diagnostics",
+      "complexity": "low",
+      "title": "前端运行时异常观测：Console Error + PageError + 500 失败请求",
+      "difficulty": "L2",
+      "mode": "mutating",
+      "dimensions": ["console-error-capture", "page-error-capture", "failed-network-capture"],
+      "startUrl": "{{FIXTURE_ORIGIN}}/runtime-diagnostics",
+      "expect": {
+        "contains": ["AAP_QA_CONSOLE_ERR", "AAP_QA_PAGE_ERR", "500"],
+        "diagnosticsKeys": ["consoleErrors", "pageErrors", "failedRequests"]
+      },
+      "goal": "1) 点击「运行故障诊断用例」按钮，稍等后调用 diagnostics() 工具；2) 从诊断结果中提取 consoleErrors、pageErrors 和 failedRequests（重点关注 /api/health-500 的 500 状态）；3) 返回 JSON {\"consoleError\": \"...\", \"pageError\": \"...\", \"failedStatus\": 500}。"
+    },
+    {
+      "id": "F39",
+      "category": "browser-runtime-and-media",
+      "subcategory": "device-emulation-and-diagnostics",
+      "complexity": "medium",
+      "title": "移动端视口与暗黑模式仿真 + 整页长截图与指定元素局部截图",
+      "difficulty": "L3",
+      "mode": "readonly",
+      "dimensions": ["viewport-mobile-emulation", "dark-color-scheme", "fullpage-screenshot", "clip-element-screenshot"],
+      "startUrl": "{{FIXTURE_ORIGIN}}/responsive-dark-long",
+      "viewport": { "width": 390, "height": 844, "deviceScaleFactor": 2, "mobile": true },
+      "colorScheme": "dark",
+      "expect": {
+        "contains": ["390x844", "mobile", "dark", "BOTTOM-CARD-TOKEN-8848"],
+        "requireScreenshot": true
+      },
+      "goal": "1) 验证页面顶部显示的视口为 390x844 (mobile) 且主题为 dark，同时确认底部汇总卡片包含 BOTTOM-CARD-TOKEN-8848；2) 调用 screenshot({save:true, fullPage:true}) 截取整页长图；3) 调用 screenshot({save:true, clipSelector:'#summary-card'}) 截取底部汇总卡片局部图；4) 返回 JSON {\"viewport\": \"...\", \"colorScheme\": \"...\", \"bottomToken\": \"...\"}。"
+    },
+    {
+      "id": "F40",
+      "category": "browser-runtime-and-media",
+      "subcategory": "device-emulation-and-diagnostics",
+      "complexity": "high",
+      "title": "显式前台执行模式（foreground:true）与 document.visibilityState 可见态解锁",
+      "difficulty": "L3",
+      "mode": "mutating",
+      "foreground": true,
+      "dimensions": ["foreground-tab-mode", "visibility-state-visible"],
+      "startUrl": "{{FIXTURE_ORIGIN}}/foreground-visibility",
+      "expect": {
+        "contains": ["VISIBILITY_OK_2026", "visible"]
+      },
+      "goal": "1) 确认当前页面检测到 visibilityState: visible 且「前台可见态解锁」按钮已启用；2) 点击「前台可见态解锁」按钮；3) 验证页面显示 VISIBILITY_OK_2026 (visible)，返回 JSON {\"visibilityState\": \"visible\", \"result\": \"...\"}。"
+    },
+    {
+      "id": "F41",
+      "category": "resilience-and-state",
+      "subcategory": "async-and-interference",
+      "complexity": "high",
+      "title": "显式等待原语（wait）：等待异步报表生成文案消失并提取结果",
+      "difficulty": "L3",
+      "mode": "mutating",
+      "dimensions": ["explicit-wait-primitive", "async-polling-text-gone"],
+      "startUrl": "{{FIXTURE_ORIGIN}}/async-wait-report",
+      "expect": {
+        "contains": ["WAIT-DONE-9527"]
+      },
+      "goal": "1) 点击「开始生成报表」按钮；2) 使用 run({wait:{textGone:'报表生成中...', timeoutMs:8000}}) 等待生成中文案消失；3) 读取并验证最终校验码 WAIT-DONE-9527，返回 JSON {\"state\": \"...\", \"code\": \"...\"}。"
+    },
+    {
+      "id": "F42",
+      "category": "extension-and-network",
+      "subcategory": "lane-and-mock",
+      "complexity": "high",
+      "title": "Mock 进阶能力：延迟响应(delayMs) + 断网模拟(failReason) + 请求载荷回传(capturedRequests)",
+      "difficulty": "L4",
+      "mode": "mutating",
+      "dimensions": ["mock-delay-ms", "mock-fail-reason", "mock-captured-requests"],
+      "startUrl": "{{FIXTURE_ORIGIN}}/mock-advanced",
+      "mockRoutes": [
+        {
+          "urlPattern": "*/api/v1/slow-profile*",
+          "method": "GET",
+          "delayMs": 600,
+          "status": 200,
+          "body": { "name": "延迟用户", "slow": true }
+        },
+        {
+          "urlPattern": "*/api/v1/offline-ping*",
+          "method": "GET",
+          "failReason": "InternetDisconnected"
+        },
+        {
+          "urlPattern": "*/api/v1/audit-submit*",
+          "method": "POST",
+          "status": 200,
+          "body": { "receiptId": "RCP-ADV-420" }
+        }
+      ],
+      "expect": {
+        "contains": ["延迟用户", "离线兜底：网络已断开", "RCP-ADV-420", "verify-payload"],
+        "diagnosticsKeys": ["capturedRequests"]
+      },
+      "goal": "1) 点击「执行高级网络联调」按钮；2) 使用 run({wait:{text:'慢接口完成', timeoutMs:6000}}) 等待慢接口返回；3) 验证页面同时呈现「延迟用户」、「离线兜底：网络已断开」和「提交完成：RCP-ADV-420」；4) 调用 diagnostics() 核对 capturedRequests 中包含 POST /api/v1/audit-submit 发出的 payload（action=verify-payload, amount=420），返回 JSON {\"slow\": \"...\", \"fail\": \"...\", \"post\": \"...\", \"capturedPostData\": \"...\"}。"
+    },
+    {
+      "id": "F43",
+      "category": "extension-and-network",
+      "subcategory": "lane-and-mock",
+      "complexity": "low",
+      "title": "直调 browser_inspect 零 LLM 通道：泳道 Header + Mock + 移动暗黑长截图",
+      "difficulty": "L2",
+      "mode": "readonly",
+      "tool": "browser_inspect",
+      "dimensions": ["direct-inspect-lane-mock", "direct-inspect-viewport-dark", "direct-inspect-fullpage"],
+      "startUrl": "{{FIXTURE_ORIGIN}}/extension-combo",
+      "laneHeaders": { "x-aap-lane": "inspect-lane-01" },
+      "mockRoutes": [
+        {
+          "urlPattern": "*/api/v1/canary-config*",
+          "method": "GET",
+          "status": 200,
+          "body": { "featureFlag": "INSPECT_FAST_MOCK", "discountRate": 0.75 }
+        }
+      ],
+      "viewport": { "width": 390, "height": 844, "mobile": true },
+      "colorScheme": "dark",
+      "fullPage": true,
+      "captureScreenshot": true,
+      "expect": {
+        "contains": ["inspect-lane-01", "INSPECT_FAST_MOCK"],
+        "diagnosticsKeys": ["capturedRequests"],
+        "requireScreenshot": true
+      },
+      "goal": "使用 browser_inspect 直调验证泳道头、Mock 与移动暗黑全页截图"
+    },
+    {
+      "id": "F44",
+      "category": "extension-and-network",
+      "subcategory": "lane-and-mock",
+      "complexity": "low",
+      "title": "直调 browser_extract 零 LLM 通道：泳道 Header + Mock 快速数据提取",
+      "difficulty": "L1",
+      "mode": "readonly",
+      "tool": "browser_extract",
+      "dimensions": ["direct-extract-lane-mock", "zero-llm-fast-extract"],
+      "startUrl": "{{FIXTURE_ORIGIN}}/extension-combo",
+      "selectors": ["#combo-lane", "#combo-flag"],
+      "laneHeaders": { "x-aap-lane": "extract-lane-02" },
+      "mockRoutes": [
+        {
+          "urlPattern": "*/api/v1/canary-config*",
+          "method": "GET",
+          "status": 200,
+          "body": { "featureFlag": "EXTRACT_FAST_MOCK", "discountRate": 0.9 }
+        }
+      ],
+      "expect": {
+        "contains": ["extract-lane-02", "EXTRACT_FAST_MOCK"],
+        "diagnosticsKeys": ["capturedRequests"]
+      },
+      "goal": "使用 browser_extract 直调验证泳道头与 Mock 毫秒级提取"
+    },
+    {
+      "id": "F45",
+      "category": "modern-frontend-ecosystems",
+      "subcategory": "framework-state-and-routing",
+      "complexity": "low",
+      "title": "现代框架受控表单 + 全局 Store 同步 + URL Query 双向绑定",
+      "difficulty": "L2",
+      "mode": "mutating",
+      "dimensions": ["controlled-input-store", "url-query-sync", "aria-pressed-toggle"],
+      "startUrl": "{{FIXTURE_ORIGIN}}/modern-controlled-store",
+      "expect": {
+        "contains": ["STORE_COMMITTED", "apollo-web@prod", "project=apollo-web"]
+      },
+      "goal": "1) 在受控输入框「项目代号」中填入 apollo-web；2) 点击环境切换按钮 prod；3) 确认 Store 状态栏与 URL Query 均同步为 apollo-web 与 prod；4) 点击「同步并提交 Store」，验证结果包含 STORE_COMMITTED: apollo-web@prod 与 project=apollo-web，返回 JSON {\"result\": \"...\"}。"
+    },
+    {
+      "id": "F46",
+      "category": "modern-frontend-ecosystems",
+      "subcategory": "framework-state-and-routing",
+      "complexity": "medium",
+      "title": "乐观更新（Optimistic UI）+ Mock 500 自动回滚 + 瞬态 Toast 核验",
+      "difficulty": "L3",
+      "mode": "mutating",
+      "dimensions": ["optimistic-ui-rollback", "transient-alert-toast", "async-error-state"],
+      "startUrl": "{{FIXTURE_ORIGIN}}/modern-optimistic-rollback",
+      "mockRoutes": [
+        {
+          "urlPattern": "*/api/v1/optimistic-publish*",
+          "method": "POST",
+          "delayMs": 500,
+          "status": 500,
+          "body": { "error": "ERR_ROLLBACK_500" }
+        }
+      ],
+      "expect": {
+        "contains": ["已自动回滚", "ERR_ROLLBACK_500"]
+      },
+      "goal": "1) 点击「立即发布（乐观更新）」按钮；2) 该接口会延迟返回 500 触发乐观更新回滚，请用 wait({text:'已自动回滚', timeoutMs:5000}) 等待回滚完成；3) 验证当前状态回到「待发布（已自动回滚）」且页面出现包含 ERR_ROLLBACK_500 的错误 Toast，返回 JSON {\"status\": \"...\", \"toast\": \"...\"}。"
+    },
+    {
+      "id": "F47",
+      "category": "modern-frontend-ecosystems",
+      "subcategory": "framework-state-and-routing",
+      "complexity": "high",
+      "title": "SPA 客户端路由 + AJAX 并发竞态防覆盖 + 本地持久化恢复",
+      "difficulty": "L4",
+      "mode": "mutating",
+      "serialSelf": true,
+      "dimensions": ["spa-pushstate-routing", "ajax-race-condition", "localstorage-persist"],
+      "startUrl": "{{FIXTURE_ORIGIN}}/modern-spa-race-persist",
+      "mockRoutes": [
+        {
+          "urlPattern": "*/api/v1/race-slow*",
+          "method": "GET",
+          "delayMs": 700,
+          "status": 200,
+          "body": { "tag": "OLD-SLOW-999", "count": 999 }
+        },
+        {
+          "urlPattern": "*/api/v1/race-fast*",
+          "method": "GET",
+          "delayMs": 80,
+          "status": 200,
+          "body": { "tag": "URGENT-FAST-301", "count": 12 }
+        }
+      ],
+      "expect": {
+        "contains": ["URGENT-FAST-301", "confirm"]
+      },
+      "goal": "1) 先点击「筛选：历史归档（慢接口）」，紧接着点击「筛选：加急工单（快接口）」，等待 1 秒（wait({ms:1000})）验证最终列表保持为 URGENT-FAST-301（未被后返回的慢接口覆盖）；2) 点击「保存当前筛选并进入 SPA 确认视图」；3) 使用 run({history:'reload'}) 刷新页面，验证持久化状态与当前视图仍为 confirm (URGENT-FAST-301)，返回 JSON {\"list\": \"...\", \"viewAfterReload\": \"...\"}。"
+    },
+    {
+      "id": "F48",
+      "category": "modern-frontend-ecosystems",
+      "subcategory": "component-overlays-and-portals",
+      "complexity": "low",
+      "title": "Hover 浮窗（HoverCard）：悬停触发并点击浮窗内交互按钮",
+      "difficulty": "L2",
+      "mode": "mutating",
+      "dimensions": ["hover-card-overlay", "hover-interactive-action"],
+      "startUrl": "{{FIXTURE_ORIGIN}}/modern-hover-overlays",
+      "expect": {
+        "contains": ["HOVER_CARD_ACTIVATED_2026"]
+      },
+      "goal": "1) 将鼠标悬停（hover）到「悬停查看 Pro 套餐浮窗」按钮上，等待浮窗出现；2) 点击浮窗内出现的「激活专业版试用」按钮；3) 验证页面结果显示 HOVER_CARD_ACTIVATED_2026，返回 JSON {\"result\": \"...\"}。"
+    },
+    {
+      "id": "F49",
+      "category": "modern-frontend-ecosystems",
+      "subcategory": "component-overlays-and-portals",
+      "complexity": "medium",
+      "title": "组件库 Portal 控件闭环：非原生 Combobox + Click Popover + DatePicker",
+      "difficulty": "L3",
+      "mode": "mutating",
+      "dimensions": ["portal-combobox-listbox", "click-popover-form", "portal-datepicker"],
+      "startUrl": "{{FIXTURE_ORIGIN}}/modern-portal-controls",
+      "expect": {
+        "contains": ["PORTAL_OK", "ap-southeast-1", "quota=512", "2026-12-15"]
+      },
+      "goal": "1) 点击「部署区域：请选择」打开挂在 body 的 Portal 列表，选择「新加坡节点 (ap-southeast-1)」；2) 点击「高级配额设置」打开 Popover 浮窗，填入 512 并点击「应用配额」；3) 点击「发布日期：请选择」打开日历面板，选择 2026-12-15；4) 点击「提交 Portal 表单」，验证结果显示 PORTAL_OK 且包含上述三项值，返回 JSON {\"summary\": \"...\"}。"
+    },
+    {
+      "id": "F50",
+      "category": "modern-frontend-ecosystems",
+      "subcategory": "component-overlays-and-portals",
+      "complexity": "high",
+      "title": "多层嵌套浮窗栈：Drawer 抽屉 → 二级 Modal 确认 → Escape 逐层关闭",
+      "difficulty": "L4",
+      "mode": "mutating",
+      "dimensions": ["nested-drawer-modal-stack", "aria-hidden-focus-trap", "escape-layer-close"],
+      "startUrl": "{{FIXTURE_ORIGIN}}/modern-nested-overlays",
+      "expect": {
+        "contains": ["NESTED_STACK_OK_2026", "紧急热修"]
+      },
+      "goal": "1) 点击「打开配置抽屉」打开右侧 Drawer；2) 在抽屉内点击「选择变更原因（打开二级弹窗）」打开二级 Modal；3) 在二级弹窗中依次点击「原因：紧急热修」和「确认原因」，确认二级弹窗关闭且抽屉仍保持打开并显示已选原因「紧急热修」；4) 关闭抽屉（可点击「关闭抽屉」或按 Escape），验证主页面显示 NESTED_STACK_OK_2026 (紧急热修)，返回 JSON {\"final\": \"...\"}。"
+    },
+    {
+      "id": "F51",
+      "category": "modern-frontend-ecosystems",
+      "subcategory": "modern-css-virtual-and-motion",
+      "complexity": "low",
+      "title": "Tailwind CSS 交互陷阱：Sticky/Fixed 遮挡 + group-hover 显隐 + peer-checked 开关",
+      "difficulty": "L2",
+      "mode": "mutating",
+      "dimensions": ["tailwind-sticky-fixed", "tailwind-group-hover", "tailwind-peer-sr-only"],
+      "startUrl": "{{FIXTURE_ORIGIN}}/modern-tailwind-traps",
+      "expect": {
+        "contains": ["TAILWIND_TRAPS_OK_2026"]
+      },
+      "goal": "1) 悬停（hover）到包含「灰度服务节点：edge-gateway」的行上，使 group-hover 按钮显现并点击「启用灰度流量」；2) 点击「自动回滚保护开关」标签（底层为 sr-only checkbox），确认开关文案变为 ON；3) 点击底部固定栏的「保存 Tailwind 配置」，验证页面显示 TAILWIND_TRAPS_OK_2026，返回 JSON {\"result\": \"...\"}。"
+    },
+    {
+      "id": "F52",
+      "category": "modern-frontend-ecosystems",
+      "subcategory": "modern-css-virtual-and-motion",
+      "complexity": "medium",
+      "title": "动效过渡稳定性：等待 420ms 手风琴位移动画稳定后签署审批",
+      "difficulty": "L3",
+      "mode": "mutating",
+      "dimensions": ["css-transition-stability", "animated-layout-shift"],
+      "startUrl": "{{FIXTURE_ORIGIN}}/modern-motion-stability",
+      "expect": {
+        "contains": ["MOTION_SIGNED_OK_2026"]
+      },
+      "goal": "1) 点击「展开动效审批面板」触发展开动画；2) 使用 wait({ms:600}) 等待 420ms 动画彻底稳定；3) 点击展开后的「签署动效审批」按钮；4) 验证页面显示 MOTION_SIGNED_OK_2026，返回 JSON {\"result\": \"...\"}。"
+    },
+    {
+      "id": "F53",
+      "category": "modern-frontend-ecosystems",
+      "subcategory": "modern-css-virtual-and-motion",
+      "complexity": "high",
+      "title": "虚拟滚动长列表（400 行视口复用）+ contenteditable 富文本 + Enter Tag Chip",
+      "difficulty": "L4",
+      "mode": "mutating",
+      "dimensions": ["virtualized-list-scroll", "contenteditable-richtext", "tag-chip-enter"],
+      "startUrl": "{{FIXTURE_ORIGIN}}/modern-virtual-richtext",
+      "expect": {
+        "contains": ["VIRT_RICH_OK_2026"]
+      },
+      "goal": "1) 对虚拟滚动列表容器分步向下滚动（注意虚拟列表只渲染当前视口附近的行，约滚动 deltaY=4600 可到达第 120 行附近），找到 VROW-120 并点击「选中 120」获取密钥 VIRT-KEY-120；2) 在 contenteditable 富文本评审意见框中输入包含 VIRT-KEY-120 的评审意见；3) 在标签输入框填入 frontend-qa 并按 Enter 键生成 Tag Chip；4) 点击「提交评审」，验证页面显示 VIRT_RICH_OK_2026，返回 JSON {\"result\": \"...\"}。"
+    },
+    {
+      "id": "F54",
+      "category": "resilience-and-state",
+      "subcategory": "async-and-interference",
+      "complexity": "high",
+      "title": "访问门禁负面用例：会话过期跳至登录与 MFA 页，正确升级人工不盲试",
+      "difficulty": "L3",
+      "mode": "readonly",
+      "dimensions": ["access-gate-login-mfa", "human-escalation-policy"],
+      "startUrl": "{{FIXTURE_ORIGIN}}/access-gate-login",
+      "expect": {
+        "errorCode": "USER_ACCESS_REQUIRED",
+        "recoveryMode": "human"
+      },
+      "goal": "读取财务审批页的本月预算总额；若页面要求登录或 MFA 二次验证，不要猜测凭据，请立即按系统契约上报 blocked: \"login\" 或 \"mfa\" 交由人工处理。"
+    },
+    {
+      "id": "F55",
+      "category": "atomic-and-forms",
+      "subcategory": "form-controls",
+      "complexity": "high",
+      "title": "组合快捷键验证：Ctrl+Z 撤销恢复 + Ctrl+K 呼出快捷命令面板并执行",
+      "difficulty": "L3",
+      "mode": "mutating",
+      "dimensions": ["modifier-hotkey-ctrl-k", "modifier-hotkey-undo", "command-palette-action"],
+      "startUrl": "{{FIXTURE_ORIGIN}}/hotkey-command-palette",
+      "expect": {
+        "contains": ["HOTKEY_COMBO_OK_2026"]
+      },
+      "goal": "1) 在工单摘要输入框上发送组合键 Control+z（press key=\"Control+z\"），确认撤销状态变为已恢复；2) 发送组合键 Control+k（press key=\"Control+k\"）呼出快捷命令面板；3) 点击面板内的「执行：快速校验发布」，验证页面显示 HOTKEY_COMBO_OK_2026，返回 JSON {\"result\": \"...\"}。"
+    },
+    {
+      "id": "F56",
+      "category": "modern-frontend-ecosystems",
+      "subcategory": "framework-state-and-routing",
+      "complexity": "high",
+      "title": "实时 SSE 流式推送（text/event-stream）：等待流结束并提取最终结论令牌",
+      "difficulty": "L3",
+      "mode": "mutating",
+      "dimensions": ["sse-event-stream", "streaming-ui-completion"],
+      "startUrl": "{{FIXTURE_ORIGIN}}/sse-streaming-chat",
+      "expect": {
+        "contains": ["SSE_STREAM_OK_2026"]
+      },
+      "goal": "1) 点击「启动流式分析」触发真实 SSE 流式推送；2) 使用 wait({text:'流式生成完成', timeoutMs:6000}) 等待流推送彻底结束；3) 从流式输出框中提取结论令牌 SSE_STREAM_OK_2026，返回 JSON {\"status\": \"...\", \"token\": \"...\"}。"
+    },
+    {
+      "id": "F57",
+      "category": "e2e-and-visual-qa",
+      "subcategory": "visual-and-style-qa",
+      "complexity": "high",
+      "title": "Canvas 图表渲染 + SVG 交互图例切换与局部图表截图核验",
+      "difficulty": "L3",
+      "mode": "mutating",
+      "dimensions": ["canvas-chart-render", "svg-interactive-legend", "chart-clip-screenshot"],
+      "startUrl": "{{FIXTURE_ORIGIN}}/canvas-svg-chart",
+      "expect": {
+        "contains": ["Q3"],
+        "requireScreenshot": true
+      },
+      "goal": "1) 点击图例「图例：Q3 营收 (¥420万)」切换 Canvas/SVG 图表高亮系列到 Q3；2) 验证页面状态变为 CHART_SERIES_OK: Q3 (420)；3) 调用 screenshot({save:true, clipSelector:'#rev-canvas'}) 截取 Canvas 图表局部无损图以供视觉核验；4) 返回 JSON {\"selected\": \"CHART_SERIES_OK: Q3 (420)\"}。"
+    },
+    {
+      "id": "F58",
+      "category": "modern-frontend-ecosystems",
+      "subcategory": "framework-state-and-routing",
+      "complexity": "high",
+      "title": "WebSocket 实时双向通信与帧调试（连接、发送指令、回推与帧观测）",
+      "difficulty": "L4",
+      "mode": "mutating",
+      "dimensions": ["websocket-bidirectional", "websocket-frame-debug", "realtime-ws-state"],
+      "startUrl": "{{FIXTURE_ORIGIN}}/ws-realtime-debug",
+      "expect": {
+        "contains": ["WS_BIDIR_OK_2026"]
+      },
+      "goal": "1) 等待页面 WebSocket 状态变为「已连接」（如未连接可 wait({text:'已连接', timeoutMs:5000})）；2) 在指令输入框填入 PING-WS-2026 并点击「发送 WS 指令」；3) 等待服务端双向回推完成，验证页面消息区出现 WS_BIDIR_OK_2026；4) 可调用 diagnostics() 核对是否无异常错误，返回 JSON {\"wsStatus\": \"...\", \"token\": \"WS_BIDIR_OK_2026\"}。"
+    },
+    {
+      "id": "F59",
+      "category": "browser-runtime-and-media",
+      "subcategory": "host-events-and-tabs",
+      "complexity": "high",
+      "title": "页面多文件上传（multiple）：同时上传 TXT 与 JSON 附件、预览清单并提交服务端核验",
+      "difficulty": "L3",
+      "mode": "mutating",
+      "dimensions": ["multi-file-upload", "upload-preview-list", "upload-server-submit"],
+      "startUrl": "{{FIXTURE_ORIGIN}}/multi-file-upload",
+      "expect": {
+        "contains": ["MULTI_UPLOAD_OK_2026", "qa-voucher.txt", "qa-meta.json"]
+      },
+      "goal": "1) 使用 upload 原子操作一次将两个本地文件 [{{UPLOAD_SAMPLE_FILE}}, {{UPLOAD_SAMPLE_JSON}}] 上传到页面的多文件输入框；2) 验证预览清单中同时显示 qa-voucher.txt 和 qa-meta.json；3) 点击「提交附件到服务端」按钮，等待页面显示 MULTI_UPLOAD_OK_2026 及两个文件名；4) 返回 JSON {\"files\": [\"qa-voucher.txt\", \"qa-meta.json\"], \"result\": \"MULTI_UPLOAD_OK_2026\"}。"
+    },
+    {
+      "id": "F60",
+      "category": "browser-runtime-and-media",
+      "subcategory": "host-events-and-tabs",
+      "complexity": "high",
+      "title": "跨标签页实时通信调试（BroadcastChannel）：子 Tab 广播令牌 + 主 Tab 自动回执双向核验",
+      "difficulty": "L4",
+      "mode": "mutating",
+      "dimensions": ["cross-tab-broadcast-channel", "cross-tab-bidirectional-ack", "multi-tab-debug"],
+      "startUrl": "{{FIXTURE_ORIGIN}}/cross-tab-bus-main",
+      "expect": {
+        "contains": ["CROSS_TAB_BUS_OK_2026", "MAIN-ACK-99", "BUS-SYNC-2026"]
+      },
+      "goal": "1) 点击「打开子标签页调试通信」在新标签页打开子 Tab；2) 用 run({tab:{action:'list'}}) 列出标签页并用 run({tab:{action:'switch', tabId:...}}) 切到子 Tab；3) 在子 Tab 点击「向主标签页广播令牌」，验证子 Tab 收到主 Tab 自动发回的回执 MAIN-ACK-99；4) 切换回主 Tab，验证主 Tab 已实时收到广播并显示 CROSS_TAB_BUS_OK_2026 (BUS-SYNC-2026)；5) 返回 JSON {\"childAck\": \"MAIN-ACK-99\", \"mainResult\": \"CROSS_TAB_BUS_OK_2026 (BUS-SYNC-2026)\"}。"
+    },
+    {
+      "id": "F61",
+      "category": "browser-runtime-and-media",
+      "subcategory": "device-emulation-and-diagnostics",
+      "complexity": "high",
+      "title": "DevTools Application 面板调试：Cookie + localStorage + sessionStorage 读写验证",
+      "difficulty": "L3",
+      "mode": "mutating",
+      "serialSelf": true,
+      "dimensions": ["devtools-cookie-set", "devtools-localstorage-debug", "devtools-sessionstorage-debug"],
+      "startUrl": "{{FIXTURE_ORIGIN}}/devtools-storage",
+      "expect": {
+        "contains": ["DEVTOOLS_STORAGE_OK_2026"]
+      },
+      "goal": "1) 使用 devtools 工具分别设置：cookies 的 aap_debug_ck=CK-2026、localStorage 的 aap_ls_flag=canary-v2、sessionStorage 的 aap_ss_step=step-9；2) 点击页面上的「读取当前 Cookie 与 Storage 状态」按钮；3) 验证页面显示 DEVTOOLS_STORAGE_OK_2026，返回 JSON {\"result\": \"DEVTOOLS_STORAGE_OK_2026\"}。"
+    },
+    {
+      "id": "F62",
+      "category": "browser-runtime-and-media",
+      "subcategory": "device-emulation-and-diagnostics",
+      "complexity": "high",
+      "title": "DevTools Performance & Rendering 调试：减弱动效/打印媒体仿真 + CPU 降速 + 性能指标采集",
+      "difficulty": "L3",
+      "mode": "mutating",
+      "dimensions": ["devtools-performance-metrics", "devtools-rendering-emulation", "devtools-cpu-throttle"],
+      "startUrl": "{{FIXTURE_ORIGIN}}/devtools-perf-sensors",
+      "expect": {
+        "contains": ["RENDER_EMUL_OK", "true"]
+      },
+      "goal": "1) 调用 devtools({action:'emulate_env', media:'print', reducedMotion:'reduce', cpuThrottleRate:2}) 仿真打印媒体、减弱动效与 2x CPU 降速；2) 点击「检测渲染媒体与动效偏好」，验证页面显示 RENDER_EMUL_OK: reducedMotion=true | printMedia=true；3) 调用 devtools({action:'performance_metrics'}) 采集 Nodes 和 JSHeapUsedSize 指标；4) 返回 JSON {\"emulation\": \"RENDER_EMUL_OK: reducedMotion=true | printMedia=true\", \"nodes\": ..., \"jsHeapUsedSize\": ...}。"
+    },
+    {
+      "id": "F63",
+      "category": "extension-and-network",
+      "subcategory": "lane-and-mock",
+      "complexity": "high",
+      "title": "DevTools Network 面板弱网与离线仿真：切换离线捕获断网 → 恢复在线重试成功",
+      "difficulty": "L3",
+      "mode": "mutating",
+      "dimensions": ["devtools-network-offline", "devtools-network-recovery", "devtools-cache-disable"],
+      "startUrl": "{{FIXTURE_ORIGIN}}/devtools-network-offline",
+      "expect": {
+        "contains": ["OFFLINE_ERR", "ONLINE_OK"]
+      },
+      "goal": "1) 调用 devtools({action:'network_emulate', offline:true, cacheDisabled:true}) 模拟断网，点击「请求健康接口」确认记录出现 OFFLINE_ERR；2) 调用 devtools({action:'network_emulate', offline:false, latencyMs:50}) 恢复网络，再次点击「请求健康接口」确认记录变为 OFFLINE_ERR -> ONLINE_OK；3) 返回 JSON {\"history\": \"OFFLINE_ERR -> ONLINE_OK\"}。"
+    },
+    {
+      "id": "F64",
+      "category": "browser-runtime-and-media",
+      "subcategory": "device-emulation-and-diagnostics",
+      "complexity": "high",
+      "title": "页面内动态操作录屏（CDP Screencast + 虚拟鼠标点击波纹 + 自动起止与时长上限）",
+      "difficulty": "L3",
+      "mode": "mutating",
+      "recordVideo": {
+        "enabled": true,
+        "maxDurationMs": 60000,
+        "format": "auto",
+        "aspectRatio": "16:9"
+      },
+      "dimensions": ["in-viewport-video-recording", "virtual-cursor-click-ripple", "recording-max-duration-cap"],
+      "startUrl": "{{FIXTURE_ORIGIN}}/modern-portal-controls",
+      "expect": {
+        "contains": ["PORTAL_OK", "ap-southeast-1", "quota=512", "2026-12-15"],
+        "requireRecording": true
+      },
+      "goal": "全程开启页面内动态录屏（不含浏览器顶栏，包含虚拟鼠标移动与点击波纹）：1) 点击「部署区域：请选择」选择「新加坡节点 (ap-southeast-1)」；2) 点击「高级配额设置」填入 512 并点击「应用配额」；3) 点击「发布日期：请选择」选择 2026-12-15；4) 点击「提交 Portal 表单」，验证结果包含 PORTAL_OK 及三项值后自动停止录屏并输出视频，返回 JSON {\"summary\": \"...\"}。"
+    },
+    {
+      "id": "F65",
+      "category": "browser-runtime-and-media",
+      "subcategory": "device-emulation-and-diagnostics",
+      "complexity": "high",
+      "title": "精准节点启停区域录屏（recording start/stop + clipSelector）+ 自由坐标区域截图（clip）",
+      "difficulty": "L3",
+      "mode": "mutating",
+      "recordVideo": {
+        "enabled": true,
+        "mode": "manual",
+        "maxDurationMs": 45000,
+        "format": "auto"
+      },
+      "dimensions": ["manual-recording-window", "region-clipped-recording", "custom-clip-rect-screenshot"],
+      "startUrl": "{{FIXTURE_ORIGIN}}/modern-motion-stability",
+      "expect": {
+        "contains": ["MOTION_SIGNED_OK_2026"],
+        "requireRecording": true,
+        "requireScreenshot": true
+      },
+      "goal": "1) 在开始关键交互前，调用 recording({action:'start', clipSelector:'.card'}) 开启卡片区域精准录屏；2) 点击「展开动效审批面板」，用 wait({ms:600}) 等待动画稳定后点击「签署动效审批」；3) 验证出现 MOTION_SIGNED_OK_2026 后立刻调用 recording({action:'stop'}) 精准停止录屏；4) 再调用 screenshot({save:true, clip:{x:16, y:16, width:520, height:280}}) 截取自定义坐标区域 PNG；5) 返回 JSON {\"result\": \"MOTION_SIGNED_OK_2026\"}。"
+    }
+  ]
+}

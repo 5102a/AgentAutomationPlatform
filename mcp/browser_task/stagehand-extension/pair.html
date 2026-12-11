@@ -1,0 +1,243 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>AAP Browser</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+<div class="app">
+  <!-- 顶栏 -->
+  <header class="p-head">
+    <div class="brand">
+      <div class="brand-logo">AAP</div>
+      <div class="brand-meta">
+        <div class="brand-title-row">
+          <span class="brand-title">AAP Browser</span>
+          <span id="ext-version" class="ver-pill"></span>
+        </div>
+        <div id="conn-jump" class="conn-sub" title="点击管理 Chrome Profile 配对状态">
+          <span id="conn-dot" class="dot"></span>
+          <span id="conn-text">正在连接本机 AAP…</span>
+        </div>
+      </div>
+    </div>
+    <div class="master-wrap" title="一键启停手动 Header 注入（仅对非 MCP 普通标签页生效，MCP 任务始终忽略此处配置）">
+      <span id="master-label" class="master-label on">注入开启</span>
+      <label class="switch">
+        <input type="checkbox" id="master-toggle" checked>
+        <span class="slider"></span>
+      </label>
+    </div>
+  </header>
+
+  <!-- 双 Tab 导航 -->
+  <nav class="tabs" role="tablist">
+    <button type="button" class="tab-btn active" data-tab="headers" role="tab" aria-selected="true">
+      Header 配置 <span id="tab-active-count" class="pill-count">0</span>
+    </button>
+    <button type="button" class="tab-btn" data-tab="pair" role="tab" aria-selected="false">
+      配对状态
+    </button>
+  </nav>
+
+  <!-- Tab 1: Header 配置（本 Chrome Profile 独立维护） -->
+  <main class="p-body" id="tab-headers">
+    <div class="profile-bar">
+      <div class="select-wrap" id="profile-dropdown">
+        <button
+          type="button"
+          id="profile-trigger"
+          class="p-select-trigger"
+          role="combobox"
+          aria-haspopup="listbox"
+          aria-expanded="false"
+          aria-controls="profile-menu"
+          aria-label="选择 Header Profile"
+        >
+          <span id="profile-trigger-dot" class="dd-dot empty"></span>
+          <span id="profile-trigger-label" class="dd-trigger-label">空配置</span>
+          <span id="profile-trigger-meta" class="dd-count-pill hidden"></span>
+          <svg class="dd-chevron" viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true">
+            <path d="M4.25 6.25L8 10l3.75-3.75" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </button>
+        <div id="profile-menu" class="dd-menu hidden" role="listbox" aria-label="Header Profile 列表">
+          <div id="profile-search-wrap" class="dd-search-wrap hidden">
+            <input id="profile-search-input" type="search" class="dd-search-input" placeholder="筛选 Header Profile…" autocomplete="off">
+          </div>
+          <div id="profile-menu-list" class="dd-list"></div>
+        </div>
+      </div>
+      <button type="button" class="icon-btn" id="btn-new-profile" title="新建 Header Profile">＋</button>
+      <button type="button" class="icon-btn" id="btn-dup-profile" title="复制当前 Profile">⧉</button>
+      <button type="button" class="icon-btn danger" id="btn-del-profile" title="删除当前 Profile">✕</button>
+    </div>
+
+    <div class="profile-meta-bar hidden" id="profile-meta-bar">
+      <div class="pm-left">
+        <span id="profile-meta-dot" class="dot online"></span>
+        <span id="profile-meta-text" class="pm-text">已激活</span>
+      </div>
+      <div id="rename-view">
+        <button type="button" class="chip-btn" id="btn-rename-profile">重命名</button>
+      </div>
+      <div id="rename-edit" class="rename-edit hidden">
+        <input id="rename-input" class="h-input" style="width:112px;height:24px" placeholder="Profile 名称" maxlength="120">
+        <button type="button" class="icon-btn sm primary" id="btn-rename-save">保存</button>
+        <button type="button" class="icon-btn sm" id="btn-rename-cancel">取消</button>
+      </div>
+    </div>
+
+    <div class="action-strip">
+      <button type="button" class="chip-btn" id="btn-import-curl">↳ 导入 cURL</button>
+      <button type="button" class="chip-btn" id="btn-json-io">⇄ 导入 / 导出 JSON</button>
+    </div>
+
+    <div class="empty-card hidden" id="empty-card">
+      <div class="empty-title">当前已切换到「空配置」</div>
+      <div class="empty-desc">
+        普通标签页不会注入任何手动 Header；MCP 任务通过 <code>lanePreset / laneHeaders</code> 执行时不受影响。
+      </div>
+      <div class="empty-actions">
+        <button type="button" class="icon-btn sm primary" id="btn-empty-new">新建 Profile</button>
+        <button type="button" class="icon-btn sm" id="btn-empty-json">导入 JSON</button>
+      </div>
+    </div>
+
+    <div class="headers-list hidden" id="headers-list"></div>
+    <button type="button" class="add-header-btn hidden" id="btn-add-header">＋ 添加 Header</button>
+  </main>
+
+  <!-- Tab 2: 配对状态（Chrome Profile 管理） -->
+  <section class="p-body hidden" id="tab-pair">
+    <div class="pair-status-card">
+      <p id="status" class="pair-status-text" role="status" aria-live="polite">正在连接本机 AAP…</p>
+      <select id="provider" class="p-select hidden" aria-label="选择 Chrome Profile"></select>
+      <div class="pair-actions">
+        <button type="button" id="allow-current" class="icon-btn sm primary hidden" aria-describedby="allow-current-note">配对当前窗口</button>
+        <button type="button" id="allow" class="icon-btn sm primary hidden">允许配对</button>
+        <button type="button" id="unpair" class="icon-btn sm danger hidden">取消授权 / 更换</button>
+      </div>
+      <div id="allow-current-note" class="sub-note hidden">点击后授权 AAP 连接当前窗口所属的 Chrome Profile。</div>
+      <div id="sync-note" class="sub-note">每个 Chrome Profile 独立维护自己的 Header Profile 组并自动与本机同步。</div>
+    </div>
+    <div id="overview-box" class="hidden" style="display:flex;flex-direction:column;gap:6px">
+      <h2 class="section-label">全部 Chrome Profile 配对状态</h2>
+      <ul id="overview" class="pair-list"></ul>
+    </div>
+  </section>
+
+  <!-- 闲置/残留 AAP 标签兜底清理条（无残留时自动隐藏） -->
+  <div class="residual-strip hidden" id="residual-strip">
+    <span id="residual-text" class="residual-text">检测到 0 个闲置 AAP 标签</span>
+    <button type="button" class="chip-btn" id="btn-cleanup-tabs">一键清理</button>
+  </div>
+
+  <!-- 底部 MCP 实时任务联动状态条 -->
+  <footer class="mcp-strip hidden" id="mcp-strip">
+    <div class="mcp-strip-head">
+      <span id="mcp-strip-title" class="mcp-badge">⚡ MCP 运行中</span>
+      <span class="mcp-iso-tag">忽略插件手动配置</span>
+    </div>
+    <div id="mcp-tasks-box" style="display:flex;flex-direction:column;gap:5px"></div>
+  </footer>
+
+  <!-- 模态框：JSON 导入 / 导出 -->
+  <div class="modal-backdrop hidden" id="modal-json">
+    <div class="modal" role="dialog" aria-modal="true" aria-label="JSON 配置导入与导出">
+      <div class="modal-head">
+        <span>JSON 配置导入 / 导出</span>
+        <button type="button" class="del-btn" data-close="modal-json">✕</button>
+      </div>
+      <div class="seg-row">
+        <button type="button" class="chip-btn active" data-json-mode="export">导出 JSON</button>
+        <button type="button" class="chip-btn" data-json-mode="import">导入 JSON</button>
+      </div>
+
+      <div id="json-export-pane" style="display:flex;flex-direction:column;gap:7px">
+        <div class="seg-row">
+          <label class="radio-label"><input type="radio" name="exp-scope" value="all" checked> 导出全部 Profile</label>
+          <label class="radio-label"><input type="radio" name="exp-scope" value="single"> 仅当前 Profile</label>
+        </div>
+        <label class="radio-label sub-note">
+          <input type="checkbox" id="exp-redact" checked> 导出时脱敏敏感头（如 Authorization / Cookie）
+        </label>
+        <textarea id="json-export-text" class="code-area" readonly></textarea>
+        <div class="modal-foot">
+          <button type="button" class="icon-btn sm" id="btn-copy-json">复制 JSON</button>
+          <button type="button" class="icon-btn sm primary" id="btn-download-json">下载 .json</button>
+        </div>
+      </div>
+
+      <div id="json-import-pane" class="hidden" style="display:flex;flex-direction:column;gap:7px">
+        <div class="seg-row">
+          <label class="radio-label"><input type="radio" name="imp-strategy" value="merge" checked> 合并（保留其它，同名更新）</label>
+          <label class="radio-label"><input type="radio" name="imp-strategy" value="replace"> 覆盖全部</label>
+        </div>
+        <textarea id="json-import-text" class="code-area" placeholder="粘贴 aap.header-profiles JSON 或 local.json lanePresets 结构…"></textarea>
+        <div id="json-import-feedback" class="sub-note">支持单套/整组 JSON 及 local.json lanePresets 兼容格式。</div>
+        <div class="modal-foot">
+          <label class="icon-btn sm file-upload-btn">
+            读取 .json<input type="file" id="json-file-input" accept=".json,application/json" class="hidden">
+          </label>
+          <button type="button" class="icon-btn sm primary" id="btn-apply-json">确认导入</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 模态框：从 cURL 导入 -->
+  <div class="modal-backdrop hidden" id="modal-curl">
+    <div class="modal" role="dialog" aria-modal="true" aria-label="从 cURL 导入 Header">
+      <div class="modal-head">
+        <span>从 cURL 导入 Header</span>
+        <button type="button" class="del-btn" data-close="modal-curl">✕</button>
+      </div>
+      <textarea id="curl-input" class="code-area" style="min-height:84px" placeholder="粘贴 curl ... -H 'x-canary-env: staging-1' ..."></textarea>
+      <div class="sub-note">仅提取 Header，自动过滤浏览器托管噪音头：</div>
+      <div class="curl-preview-list" id="curl-preview-list"></div>
+      <div class="modal-foot">
+        <button type="button" class="icon-btn sm" id="btn-curl-to-current">追加到当前 Profile</button>
+        <button type="button" class="icon-btn sm primary" id="btn-curl-to-new">导入为新 Profile</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 模态框：复制 Profile（自定义名称 + 二次确认） -->
+  <div class="modal-backdrop hidden" id="modal-dup">
+    <div class="modal" role="dialog" aria-modal="true" aria-label="复制 Header Profile">
+      <div class="modal-head">
+        <span>复制 Header Profile</span>
+        <button type="button" class="del-btn" data-close="modal-dup">✕</button>
+      </div>
+      <div id="dup-desc" class="sub-note"></div>
+      <input id="dup-name-input" class="h-input" style="height:30px" placeholder="输入复制后的 Profile 名称" maxlength="120">
+      <div id="dup-feedback" class="feedback-err hidden"></div>
+      <div class="modal-foot">
+        <button type="button" class="icon-btn sm" data-close="modal-dup">取消</button>
+        <button type="button" class="icon-btn sm primary" id="btn-confirm-dup">确认复制</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 模态框：删除 Profile 二次确认 -->
+  <div class="modal-backdrop hidden" id="modal-del">
+    <div class="modal" role="dialog" aria-modal="true" aria-label="确认删除 Profile">
+      <div class="modal-head">
+        <span>确认删除 Profile</span>
+        <button type="button" class="del-btn" data-close="modal-del">✕</button>
+      </div>
+      <div id="del-desc" class="pair-status-text"></div>
+      <div class="modal-foot">
+        <button type="button" class="icon-btn sm" data-close="modal-del">取消</button>
+        <button type="button" class="icon-btn sm danger-solid" id="btn-confirm-del">确认删除</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+</div>
+<script src="pair.js" defer></script>
+</body>
+</html>

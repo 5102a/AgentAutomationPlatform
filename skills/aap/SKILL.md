@@ -1,0 +1,52 @@
+---
+name: aap
+description: AAP（Personal Agent 物理外骨骼与确定性执行外挂）路由手册：提供真实登录态 Browser Use（browser_profiles/extract/inspect/batch/task/headers/guide/trace）、原生桌面 Computer Use（desktop_windows/inspect/act/batch/task/guide/trace）、精简统一入口（mcp/hub.mjs）、确定性配方（aap recipe）、安全重入接力与极简本机运维（aap mcp/doctor/update/trace/version）。
+---
+
+# AAP 外骨骼使用指南（Personal Agent Exoskeleton）
+
+**核心分工**：主 Agent 是唯一大脑（负责对话、规划、代码、个人长期记忆与人类拍板）；AAP 是跨宿主的**物理外骨骼**（负责真实登录态网页、原生桌面软件、零模型确定性配方回放与高危写操作安全护栏，空闲态零常驻服务、零数据库守护）。
+
+> **实时发现**：详细参数以 `aap <cmd> --help`、MCP 工具 Schema 或精简 Hub 的 `aap_discover` 为准。
+
+---
+
+## 一、四阶工具路由（严格从轻到重，省 Token 提速）
+
+| 阶梯 | 工具 / 入口 | 适用场景 | 耗时与成本 |
+| --- | --- | --- | --- |
+| **L0 眼睛**<br>（只读直看） | `browser_profiles` / `browser_tabs` / `browser_extract` / `browser_inspect`<br>`desktop_windows` / `desktop_inspect` | 查已登录内网/SaaS 数据与用户已打开标签页（`browser_tabs` / `aap_discover(topic="tabs")` 只读列出 `tabId`/标题/URL/分组；`includeInteractive: true` 自动穿透 Shadow DOM `>>>` 与同源 Iframe，`keepSession: true` / `sessionTtlMs` 返回可复用 `sessionId`，或显式传 `attachTab` 原地承接用户已有 Tab 零重载不改分组不关页；复杂读取可传 `probe` 只读 JS + CDP 403 写熔断锁）、视觉验收与全页盲审体检（`includeAudit: true` / `fullPage` + `spotlight` / `grid: true`）、桌面纯 AX 感知（`includeScreenshot: false`） | < 1s / 0 模型 |
+| **L1 肌肉记忆**<br>（确定性执行） | `browser_batch` / `desktop_batch` / `desktop_act`<br>配合 `aap_recipe` / `aap recipe` 命名配方 | 强模型直驱零 LLM 宏执行（支持 `sessionId` 复用或显式 `attachTab` 承接用户已有 Tab；支持 `click/fill/select/check/press/hover/scroll/read/extract/wait/goto` + 下沉原语 `drag/upload/dialog/tab/eval_action/pointer_*` + `>>>` Shadow DOM + `frame` 同源 Iframe + 双定位 + `lanePreset`/`laneHeaders` + 智能 `dryRun` 写预演 + 可选 `humanize` 拟人演示与 `recordVideo` 高清录屏） | < 2s / 0 模型 |
+| **L2 灵巧手**<br>（浏览器统一主力 / 桌面受控探索） | `browser_task` / `desktop_task`<br>配合 `browser_headers` | **统一网关 `mcp/hub.mjs` 浏览器主力入口（Anthropic Messages 兼容子模型，默认 `claude-sonnet-4-5`，支持 `ANTHROPIC_API_KEY`/`AAP_GATEWAY_URL`/`AAP_MODEL` 或 `local.json` 覆盖，内嵌可选确定性配方快路径 `advanced.recipe`/`useRecipe` 漂移自动回退 L2）**：支持多步交互、**常驻 Tab 会话复用（`keepSession` / `sessionTtlMs` 默认 180s、支持 5s–2h，`sessionId` 零重载接续）**、**显式承接用户已打开 Tab（默认新开 AAP 分组 Tab，仅显式传 `attachTab`: `tabId` / `"active"` / `{ urlContains, titleContains, ... }` 时原地承接，不改分组/位置、不关闭原 Tab 及新开子 Tab，结束仅 detach）**、前端盲审 `audit`、高保真视觉对照、动态视口/暗黑、录屏/拟人、泳道/Mock 与安全护栏 | 5–30s / 小模型 |
+| **L3 协同与黑匣子** | `browser_guide` / `desktop_guide`<br>`aap_trace` / `browser_trace` / `desktop_trace` / `aap_resume` | 屏幕高亮引导（零注入请人类亲手点）、人机审批原地续跑、全链路脱敏轨迹排障与优化分析 | 实时 |
+
+**两种接入形态（均经 `supervisor.mjs` 零断连热重载）**：
+- **极简单入口（推荐低上下文税）**：`aap mcp install aap --client <claude|claude-desktop|codex|cursor|windsurf|vscode|antigravity|pi|omp|all>`（指向 `mcp/hub.mjs`，仅 10 个核心工具、Schema < 5KB；浏览器统一走 L2 `browser_task` + `browser_headers`（多 Header Profile / 开关 / 空配置 / JSON 与 cURL 导入导出，与插件面板双向同步且 MCP Tab 物理隔离），保留桌面 `desktop_inspect/batch/task` 与 `aap_discover/recipe/guide/resume/trace`，低频参数经 `aap_discover` 按需拉取，实时透传进度与取消信号）。
+- **独立双肢体入口**：`aap mcp install --all --client all`（分别注册 `aap_browser_use` 与 `aap_computer_use`；仅独立 `aap_browser_use` 保留底层 `browser_profiles/extract/inspect/batch` 工具）。
+
+---
+
+**macOS 桌面权限**：先用 `aap_discover({ topic: "windows" })` 或独立 MCP 的 `desktop_windows({})` 分别回读 AX 和录屏授权。用户明确要引导时才加 `promptPermissions: true`，每次仅请求下一项缺失权限，两项都缺时先辅助功能。由用户为 macOS 识别的应用授权，再从同一客户端去掉该参数回验。系统提示重开应用时，重开后重连原 MCP 并回验。
+
+`aap_discover(topic="profiles")` 会列出本机未登记的 Chrome Profile（`discoveredProfiles`）。浏览器调用使用 `providers` 中已登记且配对在线的 provider。多 Profile 宿主可在当前窗口的扩展里点击「配对当前窗口」，随后用 `explicitOnly` 项的名称显式选择该窗口。
+
+## 二、安全护栏与人机接力铁律（严禁绕过）
+
+1. **写操作防双写**：带业务副作用的提交/付款/发布务必传入稳定 `operationId`（`operation.id`）。一旦返回 `RECONCILIATION_REQUIRED` 或 `effect: "unknown"`，**绝不允许自动重试**——先只读核验权威终态，无法确认则带截图问人类。
+2. **有界代执行与高危点位交权**：遇到 `approval_required`（含 `dryRun: true` 写预演 Diff、DOM 高危控件点位拦截 `point_action_guard` 或跨源单点放行 `origin_boundary_guard`）、`USER_ACCESS_REQUIRED`（登录/MFA/验证码）、`SENSITIVE_WINDOW_BLOCKED`、`FOREGROUND_LOCKED_BY_ELEVATED_WINDOW` 或 `HUMAN_TAKEOVER_DETECTED`（人工抢鼠标）时，立即停机把截图/请求 Diff 与精确 `grantScope` 呈现给用户；用户经宿主 MCP Elicitation 或人类终端 `aap recipe approve <approvalId>` 明确承担风险授权后，携原 `operationId` / `approvalId` 续跑即可执行，且执行期自动挂载 CDP 点位白名单写锁与 DOM 点位配额锁，严格限定只放行已授权点位（越界/改值/超次自动 403 `SCOPE_VIOLATION_BLOCKED` 物理熔断，绝不扩权）。
+3. **跨进程物理互斥与轻边界协同**：多宿主并发操作桌面及共享登录态同路由写入（`serializeRouteWrites`）由 OS 跨进程文件租约锁自动排队；不要强杀或绕过锁文件。浏览器流程遇 `OS_BOUNDARY_HANDOFF`（原生文件选择弹窗）优先用 `upload`，若为非 DOM 系统弹窗或 `EXTERNAL_PROTOCOL_HANDOFF`（`vscode://`、`zoommtg://` 等原生协议）则按需切至 `desktop_inspect`/`desktop_act` 或交还人工。
+4. **JIT 热路径固化与防膨胀治理**：`aap_discover(topic='recipes', origin=<url>)` 按当前站点按需披露高健康分活跃配方（零上下文膨胀）。同一站点高频热路径（建议满足 `aap_trace(mode='optimize')` `readyForPromotion` 频次门槛）跑通后，用 `aap_recipe(op='compile_from_trace'|'save', mergeSimilar=true)` 或 `aap recipe compile-from-trace <traceId> --name <name> --merge` 自动提取参数占位符、后置断言并同构合并升版；滑窗连续失败 3 次自动熔断交还强模型原地自愈，沉睡/僵尸配方由 `aap_recipe(op='prune')` 或 `aap doctor --gc` 自动归档与清理。遇阻排障调用 `aap_trace(mode='detail', traceId)` 查看时间瀑布与根因 `diagnosis`；若未启动 L2 网关（`L2_GATEWAY_UNAVAILABLE`），直接由宿主大脑驱动 L0+L1 闭环。
+5. **一需求一插件 Header Profile（调试验收联动规范）**：每个 Chrome Profile（`provider`）的 AAP 插件独立维护一套持久化 Header Profile 组（落盘 `stagehand-native-<provider>.headers.json`，关浏览器/重启不丢失）。当某需求需要带泳道/灰度/测试请求头（或用户贴出 `curl` / Header JSON）做浏览器调试验收时：
+   - **优先先建持久化需求 Profile，再引用执行**：先在验收所用的 Chrome Profile 下调用 `browser_headers({ op: "upsert" | "import_curl" | "import_json", provider, name: "<需求标识>", headers: [...], activateForManualTabs: false })` 沉淀为该浏览器 Profile 的插件配置（自动热推到插件下拉框，默认不抢占用户当前手动页；仅在用户希望立刻手动切换查看时设 `activateForManualTabs: true`）。
+   - **执行验收与手动看页严格隔离**：在 `browser_task`（统一 Hub 放 `advanced.lanePreset`）、`browser_batch` / `browser_extract` / `browser_inspect` 中传 `provider` + `lanePreset: "<需求标识>"` 执行验收。MCP 任务 Tab 通过 DNR `excludedTabIds` 始终忽略插件面板的手动 Profile 选择与一键启停开关（含空配置），避免多需求并行或手动看页相互干扰。
+   - **查询、开关与 cURL/JSON 复用**：先用 `aap_discover(topic='browser.lane')` 或 `browser_headers(op='list', provider)` 查看已有需求 Profile；终端跑 `curl` 调试可调 `browser_headers(op='export_curl', provider, name)` 复用同一份 Header；支持 `toggle_header`、`set_manual_active`（切 Profile / `name: null` 切空配置 / `masterEnabled` 一键启停）、`export_json` 与 `delete`。
+
+---
+
+## 三、极简本机运维 CLI（始终优先加 `--json`）
+
+- **MCP 接入管理**：`aap mcp list --json` / `aap mcp install aap --client all` / `aap mcp install --all --client all`。
+- **全链路体检与零运维清理**：`aap doctor --fix --gc --json`（巡检状态内核 `state/aap.db`、回收僵死锁、按配额滚动清理旧截图/成品录屏/过期 Trace，并重载在线 Chrome 扩展）。
+- **不断线热更新与回滚**：`aap update --client all --json`（本地开发热切用 `--source local --only mcp,extension,native-host`），新版本异常时 `supervisor.mjs` 自动回切上一稳定版，也可手工 `aap update rollback`。
+- **全链路 Trace 诊断与优化**：`aap trace list --json` / `aap trace show <traceId> --tree --events --json` / `aap trace analyze --by-version --compare <vA>..<vB> --json` / `aap trace runtime --json`（统一聚合 Hub + Browser + Desktop 全部轨迹与运行态生命周期事件）。
+- **配方、审批、策略与版本**：`aap recipe list|show|save|compile-from-trace|prune|remove|policies|policy-set|approve|reconcile|policy-mode --json`；`aap version --json`。

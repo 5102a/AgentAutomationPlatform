@@ -1,0 +1,724 @@
+import { createHash } from 'node:crypto';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { callAnthropicMessages } from '../shared/messages-client.mjs';
+import { sanitizeTraceText } from '../shared/trace-engine.mjs';
+
+const TOOL_PREFIX = 'mcp__stagehand__';
+const MAX_RETAINED_SNAPSHOTS = 2;
+const MAX_RETAINED_IMAGES = 2;
+const FOLD_SNAPSHOT_MIN_CHARS = 700;
+const INITIAL_SNAPSHOT_MARKER = '\n\n[INITIAL PAGE SNAPSHOT ALREADY LOADED AT ';
+
+/**
+ * 提取一轮工具回执中页面态快照的规范化指纹（剥离时间预算告警与 Loop Guard 提示），
+ * 用于识别“动作参数在变化但页面状态连续多轮零进展”的语义停滞。
+ */
+export function computeToolResultStateHash(toolResults = []) {
+  if (!Array.isArray(toolResults) || toolResults.length === 0) return null;
+  const chunks = [];
+  for (const res of toolResults) {
+    if (!res || res.is_error) continue;
+    const raw = typeof res.content === 'string'
+      ? res.content
+      : Array.isArray(res.content)
+        ? res.content.filter(c => c?.type === 'text' && typeof c.text === 'string').map(c => c.text).join('\n')
+        : '';
+    if (!raw || !/\bURL:\s*https?:\/\//.test(raw)) continue;
+    const normalized = raw
+      .replace(/^\[TIME BUDGET WARNING:[^\n]*\]\n?/gm, '')
+      .replace(/\n*\[LOOP GUARD:[^\]]*\]/g, '')
+      .replace(/^Executed \d+\/\d+ action\(s\)[^\n]*\n?/m, '')
+      .trim();
+    if (normalized) chunks.push(normalized.slice(0, 6000) + `#len=${normalized.length}`);
+  }
+  if (chunks.length === 0) return null;
+  return createHash('sha1').update(chunks.join('\n---\n')).digest('hex').slice(0, 16);
+}
+
+/**
+ * 通用循环与停滞检测器：
+ * 1) 连续 3 轮工具错误（consecutive_errors）
+ * 2) 连续 3 轮完全相同调用（exact_repeat: A-A-A）
+ * 3) 2-周期或 3-周期震荡（oscillation: A-B-A-B 或 A-B-C-A-B-C）
+ * 4) 语义状态停滞（state_stagnation: 连续 4 轮快照指纹完全不变）
+ */
+export function detectLoopStagnation({ recentCallSigs = [], recentStateHashes = [], consecutiveErrorTurns = 0 } = {}) {
+  if (consecutiveErrorTurns >= 3) {
+    return {
+      kind: 'consecutive_errors',
+      nudge: '\n\n[LOOP GUARD: The last 3 turns all failed. Stop repeating failing calls; take a fresh snapshot, inspect current errors/controls, or switch to an alternate verified path.]',
+    };
+  }
+  const n = recentCallSigs.length;
+  if (n >= 3 && recentCallSigs[n - 1] === recentCallSigs[n - 2] && recentCallSigs[n - 2] === recentCallSigs[n - 3]) {
+    return {
+      kind: 'exact_repeat',
+      nudge: '\n\n[LOOP GUARD: The last 3 turns repeated identical calls without progress. Change strategy immediately: use a search/filter control, try an alternate element ID, or return your verified result if the goal is already complete.]',
+    };
+  }
+  if (n >= 4 && recentCallSigs[n - 1] === recentCallSigs[n - 3] && recentCallSigs[n - 2] === recentCallSigs[n - 4] && recentCallSigs[n - 1] !== recentCallSigs[n - 2]) {
+    return {
+      kind: 'oscillation',
+      nudge: '\n\n[LOOP GUARD: Oscillation detected (alternating A->B->A->B without advancing). Break the cycle now: inspect the full snapshot or use a different filter/navigation control instead of toggling back and forth.]',
+    };
+  }
+  if (n >= 6
+      && recentCallSigs[n - 1] === recentCallSigs[n - 4]
+      && recentCallSigs[n - 2] === recentCallSigs[n - 5]
+      && recentCallSigs[n - 3] === recentCallSigs[n - 6]
+      && new Set([recentCallSigs[n - 1], recentCallSigs[n - 2], recentCallSigs[n - 3]]).size > 1) {
+    return {
+      kind: 'oscillation',
+      nudge: '\n\n[LOOP GUARD: Repeating 3-step cycle detected without progress. Stop cycling and take a fundamentally different path or return your verified findings now.]',
+    };
+  }
+  const sLen = recentStateHashes.length;
+  if (sLen >= 4) {
+    const tail = recentStateHashes.slice(-4);
+    if (tail[0] && tail.every(h => h === tail[0])) {
+      return {
+        kind: 'state_stagnation',
+        nudge: '\n\n[LOOP GUARD: Page state has not changed across the last 4 turns despite actions. Check whether the target is disabled/occluded, requires a different control/scroll container/tab, or whether the goal is already satisfied.]',
+      };
+    }
+  }
+  return null;
+}
+
+/**
+ * 折叠较早轮次的大体积 DOM 快照（含首轮注入的初始快照）与历史截图，
+ * 只保留最近 N 份完整上下文，显著降低长程浏览器任务中后期的输入 Token 与模型 TTFT。
+ */
+export function compactBrowserMessages(messages, {
+  maxSnapshots = MAX_RETAINED_SNAPSHOTS,
+  maxImages = MAX_RETAINED_IMAGES,
+  minSnapshotChars = FOLD_SNAPSHOT_MIN_CHARS,
+  foldStride = 1,
+} = {}) {
+  const snapshotRefs = [];
+  const imageRefs = [];
+
+  for (let mIdx = 0; mIdx < messages.length; mIdx += 1) {
+    const msg = messages[mIdx];
+    if (msg.role !== 'user') continue;
+    if (mIdx === 0 && typeof msg.content === 'string') {
+      const markerIdx = msg.content.indexOf(INITIAL_SNAPSHOT_MARKER);
+      if (markerIdx !== -1 && (msg.content.length - markerIdx) >= minSnapshotChars) {
+        snapshotRefs.push({ mIdx, bIdx: -1, kind: 'initial_prompt', markerIdx });
+      }
+      continue;
+    }
+    if (mIdx === 0 && Array.isArray(msg.content)) {
+      for (let bIdx = 0; bIdx < msg.content.length; bIdx += 1) {
+        const block = msg.content[bIdx];
+        if (block?.type === 'text' && typeof block.text === 'string') {
+          const markerIdx = block.text.indexOf(INITIAL_SNAPSHOT_MARKER);
+          if (markerIdx !== -1 && (block.text.length - markerIdx) >= minSnapshotChars) {
+            snapshotRefs.push({ mIdx, bIdx, kind: 'initial_prompt_block', markerIdx });
+          }
+        }
+      }
+      // 首轮参考图（referenceImages）属于任务输入约束，不参与历史截图折叠
+      continue;
+    }
+    if (!Array.isArray(msg.content)) continue;
+    for (let bIdx = 0; bIdx < msg.content.length; bIdx += 1) {
+      const block = msg.content[bIdx];
+      if (block?.type !== 'tool_result') continue;
+      if (typeof block.content === 'string') {
+        if (block.content.length >= minSnapshotChars && /\bURL:\s*https?:\/\//.test(block.content)) {
+          snapshotRefs.push({ mIdx, bIdx, kind: 'string' });
+        }
+      } else if (Array.isArray(block.content)) {
+        for (let cIdx = 0; cIdx < block.content.length; cIdx += 1) {
+          const item = block.content[cIdx];
+          if (item?.type === 'text' && typeof item.text === 'string'
+              && item.text.length >= minSnapshotChars && /\bURL:\s*https?:\/\//.test(item.text)) {
+            snapshotRefs.push({ mIdx, bIdx, cIdx, kind: 'item' });
+          } else if (item?.type === 'image') {
+            imageRefs.push({ mIdx, bIdx, cIdx });
+          }
+        }
+      }
+    }
+  }
+
+  const rawFoldSnap = Math.max(0, snapshotRefs.length - maxSnapshots);
+  const stride = Math.max(1, Math.floor(Number(foldStride) || 1));
+  const foldSnapCount = stride > 1 ? Math.floor(rawFoldSnap / stride) * stride : rawFoldSnap;
+  const foldImgCount = Math.max(0, imageRefs.length - maxImages);
+  if (foldSnapCount === 0 && foldImgCount === 0) return messages;
+
+  const snapSet = new Set(snapshotRefs.slice(0, foldSnapCount).map(r => `${r.mIdx}:${r.bIdx}:${r.cIdx ?? -1}`));
+  const imgSet = new Set(imageRefs.slice(0, foldImgCount).map(r => `${r.mIdx}:${r.bIdx}:${r.cIdx}`));
+
+  const summarizeSnapshot = text => {
+    const rawLines = text.split(/\r?\n/u);
+    const firstLine = rawLines[0]?.slice(0, 140) || '';
+    const urlMatch = text.match(/\bURL:\s*(\S+)/);
+    const urlNote = urlMatch ? ` at ${urlMatch[1]}` : '';
+    const highlights = [];
+    for (const ln of rawLines) {
+      const trimmed = ln.trim();
+      if (!trimmed) continue;
+      if (/^\[(?:STATE DELTA|NEW FAILED REQUEST|NEW PAGE ERROR|NEW CONSOLE ERROR|ACCESS_GATE_DETECTED)\b/.test(trimmed)) {
+        highlights.push(trimmed.slice(0, 140));
+        if (highlights.length >= 3) break;
+      }
+    }
+    if (highlights.length < 3) {
+      const headingLine = rawLines.find(ln => /^\s*(?:\[\d+(?:-\d+)*\]\s*)?heading\b/i.test(ln));
+      if (headingLine) highlights.push(headingLine.trim().slice(0, 100));
+    }
+    const memo = highlights.length > 0 ? ` Key state: ${highlights.join(' | ').slice(0, 340)}.` : '';
+    return `${firstLine ? firstLine + ' ' : ''}[Earlier page snapshot folded (${text.length} chars)${urlNote}.${memo} Use latest snapshot for current IDs.]`;
+  };
+
+  return messages.map((msg, mIdx) => {
+    if (msg.role !== 'user') return msg;
+    if (mIdx === 0 && typeof msg.content === 'string' && snapSet.has('0:-1:-1')) {
+      const markerIdx = msg.content.indexOf(INITIAL_SNAPSHOT_MARKER);
+      if (markerIdx !== -1) {
+        const prefix = msg.content.slice(0, markerIdx);
+        const snapPart = msg.content.slice(markerIdx);
+        const headerLine = snapPart.trimStart().split(/\r?\n/u, 1)[0] || '[INITIAL PAGE SNAPSHOT]';
+        return {
+          ...msg,
+          content: `${prefix}\n\n${headerLine} [Folded (${snapPart.length} chars) — newer snapshots are available below.]`,
+        };
+      }
+    }
+    if (mIdx === 0 && Array.isArray(msg.content)) {
+      let changed = false;
+      const nextContent = msg.content.map((block, bIdx) => {
+        if (block?.type === 'text' && typeof block.text === 'string' && snapSet.has(`0:${bIdx}:-1`)) {
+          const markerIdx = block.text.indexOf(INITIAL_SNAPSHOT_MARKER);
+          if (markerIdx !== -1) {
+            changed = true;
+            const prefix = block.text.slice(0, markerIdx);
+            const snapPart = block.text.slice(markerIdx);
+            const headerLine = snapPart.trimStart().split(/\r?\n/u, 1)[0] || '[INITIAL PAGE SNAPSHOT]';
+            return {
+              ...block,
+              text: `${prefix}\n\n${headerLine} [Folded (${snapPart.length} chars) — newer snapshots are available below.]`,
+            };
+          }
+        }
+        return block;
+      });
+      return changed ? { ...msg, content: nextContent } : msg;
+    }
+    if (!Array.isArray(msg.content)) return msg;
+    let changed = false;
+    const nextContent = msg.content.map((block, bIdx) => {
+      if (block?.type !== 'tool_result') return block;
+      if (typeof block.content === 'string') {
+        if (snapSet.has(`${mIdx}:${bIdx}:-1`)) {
+          changed = true;
+          return { ...block, content: summarizeSnapshot(block.content) };
+        }
+        return block;
+      }
+      if (Array.isArray(block.content)) {
+        let subChanged = false;
+        const nextItems = block.content.map((item, cIdx) => {
+          const key = `${mIdx}:${bIdx}:${cIdx}`;
+          if (snapSet.has(key)) {
+            subChanged = true;
+            return { type: 'text', text: summarizeSnapshot(item.text) };
+          }
+          if (imgSet.has(key)) {
+            subChanged = true;
+            return { type: 'text', text: '[Earlier screenshot folded to save context tokens.]' };
+          }
+          return item;
+        });
+        if (subChanged) {
+          changed = true;
+          return { ...block, content: nextItems };
+        }
+      }
+      return block;
+    });
+    return changed ? { ...msg, content: nextContent } : msg;
+  });
+}
+
+/**
+ * 为 Anthropic `/v1/messages` 请求挂载稳定静态前缀缓存断点（system + tools 尾项）。
+ * 默认不改写历史 messages 数组形态，避免在自动前缀缓存引擎（如 DeepSeek KV Cache）上
+ * 因轮次间来回包裹/解包 message block 破坏字节级前缀命中；仅当显式开启 `cacheMessageBreakpoint`
+ * 时才为倒数第二条 user 消息附加断点。
+ */
+export function applyPromptCacheBreakpoints({
+  systemPrompt,
+  anthropicTools = [],
+  messages = [],
+  enablePromptCache = true,
+  cacheMessageBreakpoint = false,
+} = {}) {
+  if (!enablePromptCache) {
+    return { system: systemPrompt, tools: anthropicTools, messages };
+  }
+  const cacheControl = { type: 'ephemeral' };
+  const system = typeof systemPrompt === 'string' && systemPrompt.length >= 256
+    ? [{ type: 'text', text: systemPrompt, cache_control: cacheControl }]
+    : systemPrompt;
+
+  const tools = Array.isArray(anthropicTools) && anthropicTools.length > 0
+    ? anthropicTools.map((tool, idx) => (idx === anthropicTools.length - 1
+        ? { ...tool, cache_control: cacheControl }
+        : tool))
+    : anthropicTools;
+
+  if (!cacheMessageBreakpoint) {
+    return { system, tools, messages };
+  }
+
+  let targetUserIdx = -1;
+  let seenUser = 0;
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    if (messages[i]?.role === 'user') {
+      seenUser += 1;
+      if (seenUser === 2) {
+        targetUserIdx = i;
+        break;
+      }
+    }
+  }
+  if (targetUserIdx === -1) {
+    return { system, tools, messages };
+  }
+
+  const nextMessages = messages.map((msg, idx) => {
+    if (idx !== targetUserIdx) return msg;
+    if (typeof msg.content === 'string') {
+      return {
+        ...msg,
+        content: [{ type: 'text', text: msg.content, cache_control: cacheControl }],
+      };
+    }
+    if (Array.isArray(msg.content) && msg.content.length > 0) {
+      const nextBlocks = msg.content.map((block, bIdx) => (
+        bIdx === msg.content.length - 1 && block && typeof block === 'object'
+          ? { ...block, cache_control: cacheControl }
+          : block
+      ));
+      return { ...msg, content: nextBlocks };
+    }
+    return msg;
+  });
+
+  return { system, tools, messages: nextMessages };
+}
+
+function hasTerminalCompletedJson(text) {
+  if (typeof text !== 'string' || !text.trim()) return false;
+  const checkCandidate = raw => {
+    try {
+      const parsed = JSON.parse(raw);
+      return Boolean(parsed && typeof parsed === 'object' && !Array.isArray(parsed) && typeof parsed.completed === 'boolean');
+    } catch {
+      return false;
+    }
+  };
+  const trimmed = text.trim();
+  if (trimmed.startsWith('{') && trimmed.endsWith('}') && checkCandidate(trimmed)) return true;
+  for (const match of text.matchAll(/```(?:json)?\s*([\s\S]*?)```/gi)) {
+    const body = match[1]?.trim();
+    if (body && body.startsWith('{') && checkCandidate(body)) return true;
+  }
+  // 扫描平衡的 {...} 对象块，避免正文提及 `"completed":` 字面量被误判为终态 JSON
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  let start = -1;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      continue;
+    }
+    if (ch === '{') {
+      if (depth === 0) start = i;
+      depth += 1;
+    } else if (ch === '}') {
+      if (depth > 0) {
+        depth -= 1;
+        if (depth === 0 && start !== -1) {
+          const candidate = text.slice(start, i + 1);
+          if (candidate.includes('"completed"') && checkCandidate(candidate)) return true;
+          start = -1;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+function mcpContentToAnthropicToolResult(content) {
+  if (!Array.isArray(content) || content.length === 0) return '';
+  if (content.length === 1 && content[0]?.type === 'text') return content[0].text;
+  const parts = [];
+  for (const item of content) {
+    if (item?.type === 'text') {
+      parts.push({ type: 'text', text: item.text ?? '' });
+    } else if (item?.type === 'image' && item.data) {
+      parts.push({
+        type: 'image',
+        source: {
+          type: 'base64',
+          media_type: item.mimeType || 'image/jpeg',
+          data: item.data,
+        },
+      });
+    }
+  }
+  return parts.length > 0 ? parts : '';
+}
+
+/**
+ * 进程内轻量 Browser Agent Loop：
+ * 直接经 InMemoryTransport 调用 Stagehand MCP 工具，并经共享流式客户端直连模型网关，
+ * 自动折叠历史 DOM 快照与截图，并在最终结构化输出遇到 max_tokens 截断时自动升档重试一次。
+ */
+export async function runInProcessBrowserAgent({
+  mcpServer,
+  gatewayUrl,
+  authToken,
+  model,
+  maxRetainedImages = MAX_RETAINED_IMAGES,
+  initialImages = [],
+  systemPrompt,
+  initialPrompt,
+  allowedTools,
+  maxTurns,
+  deadlineAt,
+  budgetMs,
+  signal,
+  onProgress,
+  onToolUse,
+  onToolResult,
+  onModelTurn,
+}) {
+  const client = new Client({ name: 'aap-browser-inprocess-loop', version: '1.0.0' });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  await mcpServer.connect(serverTransport);
+  await client.connect(clientTransport);
+
+  const totalUsage = { input_tokens: 0, output_tokens: 0 };
+  const models = new Set();
+  const requestDurationsMs = [];
+  let modelRequests = 0;
+  let upgradedMaxTokens = false;
+  let jsonFinalizedOnce = false;
+
+  const summarizeTimings = () => ({
+    requests: modelRequests,
+    totalMs: requestDurationsMs.reduce((sum, v) => sum + v, 0),
+    maxMs: requestDurationsMs.length ? Math.max(...requestDurationsMs) : 0,
+    durationsMs: [...requestDurationsMs],
+  });
+
+  try {
+    const listed = await client.listTools();
+    const allowedSet = new Set(allowedTools);
+    const anthropicTools = [];
+    const wireToLocal = new Map();
+
+    for (const tool of listed.tools || []) {
+      const wireName = TOOL_PREFIX + tool.name;
+      if (!allowedSet.has(wireName)) continue;
+      wireToLocal.set(wireName, tool.name);
+      anthropicTools.push({
+        name: wireName,
+        description: tool.description || '',
+        input_schema: tool.inputSchema || { type: 'object', properties: {} },
+      });
+    }
+
+    const validInitialImages = Array.isArray(initialImages) ? initialImages.filter(img => img?.data) : [];
+    const initialContent = validInitialImages.length > 0
+      ? [
+          { type: 'text', text: initialPrompt },
+          ...validInitialImages.flatMap((img, idx) => ([
+            ...(img.label ? [{ type: 'text', text: `[Reference image #${idx + 1}: ${img.label}]` }] : []),
+            {
+              type: 'image',
+              source: {
+                type: 'base64',
+                media_type: img.mimeType || 'image/png',
+                data: img.data,
+              },
+            },
+          ])),
+        ]
+      : initialPrompt;
+    const messages = [{ role: 'user', content: initialContent }];
+    const recentCallSigs = [];
+    const recentStateHashes = [];
+    let consecutiveErrorTurns = 0;
+    let lastLoopGuardTurn = -10;
+    let promptCacheEnabled = process.env.AAP_DISABLE_PROMPT_CACHE !== '1';
+    let disableThinkingSupported = true;
+
+    for (let turn = 0; turn < maxTurns; turn += 1) {
+      signal?.throwIfAborted();
+      // 按 stride=3 分批折叠历史快照，保持连续 3 轮 LLM KV 前缀缓存热命中，避免每轮改写前缀导致全量重算
+      const compacted = compactBrowserMessages(messages, {
+        maxSnapshots: 3,
+        maxImages: maxRetainedImages,
+        foldStride: 3,
+      });
+      const sendTurn = async (turnMaxTokens, upgraded = false) => {
+        modelRequests += 1;
+        const started = performance.now();
+        const invokeGateway = async (useCache, sendThinking) => {
+          const cachedReq = applyPromptCacheBreakpoints({
+            systemPrompt,
+            anthropicTools,
+            messages: compacted,
+            enablePromptCache: useCache,
+          });
+          return await callAnthropicMessages({
+            url: gatewayUrl,
+            authToken,
+            model,
+            system: cachedReq.system,
+            messages: cachedReq.messages,
+            tools: cachedReq.tools,
+            maxTokens: turnMaxTokens,
+            ...(sendThinking ? { thinking: { type: 'disabled' } } : {}),
+            stream: true,
+            signal,
+            onProgress: () => onProgress?.(false),
+          });
+        };
+        let res;
+        try {
+          res = await invokeGateway(promptCacheEnabled, disableThinkingSupported);
+        } catch (err) {
+          const errMsg = String(err?.message || '');
+          const cacheRejected = promptCacheEnabled && err?.status === 400 && /cache_control|ephemeral/i.test(errMsg);
+          const thinkingRejected = disableThinkingSupported && err?.status === 400 && /thinking/i.test(errMsg);
+          if (cacheRejected || thinkingRejected) {
+            if (cacheRejected) promptCacheEnabled = false;
+            if (thinkingRejected) disableThinkingSupported = false;
+            res = await invokeGateway(promptCacheEnabled, disableThinkingSupported);
+          } else {
+            throw err;
+          }
+        }
+        const { body } = res;
+        const durationMs = Math.round(performance.now() - started);
+        requestDurationsMs.push(durationMs);
+        if (typeof body.model === 'string' && body.model.trim()) {
+          models.add(body.model.trim());
+        }
+        const inTok = body.usage?.input_tokens || 0;
+        const outTok = body.usage?.output_tokens || 0;
+        const cacheReadTok = body.usage?.cache_read_input_tokens || 0;
+        const cacheCreateTok = body.usage?.cache_creation_input_tokens || 0;
+        totalUsage.input_tokens += inTok;
+        totalUsage.output_tokens += outTok;
+        if (cacheReadTok > 0) totalUsage.cache_read_input_tokens = (totalUsage.cache_read_input_tokens || 0) + cacheReadTok;
+        if (cacheCreateTok > 0) totalUsage.cache_creation_input_tokens = (totalUsage.cache_creation_input_tokens || 0) + cacheCreateTok;
+        onProgress?.(true);
+        const content = Array.isArray(body.content) ? body.content : [];
+        const stopReason = body.stop_reason || 'end_turn';
+        const plannedTools = content.filter(b => b.type === 'tool_use').map(b => String(b.name || '').replace(TOOL_PREFIX, ''));
+        const thoughtSummary = sanitizeTraceText(
+          content.filter(b => b.type === 'text').map(b => b.text).join(' '),
+          200,
+        );
+        await onModelTurn?.({
+          turn: modelRequests,
+          model: typeof body.model === 'string' && body.model.trim() ? body.model.trim() : model,
+          durationMs,
+          stopReason,
+          inputTokens: inTok,
+          outputTokens: outTok,
+          ...(cacheReadTok > 0 ? { cacheReadInputTokens: cacheReadTok } : {}),
+          messageCount: compacted.length,
+          plannedTools,
+          ...(thoughtSummary ? { thoughtSummary } : {}),
+          ...(upgraded ? { maxTokensUpgraded: true } : {}),
+        });
+        return { content, stopReason };
+      };
+
+      let turnReply;
+      try {
+        turnReply = await sendTurn(upgradedMaxTokens ? 8192 : 4096, false);
+      } catch (err) {
+        // 部分 Anthropic 兼容网关在触及 max_tokens 时仅发 content_block_stop 即关闭流而不发 stop_reason，
+        // 表现为 UPSTREAM_STREAM_TRUNCATED（含残缺文本或未闭合 tool_use JSON）；自动升档至 8192 重试一次。
+        if (!upgradedMaxTokens && err?.code === 'UPSTREAM_STREAM_TRUNCATED' && !signal?.aborted) {
+          upgradedMaxTokens = true;
+          turnReply = await sendTurn(8192, true);
+        } else {
+          throw err;
+        }
+      }
+      let contentBlocks = turnReply.content;
+      let toolUses = contentBlocks.filter(block => block.type === 'tool_use');
+
+      // 最终 JSON 或大体积工具调用因 4096 token 上限被截断时，自动提升至 8192 重试当前轮次一次
+      if (toolUses.length === 0 && turnReply.stopReason === 'max_tokens' && !upgradedMaxTokens) {
+        upgradedMaxTokens = true;
+        turnReply = await sendTurn(8192, true);
+        contentBlocks = turnReply.content;
+        toolUses = contentBlocks.filter(block => block.type === 'tool_use');
+      }
+
+      messages.push({ role: 'assistant', content: contentBlocks });
+
+      if (toolUses.length === 0) {
+        const finalText = contentBlocks
+          .filter(block => block.type === 'text')
+          .map(block => block.text)
+          .join('\n')
+          .trim();
+        // 模型未调用工具但输出了纯推理/验算草稿（漏掉 {"completed":...} 终态 JSON 包装）时，
+        // 保留草稿上下文并轻推一轮仅输出终态 JSON，避免白白丢失已算出的正确结果。
+        if (finalText && !hasTerminalCompletedJson(finalText) && !jsonFinalizedOnce && turn + 1 < maxTurns) {
+          jsonFinalizedOnce = true;
+          messages.push({
+            role: 'user',
+            content: 'Emit ONLY the final compact JSON object {"completed": boolean, "answer": ..., "sources": [...]} matching the task requirements, with no extra prose.',
+          });
+          continue;
+        }
+        return {
+          subtype: 'success',
+          result: finalText,
+          usage: totalUsage,
+          turns: turn + 1,
+          models: [...models],
+          requests: modelRequests,
+          timings: summarizeTimings(),
+        };
+      }
+
+      const resolveAllowedToolName = rawName => {
+        if (typeof rawName !== 'string' || !rawName) return undefined;
+        const exact = wireToLocal.get(rawName);
+        if (exact) return exact;
+        // 容忍模型对 mcp__stagehand__<tool> 分隔下划线数量或裸工具名的轻微漂移，严格限定在 allowedSet 白名单内
+        const normalized = rawName.trim();
+        if (wireToLocal.has(TOOL_PREFIX + normalized)) return wireToLocal.get(TOOL_PREFIX + normalized);
+        const prefixMatch = /^mcp_+stagehand_+([a-z0-9_-]+)$/i.exec(normalized);
+        if (prefixMatch && wireToLocal.has(TOOL_PREFIX + prefixMatch[1])) {
+          return wireToLocal.get(TOOL_PREFIX + prefixMatch[1]);
+        }
+        return undefined;
+      };
+
+      const toolResults = [];
+      let turnAllErrors = toolUses.length > 0;
+      const turnSigs = [];
+      for (const call of toolUses) {
+        signal?.throwIfAborted();
+        const localName = resolveAllowedToolName(call.name);
+        const canonicalCall = localName ? { ...call, name: TOOL_PREFIX + localName } : call;
+        turnSigs.push(`${localName || call.name}:${JSON.stringify(call.input ?? {})}`);
+        await onToolUse?.(canonicalCall);
+        if (!localName) {
+          const validNames = [...wireToLocal.keys()].join(', ');
+          const errMsg = `Tool "${call.name}" is not allowed in this browser task. Allowed tools: ${validNames || 'none'}.`;
+          await onToolResult?.(canonicalCall, true);
+          toolResults.push({ type: 'tool_result', tool_use_id: call.id, is_error: true, content: errMsg });
+          continue;
+        }
+        let callRes;
+        try {
+          callRes = await client.callTool({ name: localName, arguments: call.input ?? {} });
+        } catch (error) {
+          callRes = { isError: true, content: [{ type: 'text', text: String(error?.message || error) }] };
+        }
+        const isError = Boolean(callRes?.isError);
+        if (!isError) turnAllErrors = false;
+        await onToolResult?.(canonicalCall, isError);
+        onProgress?.(true);
+        toolResults.push({
+          type: 'tool_result',
+          tool_use_id: call.id,
+          ...(isError ? { is_error: true } : {}),
+          content: mcpContentToAnthropicToolResult(callRes?.content),
+        });
+      }
+      consecutiveErrorTurns = turnAllErrors ? consecutiveErrorTurns + 1 : 0;
+      const sig = turnSigs.join('|');
+      recentCallSigs.push(sig);
+      if (recentCallSigs.length > 6) recentCallSigs.shift();
+      // Canvas/SVG 坐标指针操作改变像素而未必改变 DOM 文本，避免将纯坐标微调误判为语义停滞
+      const hasPointerVisualOp = toolUses.some(call => {
+        const acts = call?.input?.actions;
+        return Array.isArray(acts) && acts.some(a => a && /^pointer_/.test(String(a.op || '')));
+      });
+      const stateHash = hasPointerVisualOp ? null : computeToolResultStateHash(toolResults);
+      if (stateHash) {
+        recentStateHashes.push(stateHash);
+        if (recentStateHashes.length > 5) recentStateHashes.shift();
+      } else if (hasPointerVisualOp && !turnAllErrors) {
+        recentStateHashes.length = 0;
+      }
+      const stagnation = detectLoopStagnation({ recentCallSigs, recentStateHashes, consecutiveErrorTurns });
+      if (stagnation && toolResults.length > 0 && (turn - lastLoopGuardTurn >= 2 || stagnation.kind === 'exact_repeat')) {
+        lastLoopGuardTurn = turn;
+        const lastRes = toolResults[toolResults.length - 1];
+        if (typeof lastRes.content === 'string') {
+          lastRes.content += stagnation.nudge;
+        } else if (Array.isArray(lastRes.content)) {
+          lastRes.content.push({ type: 'text', text: stagnation.nudge.trim() });
+        }
+        if (stagnation.kind === 'state_stagnation') {
+          recentStateHashes.length = 0;
+        }
+      }
+      // 统一在循环尾为所有工具（含 audit/devtools/screenshot/annotate/diagnostics）注入低余量时间告警，
+      // 防止长时间只做视觉/DevTools 巡检时收不到倒计时提示而硬撞死线。
+      if (Number.isFinite(deadlineAt) && Number.isFinite(budgetMs) && toolResults.length > 0) {
+        const remainingMs = deadlineAt - Date.now();
+        const warnThresholdMs = Math.max(25_000, Math.round(budgetMs * 0.22));
+        if (remainingMs > 0 && remainingMs <= warnThresholdMs) {
+          const alreadyWarned = toolResults.some(r => (
+            (typeof r.content === 'string' && r.content.includes('[TIME BUDGET WARNING:'))
+            || (Array.isArray(r.content) && r.content.some(c => c?.type === 'text' && String(c.text || '').includes('[TIME BUDGET WARNING:')))
+          ));
+          if (!alreadyWarned) {
+            const secs = Math.max(1, Math.round(remainingMs / 1000));
+            const warnText = `\n\n[TIME BUDGET WARNING: ~${secs}s remaining — stop new exploration and emit your final verified JSON answer now.]`;
+            const lastRes = toolResults[toolResults.length - 1];
+            if (typeof lastRes.content === 'string') {
+              lastRes.content += warnText;
+            } else if (Array.isArray(lastRes.content)) {
+              lastRes.content.push({ type: 'text', text: warnText.trim() });
+            }
+          }
+        }
+      }
+      messages.push({ role: 'user', content: toolResults });
+    }
+
+    return {
+      subtype: 'error_max_turns',
+      result: '',
+      usage: totalUsage,
+      turns: maxTurns,
+      models: [...models],
+      requests: modelRequests,
+      timings: summarizeTimings(),
+    };
+  } finally {
+    await client.close().catch(() => {});
+    await mcpServer.close().catch(() => {});
+  }
+}

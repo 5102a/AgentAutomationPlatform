@@ -1,0 +1,28 @@
+# AAP 项目知识库
+
+[项目首页](../README.md) · [Agent 开发入口](../AGENTS.md) · [工程 Harness 与上下文地图](harness.md)
+
+这里保存 AAP 外骨骼的现行架构、CLI/MCP 契约、能力规格与日常操作方法。
+
+**核心定位**：AAP 是跨宿主的 **Personal Agent 物理外骨骼（Exoskeleton）**——顶层 **0 运行时依赖**、空闲态 **0 常驻后台服务**，核心由 `mcp/`（统一 Hub + Browser Use + Computer Use + 零依赖共享可靠性与四原语存储底座）与极简本机 CLI（`mcp` / `doctor` / `update` / `recipe` / `trace` / `version`）组成。
+
+| 想做什么 | 从哪里开始 | 接着核对 |
+| --- | --- | --- |
+| 快速安装、MCP 接入与 CLI 日常运维 | [使用指南](usage-guide.md) | [CLI 命令行手册](cli.md)、[操作手册](operations.md) |
+| 理解外骨骼分层、无状态/有状态边界与存储原语 | [现行架构](architecture.md) | [架构决策记录](decisions.md)、[当前路线](roadmap.md) |
+| 按任务类型查模块红线与验证命令 | [工程 Harness 与上下文地图](harness.md) | [Agent 工作方法](agent-workflow.md)、[源代码入口](../AGENTS.md) |
+| 浏览器与桌面 MCP 能力规格与评测 | [Browser Use 能力规格](browser-use-spec.md)、[Browser Use 评测协议](browser-eval-protocol.md) | [Computer Use 能力规格](computer-use-spec.md)、[MCP 目录](../mcp/README.md) |
+| 按作业类型加载仓库级 Skill | [MCP 开发与实机回归](../.agents/skills/mcp-and-benchmark/SKILL.md) | [发版与回滚](../.agents/skills/release-and-rollback/SKILL.md) |
+
+## 各类事实的维护位置
+
+| 事实 | 权威来源 |
+| --- | --- |
+| 当前架构、无状态/有状态边界与模块入口 | [现行架构](architecture.md) 与实际源码 |
+| 静态架构红线与验证门禁 | [工程 Harness 与上下文地图](harness.md) 与 [scripts/check-harness.mjs](../scripts/check-harness.mjs) |
+| 日常热更新、体检、回滚与三端验证 | [操作手册](operations.md) 与 [CLI 命令行手册](cli.md) |
+
+## 维护约定
+
+- 修改对外工具、CLI 命令或共享存储模块时，同一变更同步更新 [skills/aap/SKILL.md](../skills/aap/SKILL.md)、[scripts/aap-bundle.mjs](../scripts/aap-bundle.mjs) 与对应文档。
+- 交付前运行 `pnpm run check:docs` 与 `pnpm run check:harness` 确保零断链、零越界依赖、零漂移。

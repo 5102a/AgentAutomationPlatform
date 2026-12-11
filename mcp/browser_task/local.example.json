@@ -1,0 +1,22 @@
+{
+  "_comment": "All fields are optional. Save to ~/.local/share/aap/mcp/browser_task/local.json (or set AAP_BROWSER_TASK_CONFIG).",
+  "gatewayUrl": "https://api.anthropic.com/v1/messages",
+  "model": "claude-sonnet-4-5",
+  "browserProviders": [
+    {
+      "name": "default",
+      "enabled": true,
+      "default": true,
+      "transport": "stagehand-native",
+      "origins": [],
+      "authOrigins": []
+    }
+  ],
+  "lanePresets": {
+    "staging-demo": {
+      "headers": {
+        "x-canary-env": "staging-1"
+      }
+    }
+  }
+}

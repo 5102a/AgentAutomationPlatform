@@ -1,0 +1,11 @@
+.local/
+.env
+.env.bak*
+/aap.service.json
+node_modules/
+dist/
+test-results/
+__pycache__/
+mcp/computer_use/helper/target/
+mcp/computer_use/bin/
+mcp/computer_use/benchmarks/.cache/

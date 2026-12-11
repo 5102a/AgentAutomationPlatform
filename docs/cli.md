@@ -1,0 +1,94 @@
+# AAP CLI 命令行手册
+
+[项目首页](../README.md) · [项目知识库](README.md) · [现行架构](architecture.md) · [操作手册](operations.md)
+
+`aap` 是 AAP 外骨骼的**极简纯本机 CLI**（[src/cli/index.ts](../src/cli/index.ts)，零第三方依赖、无需启动任何后台服务）。全部命令支持 `--json` 输出结构化回执，面向终端用户与外部 AI Agent 统一复用。
+
+## 全局选项与退出码
+
+- 全局选项：`--json`（输出纯 JSON）、`-h` / `--help`（支持域级帮助 `aap <命令域> --help`）。
+- 退出码：`0` 成功 · `2` 参数/用法错误 · `5` 网络请求失败（如 GitHub Releases 不可达）· `1` 其它执行失败。
+
+## 1. `aap mcp` — 本机 MCP 目录与宿主接入
+
+```text
+aap mcp list [--json]
+aap mcp config <aap|aap_browser_use|aap_computer_use>
+aap mcp install aap --client <claude|claude-desktop|codex|cursor|windsurf|vscode|antigravity|pi|omp|all> [--json]
+aap mcp install --all --client <Agent|all> [--json]
+aap mcp serve <名称>
+```
+
+- `aap` 对应统一精简外骨骼入口 [mcp/hub.mjs](../mcp/hub.mjs)（10 核心工具 / `<5KB` Schema，浏览器统一暴露 L2 `browser_task` + `browser_headers`，保留桌面外骨骼与 `aap_recipe`/`aap_trace`/`aap_guide`/`aap_resume`，含 progress/cancel 透传与无状态 Elicitation，按需显式安装）。
+- `--all` 安装标准双肢体 `aap_browser_use` 与 `aap_computer_use`。
+- 通过 `aap_discover(topic="profiles")` 查看本机 Chrome Profile。`discoveredProfiles` 只提供未登记项的显示名和目录，`providers` 返回已登记项及配对状态。多 Profile 宿主下，在目标窗口点击扩展的「配对当前窗口」，再用返回的 `explicitOnly` Provider 名称发起浏览器调用。
+- 所有注册默认经 [mcp/supervisor.mjs](../mcp/supervisor.mjs) 挂载，支持零断连热重载与坏版本自动回滚。
+- macOS 桌面权限从实际使用的 MCP 客户端发起引导并回验。操作步骤见 [macOS 桌面权限](computer-use-spec.md#macos-桌面权限)。
+
+## 2. `aap doctor` — 全链路体检、僵死锁自愈与滚动 GC
+
+```text
+aap doctor [--fix] [--gc] [--dry-run] [--json]
+```
+
+检查并自愈：
+1. Node 版本（`>=22.18.0`）与独立 CLI 垫片状态；
+2. `updates/current/mcp` 固定热重载指针与 `.generation`；
+3. Chrome Native Host 固定路径与在线扩展 `/ready` 探活；
+4. Windows `aap-desktop-helper.exe` 可用性与 GitHub Releases 凭据链；
+5. 状态内核 `~/.local/share/aap/state/aap.db` 健康、表数红线（≤5 表）与 Recipe JIT 生命周期新陈代谢（`--gc` / `--fix` 自动归档沉睡配方并清理超期僵尸配方）；
+6. 跨进程僵死锁扫描与自动回收（`--fix`）；
+7. 托管截图、成品录屏、MCP Trace 与 `index.jsonl` 配额滚动清理（`--gc` 或 `--fix`，支持 `--dry-run`）；
+8. L2 本机小模型网关可达性（非阻断；无网关时 L0/L1 确定性链路仍完整可用）。
+
+## 3. `aap update` — 无感热切升级与一键回滚
+
+```text
+aap update status [--json]
+aap update check [--source github|local|git] [--version <tag>] [--only <list>] [--json]
+aap update [apply] [--source github|local|git] [--version <tag>] [--only <cli,mcp,extension,native-host,skill>] [--client <Agent|all>] [--dry-run] [--force] [--skip-build] [--json]
+aap update rollback [--to <release>] [--json]
+```
+
+- 本地源码改完 MCP / 扩展后执行 `aap update --source local --only mcp,extension,native-host --json`，引擎自动同步 `updates/current/*`、写入 `.generation` 触发 Supervisor 热重载，并向在线扩展发 `POST /reload`（无头实例自动重启）。
+- 升级与回滚过程均受跨进程文件租约锁（`leases/update__lifecycle.lease.json`）保护，解包后自动清理临时归档并仅保留最近 5 个可回滚快照。
+
+## 4. `aap recipe` — 确定性执行配方与安全拦截策略
+
+托管于单文件 SQLite 状态内核 `~/.local/share/aap/state/aap.db`：
+
+```text
+aap recipe list [--domain browser|desktop] [--origin <url|app>] [--all] [--json]
+aap recipe show <name> [--json]
+aap recipe save <name> --domain browser|desktop --steps '<JSON数组>' [--description <说明>] [--json]
+aap recipe compile-from-trace <traceId> [--name <name>] [--domain desktop|browser] [--merge] [--dry-run] [--json]
+aap recipe prune [--dry-run] [--json]
+aap recipe remove <name> [--json]
+aap recipe policies [--domain browser|desktop] [--all] [--json]
+aap recipe policy-set <ruleId> --pattern <正则> --action <allow|require_approval|require_human_approval|deny> [--domain all|browser|desktop] [--risk low|medium|high|critical] [--description <说明>] [--disable|--remove] [--json]
+aap recipe approve <approvalId> [--reject] [--json]
+aap recipe reconcile <operationId> --effect <applied|not_dispatched> [--json]
+aap recipe policy-mode [standard|strict] [--json]
+```
+
+- 命名配方作为 JIT 热缓存管理：支持按 `--origin` 过滤活跃高健康分（近 10 次滑窗）配方、`--merge` 同构骨架自动合并升版、连续失败 3 次自动熔断、`aap recipe prune`（及 `aap doctor --gc`）自动归档沉睡配方与清理超期僵尸配方。
+- `policy-mode strict` 下，高危策略、`dryRun` 写预演或 DOM 高危点位拦截票据禁止由 MCP Agent 自批，须经宿主 MCP Elicitation 或人类终端运行 `aap recipe approve <approvalId>` 放行（并展示精确的 `grantScope` 点位范围）；重入执行自动挂载 CDP 点位白名单写锁，仅放行已授权点位，超次或越界写操作被 403 物理熔断。不确定写终态可由人类终端执行 `aap recipe reconcile <operationId> --effect applied|not_dispatched` 完成对账恢复。
+
+## 5. `aap trace` — 全系统脱敏轨迹浏览、单条诊断与优化分析
+
+```text
+aap trace list [--source all|hub|browser|desktop] [--aap-version <ver>] [--tool <name>] [--status ok|failed|blocked] [--operation <id>] [--recipe <name>] [--anomaly <tag>] [--limit N] [--json]
+aap trace show <traceId> [--source all|hub|browser|desktop] [--tree] [--events] [--limit N] [--json]
+aap trace analyze [--source all|hub|browser|desktop] [--aap-version <ver>] [--tool <name>] [--by-version] [--days N] [--since <Nh|Nd>] [--include-localhost] [--compare <vA>..<vB>] [--json]
+aap trace runtime [--component <name>] [--kind <name>] [--limit N] [--json]
+```
+
+- 默认 `--source all` 聚合 Hub、Browser Use 与 Computer Use 全部工具的脱敏轨迹；`show` 输出耗时瀑布、关联截图、父子调用树与自动根因诊断；`analyze` 输出阶段耗时归因、定位健康度、Recipe 沉淀候选与版本回归对比；`runtime` 查看 Supervisor / Helper / CLI 更新生命周期事件。
+
+## 6. `aap version` — 离线全组件版本查询
+
+```text
+aap version [--json]
+```
+
+离线输出 CLI、各 MCP、Chrome 扩展、产品 Skill、Native Host 协议摘要与当前激活快照信息。

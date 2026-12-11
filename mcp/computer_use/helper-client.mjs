@@ -1,0 +1,340 @@
+import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { statSync } from 'node:fs';
+import { isAbsolute } from 'node:path';
+import readline from 'node:readline';
+import { appendRuntimeEvent } from '../shared/trace-engine.mjs';
+
+function readBinaryStamp(command) {
+  if (typeof command !== 'string' || !isAbsolute(command)) return null;
+  try {
+    const info = statSync(command);
+    return `${Math.trunc(info.mtimeMs)}:${info.size}`;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 管理常驻 Desktop Helper 子进程（NDJSON over stdio）。
+ * - 单进程串行或并发请求按 id 精准匹配；
+ * - 异常退出时拒绝在途请求并在下次调用自动重启；
+ * - 检测到原生 Helper 二进制更新且当前空闲时自动热重启；
+ * - 全程设置 windowsHide: true，遵守 AAP 跨平台隐藏链约束。
+ */
+export class HelperClient {
+  constructor(launchSpec, { requestTimeoutMs = 20_000, forceKillDelayMs = 600 } = {}) {
+    this.launchSpec = launchSpec;
+    this.requestTimeoutMs = requestTimeoutMs;
+    this.forceKillDelayMs = forceKillDelayMs;
+    this.child = null;
+    this.rl = null;
+    this.binaryStamp = null;
+    this.pending = new Map();
+    this.eventListeners = new Set();
+    this.diagnosticListeners = new Set();
+    this.closed = false;
+    this._startPromise = null;
+  }
+
+  onEvent(listener) {
+    this.eventListeners.add(listener);
+    return () => this.eventListeners.delete(listener);
+  }
+
+  onDiagnostic(listener) {
+    this.diagnosticListeners.add(listener);
+    return () => this.diagnosticListeners.delete(listener);
+  }
+
+  emitDiagnostic(entry, { persistRuntime = false } = {}) {
+    for (const listener of this.diagnosticListeners) {
+      try { listener(entry); } catch {}
+    }
+    if (persistRuntime) {
+      void appendRuntimeEvent({ component: 'desktop_helper', ...entry });
+    }
+  }
+
+  _isChildAlive(child) {
+    return Boolean(child && child.exitCode === null && child.signalCode === null);
+  }
+
+  _terminateChild(child, forceDelayMs = this.forceKillDelayMs) {
+    if (!this._isChildAlive(child)) return Promise.resolve();
+    return new Promise(resolve => {
+      let done = false;
+      let forceTimer = null;
+      let safetyTimer = null;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        if (forceTimer) clearTimeout(forceTimer);
+        if (safetyTimer) clearTimeout(safetyTimer);
+        child.off?.('exit', finish);
+        child.off?.('close', finish);
+        resolve();
+      };
+      child.once?.('exit', finish);
+      child.once?.('close', finish);
+      if (process.platform === 'win32') {
+        // Windows 上直接 kill('SIGTERM') 等同于 TerminateProcess 硬杀，会导致正在执行的 drag/key_hold 卡死键鼠；
+        // 先发 cancel 并关闭 stdin 让 Helper 触发 ActionInterrupt 进入 finally 释放键鼠并自然退出，超时后再 SIGKILL 兜底。
+        try { child.stdin?.write('{"id":"__cancel__","method":"cancel","params":{}}\n'); } catch {}
+        try { child.stdin?.end(); } catch {}
+      } else {
+        try { child.stdin?.end(); } catch {}
+        try { child.kill('SIGTERM'); } catch {}
+      }
+      const effectiveForceDelay = process.platform === 'win32' ? Math.max(250, Math.min(forceDelayMs, 600)) : forceDelayMs;
+      forceTimer = setTimeout(() => {
+        // Node.js 中调用 kill('SIGTERM') 后 child.killed 会立即变为 true；必须检查 exitCode 与 signalCode 确认仍存活
+        if (child.exitCode === null && child.signalCode === null) {
+          try { child.kill('SIGKILL'); } catch {}
+        }
+      }, effectiveForceDelay);
+      forceTimer.unref?.();
+      safetyTimer = setTimeout(finish, effectiveForceDelay + 1000);
+      safetyTimer.unref?.();
+    });
+  }
+
+  _spawnChild() {
+    this.binaryStamp = readBinaryStamp(this.launchSpec.command);
+    const child = spawn(this.launchSpec.command, this.launchSpec.args, {
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+    this.child = child;
+
+    let stderrTail = '';
+    child.stderr?.on('data', chunk => {
+      stderrTail = (stderrTail + chunk.toString('utf8')).slice(-1500);
+    });
+
+    const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
+    this.rl = rl;
+    rl.on('line', line => {
+      const trimmed = line.trim();
+      if (!trimmed) return;
+      let msg;
+      try {
+        msg = JSON.parse(trimmed);
+      } catch {
+        return;
+      }
+      if (msg.event && !msg.id) {
+        for (const listener of this.eventListeners) {
+          try { listener(msg); } catch {}
+        }
+        return;
+      }
+      const entry = this.pending.get(msg.id);
+      if (!entry) return;
+      this.pending.delete(msg.id);
+      clearTimeout(entry.timer);
+      if (msg.ok) {
+        entry.resolve(msg.result);
+      } else {
+        const err = new Error(msg.error?.message || 'Desktop helper returned an error.');
+        err.code = msg.error?.code || 'HELPER_ERROR';
+        entry.reject(err);
+      }
+    });
+
+    const failAll = reason => {
+      // 已被 poisonAndRestart 摘除的旧子进程异步退出时，绝不误伤新启动子进程的 pending 请求
+      if (this.child !== child) return;
+      const entries = [...this.pending.values()];
+      this.pending.clear();
+      for (const entry of entries) {
+        clearTimeout(entry.timer);
+        const err = new Error(`${reason}${stderrTail ? ` (${stderrTail.trim()})` : ''}`);
+        err.code = 'HELPER_EXITED';
+        entry.reject(err);
+      }
+      if (this.child === child) {
+        this.child = null;
+        this.rl = null;
+      }
+    };
+
+    child.stdin?.on('error', err => {
+      this.emitDiagnostic({ kind: 'helper_stdin_error', message: String(err?.message || err).slice(0, 200) }, { persistRuntime: true });
+      failAll(`Helper stdin error: ${err.message}`);
+    });
+    child.on('error', err => {
+      this.emitDiagnostic({ kind: 'helper_process_error', message: String(err?.message || err).slice(0, 200) }, { persistRuntime: true });
+      failAll(`Helper process error: ${err.message}`);
+    });
+    child.on('exit', (code, signal) => {
+      rl.close();
+      if (!this.closed && this.child === child && code !== 0) {
+        this.emitDiagnostic({
+          kind: 'helper_exited',
+          code,
+          signal,
+          pendingCount: this.pending.size,
+          stderrTail: stderrTail.trim().slice(-240),
+        }, { persistRuntime: true });
+      }
+      failAll(`Helper process exited (code=${code}, signal=${signal})`);
+    });
+  }
+
+  async ensureStarted() {
+    if (this.closed) throw new Error('HelperClient has been closed.');
+    if (this._startPromise) {
+      await this._startPromise;
+      if (this._isChildAlive(this.child)) return;
+    }
+    if (this._isChildAlive(this.child)) {
+      // 空闲时检查 Helper 二进制是否已重编/更新，若是则先等待旧进程退出/强杀再拉起新版，避免双实例抢占全局热键
+      if (this.pending.size === 0 && this.binaryStamp) {
+        const latestStamp = readBinaryStamp(this.launchSpec.command);
+        if (latestStamp && latestStamp !== this.binaryStamp) {
+          this.emitDiagnostic({ kind: 'helper_binary_reloaded', command: this.launchSpec.command }, { persistRuntime: true });
+          const stale = this.child;
+          this.child = null;
+          this.rl?.close();
+          this.rl = null;
+          this._startPromise = this._terminateChild(stale).then(() => {
+            this._startPromise = null;
+            if (!this.closed) this._spawnChild();
+          }, err => {
+            this._startPromise = null;
+            throw err;
+          });
+          await this._startPromise;
+          return;
+        }
+      }
+      return;
+    }
+    this._spawnChild();
+  }
+
+  poisonAndRestart(reason = 'HELPER_TIMEOUT') {
+    this.emitDiagnostic({ kind: 'helper_restarted', reason, pendingCount: this.pending.size }, { persistRuntime: true });
+    const child = this.child;
+    this.child = null;
+    this.rl?.close();
+    this.rl = null;
+    const err = new Error(`Desktop helper poisoned and restarted (${reason}).`);
+    err.code = reason;
+    const entries = [...this.pending.values()];
+    this.pending.clear();
+    for (const entry of entries) {
+      clearTimeout(entry.timer);
+      entry.reject(err);
+    }
+    void this._terminateChild(child);
+  }
+
+  async call(method, params = {}, { timeoutMs = this.requestTimeoutMs, signal, _retried = false } = {}) {
+    if (signal?.aborted) {
+      const err = new Error('Desktop helper call aborted.');
+      err.code = 'ABORTED';
+      throw err;
+    }
+    await this.ensureStarted();
+    const id = randomUUID();
+    const payload = JSON.stringify({ id, method, params }) + '\n';
+    const isReadOnlyMethod = ['health', 'ping', 'list_windows', 'capture', 'accessibility_tree', 'cursor_position', 'overlay_status', 'guide_status'].includes(method);
+    const isBlockingRpc = method === 'wait_for_visual'
+      || method === 'wait_for_settle'
+      || (method === 'perform_action' && ['wait_for_visual', 'wait_for_settle', 'wait', 'key_hold', 'drag', 'drag_path'].includes(params?.action));
+
+    const started = performance.now();
+    try {
+      const res = await new Promise((resolve, reject) => {
+        const cleanup = () => {
+          clearTimeout(timer);
+          signal?.removeEventListener('abort', onAbort);
+        };
+        const onAbort = () => {
+          if (!this.pending.has(id)) return;
+          this.pending.delete(id);
+          cleanup();
+          const err = new Error(`Desktop helper call '${method}' aborted.`);
+          err.code = 'ABORTED';
+          if (isBlockingRpc) {
+            this.poisonAndRestart('ABORTED');
+          }
+          reject(err);
+        };
+        const timer = setTimeout(() => {
+          if (!this.pending.has(id)) return;
+          this.pending.delete(id);
+          cleanup();
+          const err = new Error(`Desktop helper call '${method}' timed out after ${timeoutMs}ms.`);
+          err.code = isReadOnlyMethod ? 'HELPER_TIMEOUT' : 'HELPER_TIMEOUT_AFTER_DISPATCH';
+          err.effect = isReadOnlyMethod ? 'not_dispatched' : 'unknown';
+          reject(err);
+        }, timeoutMs);
+        timer.unref?.();
+
+        signal?.addEventListener('abort', onAbort, { once: true });
+        this.pending.set(id, {
+          timer,
+          resolve: value => {
+            cleanup();
+            resolve(value);
+          },
+          reject: err => {
+            cleanup();
+            reject(err);
+          },
+        });
+
+        this.child.stdin.write(payload, err => {
+          if (err && this.pending.has(id)) {
+            this.pending.delete(id);
+            cleanup();
+            reject(err);
+          }
+        });
+      });
+      const durationMs = Math.round(performance.now() - started);
+      if (durationMs >= 1500) {
+        this.emitDiagnostic({ kind: 'helper_slow_rpc', method, durationMs });
+      }
+      return res;
+    } catch (err) {
+      const durationMs = Math.round(performance.now() - started);
+      if (err?.code !== 'ABORTED') {
+        this.emitDiagnostic({
+          kind: 'helper_rpc_error',
+          method,
+          code: err?.code || 'HELPER_ERROR',
+          message: String(err?.message || err).slice(0, 200),
+          durationMs,
+        });
+      }
+      if (err?.code === 'HELPER_TIMEOUT' || err?.code === 'HELPER_TIMEOUT_AFTER_DISPATCH') {
+        this.poisonAndRestart(err.code);
+        if (isReadOnlyMethod && !_retried && !signal?.aborted) {
+          return await this.call(method, params, { timeoutMs, signal, _retried: true });
+        }
+      }
+      throw err;
+    }
+  }
+
+  async close() {
+    this.closed = true;
+    const closeErr = new Error('Desktop helper client closed.');
+    closeErr.code = 'HELPER_CLOSED';
+    const entries = [...this.pending.values()];
+    this.pending.clear();
+    for (const entry of entries) {
+      clearTimeout(entry.timer);
+      entry.reject(closeErr);
+    }
+    const child = this.child;
+    this.child = null;
+    this.rl?.close();
+    this.rl = null;
+    await this._terminateChild(child);
+  }
+}

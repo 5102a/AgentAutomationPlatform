@@ -1,0 +1,204 @@
+import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { cp, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { basename, join, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { test } from 'node:test';
+
+const root = fileURLToPath(new URL('../', import.meta.url));
+const script = join(root, 'scripts', 'check-harness.mjs');
+
+const SKIP_NAMES = new Set(['.git', '.local', 'node_modules', 'dist', 'test-results', '__pycache__']);
+const skipEntry = (name: string) => SKIP_NAMES.has(name) || name === '.env' || name.startsWith('.env.');
+
+interface Run {
+  code: number;
+  output: string;
+}
+
+function runHarness(target: string): Promise<Run> {
+  return new Promise<Run>(resolve => {
+    execFile(process.execPath, [script, '--root', target], { windowsHide: true, encoding: 'utf8' },
+      (error, stdout, stderr) => {
+        const output = `${stdout}${stderr}`;
+        if (!error) return resolve({ code: 0, output });
+        const code = typeof error.code === 'number' ? error.code : 1;
+        resolve({ code, output: `${output}${error.message}` });
+      });
+  });
+}
+
+async function copyRepository(): Promise<{ base: string; root: string }> {
+  const base = await mkdtemp(join(tmpdir(), 'aap-harness-'));
+  const target = join(base, 'repo');
+  await cp(root, target, {
+    recursive: true,
+    force: true,
+    filter: source => !skipEntry(basename(source)),
+  });
+  return { base, root: target };
+}
+
+async function dispose(folder: string): Promise<void> {
+  const base = await realpath(tmpdir());
+  const actual = await realpath(folder);
+  const inside = actual !== base && actual.startsWith(base.endsWith(sep) ? base : `${base}${sep}`);
+  if (!inside || !basename(actual).startsWith('aap-harness-')) {
+    throw new Error(`拒绝清理非本次临时目录：${actual}`);
+  }
+  await rm(actual, { recursive: true, force: true });
+}
+
+test('guardrail passes on the current repository', async () => {
+  const result = await runHarness(root);
+  assert.equal(result.code, 0, result.output);
+  assert.match(result.output, /工程 Harness 检查通过/);
+});
+
+test('guardrail rejects static/dynamic/require third-party imports in src/cli', async () => {
+  const { base, root: folder } = await copyRepository();
+  try {
+    for (const [file, body] of [
+      ['static.ts', "import pg from 'pg';\nexport const client = pg;\n"],
+      ['dynamic.ts', "export const load = () => import('fastify');\n"],
+      ['required.ts', 'export const client = require("pg");\n'],
+    ] as const) {
+      const target = join(folder, 'src', 'cli', file);
+      await writeFile(target, body, 'utf8');
+      const blocked = await runHarness(folder);
+      assert.notEqual(blocked.code, 0, `${file}: ${blocked.output}`);
+      assert.match(blocked.output, /违规引入外部依赖/);
+      await rm(target, { force: true });
+    }
+    const restored = await runHarness(folder);
+    assert.equal(restored.code, 0, restored.output);
+  } finally {
+    await dispose(base);
+  }
+});
+
+test('guardrail rejects forbidden heavy dependencies and resurrected legacy directories', async () => {
+  const { base, root: folder } = await copyRepository();
+  try {
+    const pkgPath = join(folder, 'package.json');
+    const pkg = JSON.parse(await readFile(pkgPath, 'utf8')) as Record<string, unknown>;
+    await writeFile(pkgPath, JSON.stringify({ ...pkg, dependencies: { pg: '^8.0.0' } }, null, 2), 'utf8');
+    const depBlocked = await runHarness(folder);
+    assert.notEqual(depBlocked.code, 0);
+    assert.match(depBlocked.output, /违规引入已退役重型依赖：pg/);
+    await writeFile(pkgPath, JSON.stringify(pkg, null, 2), 'utf8');
+
+    for (const dir of ['migrations', 'packages', 'workflows']) {
+      await mkdir(join(folder, dir), { recursive: true });
+      const dirBlocked = await runHarness(folder);
+      assert.notEqual(dirBlocked.code, 0);
+      assert.match(dirBlocked.output, new RegExp(`已退役目录重新出现：${dir}`));
+      await rm(join(folder, dir), { recursive: true, force: true });
+    }
+  } finally {
+    await dispose(base);
+  }
+});
+
+test('guardrail rejects oversized product SKILL.md, third-party imports in mcp/shared, and >5 tables in state-kernel', async () => {
+  const { base, root: folder } = await copyRepository();
+  try {
+    const skillPath = join(folder, 'skills', 'aap', 'SKILL.md');
+    const originalSkill = await readFile(skillPath, 'utf8');
+    await writeFile(skillPath, `${originalSkill}\n${'x'.repeat(13000)}\n`, 'utf8');
+    const skillBlocked = await runHarness(folder);
+    assert.notEqual(skillBlocked.code, 0);
+    assert.match(skillBlocked.output, /超过外挂简洁性红线/);
+    await writeFile(skillPath, originalSkill, 'utf8');
+
+    const badSharedSub = join(folder, 'mcp', 'shared', 'nested', 'bad.mjs');
+    await mkdir(join(folder, 'mcp', 'shared', 'nested'), { recursive: true });
+    await writeFile(badSharedSub, "import fastify from 'fastify';\nexport default fastify;\n", 'utf8');
+    const sharedBlocked = await runHarness(folder);
+    assert.notEqual(sharedBlocked.code, 0);
+    assert.match(sharedBlocked.output, /违规引入第三方依赖/);
+    await rm(join(folder, 'mcp', 'shared', 'nested'), { recursive: true, force: true });
+
+    const kernelPath = join(folder, 'mcp', 'shared', 'state-kernel.mjs');
+    const origKernel = await readFile(kernelPath, 'utf8');
+    // 注释里的 CREATE TABLE 不应误报
+    await writeFile(kernelPath, `${origKernel}\n// CREATE TABLE IF NOT EXISTS comment_only (id TEXT);\n`, 'utf8');
+    const commentPass = await runHarness(folder);
+    assert.equal(commentPass.code, 0, commentPass.output);
+    // 真实 CREATE [TEMP] TABLE 超出 5 表红线必须拦截
+    await writeFile(
+      kernelPath,
+      `${origKernel}\nconst EXTRA_DDL = \`CREATE TABLE extra_1 (id TEXT); CREATE TEMP TABLE extra_2 (id TEXT);\`;\n`,
+      'utf8',
+    );
+    const tableBlocked = await runHarness(folder);
+    assert.notEqual(tableBlocked.code, 0);
+    assert.match(tableBlocked.output, /超过硬红线/);
+  } finally {
+    await dispose(base);
+  }
+});
+
+test('guardrail rejects a Skill whose frontmatter name mismatches its directory', async () => {
+  const { base, root: folder } = await copyRepository();
+  try {
+    const skill = join(folder, '.agents', 'skills', 'mcp-and-benchmark', 'SKILL.md');
+    const source = await readFile(skill, 'utf8');
+    const broken = source.replace(/^name: .*$/m, 'name: wrong-skill');
+    assert.notEqual(broken, source);
+    await writeFile(skill, broken, 'utf8');
+    const result = await runHarness(folder);
+    assert.notEqual(result.code, 0, result.output);
+    assert.match(result.output, /name 必须等于目录名/);
+  } finally {
+    await dispose(base);
+  }
+});
+
+test('guardrail rejects benchmark site or task-ID hardcoding in production MCP runtime', async () => {
+  const { base, root: folder } = await copyRepository();
+  try {
+    const badSiteFile = join(folder, 'mcp', 'browser_task', 'overfit-site.mjs');
+    await writeFile(badSiteFile, "export const isTarget = url => url.includes('evals-gomail');\n", 'utf8');
+    const siteBlocked = await runHarness(folder);
+    assert.notEqual(siteBlocked.code, 0, siteBlocked.output);
+    assert.match(siteBlocked.output, /触发反过拟合红线/);
+    await rm(badSiteFile, { force: true });
+
+    const badTaskIdFile = join(folder, 'mcp', 'shared', 'overfit-task.mjs');
+    await writeFile(badTaskIdFile, "export const special = id => id === 'FE08' || id === 'FH04';\n", 'utf8');
+    const idBlocked = await runHarness(folder);
+    assert.notEqual(idBlocked.code, 0, idBlocked.output);
+    assert.match(idBlocked.output, /触发反过拟合红线/);
+    await rm(badTaskIdFile, { force: true });
+
+    // 覆盖 .cs 与 src/cli/.ts 以及 Computer Use 靶场与泛化 frontend-qa-waveN 红线
+    const badCs = join(folder, 'mcp', 'computer_use', 'helper-win', 'Overfit.cs');
+    await writeFile(badCs, 'class X { string s = "AapBenchmarkFixture"; }\n', 'utf8');
+    const csBlocked = await runHarness(folder);
+    assert.notEqual(csBlocked.code, 0, csBlocked.output);
+    assert.match(csBlocked.output, /触发反过拟合红线/);
+    await rm(badCs, { force: true });
+
+    const badCli = join(folder, 'src', 'cli', 'overfit-wave.ts');
+    await writeFile(badCli, 'export const tag = "frontend-qa-wave9-tasks";\n', 'utf8');
+    const cliBlocked = await runHarness(folder);
+    assert.notEqual(cliBlocked.code, 0, cliBlocked.output);
+    assert.match(cliBlocked.output, /触发反过拟合红线/);
+    await rm(badCli, { force: true });
+
+    // 开源防泄漏与反特化红线：严禁在生产源码中硬编码私有局域网 IP/URL 或个人绝对路径
+    const badLeak = join(folder, 'mcp', 'browser_task', 'private-leak.mjs');
+    await writeFile(badLeak, 'export const gw = "http://192.168.31.99/api/v1";\nexport const p = "C:\\\\Users\\\\john_doe\\\\secret.txt";\n', 'utf8');
+    const leakBlocked = await runHarness(folder);
+    assert.notEqual(leakBlocked.code, 0, leakBlocked.output);
+    assert.match(leakBlocked.output, /触发开源防泄漏\/反特化红线/);
+    await rm(badLeak, { force: true });
+
+    const restored = await runHarness(folder);
+    assert.equal(restored.code, 0, restored.output);
+  } finally {
+    await dispose(base);
+  }
+});

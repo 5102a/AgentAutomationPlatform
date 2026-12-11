@@ -1,0 +1,37 @@
+name: Bug Report
+description: Report a bug or unexpected behavior in AAP
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Clear and concise description of the bug and expected behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to Reproduce
+      placeholder: |
+        1. Run `...`
+        2. Observe `...`
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: OS, Node.js version, Chrome version (if Browser Use), and `aap version --json` output.
+      placeholder: |
+        - OS: macOS / Windows / Linux
+        - Node.js: v22.18+
+        - AAP version:
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs / Redacted Trace (optional)
+      description: Paste any relevant error messages or redacted `aap trace` output (never include secrets or cookies).

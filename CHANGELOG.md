@@ -1,0 +1,24 @@
+# Changelog
+
+All notable changes to **Agent Automation Platform (AAP)** will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [0.1.115] - Initial Public Open-Source Release
+
+### Highlights
+- **Zero-Daemon Physical Exoskeleton**: Unified MCP Hub (`mcp/hub.mjs`, 10 compact tools, `< 5KB` schema) supervised by a hot-reloading stdio supervisor (`mcp/supervisor.mjs`) with zero root runtime dependencies.
+- **Browser Use (L0 / L1 / L2)**:
+  - Real logged-in Chrome profile pairing via MV3 extension + Native Messaging Host, isolated `AAP` tab groups, stateless orphan-tab reconciler, and opt-in `attachTab` / `browser_tabs` discovery.
+  - Per-profile Header Profiles strictly isolated between manual browsing and MCP automation.
+  - Read-only DOM/Shadow DOM extraction, annotated visual inspection, deterministic `browser_batch` macros, `dryRun` write previews, point-scoped CDP write locks, and hot-loaded extension modules.
+- **Desktop Computer Use (macOS & Windows)**:
+  - Native Rust AX/OCR helper on macOS (`mcp/computer_use/helper/`) and C# Win32 UIA/OCR helper on Windows (`mcp/computer_use/helper-win/`).
+  - Sensitive-window guardrails and instant human-takeover abort (`Ctrl+Alt+F12`).
+- **Four-Primitive Local State Architecture**:
+  - Single-file `node:sqlite` WAL state kernel (`<= 5` tables: `operations`, `approvals`, `recipes`, `policy_rules`, `kv_meta`), OS cross-process file leases, dual-version atomic JSON configs, and rolling append-only JSONL traces with automatic GC.
+- **Open-Source Readiness & Security**:
+  - Resolved upstream Critical/High CVEs in MCP sub-package dependencies (`cross-spawn`, `@fastify/busboy`, `undici`).
+  - Portable Windows `pythonw.exe` auto-detection in test suites.
+  - Complete MIT license metadata across root, MCP sub-packages, and Rust helper crate, plus `SECURITY.md`, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, and GitHub issue/PR templates.

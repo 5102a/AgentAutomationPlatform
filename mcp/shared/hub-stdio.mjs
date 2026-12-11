@@ -1,0 +1,901 @@
+/**
+ * AAP Hub 下游 stdio MCP 子进程通道、进度/取消透传与按需高级参数手册（纯 node:* 零外部依赖）。
+ */
+import { spawn } from 'node:child_process';
+import { readFile } from 'node:fs/promises';
+import path from 'node:path';
+import { createInterface } from 'node:readline';
+import { resolveBrowserConfigPath, resolveComputerConfigPath } from './aap-paths.mjs';
+import { resolveSharedGatewayConfig } from './gateway-auth.mjs';
+import { PROVIDER_NAME_RE, readProviderHeaderStore, summarizeHeaderStoreForMcp } from './header-profiles.mjs';
+import { normalizeRouteTemplate } from './recipe-compiler.mjs';
+import { buildGrantScopeSummary } from './state-kernel.mjs';
+
+export const HUB_PROTOCOL_VERSION = '2024-11-05';
+const MAX_CHILD_STDERR_BYTES = 8 * 1024;
+const CHILD_GRACEFUL_CLOSE_MS = 1_200;
+const CHILD_HARD_CLOSE_WAIT_MS = 800;
+
+const BROWSER_READ_ONLY_OPS = new Set(['read', 'extract', 'wait', 'scroll', 'hover', 'goto', 'dialog', 'pointer_wheel']);
+const UNSUPPORTED_BATCH_ADVANCED_KEYS = [
+  'mockRoutes',
+  'downloadDir',
+  'visualFidelity',
+  'referenceImages',
+  'guideMode',
+  'dialogPolicy',
+  'screenshotDir',
+  'parallel',
+];
+const FALLBACK_ELIGIBLE_DRIFT_CODES = new Set([
+  'BATCH_TARGET_MISSING',
+  'BATCH_TARGET_AMBIGUOUS',
+  'BATCH_TARGET_BLOCKED',
+  'RECIPE_ASSERTION_FAILED',
+  'RECIPE_NOT_FOUND',
+  'RECIPE_DISABLED',
+]);
+const NON_FALLBACK_NON_PENALTY_CODES = new Set([
+  'APPROVAL_REJECTED_BY_USER',
+  'HUMAN_CHANNEL_REQUIRED',
+  'USER_ACCESS_REQUIRED',
+  'OPERATION_ALREADY_APPLIED',
+  'OPERATION_BINDING_MISMATCH',
+  'TASK_CANCELLED',
+  'BATCH_TIMEOUT_OR_CANCELLED',
+  'POLICY_DENIED',
+  'BROWSER_ORIGIN_BUSY',
+  'OPERATION_BUSY',
+  'RESOURCE_LEASE_BUSY',
+  'RECONCILIATION_REQUIRED',
+  'SENSITIVE_WINDOW_BLOCKED',
+  'DESKTOP_BUSY',
+  'FOREGROUND_LOCKED_BY_ELEVATED_WINDOW',
+  'HUMAN_TAKEOVER_DETECTED',
+]);
+
+export const ADVANCED_TOPICS = {
+  'browser.session': {
+    summary: '支持两种跨步/人机接力模式：① 常驻 Tab 会话复用（默认新开 AAP 分组 Tab）：传 keepSession: true（默认空闲 180s 回收）或 sessionTtlMs（5000..7200000ms），后续传 sessionId 零重载接续，最后传 keepSession: false 关闭；② 显式承接用户已打开的 Tab（默认关闭，仅显式传 attachTab 时启用）：先用 aap_discover({ topic: "tabs", provider?, query? }) 查看用户已打开标签页，再传 attachTab（支持精确 tabId 整数、"active" 或 { tabId?, active?, url?, urlContains?, titleContains?, windowId? }，可省略 startUrl 原地继续，不改原分组/位置、不关闭原 Tab 与新开子 Tab，结束时仅干净 detach，亦可叠加 keepSession/sessionId 多轮续跑）',
+    example: {
+      listUserTabs: { tool: 'aap_discover', topic: 'tabs' },
+      attachById: { attachTab: 12345, goal: '基于当前页面已填表单继续补全剩余字段并提交' },
+      attachActive: { attachTab: 'active', goal: '读取当前页面内容并继续填写剩余选项', keepSession: true },
+      start: { startUrl: 'https://studio.youtube.com', goal: '选择视频开始上传并保持标签页常驻', keepSession: true, sessionTtlMs: 1800000 },
+      followUp: { sessionId: 'tab_xxxxxxxxxxxx', goal: '检查上传进度并补全标题与简介' },
+      finish: { sessionId: 'tab_xxxxxxxxxxxx', goal: '点击保存并核验结果', keepSession: false },
+    },
+  },
+  'browser.mock': {
+    summary: '在 browser_task 的 advanced.mockRoutes 中拦截或改写接口返回',
+    example: {
+      mockRoutes: [
+        { urlPattern: '**/api/orders*', method: 'GET', status: 500, body: { error: 'simulated' }, autoCors: true },
+      ],
+    },
+  },
+  'browser.lane': {
+    summary: '在 browser_task 的 advanced（或 browser_batch）中通过 lanePreset / laneHeaders 注入泳道请求头；各 Chrome Profile 的 Header Profile 组与插件面板双向同步，可通过 browser_headers 管理（切 Profile 激活/一键启停/单条开关/空配置/JSON与cURL导入导出），且 MCP 任务 Tab 始终忽略插件手动配置',
+    example: {
+      browserTask: { lanePreset: 'staging-order', laneHeaders: { 'x-lane': 'dev-1' } },
+      browserHeaders: { op: 'upsert', provider: 'work', name: 'staging-order', headers: [{ name: 'x-canary-env', value: 'staging-1', enabled: true }] },
+    },
+  },
+  'browser.video': {
+    summary: '在 browser_task / desktop_task 的 advanced.recordVideo 中开启录屏（支持 quality: "standard" | "high"(默认 1080p HiDPI) | "ultra"(2K 1440p)，默认 trimIdle: true 保留动作前后缓冲与过程画面并将长模型思考停顿平滑压缩至 ~1.5s，可设 trimIdle: false 保留原速墙钟）；浏览器同时支持 advanced.humanize 开启拟人演示模式（曲线鼠标轨迹+虚拟光标水波纹+逐字打字+平滑滚动，支持 demo/natural/slow 预设，搭配 advanced.recipe 可零 LLM 停顿直录丝滑高清演示视频）',
+    example: {
+      recordVideo: { mode: 'auto', format: 'mp4', quality: 'high', speed: 1, trimIdle: true, maxIdleGapMs: 1500, aspectRatio: '16:9' },
+      humanize: { preset: 'demo', cursor: true, typing: true, scrolling: true, pacing: true, speed: 1 },
+    },
+  },
+  'browser.visual': {
+    summary: '在 browser_task 的 advanced 中开启高保真视觉验收（visualFidelity: "high"）与设计稿参考图对照（referenceImages 本地绝对路径数组，最多 4 张）',
+    example: { visualFidelity: 'high', referenceImages: ['/abs/path/figma-mockup.png'] },
+  },
+  'browser.dry_run': {
+    summary: '在 browser_task 中传 dryRun: true，自动放行只读 GraphQL Query 与 readOnlyUrlPatterns，仅拦截真实后端写变更并返回脱敏 Diff、sideEffectHash、精确点位 grantScope 与审批票据；批准后重入自动挂载 CDP 点位白名单写锁，仅放行已授权写点位（越界/篡改/超次自动 403 物理熔断）',
+    example: {
+      startUrl: 'https://app.example.com/orders',
+      goal: '提交当前订单（先预演确认）',
+      dryRun: true,
+      operationId: 'order-submit-01',
+    },
+  },
+  'browser.recipe': {
+    summary: '在 browser_task 的 advanced 中启用零 LLM 确定性配方快路径（recipe / recipeParams / useRecipe），命中时跳过内部 LLM 直跑 browser_batch；遇 DOM 漂移或断言失败时自动降权并原地无缝回退 L2 自愈（不确定的写失败禁止自动回退以防双写）',
+    example: {
+      startUrl: 'https://app.example.com/orders',
+      goal: '按单号查询订单状态',
+      advanced: { recipe: 'query-order-status', recipeParams: { orderId: 'ORD-1001' }, fallbackToL2: true },
+    },
+  },
+  'desktop.advanced': {
+    summary: 'desktop_batch 支持 click/double_click/right_click/drag/scroll/type_text/hotkey/key_hold(useScanCode)/ax_press/ax_set_value/focus_app/clipboard_read/clipboard_write/wait',
+    macosPermissions: '用 aap_discover({ topic: "windows" }) 只读回验两项权限。用户明确要开始授权引导时传 promptPermissions: true，每次请求一项缺失权限。由用户操作系统设置。',
+    example: {
+      steps: [
+        { action: 'focus_app', appName: 'Notepad' },
+        { action: 'hotkey', keys: ['ctrl', 'a'] },
+        { action: 'type_text', text: 'hello' },
+      ],
+    },
+  },
+};
+
+export function computeDownstreamTimeoutMs(requestedMs, { defaultMs = 130_000 } = {}) {
+  const numeric = Number(requestedMs);
+  if (Number.isFinite(numeric) && numeric > 0) {
+    const slackMs = Math.min(20_000, Math.round(numeric * 0.25));
+    return Math.min(330_000, Math.max(15_000, Math.round(numeric) + slackMs));
+  }
+  return defaultMs;
+}
+
+export function parseStructuredPayload(res) {
+  if (res?.structuredContent && typeof res.structuredContent === 'object') {
+    return res.structuredContent;
+  }
+  const raw = res?.content?.[0]?.text;
+  if (typeof raw === 'string' && raw.trim().startsWith('{')) {
+    try { return JSON.parse(raw); } catch {}
+  }
+  return null;
+}
+
+function forceKillChildTree(child) {
+  if (!child || child.exitCode !== null) return;
+  if (process.platform === 'win32' && Number.isInteger(child.pid) && child.pid > 0) {
+    try {
+      const taskkillPath = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'taskkill.exe');
+      const killer = spawn(taskkillPath, ['/PID', String(child.pid), '/T', '/F'], {
+        stdio: 'ignore',
+        windowsHide: true,
+      });
+      killer.on('error', () => {
+        try { child.kill('SIGKILL'); } catch {}
+      });
+      killer.unref?.();
+      return;
+    } catch {}
+  }
+  try { child.kill('SIGKILL'); } catch {}
+}
+
+export function createStdioMcpChild(entryPath, {
+  hubVersion = '0.1.103',
+  onExit,
+  onNotification,
+  env = process.env,
+  initTimeoutMs = 15_000,
+} = {}) {
+  const child = spawn(process.execPath, [entryPath], {
+    stdio: ['pipe', 'pipe', 'pipe'],
+    windowsHide: true,
+    env: { ...env },
+  });
+  let seq = 0;
+  let exitFired = false;
+  let stderrTail = '';
+  const pending = new Map();
+  const pendingByProgressToken = new Map();
+  const rl = createInterface({ input: child.stdout });
+
+  const fireExit = () => {
+    if (exitFired) return;
+    exitFired = true;
+    onExit?.();
+  };
+
+  const rejectAllPending = err => {
+    for (const p of pending.values()) {
+      clearTimeout(p.timer);
+      p.reject(err);
+    }
+    pending.clear();
+    pendingByProgressToken.clear();
+  };
+
+  // 持续消费 stderr（保留最近 8KB 环形缓冲），严禁 pipe 不读导致子进程阻塞死锁
+  child.stderr?.setEncoding('utf8');
+  child.stderr?.on('data', chunk => {
+    stderrTail += chunk;
+    if (stderrTail.length > MAX_CHILD_STDERR_BYTES) {
+      stderrTail = stderrTail.slice(-MAX_CHILD_STDERR_BYTES);
+    }
+  });
+  child.stdin?.on('error', () => {});
+
+  rl.on('line', line => {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    let msg;
+    try { msg = JSON.parse(trimmed); } catch { return; }
+    if (msg.id === undefined && typeof msg.method === 'string') {
+      if (msg.method === 'notifications/progress') {
+        const tok = msg.params?.progressToken;
+        const reqId = tok !== undefined ? pendingByProgressToken.get(tok) : undefined;
+        const entry = reqId !== undefined ? pending.get(reqId) : undefined;
+        entry?.bumpOnProgress?.();
+      }
+      onNotification?.(msg);
+      return;
+    }
+    if (msg.id !== undefined && pending.has(msg.id)) {
+      const p = pending.get(msg.id);
+      pending.delete(msg.id);
+      if (p.progressToken !== undefined) pendingByProgressToken.delete(p.progressToken);
+      clearTimeout(p.timer);
+      if (msg.error) p.reject(new Error(msg.error.message || JSON.stringify(msg.error)));
+      else p.resolve(msg.result);
+    }
+  });
+
+  child.on('error', err => {
+    rejectAllPending(err instanceof Error ? err : new Error(String(err)));
+    fireExit();
+  });
+
+  child.on('exit', (code, sig) => {
+    rejectAllPending(new Error(`Downstream MCP exited (code=${code}, signal=${sig})`));
+    fireExit();
+  });
+
+  const sendRaw = payload => {
+    if (!child.stdin || child.stdin.destroyed || child.stdin.writableEnded || child.exitCode !== null) return false;
+    try {
+      child.stdin.write(`${JSON.stringify(payload)}\n`);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  const request = (method, params, { timeoutMs = 130_000, onRequestId } = {}) => new Promise((resolve, reject) => {
+    const id = ++seq;
+    const startedAt = Date.now();
+    const hardCapMs = Math.max(timeoutMs, 330_000);
+    const progressToken = params?._meta?.progressToken;
+    const onTimeout = () => {
+      pending.delete(id);
+      if (progressToken !== undefined) pendingByProgressToken.delete(progressToken);
+      sendRaw({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: id, reason: 'Hub timeout' } });
+      reject(new Error(`Downstream MCP timeout for ${method}`));
+    };
+    const entry = { resolve, reject, timer: null, progressToken, bumpOnProgress: null };
+    const arm = ms => {
+      if (entry.timer) clearTimeout(entry.timer);
+      entry.timer = setTimeout(onTimeout, Math.max(100, ms));
+      entry.timer.unref?.();
+    };
+    entry.bumpOnProgress = () => {
+      const remainingCap = hardCapMs - (Date.now() - startedAt);
+      if (remainingCap > 5_000) arm(Math.min(remainingCap, Math.max(60_000, timeoutMs)));
+    };
+    arm(timeoutMs);
+    pending.set(id, entry);
+    if (progressToken !== undefined) pendingByProgressToken.set(progressToken, id);
+    onRequestId?.(id);
+    if (!sendRaw({ jsonrpc: '2.0', id, method, params })) {
+      pending.delete(id);
+      if (progressToken !== undefined) pendingByProgressToken.delete(progressToken);
+      clearTimeout(entry.timer);
+      reject(new Error(`Downstream MCP stdin closed for ${method}`));
+    }
+  });
+
+  const ready = request('initialize', {
+    protocolVersion: HUB_PROTOCOL_VERSION,
+    capabilities: {},
+    clientInfo: { name: 'aap_exoskeleton_hub', version: hubVersion },
+  }, { timeoutMs: initTimeoutMs }).then(() => {
+    sendRaw({ jsonrpc: '2.0', method: 'notifications/initialized' });
+  }).catch(err => {
+    try { rl.close(); } catch {}
+    try { child.stdin?.end(); } catch {}
+    forceKillChildTree(child);
+    fireExit();
+    throw err;
+  });
+  ready.catch(() => {});
+
+  return {
+    getStderrTail: () => stderrTail,
+    async callTool(name, args, { meta, timeoutMs, onRequestId } = {}) {
+      await ready;
+      const params = {
+        name,
+        arguments: args,
+        ...(meta && Object.keys(meta).length > 0 ? { _meta: meta } : {}),
+      };
+      const defaultMs = (name === 'browser_task' || name === 'desktop_task') ? 210_000 : 130_000;
+      return await request('tools/call', params, { timeoutMs: computeDownstreamTimeoutMs(timeoutMs, { defaultMs }), onRequestId });
+    },
+    cancelRequest(requestId, reason = 'Cancelled by client') {
+      if (requestId === undefined || requestId === null) return;
+      sendRaw({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId, reason } });
+    },
+    async close() {
+      rl.close();
+      try { child.stdin?.end(); } catch {}
+      if (child.exitCode === null) {
+        await new Promise(resolveClose => {
+          let settled = false;
+          let hardTimer = null;
+          const finish = () => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(graceTimer);
+            clearTimeout(hardTimer);
+            resolveClose();
+          };
+          child.once('exit', finish);
+          const graceTimer = setTimeout(() => {
+            forceKillChildTree(child);
+            hardTimer = setTimeout(finish, CHILD_HARD_CLOSE_WAIT_MS);
+            hardTimer.unref?.();
+          }, CHILD_GRACEFUL_CLOSE_MS);
+          graceTimer.unref?.();
+        });
+      }
+      fireExit();
+    },
+  };
+}
+
+/**
+ * 无状态重入式 Elicitation 协调（抽离供 mcp/hub.mjs 复用）：
+ * 下游在拦截高危写操作或 Dry-Run 预演时已释放桌面锁/关闭 Tab 并落盘票据；
+ * 若宿主支持 MCP elicitation，立即弹出宿主原生确认框，绕开 LLM Prompt Injection 边界。
+ */
+export async function runHubElicitationFlow({
+  initialRes,
+  clientSupportsElicitation,
+  requestClientElicitation,
+  kernel,
+  env,
+  hubTrace,
+  retryWithApproval,
+  errJson,
+}) {
+  if (!clientSupportsElicitation || initialRes?.isError) return initialRes;
+  const sc = parseStructuredPayload(initialRes);
+  if (!sc || sc.status !== 'approval_required' || !sc.approvalId || !sc.operationId) {
+    return initialRes;
+  }
+  const scopeSummary = sc.grantScopeSummary || (sc.grantScope ? buildGrantScopeSummary(sc.grantScope) : '');
+  const lines = [
+    `AAP 安全护栏拦截了高危操作（operationId: ${sc.operationId}）：`,
+    sc.matchedRule?.description ? `规则：${sc.matchedRule.description} (${sc.riskLevel || 'high'})` : '',
+    Array.isArray(sc.interceptedRequests) && sc.interceptedRequests.length > 0
+      ? `拦截写请求：\n${sc.interceptedRequests.map(r => `- ${r.method} ${r.url}${r.preview ? ` | body: ${r.preview}` : ''}`).join('\n')}`
+      : (sc.message || '请确认是否放行本次操作。'),
+    scopeSummary ? `本次确认仅锁定放行以下精确点位（超出范围将物理拦截）：\n${scopeSummary}` : '',
+    sc.screenshotPath ? `现场截图：${sc.screenshotPath}` : '',
+  ].filter(Boolean).join('\n');
+
+  const elicitStart = performance.now();
+  const elicitRes = await requestClientElicitation({
+    message: lines,
+    requestedSchema: {
+      type: 'object',
+      properties: {
+        confirm: { type: 'boolean', title: '确认放行本次高危操作', default: false },
+      },
+      required: ['confirm'],
+    },
+  });
+  await hubTrace?.record('elicitation_wait', {
+    operationId: sc.operationId,
+    approvalId: sc.approvalId,
+    action: elicitRes?.action || 'none',
+    confirmed: Boolean(elicitRes?.action === 'accept' && elicitRes?.content?.confirm === true),
+    durationMs: Math.round(performance.now() - elicitStart),
+  }).catch(() => {});
+  if (!elicitRes) return initialRes;
+  if (elicitRes.action === 'accept' && elicitRes.content?.confirm === true) {
+    const dec = kernel.decideApproval(sc.approvalId, 'approve_once', { actor: 'human_elicitation', env });
+    if (!dec.ok) return errJson(dec.code, dec.message || `Failed to confirm approval ${sc.approvalId}.`, dec);
+    return await retryWithApproval({ operationId: sc.operationId, approvalId: sc.approvalId, wasDryRun: Boolean(sc.dryRun) });
+  }
+  kernel.decideApproval(sc.approvalId, 'reject', { actor: 'human_elicitation', env });
+  return errJson('APPROVAL_REJECTED_BY_USER', 'User declined or cancelled the high-risk action in host confirmation dialog.', {
+    operationId: sc.operationId,
+    approvalId: sc.approvalId,
+  });
+}
+
+async function resolveConfiguredGatewayUrl(env) {
+  let mergedCfg = {};
+  for (const cfgPath of [resolveBrowserConfigPath(env), resolveComputerConfigPath(env)]) {
+    try {
+      const raw = await readFile(cfgPath, 'utf8');
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object') {
+        mergedCfg = { ...parsed, ...mergedCfg };
+      }
+    } catch {}
+  }
+  const { gatewayUrl } = resolveSharedGatewayConfig({ config: mergedCfg, env });
+  return gatewayUrl;
+}
+
+/**
+ * 抽离 aap_discover 工具处理器（按域/健康度按需披露活跃 Recipe，防主 Agent 上下文膨胀）。
+ */
+export async function handleHubDiscoverTool({
+  args,
+  ctx,
+  kernel,
+  env,
+  hubVersion,
+  clientSupportsElicitation,
+  probeGateway,
+  invokeDownstream,
+  okJson,
+}) {
+  const { topic, domain, provider, origin, query, includeArchived = false, limit = 10, promptPermissions } = args || {};
+  if (topic === 'browser.lane') {
+    const configFile = resolveBrowserConfigPath(env);
+    let localCfg = null;
+    try {
+      localCfg = JSON.parse(await readFile(configFile, 'utf8'));
+    } catch {}
+    const providers = (localCfg?.browserProviders ?? []).filter(
+      p => p && p.enabled !== false && p.transport === 'stagehand-native' && PROVIDER_NAME_RE.test(String(p.name ?? '')),
+    );
+    const headerProfilesByProvider = [];
+    for (const p of providers) {
+      const store = await readProviderHeaderStore(configFile, p.name).catch(() => null);
+      if (store) headerProfilesByProvider.push(summarizeHeaderStoreForMcp(store, p.name));
+    }
+    const legacyLocalJsonPresets = localCfg?.lanePresets && typeof localCfg.lanePresets === 'object'
+      ? Object.keys(localCfg.lanePresets)
+      : [];
+    return okJson({
+      topic,
+      ...ADVANCED_TOPICS[topic],
+      headerProfilesByProvider,
+      ...(legacyLocalJsonPresets.length ? { legacyLocalJsonPresets } : {}),
+    });
+  }
+  if (topic && ADVANCED_TOPICS[topic]) return okJson({ topic, ...ADVANCED_TOPICS[topic] });
+  if (topic === 'profiles') return await invokeDownstream('browser', 'browser_profiles', {}, ctx);
+  if (topic === 'tabs') {
+    return await invokeDownstream('browser', 'browser_tabs', {
+      ...(provider ? { provider } : {}),
+      ...(query ? { query } : {}),
+    }, ctx);
+  }
+  if (topic === 'windows') {
+    return await invokeDownstream('desktop', 'desktop_windows',
+      promptPermissions === true ? { promptPermissions } : {}, ctx);
+  }
+  if (topic === 'policies') {
+    return okJson({
+      approvalPolicyMode: kernel.getApprovalPolicyMode(env),
+      policies: kernel.listPolicyRules({ domain }),
+    });
+  }
+  const allMatching = kernel.listRecipes({
+    domain,
+    origin,
+    query,
+    includeArchived: Boolean(includeArchived),
+  });
+  const cappedLimit = Math.max(1, Math.min(50, Number(limit) || 10));
+  const recipes = allMatching.slice(0, cappedLimit);
+  const formattedRecipes = recipes.map(r => ({
+    name: r.name,
+    domain: r.domain,
+    ...(r.origin ? { origin: r.origin } : {}),
+    description: r.description,
+    version: r.version,
+    requiredParams: r.requiredParams,
+    paramsSchema: r.paramsSchema,
+    assertionsCount: r.assertions?.length ?? 0,
+    healthScore: r.healthScore,
+    recentSuccessRate: r.recentSuccessRate,
+    disabled: r.disabled,
+    archived: r.archived,
+    successCount: r.successCount,
+    failureStreak: r.failureStreak,
+  }));
+  if (topic === 'recipes') {
+    return okJson({
+      ok: true,
+      topic: 'recipes',
+      hubVersion,
+      totalMatchingRecipes: allMatching.length,
+      recipes: formattedRecipes,
+    });
+  }
+  const configuredGatewayUrl = await resolveConfiguredGatewayUrl(env);
+  const gwProbe = await probeGateway({ gatewayUrl: configuredGatewayUrl }).catch(() => ({ available: false }));
+  return okJson({
+    ok: true,
+    hubVersion,
+    capabilities: {
+      l2GatewayAvailable: Boolean(gwProbe?.available),
+      gatewayUrl: gwProbe?.gatewayUrl || configuredGatewayUrl,
+      approvalPolicyMode: kernel.getApprovalPolicyMode(env),
+      clientSupportsElicitation,
+    },
+    tiers: {
+      L0_read: ['desktop_inspect'],
+      L1_deterministic: ['desktop_batch', 'aap_recipe'],
+      L2_bounded_explore: ['browser_task', 'desktop_task'],
+      L3_hitl_and_audit: ['aap_guide', 'aap_resume', 'aap_trace'],
+    },
+    advancedTopics: Object.keys(ADVANCED_TOPICS),
+    totalMatchingRecipes: allMatching.length,
+    recipes: formattedRecipes,
+  });
+}
+
+/**
+ * 抽离 aap_recipe 工具处理器（保持 mcp/hub.mjs 精简 <= 800 行）。
+ */
+export async function handleHubRecipeTool({
+  args,
+  kernel,
+  resolveTraceFilePath,
+  readJsonlTolerant,
+  compileRecipeArtifactFromTraceEvents,
+  okJson,
+  errJson,
+}) {
+  const { op, name: recipeName, domain, description, steps, assertions, paramsSchema, traceId, dryRun = false, mergeSimilar = false } = args || {};
+  if (op === 'show') {
+    if (!recipeName) return errJson('INVALID_ARGS', 'name is required for op="show".');
+    const rec = kernel.getRecipe(recipeName);
+    return rec ? okJson({ ok: true, recipe: rec }) : errJson('RECIPE_NOT_FOUND', `Recipe "${recipeName}" not found.`);
+  }
+  if (op === 'delete') {
+    if (!recipeName) return errJson('INVALID_ARGS', 'name is required for op="delete".');
+    return okJson({ ok: true, name: recipeName, deleted: kernel.deleteRecipe(recipeName) });
+  }
+  if (op === 'prune') {
+    const report = kernel.pruneRecipes({ dryRun: Boolean(dryRun) });
+    return okJson({ ok: true, ...report });
+  }
+  if (op === 'save') {
+    const targetDomain = domain || 'desktop';
+    if (!recipeName || !Array.isArray(steps) || steps.length === 0) {
+      return errJson('INVALID_ARGS', 'name and non-empty steps are required for op="save".');
+    }
+    try {
+      const saved = kernel.saveRecipe({
+        name: recipeName,
+        domain: targetDomain,
+        description: description || '',
+        steps,
+        mergeSimilar: Boolean(mergeSimilar),
+        ...(paramsSchema ? { paramsSchema } : {}),
+        ...(Array.isArray(assertions) ? { assertions } : {}),
+      });
+      return okJson({ ok: true, recipe: saved });
+    } catch (err) {
+      return errJson(err.code || 'RECIPE_SAVE_FAILED', err.message);
+    }
+  }
+  if (op === 'compile_from_trace') {
+    const targetDomain = domain || 'desktop';
+    if (!traceId || (!dryRun && !recipeName)) {
+      return errJson('INVALID_ARGS', 'traceId (and name unless dryRun=true) are required for op="compile_from_trace".');
+    }
+    let traceFile;
+    try {
+      traceFile = resolveTraceFilePath(targetDomain, traceId);
+    } catch (err) {
+      return errJson(err.code || 'INVALID_TRACE_ID', err.message);
+    }
+    const { entries: events } = await readJsonlTolerant(traceFile);
+    const artifact = compileRecipeArtifactFromTraceEvents(events, { domain: targetDomain });
+    if (artifact.steps.length === 0) {
+      return errJson('NO_REPLAYABLE_STEPS', `No deterministic replayable steps extracted from ${targetDomain} trace "${traceId}".`, {
+        warnings: artifact.warnings,
+      });
+    }
+    if (dryRun) return okJson({ ok: true, dryRun: true, traceId, ...artifact });
+    try {
+      const saved = kernel.saveRecipe({
+        name: recipeName,
+        domain: targetDomain,
+        description: description || `Compiled from ${targetDomain} trace ${traceId}`,
+        steps: artifact.steps,
+        paramsSchema: artifact.paramsSchema,
+        assertions: Array.isArray(assertions) && assertions.length > 0 ? assertions : artifact.assertions,
+        origin: artifact.origin || '',
+        mergeSimilar: Boolean(mergeSimilar),
+      });
+      return okJson({ ok: true, traceId, recipe: saved, quality: artifact.quality, warnings: artifact.warnings });
+    } catch (err) {
+      return errJson(err.code || 'RECIPE_COMPILE_FAILED', err.message);
+    }
+  }
+  return errJson('INVALID_ARGS', `Unsupported aap_recipe op: "${op}".`);
+}
+
+function isSameUrlOriginAndPath(urlA, urlB) {
+  try {
+    const a = new URL(String(urlA));
+    const b = new URL(String(urlB));
+    const norm = p => (p.replace(/\/+$/, '') || '/');
+    return a.origin === b.origin && norm(a.pathname) === norm(b.pathname) && a.search === b.search;
+  } catch {
+    return false;
+  }
+}
+
+function isBrowserStepsReadOnly(steps) {
+  if (!Array.isArray(steps)) return true;
+  return steps.every(step => {
+    if (!step || typeof step !== 'object') return false;
+    if (step.op === 'tab') return step.action === 'list';
+    return BROWSER_READ_ONLY_OPS.has(step.op);
+  });
+}
+
+function hasUnsupportedBatchAdvancedParams(adv) {
+  if (!adv || typeof adv !== 'object') return false;
+  if (typeof adv.session === 'string' && adv.session.trim().toLowerCase() === 'isolated') return true;
+  if (adv.recordVideo && typeof adv.recordVideo === 'object' && adv.recordVideo.mode === 'manual') return true;
+  return UNSUPPORTED_BATCH_ADVANCED_KEYS.some(key => {
+    const val = adv[key];
+    if (val === undefined || val === null || val === false) return false;
+    if (Array.isArray(val)) return val.length > 0;
+    if (typeof val === 'string') return val.trim().length > 0;
+    return true;
+  });
+}
+
+function remapAssertionsForStrippedLeadingGoto(assertions) {
+  if (!Array.isArray(assertions)) return [];
+  return assertions
+    .map(a => {
+      if (!a || typeof a !== 'object') return a;
+      if (a.type === 'min_steps' && Number.isFinite(Number(a.count))) {
+        return { ...a, count: Math.max(1, Number(a.count) - 1) };
+      }
+      if (
+        (a.type === 'step_text_non_empty' || a.type === 'step_text_includes' || a.type === 'step_text_equals' || a.type === 'step_items_non_empty')
+        && Number.isInteger(a.stepIndex)
+      ) {
+        return { ...a, stepIndex: a.stepIndex - 1 };
+      }
+      return a;
+    })
+    .filter(a => !(a && typeof a === 'object' && Number.isInteger(a.stepIndex) && a.stepIndex < 0));
+}
+
+/**
+ * 透明 Browser Recipe Fast-Path（内嵌于 Hub browser_task，不增加顶层工具数）：
+ * - 显式传 advanced.recipe 或 advanced.useRecipe=true 时，优先走零 LLM browser_batch 确定性回放 + 断言校验；
+ * - 命中成功直接返回（~1-3s / 0 Token）；
+ * - 严格白名单回退：仅当定位/断言漂移且 effect === 'not_dispatched' 时回退 L2；
+ *   策略拦截、用户拒绝、取消、幂等已生效或不确定写副作用严禁回退且策略/取消类不扣配方健康分。
+ */
+export async function tryBrowserRecipeFastPath({
+  args,
+  kernel,
+  invokeDownstream,
+  maybeConfirmViaElicitation,
+  renderRecipeSteps,
+  evaluateRecipeAssertions,
+  ctx,
+  okJson,
+  errJson,
+}) {
+  const adv = args?.advanced && typeof args.advanced === 'object' ? args.advanced : null;
+  const explicitName = typeof adv?.recipe === 'string' && adv.recipe.trim() ? adv.recipe.trim() : '';
+  const autoUse = adv?.useRecipe === true;
+  if (!explicitName && !autoUse) return null;
+
+  // 若携带 browser_batch 不支持的 L2 高级参数（mock/lane/video/visual/guide 等），跳过快路径直走 L2
+  if (hasUnsupportedBatchAdvancedParams(adv)) return null;
+
+  const fallbackToL2 = adv?.fallbackToL2 !== false;
+  const recipeParams = adv?.recipeParams && typeof adv.recipeParams === 'object' ? adv.recipeParams : {};
+  let rec = null;
+
+  if (explicitName) {
+    const found = kernel.getRecipe(explicitName);
+    if (!found || found.domain !== 'browser') {
+      if (!fallbackToL2) return { response: errJson('RECIPE_NOT_FOUND', `Browser recipe "${explicitName}" not found.`) };
+      return { fallback: { recipe: explicitName, reason: 'RECIPE_NOT_FOUND' } };
+    }
+    if (found.disabled || found.archived) {
+      if (!fallbackToL2) return { response: errJson('RECIPE_DISABLED', `Browser recipe "${explicitName}" is disabled/archived; fall back to L2 browser_task.`) };
+      return { fallback: { recipe: explicitName, reason: found.disabled ? 'RECIPE_DISABLED' : 'RECIPE_ARCHIVED', disabled: Boolean(found.disabled) } };
+    }
+    rec = found;
+  } else {
+    let origin = '';
+    try { origin = new URL(String(args.startUrl || '')).origin; } catch {}
+    if (!origin) return null;
+    const candidates = kernel.listRecipes({ domain: 'browser', origin, includeArchived: false })
+      .filter(r => !r.disabled && !r.archived && (r.healthScore ?? 100) >= 60)
+      .filter(r => (r.requiredParams || []).every(p => Object.hasOwn(recipeParams, p)));
+    if (candidates.length === 0) return null;
+
+    // 严禁按 candidates.length === 1 不看 goal/路由盲命中，必须显式匹配 goal 与路由模板
+    const goalLower = String(args.goal || '').trim().toLowerCase();
+    const startRoute = normalizeRouteTemplate(args.startUrl);
+    const matched = candidates.filter(r => {
+      const nameLower = String(r.name || '').trim().toLowerCase();
+      const descLower = String(r.description || '').trim().toLowerCase();
+      const goalMatched = Boolean(goalLower) && (
+        (nameLower && (goalLower.includes(nameLower) || nameLower.includes(goalLower)))
+        || (descLower && descLower.length >= 4 && (goalLower.includes(descLower) || descLower.includes(goalLower)))
+      );
+      if (!goalMatched) return false;
+      const firstGoto = Array.isArray(r.steps) ? r.steps.find(s => s?.op === 'goto' && typeof s.url === 'string') : null;
+      if (firstGoto && startRoute) {
+        const recRoute = normalizeRouteTemplate(firstGoto.url.replace(/\{\{\s*[a-zA-Z0-9_.-]+\s*\}\}/g, '00'));
+        if (recRoute && recRoute !== startRoute) return false;
+      }
+      return true;
+    });
+    if (matched.length === 1) rec = matched[0];
+    if (!rec) return null;
+  }
+
+  // 只读模式遇到含写操作的配方时，直接跳过快路径由 L2 readonly 护栏接管
+  if (args?.mode === 'readonly' && !isBrowserStepsReadOnly(rec.steps)) {
+    return null;
+  }
+
+  let renderedSteps;
+  try {
+    renderedSteps = renderRecipeSteps(rec.steps, recipeParams);
+  } catch (err) {
+    if (!fallbackToL2) {
+      return { response: errJson(err.code || 'RECIPE_PARAM_MISSING', err.message, { recipe: rec.name, requiredParams: rec.requiredParams }) };
+    }
+    return { fallback: { recipe: rec.name, reason: err.code || 'RECIPE_PARAM_MISSING' } };
+  }
+
+  // 若首步 goto 与 startUrl 同源同路径且同查询串，剔除冗余导航并在断言评估时重映射索引 -1
+  let strippedLeadingGoto = false;
+  if (args.startUrl && renderedSteps.length > 1 && renderedSteps[0]?.op === 'goto' && isSameUrlOriginAndPath(renderedSteps[0].url, args.startUrl)) {
+    renderedSteps = renderedSteps.slice(1);
+    strippedLeadingGoto = true;
+  }
+
+  const effAttachTab = args.attachTab ?? adv?.attachTab;
+  const effSessionId = args.sessionId ?? adv?.sessionId;
+  const effKeepSession = args.keepSession ?? adv?.keepSession;
+  const effSessionTtlMs = args.sessionTtlMs ?? adv?.sessionTtlMs;
+  const buildBatchArgs = extraAuth => ({
+    ...(args.startUrl ? { startUrl: args.startUrl } : {}),
+    ...(effAttachTab !== undefined ? { attachTab: effAttachTab } : {}),
+    ...(effSessionId !== undefined ? { sessionId: effSessionId } : {}),
+    ...(effKeepSession !== undefined ? { keepSession: effKeepSession } : {}),
+    ...(effSessionTtlMs !== undefined ? { sessionTtlMs: effSessionTtlMs } : {}),
+    steps: renderedSteps,
+    ...(args.provider ? { provider: args.provider } : {}),
+    ...(adv?.lanePreset !== undefined ? { lanePreset: adv.lanePreset } : {}),
+    ...(adv?.laneHeaders !== undefined ? { laneHeaders: adv.laneHeaders } : {}),
+    ...(adv?.laneUrlPrefixes !== undefined ? { laneUrlPrefixes: adv.laneUrlPrefixes } : {}),
+    ...(extraAuth?.operationId || args.operationId ? { operationId: extraAuth?.operationId || args.operationId } : {}),
+    ...(extraAuth?.approvalId || args.approvalId ? { approvalId: extraAuth?.approvalId || args.approvalId } : {}),
+    ...(extraAuth?.wasDryRun ? { dryRun: false } : (args.dryRun ?? adv?.dryRun) !== undefined ? { dryRun: args.dryRun ?? adv?.dryRun } : {}),
+    ...(adv?.humanize !== undefined ? { humanize: adv.humanize } : {}),
+    ...(adv?.recordVideo !== undefined ? { recordVideo: adv.recordVideo } : {}),
+    ...(adv?.viewport !== undefined ? { viewport: adv.viewport } : {}),
+    ...(adv?.colorScheme !== undefined ? { colorScheme: adv.colorScheme } : {}),
+    ...(adv?.foreground !== undefined ? { foreground: adv.foreground } : {}),
+    ...(adv?.keepOpen !== undefined ? { keepOpen: adv.keepOpen } : {}),
+    ...(adv?.timeoutMs ? { timeoutMs: Math.min(120_000, Number(adv.timeoutMs) || 60_000) } : {}),
+  });
+
+  const dispatchBatch = extraAuth => invokeDownstream('browser', 'browser_batch', buildBatchArgs(extraAuth), { ...ctx, timeoutMs: adv?.timeoutMs });
+  let res = await dispatchBatch();
+  res = await maybeConfirmViaElicitation(res, auth => dispatchBatch(auth), ctx.hubTrace);
+  const sc = parseStructuredPayload(res);
+
+  if (sc?.status === 'approval_required') {
+    return { response: res };
+  }
+
+  const isUncertainWrite = Boolean(
+    sc?.dispatchUncertain === true
+    || sc?.effect === 'unknown'
+    || sc?.error?.effect === 'unknown'
+    || sc?.error?.code === 'RECONCILIATION_REQUIRED',
+  );
+
+  if (res?.isError) {
+    const errCode = sc?.error?.code || sc?.code || 'RECIPE_BATCH_FAILED';
+    if (NON_FALLBACK_NON_PENALTY_CODES.has(errCode)) {
+      return { response: res };
+    }
+    const effect = sc?.effect ?? sc?.error?.effect ?? (isUncertainWrite ? 'unknown' : undefined);
+    const canFallback = fallbackToL2
+      && !isUncertainWrite
+      && FALLBACK_ELIGIBLE_DRIFT_CODES.has(errCode)
+      && effect === 'not_dispatched';
+    const updated = kernel.recordRecipeOutcome(rec.name, false);
+    await ctx.hubTrace?.record('recipe_fast_path_fallback', {
+      recipe: rec.name,
+      reason: errCode,
+      effect: effect ?? 'unknown',
+      uncertainWrite: isUncertainWrite,
+      fallbackAllowed: canFallback,
+      disabled: Boolean(updated?.disabled),
+    }).catch(() => {});
+    if (!canFallback) {
+      return { response: res };
+    }
+    return {
+      fallback: {
+        recipe: rec.name,
+        reason: errCode,
+        failedStep: sc?.failedStep,
+        disabled: Boolean(updated?.disabled),
+      },
+    };
+  }
+
+  if (Array.isArray(rec.assertions) && rec.assertions.length > 0) {
+    const effectiveAssertions = strippedLeadingGoto
+      ? remapAssertionsForStrippedLeadingGoto(rec.assertions)
+      : rec.assertions;
+    const check = evaluateRecipeAssertions(effectiveAssertions, {
+      url: sc?.finalUrl || sc?.url || args.startUrl,
+      steps: sc?.steps || sc?.receipts || [],
+      receipts: sc?.receipts || sc?.steps || [],
+      completedSteps: sc?.completedSteps ?? (sc?.steps?.length ?? sc?.receipts?.length ?? renderedSteps.length),
+    });
+    await ctx.hubTrace?.record('recipe_assertion', { recipe: rec.name, ok: check.ok, failedCount: check.failed?.length ?? 0 }).catch(() => {});
+    if (!check.ok) {
+      const updated = kernel.recordRecipeOutcome(rec.name, false);
+      const assertionEffect = sc?.effect ?? (isBrowserStepsReadOnly(renderedSteps) ? 'not_dispatched' : 'applied');
+      const canFallback = fallbackToL2 && !isUncertainWrite && assertionEffect === 'not_dispatched';
+      await ctx.hubTrace?.record('recipe_fast_path_fallback', {
+        recipe: rec.name,
+        reason: 'RECIPE_ASSERTION_FAILED',
+        effect: assertionEffect,
+        uncertainWrite: isUncertainWrite,
+        fallbackAllowed: canFallback,
+        disabled: Boolean(updated?.disabled),
+      }).catch(() => {});
+      if (!canFallback) {
+        return {
+          response: errJson('RECIPE_ASSERTION_FAILED', `Browser recipe "${rec.name}" failed post-execution assertions.`, {
+            recipe: rec.name,
+            failedAssertions: check.failed,
+            disabled: Boolean(updated?.disabled),
+            result: sc,
+          }),
+        };
+      }
+      return {
+        fallback: {
+          recipe: rec.name,
+          reason: 'RECIPE_ASSERTION_FAILED',
+          failedAssertions: check.failed,
+          disabled: Boolean(updated?.disabled),
+        },
+      };
+    }
+  }
+
+  const updated = kernel.recordRecipeOutcome(rec.name, true);
+  await ctx.hubTrace?.record('recipe_fast_path_hit', {
+    recipe: rec.name,
+    steps: renderedSteps.length,
+    healthScore: updated?.healthScore,
+  }).catch(() => {});
+
+  const payload = {
+    ...(sc && typeof sc === 'object' ? sc : {}),
+    ok: true,
+    completed: true,
+    executionPath: 'recipe_fast_path',
+    recipe: rec.name,
+    healthScore: updated?.healthScore,
+    sources: Array.isArray(sc?.sources) && sc.sources.length > 0 ? sc.sources : [sc?.finalUrl || args.startUrl],
+  };
+  return { response: okJson(payload) };
+}
