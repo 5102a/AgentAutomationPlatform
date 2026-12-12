@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
@@ -380,4 +380,110 @@ test('trace suggestion deadline aborts the one outstanding call without retry', 
   assert.equal((await result).reason, 'timeout');
   assert.equal(signal.aborted, true);
   assert.equal(calls, 1);
+});
+
+test('trace suggestions keep negation, uncertainty and explicit missing evidence local', async () => {
+  const { diagnoseFailure } = await import('./trace-suggestion.mjs');
+  let calls = 0;
+  const host = { approved: true, chooseOne: ({ options }) => {
+    calls++;
+    return { structuredContent: { choice: options[0], needs_review: false, confidence: 0.95 } };
+  } };
+  for (const observation of [
+    '弹窗不遮挡目标。', '弹窗或许遮住了按钮。', '遮罩没挡住按钮。', '没有证据。', '无法判断原因。', '缺证。', '信息不够。', 'Missing evidence.',
+    'The overlay didn’t block the button.', "The dialog didn't cover the target.",
+    'The modal may block the button.', 'No layer blocked the click.', 'Not enough evidence.',
+    'The actual value does not differ from the expected value.', '未发现实际值与预期不符。',
+  ]) {
+    const result = await diagnoseFailure({ status: 'failed', observation }, host);
+    assert.equal(result.outcome, 'review', observation);
+  }
+  for (const observation of ['无匹配数据，实际数量与预期不符。', 'The value doesn’t match the expected total.']) {
+    assert.equal((await diagnoseFailure({ status: 'failed', observation }, host)).outcome, 'mismatch');
+  }
+  assert.equal(calls, 0);
+});
+
+test('trace suggestions validate the full distribution and read input fields once', async () => {
+  const { diagnoseFailure } = await import('./trace-suggestion.mjs');
+  const observation = 'The help card received the tap meant for the link.';
+  for (const [scores, outcome] of [
+    [[0.95, 0.94, 0.93], 'review'], [[0.95], 'review'], [[0.95, 0.05], 'review'],
+    [[0.95, 0.04, 0.01], 'occlusion'],
+  ]) {
+    let reads = 0;
+    const sample = { status: 'failed', get observation() { return ++reads === 1 ? observation : 'private'; } };
+    const result = await diagnoseFailure(sample, { approved: true, chooseOne: ({ state, options }) => {
+      assert.equal(state, observation);
+      return { structuredContent: { choice: options[0], needs_review: false, confidence: 0.95,
+        probabilities: Object.fromEntries(scores.map((v, i) => [options[i], v])) } };
+    } });
+    assert.equal(reads, 1);
+    assert.equal(result.outcome, outcome);
+  }
+});
+
+test('trace suggestion evaluation stops before recording malformed receipts', async () => {
+  const { evaluate } = await import('../../scripts/trace-diagnosis.mjs');
+  for (const patch of [
+    { confidence: 'private' }, { needs_review: 'false' }, { confidence: 1.1 }, { choice: 'other' },
+    { elapsed_ms: undefined }, { elapsed_ms: -1 }, { cost_usd: undefined }, { cost_usd: -1 },
+    { probabilities: {} },
+  ]) {
+    let calls = 0;
+    const recorded = [];
+    await assert.rejects(evaluate('dev', {
+      chooseOne: ({ options }) => {
+        calls++;
+        return { structuredContent: { choice: options[0], confidence: 0.9, needs_review: false,
+          cost_usd: 0, elapsed_ms: 1, ...patch } };
+      },
+      record: row => recorded.push(row),
+    }), /usage/);
+    assert.equal(calls, 1);
+    assert.ok(recorded.every(row => !row.call));
+  }
+});
+
+test('trace suggestion evaluation snapshots callback fields and isolates recorded rows', async () => {
+  const { evaluate } = await import('../../scripts/trace-diagnosis.mjs');
+  let calls = 0;
+  const summary = await evaluate('dev', {
+    chooseOne: ({ options }) => {
+      calls++;
+      let reads = 0;
+      return { structuredContent: { choice: options[0], needs_review: false, elapsed_ms: 1, cost_usd: 0,
+        get confidence() { return ++reads === 1 ? 0.95 : 'private'; },
+        get model() { throw Error('not needed'); } } };
+    },
+    record: row => {
+      if (row.call) {
+        assert.equal(row.call.confidence, 0.95);
+        assert.equal(row.assisted, 'occlusion');
+        row.call.cost_usd = 99;
+      }
+    },
+  });
+  assert.ok(calls > 0);
+  assert.equal(summary.usd, 0);
+});
+
+test('trace suggestion replay rejects duplicate, orphan, missing or malformed evidence', async () => {
+  const { replay } = await import('../../scripts/trace-diagnosis.mjs');
+  const fixture = async name => JSON.parse(await readFile(
+    new URL('../../tests/fixtures/' + name + '.json', import.meta.url), 'utf8')).dev;
+  const samples = await fixture('trace-diagnosis');
+  const receipts = await fixture('trace-decisions');
+  assert.equal((await replay(samples, receipts)).baseline.eligible, 10);
+  for (const mutate of [
+    (s, r) => s.push(s[0]), (s, r) => r.push(r[0]), (s, r) => r.pop(),
+    (s, r) => { r[0].id = 'unknown'; }, (s, r) => { r[0].ms.rules = 'invalid'; }, (s, r) => { r[2].ms.assisted = -10; },
+    (s, r) => { delete r[2].call.elapsed_ms; }, (s, r) => { delete r[2].call.cost_usd; },
+    (s, r) => { r[2].call.probabilities = [0.95, 0.94, 0.93]; },
+    (s, r) => { r[2].call.hash = r[3].call.hash; },
+  ]) {
+    const copy = structuredClone([samples, receipts]);
+    mutate(...copy);
+    await assert.rejects(replay(...copy));
+  }
 });

@@ -225,3 +225,21 @@ test('trace suggest is offline and only prepares a minimal request on explicit o
   }
   assert.equal(calls, 1);
 });
+
+test('trace suggest returns JSON errors without breaking the next embedded command', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'aap-invalid-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const file = join(dir, 'sample.json');
+  const argv = ['trace', 'suggest', '--sample', file, '--json'];
+  await writeFile(file, JSON.stringify({ status: 'failed', observation: 'token Fixture' }));
+  for (const mode of ['rules', 'system-one', 'prepare']) {
+    const io = captureIo();
+    assert.equal(await runCli([...argv, '--mode', mode], io), 1);
+    assert.equal(JSON.parse(io.err).ok, false);
+    assert.doesNotMatch(io.err, /Fixture/);
+  }
+  await writeFile(file, JSON.stringify({ status: 'failed', observation: '弹窗遮住按钮。' }));
+  const next = captureIo();
+  assert.equal(await runCli(argv, next), 0);
+  assert.equal(JSON.parse(next.out).outcome, 'occlusion');
+});
