@@ -14,7 +14,7 @@ pnpm run verify
 
 Use Node.js 22.18+ and the pnpm version pinned in [package.json](package.json). The commands install locked development dependencies and run local checks. Full `pnpm run setup` activates components and can register clients. See the [first-call guide](README.md) before using it.
 
-Name branches `type/short-topic` with lowercase English words separated by hyphens. Codex keeps the `codex/` prefix, as in `codex/docs/contribution-guide`. Avoid `fix/123`, `myChanges` and personal identifiers. Apply this convention going forward without rewriting published history.
+Name branches `type/short-topic` using lowercase English words separated by hyphens. Match the type to the work, for example `docs/branch-naming` for documentation or `fix/update-replay` for a bug fix. Omit author and tool names. Avoid `fix/123` and `myChanges`. Leave published branches and history intact.
 
 ## Write reviewable commits
 
