@@ -2,36 +2,36 @@
 
 [简体中文](#如何阅读评审结果)
 
-One GitHub Actions account publishes the results. Two reviewers read the same diff independently. Each inline comment names the reviewers who reported it. Check the commit shown in the summary before acting on a finding.
+GitHub Actions publishes one summary. Two reviewers independently read the visible diff. Each new inline finding names the roles that reported it. Check the commit in the summary before acting.
 
-| Role | What it checks |
+| Role and configuration key | Scope |
 | --- | --- |
-| Correctness and edge cases | Reproduce the failure from a changed line. Check inputs, errors and test coverage. |
-| Session isolation and recovery | Check whether a cancellation happens before dispatch or after an operation may have taken effect. Flag a retry that can repeat a write with an unknown outcome. |
-| Fix verification | After a clean review of a new commit, compare an earlier finding with the fix. Leave the discussion open if the evidence is incomplete. |
+| Correctness and edge cases (`correctness`) | Trace failure conditions from the diff. Check input boundaries, error paths and missing tests. |
+| Session isolation and recovery (`project`) | Distinguish cancellation before dispatch from a write with an unknown outcome. Check whether a retry could repeat the write. |
+| Fix verification (`verification`) | Only after both initial reviews find no new issues on the new commit, compare eligible earlier findings with the fix. Leave discussions open when evidence is incomplete. |
 
-Both initial reviews must finish. A pending result needs a maintainer to check the missing evidence. Review comments do not count as votes.
+The checks are static. A pending result requires a maintainer to investigate. Comments do not count as votes.
 
 ### Adjust the roles
 
-Edit the [role definitions](../.github/scripts/pr-review-roles.json) in a separate change. Keep the repository identifier and role keys. Change the display name and focus of each role to match the project. The reviewer loads the definitions from the base revision. A change cannot select the rules used for its own review.
+Edit the [role definitions](../.github/scripts/pr-review-roles.json) in a separate change. Keep the repository identifier and the three keys above. Change each role’s display name and focus as needed. Reviews use the base revision, so a PR cannot change its own review rules.
 
-Set the model and reasoning effort in the review environment. The first reviewer uses `PR_REVIEW_MODEL` and `PR_REVIEW_EFFORT`. The project reviewer and fix verifier use `PR_REVIEW_SECONDARY_MODEL` and `PR_REVIEW_SECONDARY_EFFORT`. After changing models, check the local consumer’s expected model and effort before enabling automatic fixes.
+In the review environment, Correctness and edge cases uses `PR_REVIEW_MODEL` and `PR_REVIEW_EFFORT`. Session isolation and recovery and Fix verification use `PR_REVIEW_SECONDARY_MODEL` and `PR_REVIEW_SECONDARY_EFFORT`. Each missing secondary setting inherits its primary counterpart. Before enabling automatic fixes, verify that the local client accepts the selected models and reasoning levels.
 
 ## 如何阅读评审结果
 
-同一个 GitHub Actions 账号发布结果。两名评审各自阅读同一份差异，行内意见会标明来源。处理意见前，先核对汇总对应的提交。
+GitHub Actions 发布一份汇总。两名评审各自阅读可见差异，每项新增行内意见会标明报告它的角色。处理前请先核对汇总对应的提交。
 
-| 角色 | 关注点 |
+| 角色和配置键 | 关注点 |
 | --- | --- |
-| 正确性与边界 | 从改动行还原触发条件，检查输入边界、错误路径和测试覆盖。 |
-| 会话隔离与恢复 | 取消操作时，要区分尚未派发与可能已经生效两种情况。若结果未知时的重试可能重复写入，应指出相应分支。 |
-| 修复复验 | 新提交的两路评审均未发现问题后，对照原意见和修复差异。证据不足时保留讨论。 |
+| 正确性与边界（`correctness`） | 从差异推断触发条件，检查输入边界、错误路径和缺失的测试。 |
+| 会话隔离与恢复（`project`） | 区分派发前取消和写入结果未知两种情况，检查重试是否可能造成重复写入。 |
+| 修复复验（`verification`） | 只有新提交的两路初审均未发现新问题时，才对照符合条件的原意见与修复差异。证据不足时保持讨论开放。 |
 
-两路初审都需要完成。结果待定时，由维护者补充核查。评论不计作投票。
+以上均为静态检查。结果待定时，由维护者补充核查。评论不计作投票。
 
 ### 调整角色
 
-单独提交[角色配置](../.github/scripts/pr-review-roles.json)的改动。保留仓库标识和角色键，按项目需要调整各角色的显示名称与关注点。评审读取基线版本的配置，当前变更无法自行选择审查规则。
+单独提交[角色配置](../.github/scripts/pr-review-roles.json)的改动。保留仓库标识和表中三个配置键，按需要调整显示名称与关注点。评审读取基线版本的配置，当前 PR 无法修改自己的审查规则。
 
-维护者可在评审环境设置两组模型与推理强度。正确性角色使用第一组，项目角色和复验角色使用第二组。更换模型后，先核对本机接收端认可的模型与推理强度，再启用自动修复。
+评审环境中，正确性与边界使用 `PR_REVIEW_MODEL` 和 `PR_REVIEW_EFFORT`。会话隔离与恢复与修复复验使用 `PR_REVIEW_SECONDARY_MODEL` 和 `PR_REVIEW_SECONDARY_EFFORT`。第二组中未配置的项分别沿用第一组的对应值。启用自动修复前，请核对本机接收端认可的模型与推理强度。
