@@ -160,6 +160,8 @@ EFFORT = {"none": "无", "minimal": "最低", "low": "低", "medium": "中", "hi
 REASONS = {
     "model_timeout": "模型请求超时", "timeout": "操作超时", "model_connection": "模型连接失败",
     "model_http": "模型服务请求失败", "model_pending": "模型要求人工复核",
+    "model_rate_limited": "模型服务限流，请稍后重试", "model_service_error": "模型服务暂时不可用",
+    "model_bad_request": "模型服务未接受请求格式", "model_access_denied": "模型服务访问被拒绝",
     "output_limit": "模型输出达到上限", "missing_finish_reason": "缺少结束标记",
     "incomplete_response": "模型输出未完成", "invalid_model_json": "输出格式无效",
     "invalid_schema": "输出结构不符合要求", "low_confidence": "置信度不足",
@@ -263,7 +265,7 @@ query($repo:String!,$number:Int!) {
       reviews { totalCount }
       reviewThreads(first:100) {
         totalCount nodes {
-          id isResolved isOutdated comments(first:100) { totalCount nodes { id } }
+          id isResolved isOutdated comments(first:100) { totalCount nodes { id lastEditedAt } }
         }
       }
     }
@@ -329,15 +331,22 @@ def snapshot(s):
           and len(discussion["summary"]) == pr["comments"]
           and len(discussion["reviews"]) == pull["reviews"]["totalCount"]
           and len(threads["nodes"]) == threads["totalCount"], "incomplete discussion")
-    ids = {r["node_id"]: r["id"] for r in discussion["inline"]}
+    by_node = {r["node_id"]: r for r in discussion["inline"]}
+    check(len(by_node) == len(discussion["inline"]), "duplicate comment node")
     discussion["threads"] = []
     for t in threads["nodes"]:
-        comments = [ids.pop(row["id"]) for row in t["comments"]["nodes"]]
+        comments = []
+        for node in t["comments"]["nodes"]:
+            row = by_node.pop(node["id"], None)
+            check(row and node["id"], "mismatched comment node")
+            if "lastEditedAt" in node:
+                row["last_edited_at"] = node["lastEditedAt"]
+            comments.append(row["id"])
         check(comments and len(comments) == t["comments"]["totalCount"]
               and type(t["isResolved"]) is bool and type(t["isOutdated"]) is bool, "partial thread")
         discussion["threads"].append(dict(id=t["id"], comments=comments,
                                           resolved=t["isResolved"], outdated=t["isOutdated"]))
-    check(not ids, "missing thread")
+    check(not by_node, "missing thread")
     return dict(s, discussion=discussion)
 
 
@@ -355,7 +364,7 @@ def owned_threads(s, owned):
         others = [rows[i] for i in rest if i not in owned["inline"]]
         safe = not others or (len(others) == 1 and others[0]["author"] == OWNER
                               and others[0]["reply_to"] == rid and others[0]["body"] == expected
-                              and others[0]["created"] == others[0]["updated"])
+                              and others[0].get("last_edited_at", False) is None)
         roots[rid] = dict(root, thread=thread, safe=safe)
     check(roots.keys() == {i for i, r in owned["inline"].items() if not r["reply_to"]}, "unlinked root")
     return roots
@@ -461,11 +470,11 @@ def verify(s, current):
                       properties={"fixed": dict(type="array", items={"type": "boolean"})})
         response_format = dict(type="json_schema", json_schema=dict(name="pr_verification", strict=True,
                                                                      schema=schema))
-    data = dict(model=model, reasoning_effort=effort, stream=False, max_tokens=6144,
+    data = dict(model=model, reasoning_effort=effort, stream=False, max_tokens=12288,
                 response_format=response_format,
                 messages=[dict(role="system", content=prompt), dict(role="user", content=content)])
-    answer = review.model_json(review.request(host, path, key, data),
-                               (model, aliases.get(model, model)), effort, 6144)
+    answer = review.model_json(review.request(host, path, key, data, model_timeout=110),
+                               (model, aliases.get(model, model)), effort, 12288)
     check(set(answer) == {"fixed"} and type(answer["fixed"]) is list
           and len(answer["fixed"]) == len(candidates)
           and all(type(v) is bool for v in answer["fixed"]), "incomplete verification")
@@ -647,12 +656,42 @@ def confirm(after, action, response):
               sorted(tuple(item[k] for k in keys) for item in payload["comments"]), "review line mismatch")
 
 
+def publication_digest(s, owned):
+    """Bind the signed GitHub bodies and root states to this exact report and run."""
+    summary = owned["summary"]
+    fp = fingerprint(s)
+    check(summary and all(summary["meta"][k] == s[k] for k in BOUND)
+          and summary["meta"]["fingerprint"] == fp, "stale publication summary")
+
+    def receipt(row):
+        return [row["id"], sha256(row["body"].encode("utf-8")).hexdigest()]
+
+    evidence = {k: s[k] for k in ("repo", "number", *BOUND)}
+    evidence.update(fingerprint=fp, summary=receipt(summary))
+    for kind in ("reviews", "inline"):
+        evidence[kind] = [receipt(row) for _, row in sorted(owned[kind].items())]
+    roots = {cid for cid, row in owned["inline"].items() if not row["reply_to"]}
+    resolved = {}
+    for thread in s["discussion"]["threads"]:
+        cid = thread["comments"][0]
+        if cid in roots:
+            check(cid not in resolved and type(thread["resolved"]) is bool, "ambiguous root state")
+            resolved[cid] = thread["resolved"]
+    check(resolved.keys() == roots, "missing root state")
+    evidence["resolved"] = sorted(resolved.items())
+    return digest(evidence)
+
+
 def publish(s, findings, proofs):
     view = snapshot(s)
     for _ in range(32):
         action = plan(view, findings, proofs)
         if not action:
             live(s)
+            final = snapshot(s)
+            check(final == view, "discussion changed after publication")
+            owned = observe(final, authenticate=True)
+            print("PR_AGENT_PUBLICATION_V1=" + publication_digest(final, owned))
             return
         check(snapshot(s) == view, "concurrent discussion change")
         try:

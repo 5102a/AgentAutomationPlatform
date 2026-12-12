@@ -112,7 +112,7 @@ jobs:
       name: pr-review
       deployment: false
     runs-on: ubuntu-24.04
-    timeout-minutes: 11
+    timeout-minutes: 13
     outputs:
       digest: ${{ steps.evidence.outputs.digest }}
       proofs: ${{ steps.verify.outputs.proofs }}
@@ -166,7 +166,7 @@ jobs:
         id: verify
         if: >-
           steps.evidence.outputs.digest != '' && steps.prepare.outputs.eligible == 'true'
-        timeout-minutes: 2
+        timeout-minutes: 3
         continue-on-error: true
         env: *review-env
         run: REPORT_SHA256=${{ steps.evidence.outputs.digest }} python3 -I -B pr_agent_publish.py verify

@@ -8,7 +8,7 @@ from pathlib import Path
 import tempfile
 import threading
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pr_agent_review as review
 
@@ -68,17 +68,18 @@ class CloudReview(unittest.TestCase):
         self.addCleanup(lambda: self.assertFalse(self.problems))
         self.network = self.enterContext(patch.object(review, "request", side_effect=self.checked_stub))
 
-    def checked_stub(self, *args):
+    def checked_stub(self, *args, **kwargs):
         try:
-            return self.stub(*args)
+            return self.stub(*args, **kwargs)
         except AssertionError as exc:
             self.problems.append(str(exc))
             raise
 
-    def stub(self, host, path, token, data=None):
+    def stub(self, host, path, token, data=None, *, review_call=False):
         if host == "api.github.com":
             self.assertEqual(token, "fake-git-token")
             self.assertIsNone(data)
+            self.assertFalse(review_call)
             if path == f"/repos/{REPO}/git/commits/{HEAD}":
                 return self.commit
             if path == f"/repos/{REPO}/git/trees/{TREE}?recursive=1":
@@ -93,6 +94,7 @@ class CloudReview(unittest.TestCase):
             self.assertEqual(token, os.environ["OPENDESIGN_API_KEY"])
             self.assertEqual(path, "/account/v1/chat/completions")
             system = data["messages"][0]["content"]
+            self.assertEqual(review_call, system.startswith(review.POLICY))
             with self.lock:
                 if system.startswith(review.POLICY):
                     slot = int(PROFILES["project"]["name"] in system)
@@ -270,10 +272,10 @@ class CloudReview(unittest.TestCase):
         return json.loads(result)
 
     def test_final_lookup_failure_preserves_both_reviews_without_authority(self):
-        def fail_after_reviews(host, path, *rest):
+        def fail_after_reviews(host, path, *rest, **kwargs):
             if len(self.calls) == 2 and host == "api.github.com" and path.endswith("/pulls/43"):
                 raise TimeoutError()
-            return self.checked_stub(host, path, *rest)
+            return self.checked_stub(host, path, *rest, **kwargs)
 
         self.network.side_effect = fail_after_reviews
         other = dict(self.issue, trigger="第二项并发重试")
@@ -290,7 +292,7 @@ class CloudReview(unittest.TestCase):
         project_done = threading.Event()
         order = []
 
-        def reverse(host, path, token, data=None):
+        def reverse(host, path, token, data=None, **kwargs):
             if not data:
                 return self.checked_stub(host, path, token)
             system = data["messages"][0]["content"]
@@ -298,7 +300,7 @@ class CloudReview(unittest.TestCase):
             started.wait()
             if role == "correctness" and not project_done.wait(2):
                 raise TimeoutError()
-            answer = self.checked_stub(host, path, token, data)
+            answer = self.checked_stub(host, path, token, data, **kwargs)
             order.append(role)
             if role == "project":
                 project_done.set()
@@ -431,7 +433,7 @@ class CloudReview(unittest.TestCase):
             self.assertNotIn("tools", call)
             self.assertNotIn("5102a", str(call))
             self.assertNotIn("service-test", str(call))
-            self.assertEqual(call["max_tokens"], 6144)
+            self.assertEqual(call["max_tokens"], 12288)
             self.assertEqual(json.loads(call["messages"][1]["content"])[0]["patch"], FILE["patch"])
 
     def test_expression_text_is_reduced_to_plain_chinese(self):
@@ -502,11 +504,11 @@ class CloudReview(unittest.TestCase):
     def test_output_limit_and_explicit_message_failures(self):
         for choice, count, reason in (
             ({"finish_reason": "length"}, 1, "output_limit"),
-            ({}, 6144, "output_limit"),
-            ({"finish_reason": "other"}, 6200, "output_limit"),
-            ({}, 6143, "missing_finish_reason"),
+            ({}, 12288, "output_limit"),
+            ({"finish_reason": "other"}, 12300, "output_limit"),
+            ({}, 12287, "missing_finish_reason"),
             ({"finish_reason": "other"}, 12, "incomplete_response"),
-            ({"finish_reason": "stop"}, 6144, "missing_message"),
+            ({"finish_reason": "stop"}, 12288, "missing_message"),
             ({"finish_reason": "stop", "message": {"role": "assistant"}}, 12, "missing_content"),
             ({"finish_reason": "stop", "message": {"role": "assistant", "content": ""}},
              12, "empty_model_json"),
@@ -518,7 +520,7 @@ class CloudReview(unittest.TestCase):
                 self.assertEqual(len(self.calls), 2)
 
     def test_valid_content_without_finish_reason_still_pending(self):
-        for n, reason in ((3000, "missing_finish_reason"), (6144, "output_limit")):
+        for n, reason in ((3000, "missing_finish_reason"), (6144, "missing_finish_reason"), (12288, "output_limit")):
             response = self.response()
             del response["choices"][0]["finish_reason"]
             response["usage"] = {"completion_tokens": n}
@@ -535,7 +537,7 @@ class CloudReview(unittest.TestCase):
         result = self.review(self.response(issue), self.response(), self.auxiliary(edits=[edit]),
                              self.auxiliary(verdicts=[verdict]), **flags)
         self.assertIn("proposal", result)
-        self.assertEqual([c["max_tokens"] for c in self.calls], [6144, 6144, 3000, 3000])
+        self.assertEqual([c["max_tokens"] for c in self.calls], [12288, 12288, 3000, 3000])
         for call in self.calls[:2]:
             fmt = call["response_format"]
             self.assertEqual(fmt["type"], "json_schema")
@@ -609,8 +611,8 @@ class CloudReview(unittest.TestCase):
         self.assertEqual(out["findings"], [])
         os.environ["GITHUB_EVENT_NAME"] = "pull_request_target"
 
-        def move_after_review(*args):
-            result = self.stub(*args)
+        def move_after_review(*args, **kwargs):
+            result = self.stub(*args, **kwargs)
             if len(self.calls) == 2:
                 self.pr["head"]["sha"] = "4" * 40
             return result
@@ -618,6 +620,40 @@ class CloudReview(unittest.TestCase):
         self.calls.clear()
         self.network.side_effect = move_after_review
         self.assertEqual(self.review(self.response(), self.response())["status"], "pending")
+
+    def test_each_role_owns_its_retry_and_http_errors_stay_private(self):
+        counts = {"correctness": 0, "project": 0}
+
+        def send(host, path, token, data=None, *, review_call=False):
+            if data is None:
+                return self.checked_stub(host, path, token)
+            return DIRECT_REQUEST(host, path, token, data, review_call=review_call)
+
+        def connect(host, timeout):
+            conn = MagicMock()
+            response = conn.getresponse.return_value
+
+            def post(method, path, body, headers):
+                system = json.loads(body)["messages"][0]["content"]
+                role = "correctness" if PROFILES["correctness"]["name"] in system else "project"
+                counts[role] += 1
+                response.status = 429 if counts[role] == 1 else (200 if role == "project" else 503)
+                response.getheader.return_value = "1"
+                response.read.return_value = json.dumps(self.response()).encode()
+
+            conn.request.side_effect = post
+            return conn
+
+        self.network.side_effect = send
+        with patch.object(review, "HTTPSConnection", side_effect=connect), patch("time.sleep") as sleep:
+            result = self.review()
+        self.assertEqual(counts, {"correctness": 2, "project": 2})
+        self.assertEqual(sleep.call_count, 2)
+        self.assertEqual(result["status"], "pending")
+        self.assertEqual(result["reason"], "model_service_error")
+        self.assertEqual([r["reason"] for r in result["role_results"]],
+                         ["model_service_error", "reviewed"])
+        self.assertEqual([a["role"] for a in result["agents"]], ["project"])
 
     def test_https_redirect_not_followed(self):
         with patch.object(review, "HTTPSConnection") as connect:
@@ -832,8 +868,8 @@ class CloudReview(unittest.TestCase):
         self.suggestion()
         self.calls.clear()
 
-        def update_after_verify(*params):
-            answer = self.checked_stub(*params)
+        def update_after_verify(*params, **kwargs):
+            answer = self.checked_stub(*params, **kwargs)
             if len(self.calls) == 4:
                 self.pr["head"]["sha"] = "0" * 40
             return answer
@@ -854,6 +890,109 @@ class CloudReview(unittest.TestCase):
             payload = c["messages"][1]["content"]
             self.assertNotIn("unrelated_old_data", payload)
             self.assertIn(edit["before"], payload)
+
+
+class ReviewTransport(unittest.TestCase):
+    def setUp(self):
+        self.connect = self.enterContext(patch.object(review, "HTTPSConnection"))
+        self.sleep = self.enterContext(patch("time.sleep"))
+
+    def wire(self, replies):
+        self.connect.reset_mock()
+        self.sleep.reset_mock()
+        self.connections = []
+        for reply in replies:
+            conn = MagicMock()
+            self.connections.append(conn)
+            if isinstance(reply, Exception):
+                conn.getresponse.side_effect = reply
+                continue
+            status, header = reply
+            response = conn.getresponse.return_value
+            response.status = status
+            response.getheader.return_value = header
+            response.read.return_value = b'{"ok": true}' if status == 200 else b'private-response'
+        self.connect.side_effect = self.connections
+
+    def call(self):
+        return review.request("private.invalid", "/v1/chat/completions", "test-token",
+                              {"model": "demo"}, review_call=True)
+
+    def test_retry_once_only_for_explicit_rate_limit(self):
+        for header in (None, "0", "3", "8"):
+            with self.subTest(header=header):
+                self.wire([(429, header), (200, None)])
+                self.assertEqual(self.call(), {"ok": True})
+                self.assertEqual(self.connect.call_count, 2)
+                for call in self.connect.call_args_list:
+                    self.assertEqual(call.kwargs["timeout"], 110)
+                first, second = self.connections
+                self.assertEqual(first.request.call_args, second.request.call_args)
+                first.close.assert_called_once()
+                second.close.assert_called_once()
+                first.getresponse.return_value.read.assert_not_called()
+                first.getresponse.return_value.getheader.assert_called_once_with("Retry-After")
+                self.sleep.assert_called_once()
+                seconds = self.sleep.call_args.args[0]
+                self.assertTrue(0 <= seconds <= 8)
+                if header is not None:
+                    self.assertEqual(seconds, int(header))
+        self.wire([(429, "1"), (429, "1"), (200, None)])
+        with self.assertRaisesRegex(review.Pending, "^model_rate_limited$"):
+            self.call()
+        self.assertEqual(self.connect.call_count, 2)
+        self.sleep.assert_called_once_with(1)
+
+    def test_ambiguous_delay_and_other_http_failures_are_final(self):
+        cases = [(429, h, "model_rate_limited") for h in
+                 ("9", "-1", "0.5", "1, 2", "", "Wed, 21 Oct 2037 07:28:00 GMT", "8\n")]
+        cases.extend([(400, None, "model_bad_request"), (401, None, "model_access_denied"),
+                      (403, None, "model_access_denied"), (500, "1", "model_service_error"),
+                      (503, "0", "model_service_error"), (599, "0", "model_service_error"),
+                      (307, None, "model_http"), (408, None, "model_http")])
+        for status, header, reason in cases:
+            with self.subTest(status=status, header=header):
+                self.wire([(status, header), (200, None)])
+                with self.assertRaises(review.Pending) as raised:
+                    self.call()
+                self.assertEqual(str(raised.exception), reason)
+                self.connect.assert_called_once()
+                self.connections[0].getresponse.return_value.read.assert_not_called()
+                self.sleep.assert_not_called()
+
+    def test_no_replay_after_ambiguous_transport_failure(self):
+        for error in (TimeoutError(), ConnectionResetError()):
+            self.wire([error, (200, None)])
+            with self.assertRaises(type(error)):
+                self.call()
+            self.connect.assert_called_once()
+            self.sleep.assert_not_called()
+        self.wire([(429, "0"), TimeoutError(), (200, None)])
+        with self.assertRaises(TimeoutError):
+            self.call()
+        self.assertEqual(self.connect.call_count, 2)
+
+    def test_nonreview_requests_keep_original_budget_and_never_replay(self):
+        for host, data, timeout in (("api.github.com", None, 15),
+                                    ("private.invalid", {"max_tokens": 3000}, 60)):
+            self.wire([(429, "0"), (200, None)])
+            with self.assertRaises(review.Pending):
+                review.request(host, "/v1/chat/completions", "test", data)
+            self.connect.assert_called_once_with(host, timeout=timeout)
+            self.sleep.assert_not_called()
+
+    def test_verification_can_extend_its_timeout_without_enabling_replay(self):
+        self.wire([(429, "1"), (200, None)])
+        with self.assertRaisesRegex(review.Pending, "^model_rate_limited$"):
+            review.request("private.invalid", "/v1/chat/completions", "test",
+                           {"max_tokens": 12288}, model_timeout=110)
+        self.connect.assert_called_once_with("private.invalid", timeout=110)
+        self.sleep.assert_not_called()
+
+    def test_github_is_not_a_review_transport(self):
+        with self.assertRaises(review.Pending):
+            review.request("api.github.com", "/repos/example", "test", {"x": 1}, review_call=True)
+        self.connect.assert_not_called()
 
 
 class Workflow(unittest.TestCase):
@@ -889,6 +1028,28 @@ class Workflow(unittest.TestCase):
         self.assertIn("github.event.pull_request.draft == false", workflow)
         self.assertIn("github.triggering_actor == '5102a'", workflow)
         self.assertIn("vars.PR_REVIEW_PROPOSE", workflow)
+
+    def test_repository_role_file_is_bound_to_this_repository(self):
+        source = Path(review.__file__).resolve().with_name("pr-review-roles.json")
+        data = json.loads(source.read_text(encoding="utf-8"))
+        repo = os.environ.get("GITHUB_REPOSITORY") or data["repo"]
+        roles = review.role_profiles(repo)
+        self.assertEqual(set(roles), {"correctness", "project", "verification"})
+        self.assertEqual(len({entry["name"] for entry in roles.values()}), 3)
+        self.assertEqual(len({entry["focus"] for entry in roles.values()}), 3)
+        with self.assertRaises(review.Pending):
+            review.role_profiles("unrelated/repository")
+
+    def test_role_configuration_comes_from_the_trusted_revision(self):
+        path = Path(__file__).resolve().parents[1] / "workflows/pr-agent-review.yml"
+        workflow = path.read_text(encoding="utf-8")
+        loader = workflow.split("- &trusted-script", 1)[1].split("- &preflight", 1)[0]
+        self.assertIn("for file in pr_agent_review.py pr-review-roles.json; do", loader)
+        self.assertIn('scripts/$file?ref=$GITHUB_SHA"', loader)
+        self.assertNotIn("pull_request.head", loader)
+        self.assertEqual(workflow.count("- *trusted-script"), 2)
+        self.assertIn("vars.PR_REVIEW_STRICT_SCHEMA", workflow.split("env: &review-env")[1].split("run:", 1)[0])
+        self.assertIn("env: *review-env", workflow.split("id: verify", 1)[1])
 
     def test_repository_role_file_is_bound_to_this_repository(self):
         source = Path(review.__file__).resolve().with_name("pr-review-roles.json")

@@ -1,5 +1,7 @@
 """Offline tests. No GitHub connection, token, workflow runner or model required."""
+from contextlib import redirect_stdout
 from copy import deepcopy
+from io import StringIO
 import json
 import os
 import secrets
@@ -74,6 +76,27 @@ class Snapshot(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "main changed"):
                 bot.live(report())
 
+    def test_edit_evidence_joins_by_node_not_position(self):
+        pr = dict(comments=0, review_comments=2)
+        rest = [dict(id=2, node_id="reply", user={}, html_url="reply_url"), dict(id=1, node_id="root", user={}, html_url="root_url")]
+        nodes = [dict(id="root", lastEditedAt="edited"), dict(id="reply", lastEditedAt=None)]
+        thread = dict(id="one", isResolved=False, isOutdated=False, comments=dict(totalCount=2, nodes=nodes))
+        view = dict(state="OPEN", headRefOid=HEAD, baseRefOid=BASE, reviews=dict(totalCount=0),
+                    reviewThreads=dict(totalCount=1, nodes=[thread]))
+        graph = dict(data=dict(repository=dict(pullRequest=view)))
+        with patch.object(bot, "live", return_value=pr), \
+                patch.object(bot, "api", side_effect=[[], rest, [], graph] * 3) as api:
+            discussion = bot.snapshot(report())["discussion"]
+            self.assertIn("nodes { id lastEditedAt }", api.call_args.args[2]["query"])
+            self.assertEqual(discussion["threads"][0]["comments"], [1, 2])
+            self.assertIsNone(discussion["inline"][0]["last_edited_at"])
+            self.assertEqual(discussion["inline"][1]["last_edited_at"], "edited")
+            del nodes[1]["lastEditedAt"]
+            self.assertNotIn("last_edited_at", bot.snapshot(report())["discussion"]["inline"][0])
+            nodes[1]["id"] = "wrong"
+            with self.assertRaises(ValueError):
+                bot.snapshot(report())
+
     def test_mismatched_artifact_never_reads_pr(self):
         with patch.object(Path, "read_bytes", return_value=b"{}"), \
                 patch.dict(os.environ, {"REPORT_SHA256": "0" * 64}, clear=True), \
@@ -98,6 +121,7 @@ class Publication(unittest.TestCase):
         self.enterContext(patch.object(bot, "api", side_effect=self.send))
         self.enterContext(patch.object(review, "request", side_effect=AssertionError("offline")))
         self.timeout = False
+        self.log = self.enterContext(redirect_stdout(StringIO()))
 
     def view(self, s):
         return dict(s, discussion=deepcopy(self.rows))
@@ -335,7 +359,8 @@ class Publication(unittest.TestCase):
         self.assertEqual(len(proofs), 1)
         reply = self.add("inline", f"<!-- pr-agent-fix:v1 {REPO} #43 root=2 head={NEXT} -->\n"
                          "已提交修复，请结合当前提交和检查结果复核。", reply_to=2)
-        reply["author"] = bot.OWNER
+        reply.update(author=bot.OWNER, created="2026-01-01T00:00:00Z", updated="2026-01-01T00:00:01Z",
+                     last_edited_at=None)
         self.rows["threads"][0]["comments"].append(reply["id"])
         self.publish(s, proofs)
         self.publish(s, proofs)
@@ -433,8 +458,26 @@ class Publication(unittest.TestCase):
         proofs = self.verify(s, True)
         reply = self.add("inline", f"<!-- pr-agent-fix:v1 {REPO} #43 root=2 head={NEXT} -->\n"
                          "已提交修复，请结合当前提交和检查结果复核。", reply_to=2)
-        reply.update(author=bot.OWNER, updated="later")
+        reply.update(author=bot.OWNER, last_edited_at="2026-01-01T00:00:01Z")
         self.rows["threads"][0]["comments"].append(reply["id"])
+        self.publish(s, proofs)
+        self.assertNotIn("resolve", self.actions)
+
+    def test_missing_edit_evidence_or_wrong_fix_identity_is_unsafe(self):
+        self.publish(report())
+        s = report(NEXT, 78, "clean")
+        expected = (f"<!-- pr-agent-fix:v1 {REPO} #43 root=2 head={NEXT} -->\n"
+                    "已提交修复，请结合当前提交和检查结果复核。")
+        reply = self.add("inline", expected, reply_to=2)
+        reply["author"] = bot.OWNER
+        self.rows["threads"][0]["comments"].append(reply["id"])
+        for change in ({}, dict(author="other"), dict(reply_to=3), dict(body=expected + " "),
+                       dict(body=expected.replace(NEXT, HEAD)), dict(body=expected.replace("root=2", "root=3"))):
+            view = self.view(s)
+            if change:
+                view["discussion"]["inline"][-1].update(last_edited_at=None, **change)
+            self.assertFalse(bot.owned_threads(view, bot.observe(view))[2]["safe"])
+        proofs = [bot.proof(s, 2, {})]
         self.publish(s, proofs)
         self.assertNotIn("resolve", self.actions)
 
@@ -589,7 +632,8 @@ class Publication(unittest.TestCase):
                     patch.object(review, "request", return_value=dict(model="example", choices=[choice])) as model:
                 self.assertEqual(len(bot.verify(s, "[]")), 1)
                 data = model.call_args.args[3]
-                self.assertEqual(data["max_tokens"], 6144)
+                self.assertEqual(data["max_tokens"], 12288)
+                self.assertEqual(model.call_args.kwargs, {"model_timeout": 110})
                 self.assertIn(PROFILES["verification"]["name"], data["messages"][0]["content"])
                 self.assertIn(PROFILES["verification"]["focus"], data["messages"][0]["content"])
                 self.assertIn("禁止执行", data["messages"][0]["content"])
@@ -609,6 +653,96 @@ class Publication(unittest.TestCase):
                     model.return_value = dict(model="example", choices=[bad])
                     with self.assertRaises((review.Pending, ValueError)):
                         bot.verify(s, "[]")
+
+    def receipt(self, s):
+        view = self.view(s)
+        return bot.publication_digest(view, bot.observe(view))
+
+    def test_one_publication_line_after_final_read_and_no_verification_log(self):
+        s = report()
+        self.publish(s)
+        self.assertRegex(self.log.getvalue(), r"\APR_AGENT_PUBLICATION_V1=[0-9a-f]{64}\n\Z")
+        self.assertEqual(self.log.getvalue(), "PR_AGENT_PUBLICATION_V1=" + self.receipt(s) + "\n")
+        self.log.seek(0)
+        self.log.truncate()
+        self.verify(report(NEXT, 78, "clean"), True)
+        self.assertEqual(self.log.getvalue(), "")
+        view = self.view(s)
+        changed = deepcopy(view)
+        changed["discussion"]["summary"][0]["updated"] = "changed"
+        with patch.object(bot, "snapshot", side_effect=[view, changed]), self.assertRaises(ValueError):
+            self.publish(s)
+        with patch.object(bot, "live", side_effect=ValueError("stale")), self.assertRaises(ValueError):
+            self.publish(s)
+        self.assertEqual(self.log.getvalue(), "")
+
+    def test_publication_binds_rerun_but_reuses_signed_root_and_resolution(self):
+        first = report()
+        self.publish(first)
+        old = self.receipt(first)
+        repeated = dict(first, run_attempt=2)
+        self.publish(repeated)
+        self.assertNotEqual(old, self.receipt(repeated))
+        self.assertEqual(self.actions, ["review", "summary", "update"])
+        fixed = report(NEXT, 78, "clean")
+        self.publish(fixed, self.verify(fixed, True))
+        original = deepcopy(self.rows["inline"])
+        closed = self.receipt(fixed)
+        again = dict(fixed, run_id=79)
+        self.publish(again)
+        self.assertEqual(self.rows["inline"], original)
+        self.assertEqual(self.actions.count("resolve"), 1)
+        self.assertEqual(self.actions[-1], "update")
+        self.assertTrue(self.rows["threads"][0]["resolved"])
+        self.assertNotEqual(closed, self.receipt(again))
+        self.assertEqual(self.log.getvalue().splitlines()[-1], "PR_AGENT_PUBLICATION_V1=" + self.receipt(again))
+        for changed in (fixed, dict(again, status="pending"), dict(again, run_attempt=2),
+                        dict(again, role_results=[]), dict(again, base=HEAD)):
+            with self.subTest(changed=changed), self.assertRaises(ValueError):
+                self.receipt(changed)
+
+    def test_receipt_covers_body_signature_ids_and_resolution_only(self):
+        s = report()
+        self.publish(s)
+        expected = self.receipt(s)
+        manual = self.add("inline", "a private human opinion", reply_to=2)
+        manual["author"] = "contributor"
+        self.rows["threads"][0]["comments"].append(manual["id"])
+        self.rows["inline"][0].update(updated="later", line=123)
+        self.rows["summary"][0]["updated"] = "later"
+        self.assertEqual(expected, self.receipt(s))
+        self.rows["threads"][0]["resolved"] = True
+        self.assertNotEqual(expected, self.receipt(s))
+        self.rows["threads"][0]["resolved"] = False
+        self.rows["summary"][0].update(id=96, url=f"https://github.com/{REPO}/pull/43#issuecomment-96")
+        moved = self.receipt(s)
+        self.assertNotEqual(expected, moved)
+        self.rows["summary"][0]["body"] = bot.render(s, "summary", "另一份有效汇总")
+        self.assertNotEqual(moved, self.receipt(s))
+        for kind in ("summary", "reviews", "inline"):
+            row = self.rows[kind][0]
+            original, before = row["body"], self.receipt(s)
+            first, header, text = original.split("\n", 2)
+            meta = json.loads(header[5:-4])
+            meta["signature"] = "0" * 64
+            row["body"] = f"{first}\n<!-- {bot.encode(meta)} -->\n{text}"
+            self.assertNotEqual(before, self.receipt(s))
+            with self.assertRaises(ValueError):
+                bot.observe(self.view(s), authenticate=True)
+            row["body"] = original
+
+    def test_public_http_reasons_are_static_and_pending(self):
+        for i, (reason, message) in enumerate((
+            ("model_rate_limited", "限流"), ("model_service_error", "服务暂时不可用"),
+            ("model_bad_request", "请求格式"), ("model_access_denied", "访问被拒绝"),
+            ("model_http", "模型服务请求失败"),
+        )):
+            s = dict(report(run=77+i, status="pending"), reason=reason)
+            self.publish(s)
+            body = self.rows["summary"][0]["body"]
+            self.assertIn(message, body)
+            self.assertNotIn(reason, body)
+        self.assertFalse(self.rows["inline"])
 
     def test_workflow_isolation(self):
         text = (Path(__file__).resolve().parents[1] / "workflows/pr-agent-review.yml").read_text(encoding="utf-8")
