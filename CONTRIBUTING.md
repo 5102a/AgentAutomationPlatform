@@ -29,6 +29,8 @@ For [governance changes](docs/control-partition.md), use `chore(harness):`, `ci:
 - Await asynchronous work, propagate failures and preserve exit codes. Use `windowsHide: true` for spawned processes and the [Windows launcher](scripts/windows.pyw) for cancellable process trees. Stop only owned tasks and release leases, tabs and temporary files in cleanup paths. Reconcile uncertain writes before retrying.
 - Use isolated test data and a mock source. Never commit profile data, secrets or raw traces. Redact local paths and account details from failure reports. Follow [SECURITY.md](SECURITY.md) for sensitive reports.
 
+Keep [English](README.md) and [Simplified Chinese](README.zh-CN.md) instructions, examples and limitations in sync when changing either README.
+
 ## Verify and submit
 
 1. Reproduce the problem, add a focused failure case and verify the fix. Register new test files in the [test inventory](docs/harness.md). For updates or persistent changes, show a damaged or interrupted candidate, recovery of the active pointer, state and configuration, and a working call after recovery.

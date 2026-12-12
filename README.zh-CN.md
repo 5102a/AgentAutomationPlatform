@@ -1,62 +1,79 @@
-# AAP — Personal Agent 物理外骨骼（Agent Automation Platform）
+# AAP — Agent Automation Platform
 
-> 面向任意 Personal Agent 的跨宿主**物理外骨骼与确定性执行外挂** — 真实登录态浏览器操作、原生桌面软件控制、零模型确定性配方回放与副作用幂等安全护栏。
+[English](README.md) · **简体中文**
 
-[English README](README.md) · [使用指南](docs/usage-guide.md) · [项目知识库](docs/README.md) · [CLI 手册](docs/cli.md) · [现行架构](docs/architecture.md) · [安全说明](SECURITY.md) · [贡献指南](CONTRIBUTING.md) · [更新日志](CHANGELOG.md) · [行为准则](CODE_OF_CONDUCT.md)
+AAP 是个人 AI 智能体的物理外骨骼，通过 MCP 操作浏览器和原生桌面应用。可以先离线试用 CLI，再决定接入哪些客户端、浏览器配置和系统权限。
 
----
+[安全说明](SECURITY.md) · [贡献指南](CONTRIBUTING.md) · [更新日志](CHANGELOG.md) · [行为准则](CODE_OF_CONDUCT.md)
+
+[现行架构](docs/architecture.md) · [使用指南](docs/usage-guide.md) · [CLI 手册](docs/cli.md) · [项目知识库](docs/README.md)
 
 ## 核心特性
 
-支持 **Claude Code、Claude Desktop、Codex、Cursor、Windsurf、VS Code、Antigravity、Pi、OMP** 等任意 MCP 客户端：
-
-- **零常驻后台服务、零数据库守护、零根运行时依赖**：空闲态常驻后台进程为 `0`，数据完全留在本机 `~/.local/share/aap/`。
-- **超低上下文税 + 零断连热重载**：统一入口 [mcp/hub.mjs](mcp/hub.mjs) 仅暴露 10 个核心工具（`< 5KB` Schema），由 [mcp/supervisor.mjs](mcp/supervisor.mjs) 托管实现不断线热切与异常自动回滚。
-- **L0 / L1 零 API Key 开箱即用**：只读提取、红框视觉验收、确定性批处理宏与零模型配方回放无需配置任何子模型凭据。
-- **可选 L2 自治子模型（标准 Anthropic Messages API 兼容）**：直接支持 `ANTHROPIC_API_KEY` / `ANTHROPIC_BASE_URL` / `AAP_GATEWAY_URL` / `AAP_MODEL` 环境变量或 `local.json`，兼容官方 Anthropic API、OpenRouter、LiteLLM 及任意自建代理。
-- **真实 Chrome 登录态配对 + Header Profile 隔离管理**：通过 MV3 扩展 + Native Messaging Host 复用你本机已登录 Chrome Profile；任务页收敛在独立 `AAP` 分组并带状态外置自动清理，手动看页与 MCP 任务 Header 物理隔离。
-- **安全护栏与人机接力**：支持 `dryRun` 写预演、授权点位白名单写锁、操作幂等账本、桌面敏感窗口保护与人工接管即时熔断（`Ctrl+Alt+F12`）。
-
----
+- 支持 Claude Code、Claude Desktop、Codex、Cursor、Windsurf、VS Code、Antigravity、Pi 和 OMP 等客户端。[统一入口](mcp/hub.mjs)提供 10 个工具，工具定义合计不到 5 KB。[Supervisor](mcp/supervisor.mjs) 在切换工作进程时维持 stdio 连接。
+- 无需独立数据库服务或常驻系统服务，根包无运行时依赖。客户端按需启动 AAP，已连接的 MCP 会话可能保持进程运行。
+- 页面检查、确定性批处理和配方回放无需额外模型。自治任务可选用兼容 Anthropic Messages API 的服务。
+- 通过 MV3 扩展和 Native Messaging Host 配对 Chrome。AAP 将任务标签分组并清理临时标签，同一浏览器配置下的分组共享账号权限。
 
 ## 快速安装
 
 ### 环境要求
 
-- **Node.js `>= 22.18.0`**（依赖原生 `node:sqlite` 与内置 TypeScript 支持）
-- **Chrome / Chromium**（可选，用于 Browser Use）
-- **Windows 额外需要**：Python 3（`pythonw.exe`，保证后台无黑框执行）
+需要 Node.js 22.18.0 或更高版本以及 `tar`。先确认 Node 版本。
+
+```sh
+node --version
+```
 
 ### 先在空目录试用 CLI
 
-在新终端中进入空目录，先将环境变量 `AAP_DATA_DIR` 设为另一空目录的绝对路径，以隔离 SQLite 数据。从[同一发行页](https://github.com/5102a/AgentAutomationPlatform/releases/tag/v0.1.116)下载 `release-manifest.json` 和 `components.cli.asset` 指定的压缩包。下例固定发行标签 `v0.1.116`，对应的 CLI 版本为 `0.1.115`。换版时按清单替换标签和文件名。先确认来源可信，再逐行执行，任一步失败立即停止。摘要校验依赖清单本身可信。
+打开未设置其他 AAP 路径变量的新终端，进入空目录。按终端类型选择一条命令，用单独的临时目录存放 SQLite 数据库。
+
+**Bash**
+
+```bash
+AAP_DATA_DIR="$(mktemp -d)" && export AAP_DATA_DIR && echo "$AAP_DATA_DIR"
+```
+
+**PowerShell**
+
+```powershell
+$env:AAP_DATA_DIR = (New-Item -ItemType Directory -Path (Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString()))).FullName
+$env:AAP_DATA_DIR
+```
+
+从 [v0.1.116](https://github.com/5102a/AgentAutomationPlatform/releases/tag/v0.1.116) 下载 `release-manifest.json` 和 `components.cli.asset` 指定的压缩包，放入刚才的空目录。组件单独编号，该发行版的 CLI 为 `0.1.115`。换版时同步替换标签和压缩包名。
+
+先确认下载来源可信，大小和 SHA-256 校验依赖清单本身可信。逐行执行，任一步失败就停止。
 
 ```sh
-node -e "const fs=require('node:fs'), c=require('node:crypto'), m=require('./release-manifest.json'), a=m.components.cli, b=fs.readFileSync(a.asset); if(m.release!==process.argv[1] || b.length!==a.bytes || c.createHash('sha256').update(b).digest('hex')!==a.sha256) throw Error('Release mismatch'); console.log(a.asset, a.version)" v0.1.116
+node -e "const fs=require('node:fs'), c=require('node:crypto'), m=require('./release-manifest.json'), a=m.components.cli, b=fs.readFileSync(a.asset); if(m.release===process.argv[1] && b.length===a.bytes && c.createHash('sha256').update(b).digest('hex')===a.sha256) console.log(a.asset, a.version); else throw Error('Release mismatch')" v0.1.116
 tar -xzf aap-platform-0.1.115.tar.gz
 node dist/cli/index.js version --json
 node dist/cli/index.js recipe policies --json
 ```
 
-预期 `cli.version` 与清单一致，策略查询返回 `ok: true` 和 `policies` 数组。查询会初始化本地 SQLite。此流程无需模型密钥、客户端注册、浏览器配对或桌面权限。
+预期 `cli.version` 与清单一致，策略查询返回 `ok: true` 和 `policies` 数组。查询会初始化本地存储，无需模型密钥、浏览器配对或桌面权限。此步骤只验证独立 CLI。安装前先关闭试用终端，之后可以仅清理本次创建的两个目录。
 
-下方完整安装默认注册检测到的客户端。只跳过 MCP 注册时，Release 安装脚本使用环境变量 `AAP_CLIENT=none`，源码安装使用 `pnpm run setup --client none`。两者仍可能更新 Skill 链接、切换运行组件和重载扩展。[接入指南](docs/usage-guide.md)说明组件职责、权限与故障报告。
+### 安装 AAP
 
-### 方式一：终端一键安装（推荐，基于 GitHub Releases）
+CLI 管理组件，MCP 向客户端提供工具，Skill 提供使用说明。完整安装可能下载依赖、切换活动组件、链接 Skill、重载扩展并注册检测到的客户端。请在新终端中先审阅安装脚本。仅跳过客户端注册时，发行版脚本读取环境变量 `AAP_CLIENT=none`，源码安装使用 `pnpm run setup --client none`。其他安装动作仍会执行。
 
-**macOS / Linux：**
+完整安装需联网，使用 Node.js 随附的 npm。以下两个入口会直接执行远端脚本，先查看 [Bash 脚本](scripts/install.sh)或 [PowerShell 脚本](scripts/install.ps1)。
+
+**macOS 或 Linux 发行版**
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/5102a/AgentAutomationPlatform/main/scripts/install.sh | bash
 ```
 
-**Windows (PowerShell)：**
+**Windows PowerShell**
 
 ```powershell
 irm https://raw.githubusercontent.com/5102a/AgentAutomationPlatform/main/scripts/install.ps1 | iex
 ```
 
-### 方式二：源码一键安装（开发者推荐）
+**源码安装** · 使用 Git 和 [package.json](package.json) 指定的 pnpm 版本。
 
 ```bash
 git clone https://github.com/5102a/AgentAutomationPlatform.git
@@ -65,58 +82,117 @@ pnpm install --frozen-lockfile --ignore-scripts
 pnpm run setup
 ```
 
-### 方式三：按客户端注册或导出标准 MCP 配置
+源码安装会构建 CLI、准备 MCP 运行环境、激活本地快照并执行 `aap doctor`。若找不到 `aap`，将安装器提示的 bin 目录加入 `PATH`，默认目录为 `~/.local/share/aap/updates/bin`。
 
-支持 `claude`、`claude-desktop`、`codex`、`cursor`、`windsurf`、`vscode`、`antigravity`、`pi`、`omp` 或 `all`：
+### 接入客户端
+
+先用 `aap mcp config aap` 查看 stdio 配置。下方安装命令按需选用，会写入客户端设置。支持 `claude`、`claude-desktop`、`codex`、`cursor`、`windsurf`、`vscode`、`antigravity`、`pi`、`omp` 或 `all`。
+
+`--all` 选择默认服务，目前为统一入口。`--client all` 指定检测到的所有客户端。分拆服务需要显式指定服务名，先用 `aap mcp list --json` 核对平台支持情况。
 
 ```bash
-# 统一精简单入口（推荐，10 工具 / <5KB Schema）
+aap mcp config aap
 aap mcp install aap --client claude
 aap mcp install aap --client cursor
 aap mcp install aap --client vscode
-
-# 独立双肢体入口（aap_browser_use + aap_computer_use）
 aap mcp install --all --client all
-
-# 导出标准 MCP stdio JSON 手动粘贴到任意客户端
-aap mcp config aap
+aap mcp install aap_browser_use --client codex
+aap mcp install aap_computer_use --client codex
 ```
-
----
 
 ## 按需配置
 
-1. **L0 / L1 零配置直接使用**：`browser_extract`、`browser_inspect`、`browser_batch`、`browser_headers`、`desktop_windows`、`desktop_inspect`、`desktop_act`、`desktop_batch`、`aap_recipe`、`aap_trace` 无需任何 API Key 或 `local.json`。
-2. **可选配置 L2 自治闭环（`browser_task` / `desktop_task`）**：
-   ```bash
-   export ANTHROPIC_API_KEY="sk-ant-..."
-   # 可选：接入任意 Anthropic Messages API 兼容网关或指定模型
-   export AAP_GATEWAY_URL="https://api.anthropic.com/v1/messages"
-   export AAP_MODEL="claude-sonnet-4-5"
-   ```
-   也支持写入 `~/.local/share/aap/mcp/{browser_task,computer_use}/local.json`（参考 [.env.example](.env.example)、[browser_task/local.example.json](mcp/browser_task/local.example.json) 与 [computer_use/local.example.json](mcp/computer_use/local.example.json)）。
-3. **可选配对真实登录态 Chrome Profile**：
-   ```bash
-   node ~/.local/share/aap/updates/current/mcp/browser_task/setup-stagehand-native.mjs --init
-   ```
-   随后打开 `chrome://extensions` 开启开发者模式 →「加载已解压的扩展程序」→ 选择 `~/.local/share/aap/updates/extensions/stagehand/current`，点击扩展图标即可一键配对。
-4. **macOS 桌面控制权限引导**：
-   ```bash
-   node mcp/computer_use/setup-macos.mjs --wait
-   ```
+### 工具与模型访问
 
----
+下表同时列出统一入口和分拆服务中的工具。统一入口可用 `aap_discover` 查询浏览器配置、标签页和窗口。需要直接提取页面或执行浏览器批处理时，注册 `aap_browser_use`。需要 `desktop_windows` 和 `desktop_act` 时，注册 `aap_computer_use`。
 
-## 四原语分治存储架构（`~/.local/share/aap/`）
+| 层级 | 工具示例 | 用途 |
+| --- | --- | --- |
+| L0 | `browser_profiles`、`browser_extract`、`browser_inspect`、`desktop_inspect` | 读取 DOM、检查无障碍信息或获取标注截图 |
+| L1 | `browser_batch`、`desktop_batch`、`aap_recipe`、`browser_headers` | 执行确定性步骤、回放配方和管理请求头 |
+| L2 | `browser_task`、`desktop_task` | 执行多步任务，可选模型规划、会话复用、模拟路由和视觉检查 |
+| L3 | `aap_guide`、`browser_guide`、`desktop_guide`、`aap_resume`、`aap_trace` | 引导人工操作、恢复审批流程和查看轨迹 |
+
+L0 和 L1 无需模型密钥。浏览器操作仍需配置可用的浏览器，桌面操作需要原生辅助程序和相应系统权限。
+
+### 可选模型配置
+
+自治任务可能将页面文字或截图发给配置的模型服务，并产生费用。先确认哪些数据允许发送。兼容 Anthropic Messages 的端点使用 `/v1/messages`，按需选择一种认证方式，通过安全渠道注入凭据。以下 Bash 示例使用占位符。
+
+**Anthropic**
+
+```bash
+export ANTHROPIC_API_KEY="<api-key>"
+```
+
+**兼容网关** · 使用服务商提供的模型标识。OpenRouter、LiteLLM 或自建网关需要提供兼容端点。
+
+```bash
+export AAP_GATEWAY_URL="https://gateway.example/v1/messages"
+export AAP_GATEWAY_AUTH_TOKEN="<gateway-token>"
+export AAP_MODEL="<model-id>"
+```
+
+也可设置 `ANTHROPIC_BASE_URL`，或使用 `~/.local/share/aap/mcp/{browser_task,computer_use}/` 下的 `local.json`。参见 [.env.example](.env.example)、[浏览器配置](mcp/browser_task/local.example.json)和[桌面配置](mcp/computer_use/local.example.json)。
+
+### 按需配对 Chrome
+
+测试请使用专用浏览器配置。无头浏览器也可能保留登录状态。配对已登录的配置会让任务访问该账号会话。Native Host 安装脚本会为当前系统用户注册浏览器集成。完整安装后，使用默认路径时可在 Bash 中执行以下命令。
+
+```bash
+node ~/.local/share/aap/updates/current/mcp/browser_task/setup-stagehand-native.mjs --init
+```
+
+已有构建产物时，也可在源码根目录执行 `node scripts/setup.mjs --pair-chrome --skip-build`，这会同时运行完整安装。在 Chrome 打开 `chrome://extensions`，启用开发者模式，点击**加载已解压的扩展程序**，选择 `~/.local/share/aap/updates/extensions/stagehand/current`。点击 AAP 扩展图标，确认配对目标配置。手动请求头规则用于普通标签页，任务请求使用 `laneHeaders`。
+
+## 平台支持
+
+浏览器任务需要 Chrome 或 Chromium。无头配置和已配对配置需要分别设置。桌面操作需要可交互的图形会话。
+
+| 平台 | 桌面支持 |
+| --- | --- |
+| Windows | 使用 `csc.exe` 构建 C# Win32 UI 自动化与 OCR 辅助程序。后台无窗口启动需要包含 `pythonw.exe` 的 Python 3。 |
+| macOS | Rust 原生辅助程序支持无障碍检查和 OCR。按 macOS 提示为实际调用应用授予控制所需的辅助功能权限和截图所需的屏幕录制权限。 |
+| Linux | 支持浏览器任务，暂不提供原生桌面辅助程序。 |
+
+在 macOS 上，可从仓库根目录运行以下权限引导，再从实际 MCP 客户端复查。
+
+```bash
+node mcp/computer_use/setup-macos.mjs --wait
+```
+
+## 安全与本地数据
+
+在支持的操作上先用 `dryRun` 预演。AAP 提供审批检查、限定范围的写锁、操作账本和敏感窗口保护。写入结果不明时，先到目标系统核实，再决定是否重试。桌面自动化可用悬浮停止按钮退出，支持快捷键时也可按 `Ctrl+Alt+F12`。
+
+默认数据目录为 `~/.local/share/aap/`，可用 `AAP_DATA_DIR` 覆盖。如设置了 `AAP_UPDATE_HOME`，用它替换示例中的整个 `updates` 目录。即使开启脱敏，也要保护配置、配对文件、浏览器资料、轨迹、截图和录屏。
 
 | 存储原语 | 位置与代码入口 | 职责 |
 | --- | --- | --- |
 | **单文件 SQLite WAL（≤ 5 表）** | `state/aap.db`（[state-kernel.mjs](mcp/shared/state-kernel.mjs)） | `operations` 副作用幂等账本、`approvals` 重入式 HITL 票据、`recipes` 确定性配方、`policy_rules` 安全规则、`kv_meta` |
 | **OS 跨进程文件租约锁** | `leases/`（[cross-process-lease.mjs](mcp/shared/cross-process-lease.mjs)） | 多宿主桌面键鼠/剪贴板互斥、MCP 安装锁（死 PID / 重启自动回收） |
-| **双版本信封原子写 JSON** | `updates/state.json`（[atomic-fs.mjs](mcp/shared/atomic-fs.mjs)） | 发版指针与配置，`fsync+rename+.last-good` 防损坏，支持随时升级与热回滚 |
+| **双版本信封原子写 JSON** | `updates/state.json`（[atomic-fs.mjs](mcp/shared/atomic-fs.mjs)） | 发版指针与配置，`fsync+rename+.last-good` 防损坏，用于升级和回滚 |
 | **分片 Append-Only JSONL + 滚动 GC** | `traces/*.jsonl`（[artifact-gc.mjs](mcp/shared/artifact-gc.mjs)） | 脱敏轨迹、截图与成品录屏，按 TTL/条数/字节硬顶自动滚动清理 |
 
----
+## 日常 CLI 命令
+
+完整安装后，可查看版本和本地记录。
+
+```bash
+aap version --json
+aap trace list --json
+aap recipe list --json
+```
+
+下列命令会变更本地状态，请按需单独执行。修复可能清理过期数据并重载扩展。更新可能修改所有已检测客户端的配置。回滚需要可用快照。
+
+```bash
+aap doctor --fix --gc --json
+aap update --client all --json
+aap update rollback --json
+```
+
+**主线恢复机制**　以下说明针对当前 `main`，与前面固定版本的试用包可能有差异。GitHub 更新会核对发行标签、源提交和压缩包摘要。校验不符时立即停止。通过 `aap version --json` 和 `activeUpdate.sources` 查看活动组件来源。发生中断后，下一次更新或回滚会持锁恢复尚未提交的本地切换。若本地激活成功后注册失败，重试前单独检查客户端设置和 Native Host。
 
 ## 验证与门禁
 
@@ -126,9 +202,9 @@ pnpm run setup:deps
 pnpm run verify
 ```
 
-`pnpm run setup:deps` 负责按锁文件安装 `mcp/browser_task` 与 `mcp/computer_use` 依赖（`--ignore-scripts`）；`pnpm run verify` 串联 `check:node`、`build`、`check`、`check:docs`、`check:harness`、`test` 与 `test:mcp-unit` 一键验收。
+`setup:deps` 按锁文件安装两个 MCP 子包并禁用安装脚本。`verify` 依次执行 `check:node`、`build`、`check`、`check:docs`、`check:harness`、`test` 和 `test:mcp-unit`。真实浏览器与桌面 E2E 另行执行，详见[贡献指南](CONTRIBUTING.md)。
 
----
+一般故障可[提交问题](https://github.com/5102a/AgentAutomationPlatform/issues)，附操作系统、Node 和组件版本、最小复现步骤、退出码和脱敏报错。安全漏洞请按[安全说明](SECURITY.md)私下报告。
 
 ## 开源协议
 

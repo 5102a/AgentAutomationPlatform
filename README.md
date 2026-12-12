@@ -1,64 +1,79 @@
 # AAP — Agent Automation Platform
 
-> Cross-host **physical exoskeleton** for personal AI agents — real logged-in Browser Use, native Desktop Computer Use, zero-LLM deterministic recipes, and idempotent safety guardrails.
+**English** · [简体中文](README.zh-CN.md)
 
-[中文文档 (Chinese)](README.zh-CN.md) · [Architecture](docs/architecture.md) · [Usage Guide](docs/usage-guide.md) · [CLI Reference](docs/cli.md) · [Security](SECURITY.md) · [Contributing](CONTRIBUTING.md) · [Changelog](CHANGELOG.md) · [Code of Conduct](CODE_OF_CONDUCT.md)
+AAP gives personal AI agents access to browsers and native desktop apps through MCP. Try the CLI offline first, then choose which clients, profiles and permissions to connect.
 
----
+[Security](SECURITY.md) · [Contributing](CONTRIBUTING.md) · [Changelog](CHANGELOG.md) · [Code of conduct](CODE_OF_CONDUCT.md)
+
+Further reading in Chinese · [Architecture](docs/architecture.md) · [Usage guide](docs/usage-guide.md) · [CLI reference](docs/cli.md) · [Documentation index](docs/README.md)
 
 ## Why AAP?
 
-Modern AI coding & personal agents (Claude Code, Claude Desktop, Codex, Cursor, Windsurf, VS Code, Antigravity, Pi, OMP) are great at reasoning and writing code, but lack a reliable, low-overhead way to interact with **real authenticated browsers** and **native desktop apps**.
-
-AAP plugs into any MCP-compatible host with:
-
-- **Zero background daemons, zero database servers, zero root runtime dependencies** — idle background processes = `0`.
-- **Ultra-low context tax** — unified [mcp/hub.mjs](mcp/hub.mjs) exposes only 10 compact tools (`< 5KB` schema) via a hot-reloading [mcp/supervisor.mjs](mcp/supervisor.mjs) that never drops stdio connections during upgrades.
-- **L0 / L1 work with ZERO API keys** — fast read-only extraction, annotated visual inspection, deterministic batch macros, and compiled recipes run directly under your host agent with zero extra model cost.
-- **Optional L2 autonomous sub-agent** — standard Anthropic Messages API compatible (`ANTHROPIC_API_KEY` + optional `ANTHROPIC_BASE_URL` / `AAP_GATEWAY_URL` / `AAP_MODEL`, works with official Anthropic API, OpenRouter, LiteLLM, or any self-hosted proxy).
-- **Real Chrome profile pairing + Header Profile management** — operate inside your real logged-in Chrome profiles via an MV3 extension + Native Messaging Host, with isolated AAP tab groups, stateless orphan-tab cleanup, and per-profile request header profiles strictly isolated between manual browsing and MCP runs.
-- **Safety-first guardrails** — `dryRun` write previews, point-scoped CDP write locks, idempotent operation ledgers, human-in-the-loop approvals, and desktop sensitive-window / human-takeover protection.
-
----
+- Connect Claude Code, Claude Desktop, Codex, Cursor, Windsurf, VS Code, Antigravity, Pi or OMP. The [Hub](mcp/hub.mjs) exposes 10 tools with a combined schema under 5 KB. The [Supervisor](mcp/supervisor.mjs) keeps the stdio connection open across worker changes.
+- No separate database server, always-on system service or root runtime dependencies. Clients launch AAP on demand. An open MCP session can keep processes alive.
+- Inspect pages, run deterministic batches and replay recipes without a second model. Optional autonomous tasks can use a provider that supports the Anthropic Messages API.
+- Pair a Chrome profile through an MV3 extension and Native Messaging Host. AAP groups task tabs and cleans up temporary tabs. Tab groups share the profile's account permissions.
 
 ## Quick Start
 
 ### Prerequisites
 
-- **Node.js `>= 22.18.0`** (uses built-in `node:sqlite` and native TypeScript support)
-- **Chrome / Chromium** (optional, for Browser Use)
-- **Windows only**: Python 3 (`pythonw.exe`) for windowless background execution
+Use Node.js 22.18.0 or later and `tar`. Check Node before downloading anything.
+
+```sh
+node --version
+```
 
 ### First call without client registration
 
-Use an empty directory and a fresh shell. Set `AAP_DATA_DIR` to a separate empty absolute directory before the first call to isolate SQLite data. Download `release-manifest.json` and the archive named by `components.cli.asset` from the [same release](https://github.com/5102a/AgentAutomationPlatform/releases/tag/v0.1.116). The example pins release `v0.1.116` and CLI `0.1.115`. For another release, substitute its tag and archive name. Run one line at a time and stop on any error. Verify the source before running code. The digest detects a damaged or mismatched archive and relies on a trusted manifest.
+Open a fresh shell in an empty directory with no other AAP path overrides. Use a separate temporary data folder for the SQLite database. Choose the command for your shell.
+
+**Bash**
+
+```bash
+AAP_DATA_DIR="$(mktemp -d)" && export AAP_DATA_DIR && echo "$AAP_DATA_DIR"
+```
+
+**PowerShell**
+
+```powershell
+$env:AAP_DATA_DIR = (New-Item -ItemType Directory -Path (Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString()))).FullName
+$env:AAP_DATA_DIR
+```
+
+Download `release-manifest.json` and the archive named by `components.cli.asset` from [v0.1.116](https://github.com/5102a/AgentAutomationPlatform/releases/tag/v0.1.116) into the empty directory. This release contains CLI `0.1.115`. Components have their own versions. For a different release, replace both the tag and archive name.
+
+Check the source first. The size and SHA-256 checks rely on a trusted manifest. Run one line at a time and stop on any error.
 
 ```sh
-node -e "const fs=require('node:fs'), c=require('node:crypto'), m=require('./release-manifest.json'), a=m.components.cli, b=fs.readFileSync(a.asset); if(m.release!==process.argv[1] || b.length!==a.bytes || c.createHash('sha256').update(b).digest('hex')!==a.sha256) throw Error('Release mismatch'); console.log(a.asset, a.version)" v0.1.116
+node -e "const fs=require('node:fs'), c=require('node:crypto'), m=require('./release-manifest.json'), a=m.components.cli, b=fs.readFileSync(a.asset); if(m.release===process.argv[1] && b.length===a.bytes && c.createHash('sha256').update(b).digest('hex')===a.sha256) console.log(a.asset, a.version); else throw Error('Release mismatch')" v0.1.116
 tar -xzf aap-platform-0.1.115.tar.gz
 node dist/cli/index.js version --json
 node dist/cli/index.js recipe policies --json
 ```
 
-Expect `cli.version` to match the component version and `ok: true` with a `policies` array. Policy lookup initializes local SQLite storage. No model key, client registration, browser pairing or desktop access is needed.
+Expect `cli.version` to match the manifest and `ok: true` with a `policies` array. The policy query initializes local storage. It needs no model key, paired browser or desktop access. This checks only the standalone CLI. Close the test shell before installing. You can then remove just the two directories created for this exercise.
 
-The full installers below register detected clients by default. To skip MCP registration, use `AAP_CLIENT=none` with the Release scripts or `pnpm run setup --client none` from source. Both can still update Skill links, switch active components and reload extensions. The CLI manages components, MCP exposes tools to clients, the extension and Native Host connect a Chrome profile, and the Skill supplies instructions. [Integration and reporting guidance](docs/usage-guide.md) covers local data and permissions.
+### Install AAP
 
-### Option 1: One-Line Install (Prebuilt Release)
+The CLI manages components. MCP exposes tools to clients. The Skill provides instructions. Full installation can download dependencies, switch active components, link Skills, reload extensions and register detected clients. Use a fresh shell and review the installer before running it. To skip client registration, set `AAP_CLIENT=none` for the release scripts or use `pnpm run setup --client none` from source. Other installation effects still apply.
 
-**macOS / Linux:**
+Full installation needs network access and npm. These commands execute remote code. Review the [Bash](scripts/install.sh) or [PowerShell](scripts/install.ps1) installer first.
+
+**Prebuilt release on macOS or Linux**
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/5102a/AgentAutomationPlatform/main/scripts/install.sh | bash
 ```
 
-**Windows (PowerShell):**
+**Windows PowerShell**
 
 ```powershell
 irm https://raw.githubusercontent.com/5102a/AgentAutomationPlatform/main/scripts/install.ps1 | iex
 ```
 
-### Option 2: Install From Source
+**From source** · Use Git and the pnpm version pinned in [package.json](package.json).
 
 ```bash
 git clone https://github.com/5102a/AgentAutomationPlatform.git
@@ -67,83 +82,90 @@ pnpm install --frozen-lockfile --ignore-scripts
 pnpm run setup
 ```
 
-`pnpm run setup` builds the CLI, activates the local snapshot (`~/.local/share/aap/updates/`), prepares MCP sub-package runtimes, registers all detected MCP clients automatically, and runs `aap doctor`.
+Source setup builds the CLI, prepares MCP runtimes, activates a local snapshot and runs `aap doctor`. Add the installer’s bin directory to `PATH` if needed. The default is `~/.local/share/aap/updates/bin`.
 
-### Option 3: Register Specific MCP Client or Print Manual JSON
+### Connect a client
 
-Supported clients: `claude`, `claude-desktop`, `codex`, `cursor`, `windsurf`, `vscode`, `antigravity`, `pi`, `omp`, or `all`.
+Start with `aap mcp config aap` to print the stdio configuration. The install examples below are alternatives and write client settings. Use `claude`, `claude-desktop`, `codex`, `cursor`, `windsurf`, `vscode`, `antigravity`, `pi`, `omp`, or `all`.
+
+`--all` selects the default servers, currently the Hub. `--client all` targets all detected clients. Use explicit server names for the split tools. Check platform support with `aap mcp list --json`.
 
 ```bash
-# Unified Hub (recommended: 10 tools, <5KB schema)
+aap mcp config aap
 aap mcp install aap --client claude
 aap mcp install aap --client cursor
 aap mcp install aap --client vscode
-
-# Or install split Browser + Computer MCP servers separately
 aap mcp install --all --client all
-
-# Or print standard MCP stdio JSON for any other client
-aap mcp config aap
+aap mcp install aap_browser_use --client codex
+aap mcp install aap_computer_use --client codex
 ```
-
----
 
 ## Configuration
 
-### 1. L0 & L1 (Zero Configuration Required)
+### Tools and model access
 
-Tools like `browser_profiles`, `browser_extract`, `browser_inspect`, `browser_batch`, `browser_headers`, `desktop_windows`, `desktop_inspect`, `desktop_act`, `desktop_batch`, `aap_recipe`, and `aap_trace` work **immediately with zero API key or `local.json`**.
+The table includes Hub and split-server tools. In the Hub, `aap_discover` lists profiles, tabs and windows. For direct browser extraction and batches, register `aap_browser_use`. For `desktop_windows` and `desktop_act`, use `aap_computer_use`.
 
-### 2. Optional L2 Autonomous Sub-Agent (`browser_task` / `desktop_task`)
+| Tier | Examples | Purpose |
+| --- | --- | --- |
+| L0 | `browser_profiles`, `browser_extract`, `browser_inspect`, `desktop_inspect` | Read the DOM, inspect accessibility data or capture annotated screenshots |
+| L1 | `browser_batch`, `desktop_batch`, `aap_recipe`, `browser_headers` | Run deterministic steps, replay recipes, manage header profiles |
+| L2 | `browser_task`, `desktop_task` | Plan multi-step tasks with optional model access, session reuse, mock routes and visual checks |
+| L3 | `aap_guide`, `browser_guide`, `desktop_guide`, `aap_resume`, `aap_trace` | Guide a human through sensitive steps, resume approvals and inspect traces |
 
-AAP's L2 loop speaks the standard **Anthropic Messages API** (`/v1/messages`). Configure via environment variables **or** `~/.local/share/aap/mcp/{browser_task,computer_use}/local.json`:
+L0 and L1 need no model key. Browser operations still require a configured provider. Desktop operations need an available native helper and the relevant permissions.
+
+### Optional model configuration
+
+An autonomous task can send page text or screenshots to your configured provider and incur charges. Check which data you may share first. Choose one authentication method for an Anthropic Messages compatible endpoint (`/v1/messages`). Inject credentials securely. The Bash examples use placeholders.
+
+**Anthropic**
 
 ```bash
-# Standard Anthropic API
-export ANTHROPIC_API_KEY="sk-ant-..."
-
-# Optional: use any Anthropic-compatible gateway / proxy / model
-export AAP_GATEWAY_URL="https://api.anthropic.com/v1/messages"   # or ANTHROPIC_BASE_URL
-export AAP_MODEL="claude-sonnet-4-5"
-export AAP_GATEWAY_AUTH_TOKEN="..."
+export ANTHROPIC_API_KEY="<api-key>"
 ```
 
-See [.env.example](.env.example), [mcp/browser_task/local.example.json](mcp/browser_task/local.example.json), and [mcp/computer_use/local.example.json](mcp/computer_use/local.example.json) for all optional overrides.
-
-### 3. Optional: Pair Your Real Logged-In Chrome Profile
-
-Isolated headless browsing works out of the box. To reuse your real logged-in Chrome sessions (with isolated `AAP` tab groups and auto-cleanup):
+**Compatible gateway** · Check the model ID with your provider. OpenRouter, LiteLLM and self-hosted gateways must expose a compatible endpoint.
 
 ```bash
-# 1. Initialize default profile config & register Chrome Native Messaging Host
+export AAP_GATEWAY_URL="https://gateway.example/v1/messages"
+export AAP_GATEWAY_AUTH_TOKEN="<gateway-token>"
+export AAP_MODEL="<model-id>"
+```
+
+You can also set `ANTHROPIC_BASE_URL` or use `local.json` under `~/.local/share/aap/mcp/{browser_task,computer_use}/`. See [.env.example](.env.example), [browser settings](mcp/browser_task/local.example.json) and [desktop settings](mcp/computer_use/local.example.json).
+
+### Pair Chrome only when needed
+
+Use a dedicated profile for testing. A headless profile can also persist logins. Pairing a signed-in profile gives tasks access to its sessions. The Native Host setup registers a browser integration for the current OS user. With a full installation and default paths, run the following in Bash.
+
+```bash
 node ~/.local/share/aap/updates/current/mcp/browser_task/setup-stagehand-native.mjs --init
-# (Or from source repo: pnpm run setup -- --pair-chrome --skip-build)
 ```
 
-2. Open `chrome://extensions` in Chrome, enable **Developer mode**, click **Load unpacked**, and select:
-   `~/.local/share/aap/updates/extensions/stagehand/current`
-3. Click the **AAP** extension icon in Chrome to pair the active profile.
+From an already built checkout, `node scripts/setup.mjs --pair-chrome --skip-build` is an alternative that also runs full setup. In Chrome, open `chrome://extensions`, enable Developer mode, select **Load unpacked** and choose `~/.local/share/aap/updates/extensions/stagehand/current`. Click the AAP extension icon to pair the intended profile. Manual header profiles apply to ordinary tabs. Use `laneHeaders` for task requests.
 
-### 4. Optional: macOS Desktop Permissions
+## Platform Support
 
-On macOS, grant Accessibility + Screen Recording permissions once for Computer Use:
+Chrome or Chromium is needed for browser tasks. Headless and paired profiles require separate setup. Desktop control requires an interactive graphical session.
+
+| Platform | Desktop support |
+| --- | --- |
+| Windows | C# Win32 UI Automation and OCR helper, built with `csc.exe`. Install Python 3 with `pythonw.exe` for windowless launches. |
+| macOS | Rust native helper for Accessibility and OCR. Grant Accessibility for control and Screen Recording for capture to the app identified by macOS. |
+| Linux | Browser tasks are supported. The native desktop helper is unavailable. |
+
+For macOS permission guidance, run this from the repository root and recheck from your MCP client.
 
 ```bash
 node mcp/computer_use/setup-macos.mjs --wait
 ```
 
----
+## Safety and local data
 
-## Architecture & Four-Tier Tool Ladder
+Use `dryRun` where supported. AAP provides approval checks, scoped write locks, an operation ledger and sensitive-window guards. If a write has an unknown outcome, check the destination before retrying. Stop desktop automation with the floating Stop button or `Ctrl+Alt+F12` where available.
 
-| Tier | Tools | Use Case | Cost |
-| --- | --- | --- | --- |
-| **L0 Eyes** (Read-Only) | `browser_profiles`, `browser_extract`, `browser_inspect`, `desktop_windows`, `desktop_inspect` | DOM/Shadow DOM extraction, annotated UI audit screenshots, pure Accessibility inspection | `< 1s` / 0 LLM |
-| **L1 Muscle Memory** (Deterministic) | `browser_batch`, `desktop_batch`, `desktop_act`, `aap_recipe` | Multi-step deterministic macros, compiled trace-to-recipe playback, dry-run previews, video recording | `< 2s` / 0 LLM |
-| **L2 Dexterous Hands** (Autonomous) | `browser_task`, `desktop_task`, `browser_headers` | Autonomous multi-step web/desktop workflows with persistent tab sessions, visual diffing, mock routes & header profiles | `5–30s` / Sub-LLM |
-| **L3 Collaboration & Black Box** | `browser_guide`, `desktop_guide`, `aap_trace`, `aap_resume` | On-screen human guidance overlays, resumable HITL approvals, unified redacted trace analytics | Real-time |
-
-### Four-Primitive Local Storage (`~/.local/share/aap/`)
+The default data root is `~/.local/share/aap/`. Override it with `AAP_DATA_DIR`. If `AAP_UPDATE_HOME` is set, use it in place of the entire `updates` directory in the examples. Protect configuration, pairing files, profiles, traces, screenshots and recordings even when redaction is enabled.
 
 | Primitive | Location | Responsibility |
 | --- | --- | --- |
@@ -152,30 +174,25 @@ node mcp/computer_use/setup-macos.mjs --wait
 | **Dual-Version Atomic JSON** | `updates/state.json` ([atomic-fs.mjs](mcp/shared/atomic-fs.mjs)) | Release pointers & configs with `fsync + rename + .last-good` corruption recovery |
 | **Rolling Append-Only JSONL + GC** | `traces/*.jsonl` ([artifact-gc.mjs](mcp/shared/artifact-gc.mjs)) | Redacted traces, screenshots, and video recordings with automatic quota & TTL GC |
 
----
-
-## Platform Support
-
-| Platform | Browser Use (Headless + Paired Chrome) | Desktop Computer Use | Notes |
-| --- | --- | --- | --- |
-| **macOS** | Full | Primary (Rust native AX/OCR helper) | Run `setup-macos.mjs --wait` for TCC permissions |
-| **Windows** | Full | Full (C# Win32 UIA/OCR helper, auto-built via built-in `csc.exe`) | Uses `pythonw.exe` + Job Objects for zero console flash |
-| **Linux** | Full | Protocol-ready (native desktop helper TBD) | Headless + paired Chrome/Chromium supported |
-
----
-
 ## Everyday CLI Commands
 
+Check versions and inspect local records after full installation.
+
 ```bash
-aap doctor --fix --gc --json           # Health check, stale lease cleanup, disk GC & extension reload
-aap version --json                     # Inspect CLI, MCP, Extension & Skill versions
-aap update --client all --json         # SHA-256 verified hot-upgrade (zero stdio disconnect)
-aap update rollback --json             # Instant rollback to previous snapshot
-aap trace list --json                  # Unified cross-domain trace history
-aap recipe list --json                 # Manage compiled zero-LLM deterministic recipes
+aap version --json
+aap trace list --json
+aap recipe list --json
 ```
 
----
+The following commands change local state. Choose only the one you need. Repair can remove stale data and reload extensions. An update can change all detected client configurations. Rollback requires a usable snapshot.
+
+```bash
+aap doctor --fix --gc --json
+aap update --client all --json
+aap update rollback --json
+```
+
+**Recovery on `main`.** These details describe current source, which may differ from the pinned trial release. GitHub updates check the release tag, source commit and archive digests. Stop on a mismatch. Check `aap version --json` and `activeUpdate.sources` for the active component origins. After interruption, the next update or rollback recovers uncommitted local switches under a lease. If registration fails after local activation, check the client settings and Native Host separately before retrying.
 
 ## Development & Verification
 
@@ -185,9 +202,9 @@ pnpm run setup:deps
 pnpm run verify
 ```
 
-`pnpm run setup:deps` installs locked MCP sub-package dependencies (`mcp/browser_task` and `mcp/computer_use`) with `--ignore-scripts`. `pnpm run verify` runs `check:node`, `build`, `check`, `check:docs`, `check:harness`, `test`, and `test:mcp-unit` in one reproducible command.
+`setup:deps` installs the two MCP packages from lockfiles with scripts disabled. `verify` runs `check:node`, `build`, `check`, `check:docs`, `check:harness`, `test` and `test:mcp-unit`. Real browser and desktop E2E tests are separate. See [Contributing](CONTRIBUTING.md).
 
----
+For ordinary bugs, [open an issue](https://github.com/5102a/AgentAutomationPlatform/issues) with your OS, Node and component versions, minimal steps, exit code and redacted error. Report vulnerabilities privately using the [security policy](SECURITY.md).
 
 ## License
 
