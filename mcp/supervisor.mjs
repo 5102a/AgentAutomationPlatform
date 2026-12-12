@@ -104,12 +104,38 @@ async function computeModuleDirStamp(entryFile) {
   return `${selfStamp}#${sharedStamp}`;
 }
 
-async function computeTargetFingerprint() {
+// A managed activation writes several files and links before publishing its generation.
+// Never boot an intermediate target. A stopped updater leaves this checkpoint for recovery.
+const managed = generationFile === join(updateHome, 'current', 'mcp', '.generation');
+const pendingActivation = join(updateHome, '.activation', 'pending.json');
+
+async function activationPending() {
+  if (!managed || !existsSync(pendingActivation)) return false;
+  try {
+    const { paths } = JSON.parse(await readFile(pendingActivation, 'utf8'));
+    return paths.includes('current/mcp');
+  } catch (error) {
+    return error.code !== 'ENOENT';
+  }
+}
+
+function keepActiveWorker() {
+  if (workerReady && worker?.exitCode === null && workerTarget) return workerTarget;
+  throw new Error('MCP 激活尚未完成。请核对更新状态，完成更新或回滚后重试。');
+}
+
+async function computeTargetFingerprint(retry = true) {
+  if (await activationPending()) return keepActiveWorker();
+  const before = managed ? await readFile(generationFile, 'utf8').catch(() => '') : null;
   const realEntry = await realpath(entryPath).catch(() => entryPath);
   const entryStat = await stat(realEntry).catch(() => null);
-  const genText = await readFile(generationFile, 'utf8').catch(() => '');
   const mtime = entryStat ? `${Math.trunc(entryStat.mtimeMs)}:${entryStat.size}` : 'missing';
   const dirStamp = await computeModuleDirStamp(realEntry);
+  const genText = await readFile(generationFile, 'utf8').catch(() => '');
+  if (await activationPending()) return keepActiveWorker();
+  if (managed && before !== genText) {
+    return retry ? computeTargetFingerprint(false) : keepActiveWorker();
+  }
   const genTrimmed = genText.trim();
   return {
     realEntry,
@@ -762,15 +788,17 @@ let watchDebounce = null;
 const watchers = [];
 function startWatchers() {
   const dirsToWatch = new Set([dirname(generationFile), dirname(entryPath), join(mcpRootDir, 'shared')]);
+  if (managed) dirsToWatch.add(updateHome);
   for (const dir of dirsToWatch) {
     try {
-      const w = watch(dir, { persistent: false }, () => {
+      const w = watch(dir, { persistent: false }, (_event, name) => {
+        if (dir === updateHome && name && name !== '.activation') return;
         if (shuttingDown) return;
         clearTimeout(watchDebounce);
         watchDebounce = setTimeout(async () => {
           if (shuttingDown || !savedInitializeParams || !worker) return;
-          const target = await computeTargetFingerprint();
-          if (target.fingerprint === workerFingerprint) return;
+          const target = await computeTargetFingerprint().catch(() => null);
+          if (!target || target.fingerprint === workerFingerprint) return;
           if (clientInFlight.size > 0) {
             pendingReload = true;
             return;

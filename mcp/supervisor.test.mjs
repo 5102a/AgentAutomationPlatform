@@ -419,8 +419,13 @@ test('MCP Supervisor P0/P1: elicitation response不污染clientInFlight、UTF-8�
   const workDir = await mkdtemp(join(tmpdir(), 'aap-mcp-sup-p0p1-'));
   const v1Dir = join(workDir, 'snap-v1');
   const v2Dir = join(workDir, 'snap-v2');
-  const currentLink = join(workDir, 'current');
-  const generationFile = join(workDir, '.generation');
+  const updateHome = join(workDir, 'updates');
+  const currentRoot = join(updateHome, 'current', 'mcp');
+  await mkdir(currentRoot, { recursive: true });
+  const currentLink = join(currentRoot, 'fixture');
+  const generationFile = join(currentRoot, '.generation');
+  const { checkpoint, recover } = await import('./shared/update-snapshot.mjs');
+  const beginSwitch = () => checkpoint(updateHome, {}, new Set(['mcp']));
   const dataDir = join(workDir, 'aap-data');
   await mkdir(v1Dir, { recursive: true });
   await mkdir(v2Dir, { recursive: true });
@@ -479,6 +484,7 @@ rl.on('line', line => {
     env: {
       ...process.env,
       AAP_DATA_DIR: dataDir,
+      AAP_UPDATE_HOME: updateHome,
       AAP_MCP_GENERATION_FILE: generationFile,
       AAP_MCP_BAD_FINGERPRINT_TTL_MS: '250',
     },
@@ -522,7 +528,11 @@ rl.on('line', line => {
       child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
     });
 
-    await req('initialize', { protocolVersion: '2024-11-05', capabilities: { elicitation: {} }, clientInfo: { name: 't', version: '1' } });
+    const init = { protocolVersion: '2024-11-05', capabilities: { elicitation: {} }, clientInfo: { name: 't', version: '1' } };
+    await beginSwitch();
+    await assert.rejects(req('initialize', init), /MCP 激活尚未完成/);
+    await recover(updateHome);
+    await req('initialize', init);
     child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' })}\n`);
 
     // 1. Multi-byte UTF-8 Chinese split across stdout chunks stays intact
@@ -575,9 +585,27 @@ rl.on('line', line => {
   }
 });
 `);
+    // Stop between the production pointer and generation writes. A request is a
+    // deterministic observation point even if the file watcher has not fired.
+    const expectStable = async () => {
+      const response = await req('tools/call', { name: 'ping', arguments: {} });
+      assert.equal(JSON.parse(response.content[0].text).version, 'v2-reloaded');
+      await assert.rejects(readFile(v3Marker), { code: 'ENOENT' });
+    };
+    await beginSwitch();
     await switchDirLink(v3Dir, currentLink);
-    // The link change already identifies v3. A separate generation write could give
-    // the watcher and the request two different fingerprints for the same worker.
+    await expectStable();
+    await recover(updateHome); // interrupted before state.json committed
+    await expectStable();
+
+    await beginSwitch();
+    await switchDirLink(v3Dir, currentLink);
+    await expectStable();
+    await writeFile(generationFile, JSON.stringify({ release: 'v3', generation: 'p0-gen-3' }));
+    await expectStable();
+    await writeFile(join(updateHome, 'state.json'), JSON.stringify({ current: { release: 'v3' } }));
+    await recover(updateHome);
+
     // Immediate call hits rollback to v2 because v3 failed boot #1 and was blacklisted
     const rolledBack = await req('tools/call', { name: 'ping', arguments: {} });
     assert.equal(JSON.parse(rolledBack.content[0].text).version, 'v2-reloaded');
