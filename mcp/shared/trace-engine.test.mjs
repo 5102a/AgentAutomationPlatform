@@ -296,3 +296,88 @@ test('trace-engine P1 fixes: full redaction, focusedApp target fallback, include
   assert.equal(capped.length, 3);
   assert.equal(capped[0].traceId, 'bu_local_11');
 });
+
+test('trace suggestions preserve known failures and never forward trace data', async () => {
+  const { diagnoseFailure } = await import('./trace-suggestion.mjs');
+  let calls = 0;
+  const host = { approved: true, chooseOne: async () => { calls++; } };
+  const sample = { status: 'failed', observation: 'Nothing moved.' };
+  for (const [patch, category] of [
+    [{ status: 'ok' }, null], [{ status: 'blocked' }, null],
+    [{ errorCode: 'APPROVAL_REQUIRED' }, 'safety_guard_blocked'],
+    [{ errorCode: 'CUSTOM_CODE' }, 'execution_error'],
+    [{ observation: 'Timed out.' }, 'timeout'],
+  ]) {
+    const result = await diagnoseFailure({ ...sample, ...patch }, host);
+    assert.deepEqual(result, { category, outcome: 'skip' });
+  }
+  for (const patch of [
+    { url: 'private' }, { error: 'private' }, { observation: 'Visit https://example.invalid' },
+    { observation: 'TOKEN_SECRET' }, { observation: 'a'.repeat(161) }, { observation: 'a\nb' },
+  ]) {
+    await assert.rejects(diagnoseFailure({ ...sample, ...patch }, host), /sample/);
+  }
+  assert.equal((await diagnoseFailure(sample, { chooseOne: host.chooseOne })).outcome, 'review');
+  assert.equal(calls, 0);
+});
+
+test('trace suggestions require affirmative, consistent MCP evidence and a single approved call', async () => {
+  const { diagnoseFailure } = await import('./trace-suggestion.mjs');
+  const observation = 'A notification takes the tap meant for the row.';
+  const sample = { status: 'failed', observation };
+  const invoke = async patch => {
+    let calls = 0;
+    const result = await diagnoseFailure(sample, { approved: true, chooseOne: async (args, signal) => {
+      calls++;
+      assert.deepEqual(Object.keys(args).sort(), ['options', 'question', 'state']);
+      assert.equal(args.state, observation);
+      assert.equal(signal.aborted, false);
+      return { structuredContent: { choice: args.options[0], needs_review: false, confidence: 0.92,
+        ...patch(args.options) } };
+    } });
+    assert.equal(calls, 1);
+    assert.equal(result.category, 'execution_error');
+    return result;
+  };
+  assert.equal((await invoke(() => ({}))).outcome, 'occlusion');
+  for (const patch of [
+    () => ({ confidence: undefined }), () => ({ confidence: 0.79 }), () => ({ needs_review: true }),
+    () => ({ choice: 'unrecognized' }), options => ({ choice: options[2] }),
+    options => ({ probabilities: { [options[0]]: 0.05, [options[1]]: 0.95 } }),
+  ]) assert.equal((await invoke(patch)).outcome, 'review');
+
+  for (const chooseOne of [undefined, () => { throw Error('private'); }, () => ({ isError: true })]) {
+    const result = await diagnoseFailure(sample, { approved: true, chooseOne });
+    assert.deepEqual(result, { category: 'execution_error', outcome: 'review', reason: 'unavailable' });
+  }
+  let calls = 0;
+  for (const [text, outcome] of [
+    ['The dialog blocks the button.', 'occlusion'], ['回读的字段值与预期不符。', 'mismatch'],
+    ['遮罩挡住按钮，字段值也不一致。', 'review'], ['可能有弹层。', 'review'],
+    ['No layer blocked the click.', 'review'],
+  ]) {
+    const result = await diagnoseFailure({ ...sample, observation: text }, {
+      approved: !text.startsWith('No'), chooseOne: () => { calls++; },
+    });
+    assert.equal(result.outcome, outcome);
+  }
+  assert.equal(calls, 0);
+});
+
+test('trace suggestion deadline aborts the one outstanding call without retry', async t => {
+  const { diagnoseFailure } = await import('./trace-suggestion.mjs');
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let calls = 0;
+  let signal;
+  const result = diagnoseFailure({ status: 'failed', observation: 'Nothing moved.' }, {
+    approved: true, chooseOne: (_, received) => {
+      signal = received;
+      calls++;
+      return new Promise(() => {});
+    },
+  });
+  t.mock.timers.tick(15_000);
+  assert.equal((await result).reason, 'timeout');
+  assert.equal(signal.aborted, true);
+  assert.equal(calls, 1);
+});

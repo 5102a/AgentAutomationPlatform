@@ -156,24 +156,40 @@ function formatTraceShowText(detail: Record<string, unknown>, showEvents: boolea
 }
 
 const TRACE_ALLOWED_FLAGS: Readonly<Record<string, readonly string[]>> = {
+  suggest: ['sample', 'mode'],
   runtime: ['component', 'kind', 'limit'],
   show: ['source', 'id', 'tree', 'events', 'limit'],
   list: ['source', 'tool', 'status', 'aap-version', 'operation', 'recipe', 'anomaly', 'limit'],
   analyze: ['source', 'tool', 'status', 'aap-version', 'operation', 'recipe', 'anomaly', 'by-version', 'days', 'since', 'compare', 'include-localhost'],
 };
 
+export type ChooseOne = (
+  args: { state: string; question: string; options: string[] }, signal: AbortSignal,
+) => Promise<unknown>;
+
 export async function runTraceCommand(
   ctx: CliContext,
   action: string | undefined,
   rest: readonly string[],
   args: ParsedArgs,
+  chooseOne?: ChooseOne,
 ): Promise<void> {
   const sub = action ?? 'list';
   const allowed = TRACE_ALLOWED_FLAGS[sub];
   if (!allowed) {
-    throw new CliUsageError(`未知 trace 子命令：${sub}。支持：list、show、analyze、runtime`);
+    throw new CliUsageError(`未知 trace 子命令：${sub}。支持：list、show、analyze、runtime、suggest`);
   }
   assertAllowedFlags(args, allowed, `aap trace ${sub}`);
+  if (sub === 'suggest') {
+    const file = flagString(args, 'sample');
+    const mode = flagEnum(args, 'mode', ['rules', 'prepare', 'system-one'] as const) ?? 'rules';
+    if (!file || rest.length) throw new CliUsageError('用法：aap trace suggest --sample <file> [--mode rules|prepare|system-one] [--json]');
+    const { previewFile } = await loadSharedModule<{
+      previewFile(file: string, mode: string, chooseOne?: ChooseOne): Promise<unknown>;
+    }>('trace-suggestion.mjs', ctx.env);
+    emitResult(ctx, await previewFile(file, mode, chooseOne));
+    return;
+  }
   const engine = await getEngine(ctx.env);
 
   if (sub === 'runtime') {

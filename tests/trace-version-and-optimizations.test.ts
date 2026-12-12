@@ -192,3 +192,36 @@ test('aap trace analyze：聚合 Browser + Desktop index.jsonl 并支持 --aap-v
   assert.equal(await runCli(['trace', 'analyze', '--source', 'browser', '--include-localhost', '--json'], { env, stdout: withLocIo.stdout, stderr: withLocIo.stderr }), 0, withLocIo.err);
   assert.equal((JSON.parse(withLocIo.out) as { recipeCandidates: unknown[] }).recipeCandidates.length, 1);
 });
+
+test('trace suggest is offline and only prepares a minimal request on explicit opt-in', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'aap-suggest-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const file = join(dir, 'sample.json');
+  const observation = 'A notification takes the tap meant for the row.';
+  await writeFile(file, JSON.stringify({ status: 'failed', observation }));
+  const argv = ['trace', 'suggest', '--sample', file, '--mode', 'system-one', '--json'];
+  const offline = captureIo();
+  assert.equal(await runCli(argv, offline), 0, offline.err);
+  assert.equal(JSON.parse(offline.out).reason, 'unavailable');
+  let calls = 0;
+  const chooseOne = async (args: { options: string[] }) => {
+    calls++;
+    return { structuredContent: { choice: args.options[0], confidence: 0.97, needs_review: false } };
+  };
+  const online = captureIo();
+  assert.equal(await runCli(argv, { ...online, chooseOne }), 0, online.err);
+  assert.equal(JSON.parse(online.out).source, 'system_one');
+  for (const mode of [[], ['--mode', 'prepare']]) {
+    const io = captureIo();
+    const result = await runCli(['trace', 'suggest', '--sample', file, ...mode, '--json'], {
+      env: { AAP_DATA_DIR: dir }, stdout: io.stdout, stderr: io.stderr, chooseOne,
+    });
+    assert.equal(result, 0, io.err);
+    const report = JSON.parse(io.out);
+    assert.equal(report.category, 'execution_error');
+    assert.equal(report.outcome, 'review');
+    assert.equal(report.request?.arguments.state, mode.length ? observation : undefined);
+    assert.equal(io.out.includes(observation), mode.length > 0);
+  }
+  assert.equal(calls, 1);
+});

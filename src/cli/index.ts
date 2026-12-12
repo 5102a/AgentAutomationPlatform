@@ -13,7 +13,7 @@ import {
 import { runDoctorCommand } from './commands/doctor.ts';
 import { runMcpCommand } from './commands/mcp.ts';
 import { runRecipeCommand } from './commands/recipe.ts';
-import { runTraceCommand } from './commands/trace.ts';
+import { runTraceCommand, type ChooseOne } from './commands/trace.ts';
 import { formatLocalVersions, runUpdateCommand } from './commands/update.ts';
 import { collectLocalVersions } from './update-engine.ts';
 
@@ -44,7 +44,7 @@ export const CLI_HELP = `AAP CLI — Personal Agent 物理外骨骼极简命令�
   doctor                 全链路环境体检、状态内核自检、僵死锁自愈与滚动 GC：doctor [--fix] [--gc] [--dry-run] [--json]
   update                 统一版本检查、无感热切升级与回滚：status | check | apply | rollback
   recipe                 确定性执行配方与安全策略（state/aap.db）：list | show | save | compile-from-trace | prune | approve | reconcile | policy-set | policy-mode | remove | policies
-  trace                  全系统执行轨迹浏览、单条诊断、优化分析与运行态事件：list | show <id> | analyze | runtime
+  trace                  全系统执行轨迹浏览、单条诊断、优化分析与运行态事件：list | show <id> | analyze | runtime | suggest
   version                查看本机全部组件版本与当前激活快照（--json）
 
 退出码：
@@ -107,6 +107,7 @@ export const DOMAIN_HELP: Readonly<Record<string, string>> = {
   aap trace list [--source all|hub|browser|desktop] [--aap-version <ver>] [--tool <name>] [--status ok|failed|blocked] [--operation <id>] [--recipe <name>] [--anomaly <tag>] [--limit N] [--json]
   aap trace show <traceId> [--source all|hub|browser|desktop] [--tree] [--events] [--limit N] [--json]
   aap trace analyze [--source all|hub|browser|desktop] [--aap-version <ver>] [--tool <name>] [--by-version] [--days N] [--since <Nh|Nd>] [--compare <vA>..<vB>] [--include-localhost] [--json]
+  aap trace suggest --sample <file> [--mode rules|prepare|system-one] [--json]  默认离线，外发需宿主注入已授权客户端
   aap trace runtime [--component <name>] [--kind <name>] [--limit N] [--json]
 
 说明：
@@ -124,6 +125,7 @@ const CLI_DOMAINS = [
 ] as const;
 
 export interface RunCliOptions {
+  readonly chooseOne?: ChooseOne;
   readonly env?: NodeJS.ProcessEnv;
   readonly stdout?: OutputStream;
   readonly stderr?: OutputStream;
@@ -186,7 +188,7 @@ export async function runCli(
       case 'recipe':
         return await runRecipeCommand(ctx, action, rest, parsed);
       case 'trace':
-        await runTraceCommand(ctx, action, rest, parsed);
+        await runTraceCommand(ctx, action, rest, parsed, options.chooseOne);
         return EXIT_OK;
       case 'version': {
         assertAllowedFlags(parsed, [], 'aap version');
