@@ -47,6 +47,6 @@ description: AAP（Personal Agent 物理外骨骼与确定性执行外挂）路�
 
 - **MCP 接入管理**：`aap mcp list --json` / `aap mcp install aap --client all` / `aap mcp install --all --client all`。
 - **全链路体检与零运维清理**：`aap doctor --fix --gc --json`（巡检状态内核 `state/aap.db`、回收僵死锁、按配额滚动清理旧截图/成品录屏/过期 Trace，并重载在线 Chrome 扩展）。
-- **不断线热更新与回滚**：`aap update --client all --json`（本地开发热切用 `--source local --only mcp,extension,native-host`），新版本异常时 `supervisor.mjs` 自动回切上一稳定版，也可手工 `aap update rollback`。
+- **不断线热更新与回滚**：`aap update --client all --json`（本地开发热切用 `--source local --only mcp,extension,native-host`），新版本异常时 `supervisor.mjs` 自动回切上一稳定版，也可手工 `aap update rollback`。按 `activeUpdate.sources` 核对局部组件来源。中断后先核对状态，下一次更新或回滚会恢复未提交的本地切换。外部注册失败需另行对账。
 - **全链路 Trace 诊断与优化**：`aap trace list --json` / `aap trace show <traceId> --tree --events --json` / `aap trace analyze --by-version --compare <vA>..<vB> --json` / `aap trace runtime --json`（统一聚合 Hub + Browser + Desktop 全部轨迹与运行态生命周期事件）。
 - **配方、审批、策略与版本**：`aap recipe list|show|save|compile-from-trace|prune|remove|policies|policy-set|approve|reconcile|policy-mode --json`；`aap version --json`。

@@ -79,6 +79,7 @@ export interface UpdateState {
     readonly updatedAt: string;
     readonly snapshotDir: string;
     readonly cliBinPath?: string;
+    readonly cliShimSha256?: string;
     readonly sources?: Readonly<Partial<Record<UpdateComponent, string>>>;
     readonly components: {
       readonly cli: string;
@@ -497,7 +498,7 @@ export function planUpdate(
   if (selected.has('native-host')) {
     const currentSha = local.activeUpdate?.components.nativeHostSha256 ?? local.nativeHost.scriptSha256;
     const targetSha = target.components.nativeHost.scriptSha256;
-    const same = Boolean(currentSha && currentSha === targetSha);
+    const same = !local.nativeHost.registered || Boolean(currentSha && currentSha === targetSha);
     plan.push({
       component: 'native-host',
       fromVersion: currentSha ? currentSha.slice(0, 12) : null,
@@ -1139,6 +1140,8 @@ export async function applyUpdate(options: {
       const receipt = await snapshots.verifySnapshot(snapshotDir, targetManifest.release, targetManifest.gitSha);
       if (current?.release === targetManifest.release && !options.force && !options.client &&
           plan.every(item => item.action === 'unchanged') &&
+          (!selected.has('cli') || (current.cliBinPath && current.cliShimSha256 &&
+            await sha256File(current.cliBinPath).catch(() => '') === current.cliShimSha256)) &&
           await snapshots.matchesActive(updateHome, snapshotDir, receipt, selected)) {
         return { ok: true, dryRun: false, source, release: current.release, gitSha: current.gitSha,
           snapshotDir, extensionCurrentDir, plan, applied: [], extensionReloads: [], manualActions: [] };
@@ -1271,6 +1274,7 @@ export async function applyUpdate(options: {
       ...(resolvedRepo ? { repo: resolvedRepo } : prevState?.current?.repo ? { repo: prevState.current.repo } : {}),
       updatedAt: new Date().toISOString(),
       snapshotDir,
+      cliShimSha256: cliBinPath ? await sha256File(cliBinPath) : current?.cliShimSha256,
       sources: { ...current?.sources, ...Object.fromEntries([...selected].map(key => [key, targetManifest.release])) },
       ...(cliBinPath ? { cliBinPath } : prevState?.current?.cliBinPath ? { cliBinPath: prevState.current.cliBinPath } : {}),
       components: {
@@ -1287,7 +1291,7 @@ export async function applyUpdate(options: {
               Object.entries(local.skill).filter(([, v]) => v.installedVersion).map(([k, v]) => [k, v.installedVersion!]),
             )),
         nativeHostSha256: selected.has('native-host')
-          ? (local.nativeHost.registered ? targetManifest.components.nativeHost.scriptSha256 : '')
+          ? '' // registered hash is committed only after setup succeeds
           : (prevComp?.nativeHostSha256 ?? local.nativeHost.scriptSha256 ?? ''),
       },
     };
@@ -1336,10 +1340,15 @@ export async function applyUpdate(options: {
           ? launcherText.toLowerCase().includes(expectedPrefix.toLowerCase())
           : launcherText.includes(expectedPrefix);
         const needsSwitch = await pathExists(currentNativeSetup) && !pinned;
-        if (local.nativeHost.registered && (nativePlan?.action !== 'unchanged' || options.force || needsSwitch) && await pathExists(setupScript) && await pathExists(browserConfig)) {
+        if (local.nativeHost.registered && (nativePlan?.action !== 'unchanged' || options.force || needsSwitch)) {
+          if (!await pathExists(setupScript) || !await pathExists(browserConfig)) throw new Error('Native Host 注册文件缺失。');
           await exec(process.execPath, [setupScript, '--all'], { cwd: dirname(setupScript), env: { ...env, AAP_BROWSER_TASK_CONFIG: browserConfig }, windowsHide: true, timeout: 30000 });
           applied.push(`native-host@${targetManifest.components.nativeHost.scriptSha256.slice(0, 12)}`);
           nativeHostUpdated = true;
+        }
+        if (local.nativeHost.registered) {
+          const components = { ...nextCurrent.components, nativeHostSha256: targetManifest.components.nativeHost.scriptSha256 };
+          await writeUpdateState(updateHome, { ...nextState, current: { ...nextCurrent, components } }, nextState, env);
         }
       }
     } catch (error) {
@@ -1365,6 +1374,8 @@ export async function applyUpdate(options: {
     }
 
 
+    const committed = await readUpdateState(updateHome, env);
+    await snapshots.saveActivation(snapshotDir, committed?.current);
     await appendHistory(updateHome, {
       event: 'update.applied', source, release: targetManifest.release, gitSha: targetManifest.gitSha, applied,
     });
@@ -1426,22 +1437,11 @@ export async function rollbackUpdate(options: {
     let target: UpdateState['current'] | undefined;
     if (options.toRelease && options.toRelease !== state.previous?.release) {
       const dir = join(updateHome, 'snapshots', options.toRelease);
-      const manifest = await readJsonOptional<ReleaseManifest>(join(dir, 'release-manifest.json'));
-      if (!manifest) throw new Error(`找不到可回滚的快照：${options.toRelease}`);
-      target = {
-        release: manifest.release,
-        gitSha: manifest.gitSha,
-        source: state.current.source,
-        updatedAt: new Date().toISOString(),
-        snapshotDir: dir,
-        components: {
-          cli: manifest.components.cli.version,
-          mcp: Object.fromEntries(Object.entries(manifest.components.mcp).map(([k, v]) => [k, v.version])),
-          extension: Object.fromEntries(Object.entries(manifest.components.extension).map(([k, v]) => [k, v.version])),
-          skill: Object.fromEntries(Object.entries(manifest.components.skill).map(([k, v]) => [k, v.version])),
-          nativeHostSha256: manifest.components.nativeHost.scriptSha256,
-        },
-      };
+      const recorded = await readJsonOptional<UpdateState['current']>(join(dir, 'activation.json'));
+      if (!recorded?.sources || recorded.release !== options.toRelease || recorded.snapshotDir !== dir) {
+        throw new Error(`找不到完整的快照激活记录：${options.toRelease}`);
+      }
+      target = recorded;
     } else {
       target = state.previous;
     }

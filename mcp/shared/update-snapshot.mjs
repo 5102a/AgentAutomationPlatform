@@ -114,9 +114,14 @@ export async function sourceSnapshots(home, current) {
   return result;
 }
 
+export async function saveActivation(dir, current) {
+  await atomicWriteJson(join(dir, 'activation.json'), current, { backupLastGood: false });
+}
+
 export async function matchesActive(home, dir, receipt, selected) {
   try {
     const { hashes, manifest } = receipt;
+    let checkedShared = false;
     for (const [key, item] of components(manifest.components)) {
       if (!selected.has(groupFor(key))) continue;
       if (!hashes[key]) return false;
@@ -124,6 +129,15 @@ export async function matchesActive(home, dir, receipt, selected) {
         const shim = join(home, 'bin', process.platform === 'win32' ? 'aap.cmd' : 'aap');
         if (!(await info(shim))?.isFile() || await realpath(join(home, 'current/platform')) !== await realpath(join(dir, key))) return false;
       } else if (key.startsWith('mcp/')) {
+        if (!checkedShared) {
+          const active = join(home, 'current/mcp');
+          const source = join(dir, key, 'mcp');
+          for (const file of ['hub.mjs', 'catalog.mjs', 'clients.mjs', 'supervisor.mjs', 'stdio.pyw']) {
+            if (!(await readFile(join(active, file))).equals(await readFile(join(source, file)))) return false;
+          }
+          if (await digest(join(active, 'shared')) !== await digest(join(source, 'shared'))) return false;
+          checkedShared = true;
+        }
         if (await realpath(join(home, 'current/mcp', item.dir)) !== await realpath(join(dir, key, 'mcp', item.dir))) return false;
       } else if (await digest(join(home, key, 'current')) !== hashes[key]) return false;
     }

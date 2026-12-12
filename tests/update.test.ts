@@ -979,10 +979,12 @@ test('isolated candidates reject conflicts, recover interrupted activation and v
   await assert.rejects(applyUpdate(conflict), /同版/);
   await assert.rejects(applyUpdate({ ...a, version: 'v9.0.0' }), /标签/);
 
-
   await rm(first.cliBinPath!);
   await applyUpdate(a);
   assert.ok((await readFile(first.cliBinPath!, 'utf8')).includes('index.js'));
+  await writeFile(first.cliBinPath!, 'truncated');
+  await applyUpdate(a);
+  assert.match(await readFile(first.cliBinPath!, 'utf8'), /index\.js/);
   const intermediate = await candidate('v2.0.2', '1.0.1', 'unused');
   await applyUpdate({ ...intermediate, only: ['extension'] });
   await assert.rejects(applyUpdate(conflict), /同版/);
@@ -1029,10 +1031,31 @@ test('isolated candidates reject conflicts, recover interrupted activation and v
   await rollbackUpdate({ env });
   assert.equal(await call(), 'A');
   await rollbackUpdate({ env });
+  await rollbackUpdate({ env, toRelease: 'v2.0.2' });
+  assert.equal(await call(), 'A');
+  assert.equal(JSON.parse(await state()).current.sources.cli, 'v2.0.0');
+  await rollbackUpdate({ env });
   const oldEntry = join(first.snapshotDir, 'platform', 'dist', 'cli', 'index.js');
   await writeFile(oldEntry, 'corrupt');
   await assert.rejects(rollbackUpdate({ env }), /快照/);
   assert.equal(await call(), 'B');
   assert.equal(await readFile(browser, 'utf8'), config);
   assert.equal((await readdir(join(updateHome, 'snapshots'))).some(name => name.startsWith('.staging-')), false);
+  // Exercise an existing registration with a fixture setup script, never the system host.
+  const fakeMcp = join(updateHome, 'current', 'mcp', 'browser_task');
+  const launcher = join(root, 'stagehand-native-host');
+  await mkdir(fakeMcp, { recursive: true });
+  await mkdir(launcher, { recursive: true });
+  await writeFile(join(launcher, 'launcher.txt'), fakeMcp);
+  await writeFile(join(fakeMcp, 'stagehand-native-host.mjs'), '// fixture');
+  const setup = join(fakeMcp, 'setup-stagehand-native.mjs');
+  await writeFile(setup, 'process.exit(9)');
+  const host = { ...b, only: ['native-host'] as const, force: true };
+  await assert.rejects(applyUpdate(host), /外部注册未完成/);
+  assert.equal(JSON.parse(await state()).current.components.nativeHostSha256, '');
+  await writeFile(setup, 'process.exit(0)');
+  const retry = await applyUpdate({ ...host, force: false });
+  assert.match(retry.applied[0]!, /^native-host@/);
+  assert.deepEqual((await applyUpdate({ ...host, force: false })).applied, []);
+
 });
