@@ -484,7 +484,7 @@ rl.on('line', line => {
     env: {
       ...process.env,
       AAP_DATA_DIR: dataDir,
-      AAP_UPDATE_HOME: updateHome,
+      AAP_UPDATE_HOME: '', // clients may only inherit the configured entry path
       AAP_MCP_GENERATION_FILE: generationFile,
       AAP_MCP_BAD_FINGERPRINT_TTL_MS: '250',
     },
@@ -781,4 +781,55 @@ rl.on('line', line => {
     });
     await rm(workDir, { recursive: true, force: true });
   }
+});
+
+test('managed Hub rechecks activation after stopping its old worker', async t => {
+  const home = await mkdtemp(join(tmpdir(), 'aap-sup-overlap-'));
+  const root = join(home, 'current', 'mcp');
+  const hub = join(root, 'hub.mjs');
+  const generation = join(root, '.generation');
+  const marker = join(home, 'unexpected-boot');
+  await mkdir(join(root, 'shared'), { recursive: true });
+  // On shutdown, simulate a second updater entering its commit phase. The
+  // supervisor has already sampled v2 and must not launch the uncommitted v3.
+  const pending = join(home, '.activation');
+  const next = "import { writeFileSync } from 'node:fs'; writeFileSync(" + JSON.stringify(marker) + ", 'bad');" +
+    makeMockWorkerScript('uncommitted', []);
+  await writeFile(hub, makeMockWorkerScript('v1', []) + `
+import fs from 'node:fs';
+function overlap() {
+  fs.mkdirSync(${JSON.stringify(pending)}, { recursive: true });
+  fs.writeFileSync(${JSON.stringify(join(pending, 'pending.json'))}, JSON.stringify({ paths: ['current/mcp'] }));
+  fs.writeFileSync(${JSON.stringify(hub)}, ${JSON.stringify(next)});
+  process.exit(0);
+}
+process.once('SIGTERM', overlap);
+process.stdin.once('end', overlap);
+`);
+  await writeFile(generation, 'v1');
+  const env = { ...process.env, AAP_DATA_DIR: join(home, 'isolated-data') };
+  delete env.AAP_UPDATE_HOME;
+  delete env.AAP_MCP_GENERATION_FILE;
+  const child = spawn(process.execPath, [SUPERVISOR_PATH, 'aap', hub], { env, windowsHide: true, stdio: 'pipe' });
+  t.after(async () => {
+    if (child.exitCode === null && !child.signalCode) {
+      await new Promise(done => {
+        const timer = setTimeout(() => child.kill('SIGKILL'), 3000);
+        child.once('exit', () => { clearTimeout(timer); done(); });
+        child.stdin.end();
+      });
+    }
+    await rm(home, { recursive: true, force: true, maxRetries: 3 });
+  });
+  const rpc = createJsonRpcClient(child);
+  assert.equal((await rpc.request('initialize', {})).serverInfo.version, 'v1');
+  await writeFile(hub, makeMockWorkerScript('v2', []));
+  await writeFile(generation, 'v2');
+  await assert.rejects(rpc.request('tools/call', { name: 'ping' }), /激活尚未完成/);
+  const { readFile } = await import('node:fs/promises');
+  await assert.rejects(readFile(marker), { code: 'ENOENT' });
+  await writeFile(hub, makeMockWorkerScript('v2', []));
+  await rm(pending, { recursive: true });
+  const call = await rpc.request('tools/call', { name: 'ping' });
+  assert.equal(JSON.parse(call.content[0].text).version, 'v2');
 });

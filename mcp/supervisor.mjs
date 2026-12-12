@@ -15,7 +15,7 @@
 
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, watch } from 'node:fs';
+import { existsSync, readFileSync, watch } from 'node:fs';
 import { readFile, readdir, realpath, stat } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
@@ -53,6 +53,11 @@ const WORKER_IDLE_SHUTDOWN_MS = (() => {
 
 function resolveMcpRoot(targetEntry) {
   const dir = dirname(targetEntry);
+  // Recovery can temporarily remove shared files. The configured entry still
+  // identifies the managed root even if the host did not inherit AAP_UPDATE_HOME.
+  for (const root of [dir, dirname(dir)]) {
+    if (root === resolve(root, '../../current/mcp')) return root;
+  }
   // 支持一级入口（如 <mcpRoot>/hub.mjs）与二级子目录入口（如 <mcpRoot>/<dir>/<entry>.mjs）
   if (existsSync(join(dir, 'shared')) || existsSync(join(dir, 'catalog.mjs')) || existsSync(join(dir, 'supervisor.mjs'))) {
     return dir;
@@ -106,33 +111,38 @@ async function computeModuleDirStamp(entryFile) {
 
 // A managed activation writes several files and links before publishing its generation.
 // Never boot an intermediate target. A stopped updater leaves this checkpoint for recovery.
-const managed = generationFile === join(updateHome, 'current', 'mcp', '.generation');
-const pendingActivation = join(updateHome, '.activation', 'pending.json');
+const managedHome = resolve(dirname(generationFile), '../..');
+const managed = generationFile === join(managedHome, 'current', 'mcp', '.generation');
+const pendingActivation = join(managedHome, '.activation', 'pending.json');
 
-async function activationPending() {
+function activationPending() {
   if (!managed || !existsSync(pendingActivation)) return false;
   try {
-    const { paths } = JSON.parse(await readFile(pendingActivation, 'utf8'));
+    const { paths } = JSON.parse(readFileSync(pendingActivation, 'utf8'));
     return paths.includes('current/mcp');
   } catch (error) {
     return error.code !== 'ENOENT';
   }
 }
 
+class ActivationChanged extends Error {
+  constructor() { super('MCP 激活尚未完成。请核对更新状态，完成更新或回滚后重试。'); }
+}
+
 function keepActiveWorker() {
   if (workerReady && worker?.exitCode === null && workerTarget) return workerTarget;
-  throw new Error('MCP 激活尚未完成。请核对更新状态，完成更新或回滚后重试。');
+  throw new ActivationChanged();
 }
 
 async function computeTargetFingerprint(retry = true) {
-  if (await activationPending()) return keepActiveWorker();
+  if (activationPending()) return keepActiveWorker();
   const before = managed ? await readFile(generationFile, 'utf8').catch(() => '') : null;
   const realEntry = await realpath(entryPath).catch(() => entryPath);
   const entryStat = await stat(realEntry).catch(() => null);
   const mtime = entryStat ? `${Math.trunc(entryStat.mtimeMs)}:${entryStat.size}` : 'missing';
   const dirStamp = await computeModuleDirStamp(realEntry);
   const genText = await readFile(generationFile, 'utf8').catch(() => '');
-  if (await activationPending()) return keepActiveWorker();
+  if (activationPending()) return keepActiveWorker();
   if (managed && before !== genText) {
     return retry ? computeTargetFingerprint(false) : keepActiveWorker();
   }
@@ -507,6 +517,17 @@ function attachWorkerHandlers(child) {
 }
 
 async function spawnFreshWorker(target, replayHandshake) {
+  // Stopping the previous child can yield to another update. Recheck here,
+  // including retries and rollback. A fixed Hub path may now name new code.
+  if (managed) {
+    if (activationPending()) throw new ActivationChanged();
+    if (target.realEntry === entryPath) {
+      let generation;
+      try { generation = readFileSync(generationFile, 'utf8').trim(); }
+      catch (error) { if (error.code !== 'ENOENT') throw error; }
+      if ((generation ?? '') !== target.generation) throw new ActivationChanged();
+    }
+  }
   const child = spawn(process.execPath, [target.realEntry], {
     stdio: ['pipe', 'pipe', 'inherit'],
     windowsHide: true,
@@ -557,6 +578,7 @@ async function ensureWorkerStarted(replayHandshake) {
         lastGoodTarget = target;
       }
     } catch (err) {
+      if (err instanceof ActivationChanged) throw err;
       if (lastGoodTarget && target.fingerprint !== lastGoodTarget.fingerprint) {
         markFingerprintBad(target.fingerprint);
         logInfo(`worker 启动失败，自动回滚上一稳定版本（${lastGoodTarget.realEntry}）：${err.message}`);
@@ -628,6 +650,7 @@ async function triggerReload(reason) {
         writeClientMessage({ jsonrpc: '2.0', method: 'notifications/tools/list_changed' });
       }
     } catch (reloadErr) {
+      if (reloadErr instanceof ActivationChanged) throw reloadErr;
       markFingerprintBad(target.fingerprint);
       logInfo(`新版 worker 热切握手失败，自动拉黑并回滚旧版（reason=${reason}）：${reloadErr.message}`);
       void appendRuntimeEvent({
@@ -788,11 +811,11 @@ let watchDebounce = null;
 const watchers = [];
 function startWatchers() {
   const dirsToWatch = new Set([dirname(generationFile), dirname(entryPath), join(mcpRootDir, 'shared')]);
-  if (managed) dirsToWatch.add(updateHome);
+  if (managed) dirsToWatch.add(managedHome);
   for (const dir of dirsToWatch) {
     try {
       const w = watch(dir, { persistent: false }, (_event, name) => {
-        if (dir === updateHome && name && name !== '.activation') return;
+        if (dir === managedHome && name && name !== '.activation') return;
         if (shuttingDown) return;
         clearTimeout(watchDebounce);
         watchDebounce = setTimeout(async () => {
