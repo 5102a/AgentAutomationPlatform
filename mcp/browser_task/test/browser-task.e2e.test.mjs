@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -24,12 +25,33 @@ async function waitFor(check, description, timeout = 22_000) {
   assert.fail(description);
 }
 
+function resolveWindowsPythonw() {
+  const fromEnv = (process.env.AAP_PYTHONW ?? '').trim();
+  if (fromEnv && path.isAbsolute(fromEnv) && existsSync(fromEnv)) return fromEnv;
+  if (process.platform !== 'win32') return fromEnv || undefined;
+  try {
+    const out = execFileSync('where.exe', ['pythonw.exe'], { encoding: 'utf8', windowsHide: true, timeout: 5000 });
+    for (const line of out.split(/\r?\n/)) {
+      const candidate = line.trim();
+      if (candidate && path.isAbsolute(candidate) && existsSync(candidate)) return candidate;
+    }
+  } catch {}
+  for (const [bin, args] of [['python', ['-c', 'import sys; print(sys.executable)']], ['py', ['-3', '-c', 'import sys; print(sys.executable)']]]) {
+    try {
+      const exe = execFileSync(bin, args, { encoding: 'utf8', windowsHide: true, timeout: 5000 }).split(/\r?\n/).map(s => s.trim()).find(Boolean) ?? '';
+      const sibling = exe && path.join(path.dirname(exe), 'pythonw.exe');
+      if (sibling && path.isAbsolute(sibling) && existsSync(sibling)) return sibling;
+    } catch {}
+  }
+  return fromEnv || undefined;
+}
+
 test('AAP Browser Use anonymous browser MCP end to end', { timeout: 240_000 }, async t => {
   const chrome = process.env.AAP_BROWSER_E2E_CHROME || resolveDefaultChrome();
-  const pythonw = process.env.AAP_PYTHONW;
+  const pythonw = resolveWindowsPythonw();
   assert.ok(chrome && existsSync(chrome), 'Install Chrome/Chromium or set AAP_BROWSER_E2E_CHROME.');
   if (process.platform === 'win32') {
-    assert.ok(pythonw && path.isAbsolute(pythonw) && existsSync(pythonw), 'Use scripts/windows.pyw test:browser-mcp or set AAP_PYTHONW to pythonw.exe.');
+    assert.ok(pythonw && path.isAbsolute(pythonw) && existsSync(pythonw), 'Install Python (pythonw.exe) or set AAP_PYTHONW to pythonw.exe.');
   }
 
   const dir = await mkdtemp(path.join(tmpdir(), 'aap-browser-mcp-e2e-'));
@@ -90,7 +112,7 @@ test('AAP Browser Use anonymous browser MCP end to end', { timeout: 240_000 }, a
     const originalConfig = await readFile(configFile);
     const { tools } = await client.listTools();
     assert.deepEqual(tools.map(tool => tool.name).sort(),
-      ['browser_batch', 'browser_extract', 'browser_guide', 'browser_headers', 'browser_inspect', 'browser_profiles', 'browser_task', 'browser_trace']);
+      ['browser_batch', 'browser_extract', 'browser_guide', 'browser_headers', 'browser_inspect', 'browser_profiles', 'browser_tabs', 'browser_task', 'browser_trace']);
     const profiles = checkSuccess(await call('browser_profiles'), 'profiles');
     assert.deepEqual(profiles.providers, []);
     assert.deepEqual(profiles.discoveredProfiles, [

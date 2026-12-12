@@ -420,11 +420,15 @@ test('aap_computer_use end-to-end: windows, inspect, act, VLM task loop, focus g
     gatewayAuthToken: 'test-token',
   }));
 
+  const baseEnv = { ...process.env };
+  delete baseEnv.ANTHROPIC_MODEL;
+  delete baseEnv.AAP_VLM_MODEL;
+  delete baseEnv.AAP_COMPUTER_MODEL;
   const transport = new StdioClientTransport({
     command: process.execPath,
     args: [ENTRY],
     env: {
-      ...process.env,
+      ...baseEnv,
       AAP_DATA_DIR: workDir,
       AAP_COMPUTER_USE_CONFIG: configFile,
       AAP_COMPUTER_HELPER_BIN: mockHelper,
@@ -659,11 +663,15 @@ test('aap_computer_use v1.1 VLM loop: clipboard, window_manage, wait_for, annota
     gatewayAuthToken: 'test-token',
   }));
 
+  const baseEnv = { ...process.env };
+  delete baseEnv.ANTHROPIC_MODEL;
+  delete baseEnv.AAP_VLM_MODEL;
+  delete baseEnv.AAP_COMPUTER_MODEL;
   const transport = new StdioClientTransport({
     command: process.execPath,
     args: [ENTRY],
     env: {
-      ...process.env,
+      ...baseEnv,
       AAP_DATA_DIR: workDir,
       AAP_COMPUTER_USE_CONFIG: configFile,
       AAP_COMPUTER_HELPER_BIN: mockHelper,
@@ -776,11 +784,15 @@ test('aap_computer_use v1.2: vision-only mode, OCR, multi-display, drag_path, ke
     gatewayAuthToken: 'test-token',
   }));
 
+  const baseEnv = { ...process.env };
+  delete baseEnv.ANTHROPIC_MODEL;
+  delete baseEnv.AAP_VLM_MODEL;
+  delete baseEnv.AAP_COMPUTER_MODEL;
   const transport = new StdioClientTransport({
     command: process.execPath,
     args: [ENTRY],
     env: {
-      ...process.env,
+      ...baseEnv,
       AAP_DATA_DIR: workDir,
       AAP_COMPUTER_USE_CONFIG: configFile,
       AAP_COMPUTER_HELPER_BIN: mockHelper,
@@ -896,11 +908,15 @@ test('aap_computer_use v1.3: desktop_guide, narrate mode, and copilot human-in-t
     gatewayAuthToken: 'test-token',
   }));
 
+  const baseEnv = { ...process.env };
+  delete baseEnv.ANTHROPIC_MODEL;
+  delete baseEnv.AAP_VLM_MODEL;
+  delete baseEnv.AAP_COMPUTER_MODEL;
   const transport = new StdioClientTransport({
     command: process.execPath,
     args: [ENTRY],
     env: {
-      ...process.env,
+      ...baseEnv,
       AAP_DATA_DIR: workDir,
       AAP_COMPUTER_USE_CONFIG: configFile,
       AAP_COMPUTER_HELPER_BIN: mockHelper,
