@@ -122,7 +122,7 @@ try {
   }
 
   $binDir = Join-Path $UpdateHome "bin"
-  $extDir = Join-Path $UpdateHome "current\extension\stagehand"
+  $extDir = Join-Path $UpdateHome "extensions\stagehand\current"
   Write-Host ""
   Write-Host "AAP $tagName installed successfully!" -ForegroundColor Green
   Write-Host "  CLI bin dir      : $binDir"

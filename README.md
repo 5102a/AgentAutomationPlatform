@@ -29,6 +29,21 @@ AAP plugs into any MCP-compatible host with:
 - **Chrome / Chromium** (optional, for Browser Use)
 - **Windows only**: Python 3 (`pythonw.exe`) for windowless background execution
 
+### First call without client registration
+
+Use an empty directory and a fresh shell. Set `AAP_DATA_DIR` to a separate empty absolute directory before the first call to isolate SQLite data. Download `release-manifest.json` and the archive named by `components.cli.asset` from the [same release](https://github.com/5102a/AgentAutomationPlatform/releases/tag/v0.1.116). The example pins release `v0.1.116` and CLI `0.1.115`. For another release, substitute its tag and archive name. Run one line at a time and stop on any error. Verify the source before running code. The digest detects a damaged or mismatched archive and relies on a trusted manifest.
+
+```sh
+node -e "const fs=require('node:fs'), c=require('node:crypto'), m=require('./release-manifest.json'), a=m.components.cli, b=fs.readFileSync(a.asset); if(m.release!==process.argv[1] || b.length!==a.bytes || c.createHash('sha256').update(b).digest('hex')!==a.sha256) throw Error('Release mismatch'); console.log(a.asset, a.version)" v0.1.116
+tar -xzf aap-platform-0.1.115.tar.gz
+node dist/cli/index.js version --json
+node dist/cli/index.js recipe policies --json
+```
+
+Expect `cli.version` to match the component version and `ok: true` with a `policies` array. Policy lookup initializes local SQLite storage. No model key, client registration, browser pairing or desktop access is needed.
+
+The full installers below register detected clients by default. To skip MCP registration, use `AAP_CLIENT=none` with the Release scripts or `pnpm run setup --client none` from source. Both can still update Skill links, switch active components and reload extensions. The CLI manages components, MCP exposes tools to clients, the extension and Native Host connect a Chrome profile, and the Skill supplies instructions. [Integration and reporting guidance](docs/usage-guide.md) covers local data and permissions.
+
 ### Option 1: One-Line Install (Prebuilt Release)
 
 **macOS / Linux:**
@@ -106,7 +121,7 @@ node ~/.local/share/aap/updates/current/mcp/browser_task/setup-stagehand-native.
 ```
 
 2. Open `chrome://extensions` in Chrome, enable **Developer mode**, click **Load unpacked**, and select:
-   `~/.local/share/aap/updates/current/extension/stagehand`
+   `~/.local/share/aap/updates/extensions/stagehand/current`
 3. Click the **AAP** extension icon in Chrome to pair the active profile.
 
 ### 4. Optional: macOS Desktop Permissions
