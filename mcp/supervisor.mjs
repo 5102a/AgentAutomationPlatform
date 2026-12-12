@@ -15,7 +15,7 @@
 
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, watch } from 'node:fs';
+import { existsSync, readFileSync, watch } from 'node:fs';
 import { readFile, readdir, realpath, stat } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
@@ -53,6 +53,11 @@ const WORKER_IDLE_SHUTDOWN_MS = (() => {
 
 function resolveMcpRoot(targetEntry) {
   const dir = dirname(targetEntry);
+  // Recovery can temporarily remove shared files. The configured entry still
+  // identifies the managed root even if the host did not inherit AAP_UPDATE_HOME.
+  for (const root of [dir, dirname(dir)]) {
+    if (root === resolve(root, '../../current/mcp')) return root;
+  }
   // 支持一级入口（如 <mcpRoot>/hub.mjs）与二级子目录入口（如 <mcpRoot>/<dir>/<entry>.mjs）
   if (existsSync(join(dir, 'shared')) || existsSync(join(dir, 'catalog.mjs')) || existsSync(join(dir, 'supervisor.mjs'))) {
     return dir;
@@ -104,12 +109,43 @@ async function computeModuleDirStamp(entryFile) {
   return `${selfStamp}#${sharedStamp}`;
 }
 
-async function computeTargetFingerprint() {
+// A managed activation writes several files and links before publishing its generation.
+// Never boot an intermediate target. A stopped updater leaves this checkpoint for recovery.
+const managedHome = resolve(dirname(generationFile), '../..');
+const managed = generationFile === join(managedHome, 'current', 'mcp', '.generation');
+const pendingActivation = join(managedHome, '.activation', 'pending.json');
+
+function activationPending() {
+  if (!managed || !existsSync(pendingActivation)) return false;
+  try {
+    const { paths } = JSON.parse(readFileSync(pendingActivation, 'utf8'));
+    return paths.includes('current/mcp');
+  } catch (error) {
+    return error.code !== 'ENOENT';
+  }
+}
+
+class ActivationChanged extends Error {
+  constructor() { super('MCP 激活尚未完成。请核对更新状态，完成更新或回滚后重试。'); }
+}
+
+function keepActiveWorker() {
+  if (workerReady && worker?.exitCode === null && workerTarget) return workerTarget;
+  throw new ActivationChanged();
+}
+
+async function computeTargetFingerprint(retry = true) {
+  if (activationPending()) return keepActiveWorker();
+  const before = managed ? await readFile(generationFile, 'utf8').catch(() => '') : null;
   const realEntry = await realpath(entryPath).catch(() => entryPath);
   const entryStat = await stat(realEntry).catch(() => null);
-  const genText = await readFile(generationFile, 'utf8').catch(() => '');
   const mtime = entryStat ? `${Math.trunc(entryStat.mtimeMs)}:${entryStat.size}` : 'missing';
   const dirStamp = await computeModuleDirStamp(realEntry);
+  const genText = await readFile(generationFile, 'utf8').catch(() => '');
+  if (activationPending()) return keepActiveWorker();
+  if (managed && before !== genText) {
+    return retry ? computeTargetFingerprint(false) : keepActiveWorker();
+  }
   const genTrimmed = genText.trim();
   return {
     realEntry,
@@ -480,7 +516,20 @@ function attachWorkerHandlers(child) {
   });
 }
 
+function assertLaunchable(target) {
+  if (!managed) return;
+  if (activationPending()) throw new ActivationChanged();
+  // A mutable Hub path may name different code after stop or handshake.
+  if (serverName === 'aap' || target.realEntry === entryPath) {
+    let generation;
+    try { generation = readFileSync(generationFile, 'utf8').trim(); }
+    catch (error) { if (error.code !== 'ENOENT') throw error; }
+    if ((generation ?? '') !== target.generation) throw new ActivationChanged();
+  }
+}
+
 async function spawnFreshWorker(target, replayHandshake) {
+  assertLaunchable(target);
   const child = spawn(process.execPath, [target.realEntry], {
     stdio: ['pipe', 'pipe', 'inherit'],
     windowsHide: true,
@@ -499,11 +548,17 @@ async function spawnFreshWorker(target, replayHandshake) {
       if (savedClientInitialized) {
         sendToWorker(child, { jsonrpc: '2.0', method: 'notifications/initialized' });
       }
-      const toolsRes = await sendInternalRequest(child, 'tools/list', {}).catch(() => null);
+      const toolsRes = await sendInternalRequest(child, 'tools/list', {}).catch(error => {
+        if (managed && serverName === 'aap') throw error;
+        return null;
+      });
+      if (child.exitCode !== null || child.signalCode !== null) throw new Error('MCP worker exited during handshake');
+      if (managed && serverName === 'aap' && !Array.isArray(toolsRes?.tools)) throw new Error('Invalid Hub tool list');
+      if (shuttingDown) throw new ActivationChanged();
+      assertLaunchable(target);
       const nextHash = toolsRes ? hashTools(toolsRes) : null;
       const toolsChanged = Boolean(lastToolsHash && nextHash && nextHash !== lastToolsHash);
-      if (nextHash) lastToolsHash = nextHash;
-      return { child, toolsChanged };
+      return { child, toolsChanged, nextHash };
     } catch (err) {
       await stopWorker(child);
       throw err;
@@ -521,7 +576,8 @@ async function ensureWorkerStarted(replayHandshake) {
       target = lastGoodTarget;
     }
     try {
-      const { child } = await spawnFreshWorker(target, replayHandshake);
+      const { child, nextHash } = await spawnFreshWorker(target, replayHandshake);
+      if (nextHash) lastToolsHash = nextHash;
       worker = child;
       workerFingerprint = target.fingerprint;
       workerTarget = target;
@@ -531,6 +587,7 @@ async function ensureWorkerStarted(replayHandshake) {
         lastGoodTarget = target;
       }
     } catch (err) {
+      if (err instanceof ActivationChanged) throw err;
       if (lastGoodTarget && target.fingerprint !== lastGoodTarget.fingerprint) {
         markFingerprintBad(target.fingerprint);
         logInfo(`worker 启动失败，自动回滚上一稳定版本（${lastGoodTarget.realEntry}）：${err.message}`);
@@ -540,7 +597,8 @@ async function ensureWorkerStarted(replayHandshake) {
           error: String(err?.message || err).slice(0, 200),
           restoredEntry: lastGoodTarget.realEntry,
         });
-        const { child } = await spawnFreshWorker(lastGoodTarget, replayHandshake);
+        const { child, nextHash } = await spawnFreshWorker(lastGoodTarget, replayHandshake);
+        if (nextHash) lastToolsHash = nextHash;
         worker = child;
         workerFingerprint = lastGoodTarget.fingerprint;
         workerTarget = lastGoodTarget;
@@ -571,17 +629,28 @@ async function triggerReload(reason) {
     }
     const prevTarget = workerTarget ?? lastGoodTarget;
     const oldWorker = worker;
-    worker = null;
-    workerReady = false;
-    resetSessionLease();
-
-    if (oldWorker) {
-      await stopWorker(oldWorker);
+    // The managed Hub is overwritten in place. Only its live process can
+    // serve the previous generation if the candidate fails its handshake.
+    const retainHub = managed && serverName === 'aap' && oldWorker?.exitCode === null && workerReady;
+    if (!retainHub) {
+      worker = null;
+      workerReady = false;
+      resetSessionLease();
+      if (oldWorker) await stopWorker(oldWorker);
     }
 
     try {
       const verifiedInit = Boolean(savedInitializeParams);
-      const { child, toolsChanged } = await spawnFreshWorker(target, verifiedInit);
+      const { child, toolsChanged, nextHash } = await spawnFreshWorker(target, verifiedInit);
+      try {
+        if (shuttingDown) throw new ActivationChanged();
+        assertLaunchable(target);
+      } catch (error) {
+        await stopWorker(child);
+        throw error;
+      }
+      if (nextHash) lastToolsHash = nextHash;
+      if (retainHub) resetSessionLease();
       worker = child;
       workerFingerprint = target.fingerprint;
       workerTarget = target;
@@ -590,6 +659,7 @@ async function triggerReload(reason) {
       if (!lastGoodTarget && verifiedInit && !isFingerprintBad(target.fingerprint)) {
         lastGoodTarget = target;
       }
+      if (retainHub) await stopWorker(oldWorker);
       logInfo(`已热重载新版 worker（reason=${reason}，entry=${target.realEntry}）`);
       void appendRuntimeEvent({
         component: `supervisor:${serverName}`,
@@ -602,6 +672,7 @@ async function triggerReload(reason) {
         writeClientMessage({ jsonrpc: '2.0', method: 'notifications/tools/list_changed' });
       }
     } catch (reloadErr) {
+      if (reloadErr instanceof ActivationChanged) throw reloadErr;
       markFingerprintBad(target.fingerprint);
       logInfo(`新版 worker 热切握手失败，自动拉黑并回滚旧版（reason=${reason}）：${reloadErr.message}`);
       void appendRuntimeEvent({
@@ -610,8 +681,10 @@ async function triggerReload(reason) {
         reason,
         error: String(reloadErr?.message || reloadErr).slice(0, 200),
       });
+      if (retainHub && worker === oldWorker && oldWorker.exitCode === null) return;
       if (prevTarget) {
-        const { child } = await spawnFreshWorker(prevTarget, Boolean(savedInitializeParams));
+        const { child, nextHash } = await spawnFreshWorker(prevTarget, Boolean(savedInitializeParams));
+        if (nextHash) lastToolsHash = nextHash;
         worker = child;
         workerFingerprint = prevTarget.fingerprint;
         workerTarget = prevTarget;
@@ -762,15 +835,17 @@ let watchDebounce = null;
 const watchers = [];
 function startWatchers() {
   const dirsToWatch = new Set([dirname(generationFile), dirname(entryPath), join(mcpRootDir, 'shared')]);
+  if (managed) dirsToWatch.add(managedHome);
   for (const dir of dirsToWatch) {
     try {
-      const w = watch(dir, { persistent: false }, () => {
+      const w = watch(dir, { persistent: false }, (_event, name) => {
+        if (dir === managedHome && name && name !== '.activation') return;
         if (shuttingDown) return;
         clearTimeout(watchDebounce);
         watchDebounce = setTimeout(async () => {
           if (shuttingDown || !savedInitializeParams || !worker) return;
-          const target = await computeTargetFingerprint();
-          if (target.fingerprint === workerFingerprint) return;
+          const target = await computeTargetFingerprint().catch(() => null);
+          if (!target || target.fingerprint === workerFingerprint) return;
           if (clientInFlight.size > 0) {
             pendingReload = true;
             return;

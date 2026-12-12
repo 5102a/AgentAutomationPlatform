@@ -419,8 +419,13 @@ test('MCP Supervisor P0/P1: elicitation response不污染clientInFlight、UTF-8�
   const workDir = await mkdtemp(join(tmpdir(), 'aap-mcp-sup-p0p1-'));
   const v1Dir = join(workDir, 'snap-v1');
   const v2Dir = join(workDir, 'snap-v2');
-  const currentLink = join(workDir, 'current');
-  const generationFile = join(workDir, '.generation');
+  const updateHome = join(workDir, 'updates');
+  const currentRoot = join(updateHome, 'current', 'mcp');
+  await mkdir(currentRoot, { recursive: true });
+  const currentLink = join(currentRoot, 'fixture');
+  const generationFile = join(currentRoot, '.generation');
+  const { checkpoint, recover } = await import('./shared/update-snapshot.mjs');
+  const beginSwitch = () => checkpoint(updateHome, {}, new Set(['mcp']));
   const dataDir = join(workDir, 'aap-data');
   await mkdir(v1Dir, { recursive: true });
   await mkdir(v2Dir, { recursive: true });
@@ -479,6 +484,7 @@ rl.on('line', line => {
     env: {
       ...process.env,
       AAP_DATA_DIR: dataDir,
+      AAP_UPDATE_HOME: '', // clients may only inherit the configured entry path
       AAP_MCP_GENERATION_FILE: generationFile,
       AAP_MCP_BAD_FINGERPRINT_TTL_MS: '250',
     },
@@ -522,7 +528,11 @@ rl.on('line', line => {
       child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
     });
 
-    await req('initialize', { protocolVersion: '2024-11-05', capabilities: { elicitation: {} }, clientInfo: { name: 't', version: '1' } });
+    const init = { protocolVersion: '2024-11-05', capabilities: { elicitation: {} }, clientInfo: { name: 't', version: '1' } };
+    await beginSwitch();
+    await assert.rejects(req('initialize', init), /MCP 激活尚未完成/);
+    await recover(updateHome);
+    await req('initialize', init);
     child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' })}\n`);
 
     // 1. Multi-byte UTF-8 Chinese split across stdout chunks stays intact
@@ -575,15 +585,36 @@ rl.on('line', line => {
   }
 });
 `);
+    // Stop between the production pointer and generation writes. A request is a
+    // deterministic observation point even if the file watcher has not fired.
+    const expectStable = async () => {
+      const response = await req('tools/call', { name: 'ping', arguments: {} });
+      assert.equal(JSON.parse(response.content[0].text).version, 'v2-reloaded');
+      await assert.rejects(readFile(v3Marker), { code: 'ENOENT' });
+    };
+    await beginSwitch();
     await switchDirLink(v3Dir, currentLink);
+    await expectStable();
+    await recover(updateHome); // interrupted before state.json committed
+    await expectStable();
+
+    await beginSwitch();
+    await switchDirLink(v3Dir, currentLink);
+    await expectStable();
     await writeFile(generationFile, JSON.stringify({ release: 'v3', generation: 'p0-gen-3' }));
+    await expectStable();
+    await writeFile(join(updateHome, 'state.json'), JSON.stringify({ current: { release: 'v3' } }));
+    await recover(updateHome);
+
     // Immediate call hits rollback to v2 because v3 failed boot #1 and was blacklisted
     const rolledBack = await req('tools/call', { name: 'ping', arguments: {} });
     assert.equal(JSON.parse(rolledBack.content[0].text).version, 'v2-reloaded');
+    assert.equal(await readFile(v3Marker, 'utf8'), '1', 'the first failed worker must stay quarantined');
     // Wait for 250ms badFingerprints TTL to expire, then call again -> v3 is retried and succeeds!
     await new Promise(r => setTimeout(r, 350));
     const afterTtl = await req('tools/call', { name: 'ping', arguments: {} });
     assert.equal(JSON.parse(afterTtl.content[0].text).version, 'v3-ttl-ok');
+    assert.equal(await readFile(v3Marker, 'utf8'), '2', 'retry the same worker exactly once after expiry');
   } finally {
     try { child.stdin.end(); } catch {}
     await new Promise(resolveExit => {
@@ -750,4 +781,88 @@ rl.on('line', line => {
     });
     await rm(workDir, { recursive: true, force: true });
   }
+});
+
+test('managed Hub retains the live worker on failure and isolates overlapping activations', async t => {
+  const home = await mkdtemp(join(tmpdir(), 'aap-sup-overlap-'));
+  const root = join(home, 'current', 'mcp');
+  const hub = join(root, 'hub.mjs');
+  const generation = join(root, '.generation');
+  const marker = join(home, 'unexpected-boot');
+  await mkdir(join(root, 'shared'), { recursive: true });
+  // On shutdown, simulate a second updater entering its commit phase. The
+  // supervisor has already sampled v2 and must not launch the uncommitted v3.
+  const pending = join(home, '.activation');
+  const next = "import { writeFileSync } from 'node:fs'; writeFileSync(" + JSON.stringify(marker) + ", 'bad');" +
+    makeMockWorkerScript('uncommitted', []);
+  await writeFile(hub, makeMockWorkerScript('v1', []) + `
+import fs from 'node:fs';
+function overlap() {
+  if (!fs.existsSync(${JSON.stringify(join(home, 'arm'))})) process.exit(0);
+  fs.mkdirSync(${JSON.stringify(pending)}, { recursive: true });
+  fs.writeFileSync(${JSON.stringify(join(pending, 'pending.json'))}, JSON.stringify({ paths: ['current/mcp'] }));
+  fs.writeFileSync(${JSON.stringify(hub)}, ${JSON.stringify(next)});
+  process.exit(0);
+}
+process.once('SIGTERM', overlap);
+process.stdin.once('end', overlap);
+`);
+  await writeFile(generation, 'v1');
+  const env = { ...process.env, AAP_DATA_DIR: join(home, 'isolated-data') };
+  delete env.AAP_UPDATE_HOME;
+  delete env.AAP_MCP_GENERATION_FILE;
+  const child = spawn(process.execPath, [SUPERVISOR_PATH, 'aap', hub], { env, windowsHide: true, stdio: 'pipe' });
+  t.after(async () => {
+    if (child.exitCode === null && !child.signalCode) {
+      await new Promise(done => {
+        const timer = setTimeout(() => child.kill('SIGKILL'), 3000);
+        child.once('exit', () => { clearTimeout(timer); done(); });
+        child.stdin.end();
+      });
+    }
+    await rm(home, { recursive: true, force: true, maxRetries: 3 });
+  });
+  const rpc = createJsonRpcClient(child);
+  assert.equal((await rpc.request('initialize', {})).serverInfo.version, 'v1');
+  await rpc.request('tools/list', {});
+  const preSwitch = JSON.parse((await rpc.request('tools/call', { name: 'ping' })).content[0].text);
+  await writeFile(hub, 'process.exit(9)');
+  await writeFile(generation, 'bad');
+  for (let i = 0; i < 2; i++) {
+    const fallback = JSON.parse((await rpc.request('tools/call', { name: 'ping' })).content[0].text);
+    assert.equal(fallback.version, 'v1');
+    assert.equal(fallback.pid, preSwitch.pid, 'a mutable path cannot restore the previous Hub');
+  }
+  const failList = makeMockWorkerScript('bad-list', []).replace(
+    "if (msg.method === 'tools/list') {", "if (msg.method === 'tools/list') { process.exit(9);");
+  await writeFile(hub, failList);
+  await writeFile(generation, 'bad-list');
+  const afterFailedList = await rpc.request('tools/call', { name: 'ping' });
+  assert.equal(JSON.parse(afterFailedList.content[0].text).pid, preSwitch.pid);
+
+  const candidate = makeMockWorkerScript('v2', [{ name: 'new-tool' }]);
+  const interrupted = "import fs from 'node:fs';\n" + candidate.replace(
+    "if (msg.method === 'tools/list') {", `if (msg.method === 'tools/list') {
+      fs.mkdirSync(${JSON.stringify(pending)}, { recursive: true });
+      fs.writeFileSync(${JSON.stringify(join(pending, 'pending.json'))}, JSON.stringify({ paths: ['current/mcp'] }));
+    `);
+  await writeFile(hub, interrupted);
+  await writeFile(generation, 'interrupted-list');
+  const afterInterruptedList = await rpc.request('tools/call', { name: 'ping' });
+  assert.equal(JSON.parse(afterInterruptedList.content[0].text).pid, preSwitch.pid);
+  assert.equal(rpc.notifications.length, 0);
+  await rm(pending, { recursive: true });
+  await writeFile(join(home, 'arm'), '1');
+  await writeFile(hub, candidate);
+  await writeFile(generation, 'v2');
+  const switched = await rpc.request('tools/call', { name: 'ping' });
+  assert.equal(JSON.parse(switched.content[0].text).version, 'v2');
+  assert.deepEqual(rpc.notifications.map(n => n.method), ['notifications/tools/list_changed']);
+  const { readFile } = await import('node:fs/promises');
+  assert.match(await readFile(join(pending, 'pending.json'), 'utf8'), /current\/mcp/);
+  await assert.rejects(readFile(marker), { code: 'ENOENT' });
+  await writeFile(hub, candidate);
+  await rm(pending, { recursive: true });
+  const call = await rpc.request('tools/call', { name: 'ping' });
+  assert.equal(JSON.parse(call.content[0].text).version, 'v2');
 });
