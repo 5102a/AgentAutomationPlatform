@@ -674,10 +674,52 @@ async function checkAntiEvalOverfittingRedlines(root, report) {
   return prodFiles.length;
 }
 
+// Compare explicit Node runner inputs with files on disk. Never import discovered tests.
+async function checkTestInventory(root, report) {
+  const { scripts } = JSON.parse(await readFile(join(root, 'package.json'), 'utf8'));
+  const testFile = /\.(?:test|spec)\.[cm]?[jt]s$/i;
+  const files = new Set((await walk(root, name => testFile.test(name))).map(file => shownPath(root, file)));
+  const manual = new Map([
+    ['mcp/browser_task/test/browser-task.e2e.test.mjs', 'test:browser-mcp'],
+    ['mcp/computer_use/test/computer-task.e2e.test.mjs', 'test:computer-mcp'],
+    ['mcp/computer_use/test/video-recorder.test.mjs', 'test:computer-mcp'],
+    ['mcp/computer_use/test/windows-helper.test.mjs', 'test:computer-mcp'],
+  ]);
+  const declared = new Map();
+  for (const suite of ['test', 'test:mcp-unit', 'test:browser-mcp', 'test:computer-mcp']) {
+    const command = scripts[suite] ?? '';
+    const prefix = suite === 'test:mcp-unit' ? 'node scripts/check-modules.mjs && node --test '
+      : suite === 'test' ? 'node scripts/run-node-test.mjs ' : 'node scripts/run-node-test.mjs --test-force-exit ';
+    if (!command.startsWith(prefix)) {
+      report(suite + ' 缺少显式测试入口');
+      continue;
+    }
+    for (const file of command.slice(prefix.length).trim().split(/\s+/)) {
+      if (!files.has(file)) report(suite + ' 测试路径不存在或不受支持：' + file);
+      if (declared.has(file)) report('重复归类测试：' + file);
+      declared.set(file, suite);
+      const required = manual.get(file);
+      if (required && required !== suite) report('手工测试必须保留在 ' + required + '：' + file);
+      if (!required && (suite === 'test:browser-mcp' || suite === 'test:computer-mcp')) report('未登记的手工测试：' + file);
+      if (!required && file.includes('.e2e.')) report('E2E 必须单独登记为手工测试：' + file);
+    }
+  }
+  for (const file of files) if (!declared.has(file)) report('未归类测试：' + file);
+  for (const file of manual.keys()) if (!files.has(file)) report('手工测试不存在：' + file);
+  if (declared.get('tests/windows-tree.test.ts') !== 'test') report('Windows 进程树回归必须保留在 test');
+  const verify = scripts.verify.split(/\s*&&\s*/);
+  for (const step of ['pnpm test', 'pnpm run test:mcp-unit']) {
+    if (!verify.includes(step)) report('verify 缺少 ' + step);
+  }
+  if (/test:(browser|computer)-mcp/.test(scripts.verify)) report('verify 禁止调用手工浏览器或桌面测试');
+  return files.size;
+}
+
 async function main() {
   const root = parseRoot(process.argv.slice(2));
   const violations = [];
   const report = message => violations.push(message);
+  const testCount = await checkTestInventory(root, report);
   const required = await checkRequired(root, report);
   const links = await checkLinks(root, report);
   const skills = await checkSkills(root, report);
@@ -691,7 +733,7 @@ async function main() {
     return;
   }
   console.log(
-    `工程 Harness 检查通过：入口 ${required} 个、库内链接 ${links} 个、Skill ${skills} 个、`
+    `工程 Harness 检查通过：测试归类 ${testCount} 个、入口 ${required} 个、库内链接 ${links} 个、Skill ${skills} 个、`
     + `薄 CLI ${cliLines}/${MAX_CLI_LINES} 行、`
     + `外骨骼红线通过（0 PG/Fastify、state-kernel <= ${MAX_STATE_KERNEL_TABLES} 表）、上下游同步检查 ${syncChecks} 项、反过拟合生产源码检查 ${antiOverfitFiles} 个文件。`,
   );

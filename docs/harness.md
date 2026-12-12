@@ -42,3 +42,16 @@ pnpm run verify
 ```
 
 等价于依次执行：`check:node` → `build` → `check` → `check:docs` → `check:harness` → `test` → `test:mcp-unit`。PR 门禁还会自动运行 `node scripts/check-meta-gate.mjs --base origin/<base>` 校验防改闸与断言不退化。
+
+### 测试清单
+
+在 `package.json` 的对应 Node 测试命令中逐一登记相对路径。Harness 递归核对 `*.test.*` 和 `*.spec.*` 的 JS、TS 文件（含 m/c 前缀），忽略依赖、构建输出、Git 和本地数据目录。漏列、重复、路径失效或误将手工套件加入默认入口都会失败。扫描只比较文件名，不执行发现的文件。
+
+| 类别 | 入口与范围 |
+| --- | --- |
+| 默认 | `pnpm test` 覆盖 CLI、Harness、Trace 和更新，`pnpm run test:mcp-unit` 包含模拟页面导航及 MCP 单测。两项都由 `verify` 执行。 |
+| 平台限定 | 默认清单保留 `tests/windows-tree.test.ts` 及 `tests/update.test.ts` 的 Windows 垫片用例。非 Windows 跳过相应场景。Windows 需要 pythonw 和 cmd。 |
+| 手工浏览器 | `test:browser-mcp` 单列 browser-task.e2e，需独立配对环境。 |
+| 手工桌面 | `test:computer-mcp` 单列 computer-task.e2e、windows-helper 和 video-recorder，需独占可用的图形桌面及相应系统组件。 |
+
+新增实机用例先审查资源和权限，再同时登记手工入口与 Harness 手工清单。不要把探测到的文件直接送入测试运行器。
