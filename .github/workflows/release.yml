@@ -12,62 +12,107 @@ on:
         type: string
 
 permissions:
-  contents: write
+  contents: read
+  actions: read
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  TAG: ${{ inputs.tag || github.ref_name }}
 
 jobs:
-  release:
+  verify:
     runs-on: ubuntu-latest
+    outputs:
+      commit: ${{ steps.identity.outputs.commit }}
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - name: Validate release tag
+        run: |
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.-]+)?$ ]]
+          git check-ref-format "refs/tags/$TAG"
+      - uses: actions/checkout@v4
         with:
+          ref: refs/tags/${{ inputs.tag || github.ref_name }}
           persist-credentials: false
           fetch-depth: 0
-
-      - name: Setup pnpm
-        uses: pnpm/action-setup@v4
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
+      - uses: actions/setup-node@v4
         with:
           node-version: '24'
-          cache: 'pnpm'
-
-      - name: Install root & MCP sub-package dependencies
+      - name: Require verified main commit and both Node jobs plus Windows
+        id: identity
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          export COMMIT="$(git rev-parse HEAD)"
+          test "$COMMIT" = "$(git rev-parse "refs/tags/$TAG^{commit}")"
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then test "$COMMIT" = "$EVENT_SHA"; fi
+          git merge-base --is-ancestor "$COMMIT" origin/main
+          gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?event=push&branch=main&head_sha=$COMMIT" > "$RUNNER_TEMP/runs.json"
+          RUN_ID="$(node scripts/release-assets.mjs run "$RUNNER_TEMP/runs.json")"
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/jobs?filter=latest&per_page=100" > "$RUNNER_TEMP/jobs.json"
+          node scripts/release-assets.mjs jobs "$RUNNER_TEMP/jobs.json"
+          echo "commit=$COMMIT" >> "$GITHUB_OUTPUT"
+      - uses: pnpm/action-setup@v4
+      - name: Rebuild and verify the candidate
         run: |
           pnpm install --frozen-lockfile --ignore-scripts
           pnpm run setup:deps
-
-      - name: Build, typecheck & static gates
-        run: |
-          pnpm run build
-          pnpm run check
-          pnpm run check:docs
-          pnpm run check:harness
-
-      - name: Run catalog & extension unit checks
-        run: |
+          pnpm run verify
           node --test mcp/catalog.test.mjs mcp/browser_task/stagehand-extension/worker.test.mjs tests/update.test.ts
-
-      - name: Pack and verify release bundle
-        id: bundle
+      - name: Pack and verify tag contents
         env:
-          INPUT_TAG: ${{ inputs.tag }}
+          COMMIT: ${{ steps.identity.outputs.commit }}
         run: |
-          RELEASE_TAG="${INPUT_TAG:-${GITHUB_REF_NAME}}"
-          node scripts/aap-bundle.mjs --release "${RELEASE_TAG}" --out dist-release
-          node scripts/aap-bundle.mjs --verify dist-release
-          echo "tag=${RELEASE_TAG}" >> "$GITHUB_OUTPUT"
+          export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          node scripts/aap-bundle.mjs --release "$TAG" --sha "$COMMIT" --out dist-release
+          node scripts/aap-bundle.mjs --verify dist-release --release "$TAG" --sha "$COMMIT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: verified-release
+          path: dist-release/
+          if-no-files-found: error
 
-      - name: Publish GitHub Release
+  publish:
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    env:
+      COMMIT: ${{ needs.verify.outputs.commit }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.verify.outputs.commit }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: actions/download-artifact@v4
+        with:
+          name: verified-release
+          path: dist-release
+      - name: Publish only missing assets after comparing every existing digest
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          TAG="${{ steps.bundle.outputs.tag }}"
-          if gh release view "${TAG}" >/dev/null 2>&1; then
-            gh release upload "${TAG}" dist-release/* --clobber
+          set -euo pipefail
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/refs%2Ftags%2F$TAG" --jq .sha)" = "$COMMIT"
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" | jq -r --arg tag "$TAG" '.[][] | select(.tag_name == $tag) | .id' > "$RUNNER_TEMP/release-id"
+          ID="$(cat "$RUNNER_TEMP/release-id")"
+          if [[ -n "$ID" ]]; then
+            gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases/$ID/assets?per_page=100" | jq 'add // []' > "$RUNNER_TEMP/assets.json"
           else
-            gh release create "${TAG}" dist-release/* \
-              --title "AAP ${TAG}" \
-              --generate-notes
+            echo '[]' > "$RUNNER_TEMP/assets.json"
+          fi
+          node scripts/release-assets.mjs assets "$RUNNER_TEMP/assets.json" > "$RUNNER_TEMP/missing"
+          mapfile -t files < "$RUNNER_TEMP/missing"
+          if [[ -z "$ID" ]]; then
+            gh release create "$TAG" --verify-tag --title "AAP $TAG" --generate-notes "${files[@]}"
+          elif (( ${#files[@]} )); then
+            gh release upload "$TAG" "${files[@]}"
           fi
