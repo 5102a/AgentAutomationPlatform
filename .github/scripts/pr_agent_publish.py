@@ -478,13 +478,21 @@ def proof(s, rid, case):
     return digest([s["repo"], s["number"], s["head"], s["base"], s["run_id"], s["run_attempt"], rid, case])
 
 
-def verify(s, current):
+def _ignore_stage(_):
+    pass
+
+
+def verify(s, current, mark=_ignore_stage):
     """Optional single bounded model call, only from the read-only review job."""
     import pr_agent_review as review
+    mark("DISCUSSION")
     view = snapshot(s)
-    candidates = cases(s, owned_threads(view, observe(view)))
+    roots = owned_threads(view, observe(view))
+    mark("CANDIDATES")
+    candidates = cases(s, roots)
     if not 1 <= len(candidates) <= 12:
         return []
+    mark("MODEL_INPUT")
     host, path, key, roles, aliases = review.config()
     _, model, effort = roles[-1]
     profile = profiles(s)["verification"]
@@ -505,8 +513,10 @@ def verify(s, current):
     data = dict(model=model, reasoning_effort=effort, stream=False, max_tokens=12288,
                 response_format=response_format,
                 messages=[dict(role="system", content=prompt), dict(role="user", content=content)])
-    answer = review.model_json(review.request(host, path, key, data, model_timeout=110),
-                               (model, aliases.get(model, model)), effort, 12288)
+    mark("MODEL_REQUEST")
+    response = review.request(host, path, key, data, model_timeout=110)
+    mark("MODEL_RESPONSE")
+    answer = review.model_json(response, (model, aliases.get(model, model)), effort, 12288)
     check(set(answer) == {"fixed"} and type(answer["fixed"]) is list
           and len(answer["fixed"]) == len(candidates)
           and all(type(v) is bool for v in answer["fixed"]), "incomplete verification")
@@ -595,11 +605,20 @@ def plan(s, findings, proofs, denied=frozenset()):
     roots = owned_threads(s, owned)
     summary = owned["summary"]
     items = list(owned["inline"].values()) + list(owned["reviews"].values()) + ([summary] if summary else [])
+    current_order = s["run_id"], s["run_attempt"]
+    fp = fingerprint(s)
+    # A later inconclusive recheck may retract a clean summary, never erase
+    # findings or create a replacement for a missing authenticated summary.
+    downgrade = (s["status"] == "pending" and not findings and not s["findings"]
+                 and "evidence" not in s and summary and same_revision(summary, s)
+                 and summary["meta"]["status"] in ("clean", "pending"))
     for row in items:
         if same_revision(row, s):
             old = row["meta"]
-            check((old["run_id"], old["run_attempt"]) <= (s["run_id"], s["run_attempt"])
-                  and (old["fingerprint"] == fingerprint(s) or old["status"] == "pending"),
+            previous = old["run_id"], old["run_attempt"]
+            consistent = old["status"] == s["status"] and old["fingerprint"] == fp
+            change = old["status"] == "pending" or (downgrade and old["status"] == "clean")
+            check(previous <= current_order and (consistent or (previous < current_order and change)),
                   "superseded or conflicting report")
     if summary:
         links = re.findall(r"#discussion_r([0-9]+)\)", summary["text"])
@@ -639,7 +658,7 @@ def plan(s, findings, proofs, denied=frozenset()):
                        body=render(s, "review", "以下问题已标注在本次变更的新增行。"))
         return "POST", pull + "/reviews", payload, "reviews", None
 
-    verified = cases(s, roots) if proofs else {}
+    verified = cases(s, roots) if proofs and s["status"] == "clean" else {}
     statuses, delegated, verified_now = [], [], set()
     for rid, row in sorted(roots.items()):
         thread = row["thread"]
@@ -686,9 +705,11 @@ def plan(s, findings, proofs, denied=frozenset()):
     if statuses:
         text += "\n\n" + "\n".join(statuses)
     text += "\n\n检查、审批和合并条件需单独核验。"
-    if (summary and same_revision(summary, s) and summary["text"] == text
+    if (summary and same_revision(summary, s)
             and all(summary["meta"][k] == s[k] for k in ("run_id", "run_attempt"))):
-        return None
+        if summary["text"] == text:
+            return None
+        check(s["status"] != "pending", "conflicting pending summary")
     payload = dict(body=render(s, "summary", text))
     if summary:
         return "PATCH", f"{pre}/issues/comments/{summary['id']}", payload, "summary", summary["id"]
@@ -865,7 +886,7 @@ def publish(s, findings, proofs):
         raise
 
 
-def run(phase):
+def run(phase, mark=_ignore_stage):
     import pr_agent_review as review
     env = os.environ
     source = Path("review.json" if phase == "verify" else "evidence/review.json")
@@ -874,13 +895,15 @@ def run(phase):
     report = json.loads(raw.decode("utf-8"), object_pairs_hook=review.unique)
     event = json.loads(Path(env["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8"), object_pairs_hook=review.unique)
     bind(report, event, env)
+    mark("LIVE_DIFF")
     pr = live(report)
     current, anchors = review.collect(report, pr) if report["status"] != "pending" else ("", {})
     findings = grouped(report, anchors)
     if phase == "verify":
         check("PR_REVIEW_SIGNING_KEY" not in env, "unexpected publisher credential")
         if report["status"] == "clean":
-            proofs = verify(report, current)
+            proofs = verify(report, current, mark)
+            mark("OUTPUT")
             with open(env["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
                 print("proofs=" + encode(proofs), file=f)
         return
@@ -892,12 +915,24 @@ def run(phase):
     publish(report, findings, proofs)
 
 
-if __name__ == "__main__":
-    sys.path.append(str(Path(__file__).resolve().parent))
+def main(phase):
+    stage = "BIND"
+
+    def mark(name):
+        nonlocal stage
+        stage = name
+
     try:
-        run(sys.argv[1])
+        run(phase, mark)
     except Exception:
-        if sys.argv[1:] == ["verify"]:
+        if phase == "verify":
+            # The bridge requires this exact warning immediately after the command group.
             print("::warning::Directed verification unavailable. Leave discussions open.")
+            print("PR_AGENT_VERIFY_STAGE=" + stage)
         else:
             sys.exit("PR publication incomplete. Reconcile the review and discussion before retrying.")
+
+
+if __name__ == "__main__":
+    sys.path.append(str(Path(__file__).resolve().parent))
+    main(sys.argv[1])

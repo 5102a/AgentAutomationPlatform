@@ -1112,6 +1112,151 @@ class Publication(unittest.TestCase):
         with self.assertRaises(ValueError):
             bot.delegated_roots(summary(prefix + "123", "pending"))
 
+    def low_confidence(self, clean):
+        rows = deepcopy(clean["role_results"])
+        rows[1].update(status="pending", reason="low_confidence", indices=[])
+        return dict(clean, run_attempt=2, status="pending", reason="low_confidence",
+                    role_results=rows, agents=clean["agents"][:1])
+
+    def test_later_pending_only_replaces_signed_clean_summary(self):
+        clean, lines, output = self.verify_cli(TimeoutError("unavailable"))
+        self.assertEqual(lines[-1], "PR_AGENT_VERIFY_STAGE=MODEL_REQUEST")
+        output.assert_not_called()
+        self.publish(clean)
+        self.assertEqual(self.actions, ["review", "summary", "reply", "update"])
+        self.assertIn("本轮未检出", self.rows["inline"][-1]["body"])
+        self.acknowledgement(clean, 2)
+        before = deepcopy(self.rows)
+        old = self.receipt(clean)
+        failed = self.low_confidence(clean)
+        # Even a fix proof from the original attempt cannot authorize any action here.
+        proofs = self.verify(clean, True)
+        self.publish(failed, proofs)
+        self.publish(failed, proofs)
+        self.assertEqual(self.actions, ["review", "summary", "reply", "update", "update"])
+        for collection in ("reviews", "inline", "threads"):
+            self.assertEqual(before[collection], self.rows[collection])
+        view = self.view(failed)
+        owned = bot.observe(view, authenticate=True)
+        current = owned["summary"]
+        self.assertEqual(current["id"], before["summary"][0]["id"])
+        self.assertEqual(current["meta"]["status"], "pending")
+        self.assertEqual(current["meta"]["run_attempt"], 2)
+        self.assertIn("置信度不足", current["text"])
+        self.assertIn("需人工复核", current["text"])
+        self.assertNotIn("双角色静态评审未发现", current["text"])
+        self.assertEqual(bot.delegated_roots(current), [])
+        new = bot.publication_digest(view, owned)
+        self.assertNotEqual(new, old)
+        self.assertEqual(self.log.getvalue().splitlines()[-1], "PR_AGENT_PUBLICATION_V1=" + new)
+        with self.assertRaises(ValueError):
+            self.publish(clean)
+        with self.assertRaises(ValueError):
+            self.publish(dict(clean, run_attempt=2))
+        altered = deepcopy(failed)
+        altered["role_results"][1]["reason"] = "model_timeout"
+        with self.assertRaises(ValueError):
+            self.publish(altered)
+        self.assertEqual(self.receipt(failed), new)
+
+    def test_pending_cannot_replace_a_findings_verdict_or_hide_partial_findings(self):
+        previous = report()
+        self.publish(previous)
+        with self.assertRaises(ValueError):
+            self.publish(self.low_confidence(report(status="clean")))
+        clean = report(NEXT, 78, "clean")
+        self.publish(clean)
+        pending = self.low_confidence(clean)
+        pending["role_results"][0].update(status="findings", indices=[0])
+        pending["evidence"] = dict(agents=pending["agents"], findings=[FINDING])
+        with self.assertRaises(ValueError):
+            self.publish(pending)
+        self.assertEqual(self.actions, ["review", "summary", "reply", "update"])
+
+    def test_pending_retracts_delegation_without_altering_signed_history(self):
+        self.publish(report())
+        clean = report(NEXT, 78, "clean")
+        self.rows["threads"][0]["viewer_can_resolve"] = False
+        self.publish(clean, self.verify(clean, True))
+        self.assertEqual(self.handoff(clean), [2])
+        before = deepcopy(self.rows["inline"])
+        failed = self.low_confidence(clean)
+        self.publish(failed)
+        self.assertEqual(self.handoff(failed), [])
+        self.assertEqual(self.rows["inline"], before)
+        self.assertNotIn("本轮已确认", self.rows["summary"][0]["body"])
+        self.assertEqual(self.actions, ["review", "summary", "reply", "update", "update"])
+
+    def test_no_downgrade_for_ambiguous_version_or_edited_summary(self):
+        self.publish(report())
+        clean = report(NEXT, 78, "clean")
+        self.publish(clean)
+        pending = self.low_confidence(clean)
+        before = deepcopy(self.rows)
+        for other in (dict(pending, run_attempt=1), dict(pending, run_id=77), report(NEXT, 79)):
+            with self.subTest(other=other), self.assertRaises(ValueError):
+                self.publish(other)
+        self.rows["summary"][0]["body"] += " changed"
+        with self.assertRaises(ValueError):
+            self.publish(pending)
+        self.rows["summary"].clear()
+        with self.assertRaises(ValueError):
+            self.publish(pending)
+        self.assertEqual(before["inline"], self.rows["inline"])
+        self.assertEqual(self.actions, ["review", "summary", "reply", "update"])
+
+    def test_equal_attempt_cannot_switch_pending_to_complete(self):
+        self.publish(report(status="pending"))
+        with self.assertRaises(ValueError):
+            self.publish(report(status="clean"))
+        self.assertEqual(self.actions, ["summary"])
+
+    def verify_cli(self, answer):
+        from unittest.mock import mock_open
+        self.publish(report())
+        clean = report(NEXT, 78, "clean")
+        raw = json.dumps(clean, ensure_ascii=False).encode()
+        e = event()
+        e["pull_request"]["head"]["sha"] = NEXT
+        env = dict(os.environ, GITHUB_EVENT_PATH="event", GITHUB_OUTPUT="outputs",
+                   GITHUB_TOKEN="dummy-token", GITHUB_RUN_ID="78", REPORT_SHA256=bot.sha256(raw).hexdigest())
+        env.pop("PR_REVIEW_SIGNING_KEY")
+        self.log.seek(0)
+        self.log.truncate()
+        settings = ("example.invalid", "/v1", "dummy-private", [("project", "example", "high")], {})
+        with patch.dict(os.environ, env, clear=True), patch.object(Path, "read_bytes", return_value=raw), \
+                patch.object(Path, "read_text", return_value=json.dumps(e)), \
+                patch.object(review, "collect", return_value=("[]", {})), \
+                patch.object(review, "config", return_value=settings), \
+                patch.object(review, "request", side_effect=[answer]) as request, \
+                patch("builtins.open", mock_open()) as output:
+            bot.main("verify")
+            request.assert_called_once()
+        return clean, self.log.getvalue().splitlines(), output
+
+    def test_verification_failure_preserves_exact_first_warning_and_safe_stage(self):
+        _, lines, output = self.verify_cli(TimeoutError("do not print any customer content"))
+        self.assertEqual(lines, [
+            "::warning::Directed verification unavailable. Leave discussions open.",
+            "PR_AGENT_VERIFY_STAGE=MODEL_REQUEST",
+        ])
+        self.assertEqual(self.warnings.getvalue(), "")
+        output.assert_not_called()
+
+    def test_invalid_verdict_has_distinct_safe_stage(self):
+        answer = dict(model="example", choices=[dict(finish_reason="stop",
+                      message=dict(role="assistant", content='{"fixed":["private"]}'))])
+        _, lines, _ = self.verify_cli(answer)
+        self.assertEqual(lines[-1], "PR_AGENT_VERIFY_STAGE=MODEL_RESPONSE")
+        self.assertNotIn("private", str(lines))
+
+    def test_negative_verdict_is_successful_empty_proof_not_unavailable(self):
+        answer = dict(model="example", choices=[dict(finish_reason="stop",
+                      message=dict(role="assistant", content='{"fixed":[false]}'))])
+        _, lines, output = self.verify_cli(answer)
+        self.assertEqual(lines, [])
+        output().write.assert_any_call("proofs=[]")
+
     def test_workflow_isolation(self):
         text = (Path(__file__).resolve().parents[1] / "workflows/pr-agent-review.yml").read_text(encoding="utf-8")
         readonly, publish = text.split("\n  publish:\n")
