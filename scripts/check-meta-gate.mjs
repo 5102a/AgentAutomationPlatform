@@ -10,6 +10,9 @@ const DEFAULT_ROOT = fileURLToPath(new URL('../', import.meta.url));
 
 const PROTECTED_GOVERNANCE_PATHS = [
   'scripts/check-harness.mjs',
+  'scripts/check-docs.mjs',
+  'scripts/aap-bundle.mjs',
+  'docs/harness.md',
   'scripts/check-meta-gate.mjs',
   '.github/CODEOWNERS',
   'docs/control-partition.md',
@@ -142,9 +145,9 @@ function collectUntrackedFiles(root) {
 
 function main() {
   const opts = parseArgs(process.argv.slice(2));
-  const diffArgs = opts.head
-    ? ['diff', '--unified=0', `${opts.base}...${opts.head}`]
-    : ['diff', '--unified=0', opts.base];
+  // Treat renames as delete/add so a move cannot hide a protected source path.
+  const range = opts.head ? `${opts.base}...${opts.head}` : opts.base;
+  const diffArgs = ['diff', '--no-ext-diff', '--no-renames', '--unified=0', range, '--'];
   const diffText = runGit(opts.root, diffArgs);
   const files = parseUnifiedDiff(diffText);
 
