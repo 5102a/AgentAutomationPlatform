@@ -1036,11 +1036,19 @@ test('isolated candidates reject conflicts, recover interrupted activation and v
   assert.equal(JSON.parse(await state()).current.sources.cli, 'v2.0.0');
   await rollbackUpdate({ env });
   const oldEntry = join(first.snapshotDir, 'platform', 'dist', 'cli', 'index.js');
+  const oldContent = await readFile(oldEntry);
   await writeFile(oldEntry, 'corrupt');
   await assert.rejects(rollbackUpdate({ env }), /快照/);
   assert.equal(await call(), 'B');
   assert.equal(await readFile(browser, 'utf8'), config);
   assert.equal((await readdir(join(updateHome, 'snapshots'))).some(name => name.startsWith('.staging-')), false);
+  await writeFile(oldEntry, oldContent);
+  const partial = { ...env, AAP_UPDATE_HOME: join(root, 'partial') };
+  await applyUpdate({ ...a, env: partial, only: ['extension'] });
+  await applyUpdate({ ...b, env: partial });
+  await assert.rejects(rollbackUpdate({ env: partial }), /缺少.*cli/);
+  assert.equal((await collectLocalVersions({ env: partial })).activeUpdate?.release, 'v2.1.0');
+
   // Exercise an existing registration with a fixture setup script, never the system host.
   const fakeMcp = join(updateHome, 'current', 'mcp', 'browser_task');
   const launcher = join(root, 'stagehand-native-host');
@@ -1057,5 +1065,8 @@ test('isolated candidates reject conflicts, recover interrupted activation and v
   const retry = await applyUpdate({ ...host, force: false });
   assert.match(retry.applied[0]!, /^native-host@/);
   assert.deepEqual((await applyUpdate({ ...host, force: false })).applied, []);
-
+  await writeFile(setup, 'process.exit(9)');
+  await assert.rejects(rollbackUpdate({ env }), /注册未完成/);
+  assert.equal(JSON.parse(await state()).current.components.nativeHostSha256, '');
+  assert.equal(await call(), 'A');
 });

@@ -1454,6 +1454,9 @@ export async function rollbackUpdate(options: {
     await snapshots.verifySnapshot(target.snapshotDir, target.release, target.gitSha);
     const rollbackManifest = await readJsonOptional<ReleaseManifest>(join(target.snapshotDir, 'release-manifest.json'));
     const sources = await snapshots.sourceSnapshots(updateHome, target);
+    for (const key of ['cli', 'mcp', 'extension', 'skill'] as const) {
+      if (state.current.sources?.[key] && !sources[key]) throw new Error(`回滚快照缺少已安装组件 ${key} 的来源。`);
+    }
     const platform = sources.cli?.dir ?? target.snapshotDir;
     await snapshots.checkpoint(updateHome, sources.skill?.manifest ?? rollbackManifest, new Set(ALL_UPDATE_COMPONENTS));
     const extSnapshot = join(sources.extension?.dir ?? target.snapshotDir, 'extensions', 'stagehand');
@@ -1490,7 +1493,11 @@ export async function rollbackUpdate(options: {
     const nextState: UpdateState = {
       schemaVersion: 1,
       minReaderVersion: 1,
-      current: { ...target, ...(cliBinPath ? { cliBinPath } : {}), updatedAt: new Date().toISOString() },
+      current: {
+        ...target, components: { ...target.components, nativeHostSha256: '' },
+        ...(cliBinPath ? { cliBinPath, cliShimSha256: await sha256File(cliBinPath) } : {}),
+        updatedAt: new Date().toISOString(),
+      },
       previous: state.current,
     };
     await writeUpdateState(updateHome, nextState, state, env);
@@ -1501,9 +1508,19 @@ export async function rollbackUpdate(options: {
     const currentNativeSetup = join(updateHome, 'current', 'mcp', 'browser_task', 'setup-stagehand-native.mjs');
     const browserConfig = resolveBrowserConfigPath(env);
     let nativeHostSetupRan = false;
-    if (await pathExists(currentNativeSetup) && await pathExists(browserConfig)) {
-      nativeHostSetupRan = await exec(process.execPath, [currentNativeSetup, '--all'], { cwd: dirname(currentNativeSetup), env: { ...env, AAP_BROWSER_TASK_CONFIG: browserConfig }, windowsHide: true, timeout: 30000 })
-        .then(() => true, () => false);
+    const launcher = join(dirname(browserConfig), 'stagehand-native-host', 'launcher.txt');
+    if (await pathExists(launcher)) {
+      try {
+        const nativeHostSha256 = await sha256NormalizedTextFile(join(dirname(currentNativeSetup), 'stagehand-native-host.mjs'));
+        await exec(process.execPath, [currentNativeSetup, '--all'], {
+          cwd: dirname(currentNativeSetup), env: { ...env, AAP_BROWSER_TASK_CONFIG: browserConfig }, windowsHide: true, timeout: 30000,
+        });
+        const components = { ...target.components, nativeHostSha256 };
+        await writeUpdateState(updateHome, { ...nextState, current: { ...nextState.current, components } }, nextState, env);
+        nativeHostSetupRan = true;
+      } catch (error) {
+        throw new Error('本地回滚已提交，Native Host 注册未完成。' + String(error), { cause: error });
+      }
     }
     if (extensionRolledBack || nativeHostSetupRan) {
       extensionReloads = await triggerExtensionReloads(env, options.fetchImpl, {
