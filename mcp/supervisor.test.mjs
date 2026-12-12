@@ -576,14 +576,17 @@ rl.on('line', line => {
 });
 `);
     await switchDirLink(v3Dir, currentLink);
-    await writeFile(generationFile, JSON.stringify({ release: 'v3', generation: 'p0-gen-3' }));
+    // The link change already identifies v3. A separate generation write could give
+    // the watcher and the request two different fingerprints for the same worker.
     // Immediate call hits rollback to v2 because v3 failed boot #1 and was blacklisted
     const rolledBack = await req('tools/call', { name: 'ping', arguments: {} });
     assert.equal(JSON.parse(rolledBack.content[0].text).version, 'v2-reloaded');
+    assert.equal(await readFile(v3Marker, 'utf8'), '1', 'the first failed worker must stay quarantined');
     // Wait for 250ms badFingerprints TTL to expire, then call again -> v3 is retried and succeeds!
     await new Promise(r => setTimeout(r, 350));
     const afterTtl = await req('tools/call', { name: 'ping', arguments: {} });
     assert.equal(JSON.parse(afterTtl.content[0].text).version, 'v3-ttl-ok');
+    assert.equal(await readFile(v3Marker, 'utf8'), '2', 'retry the same worker exactly once after expiry');
   } finally {
     try { child.stdin.end(); } catch {}
     await new Promise(resolveExit => {
