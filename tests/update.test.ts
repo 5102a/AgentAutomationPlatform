@@ -78,7 +78,7 @@ test('packBundle + verifyBundle：打包、校验并拦截篡改资产', async (
   try {
     const { packBundle, verifyBundle } = await import('../scripts/aap-bundle.mjs') as {
       packBundle(opts: { root: string; outDir: string; releaseTag: string }): Promise<{ manifest: ReleaseManifest }>;
-      verifyBundle(dir: string): Promise<{ ok: boolean; verifiedAssets: number }>;
+      verifyBundle(dir: string, expected?: { release?: string; gitSha?: string }): Promise<{ ok: boolean; verifiedAssets: number }>;
     };
     const { manifest } = await packBundle({ root: REPO_ROOT, outDir: bundleDir, releaseTag: 'v9.9.9-test' });
     assert.equal(manifest.release, 'v9.9.9-test');
@@ -90,6 +90,8 @@ test('packBundle + verifyBundle：打包、校验并拦截篡改资产', async (
     const verified = await verifyBundle(bundleDir);
     assert.equal(verified.ok, true);
     assert.ok(verified.verifiedAssets >= 4);
+    await assert.rejects(verifyBundle(bundleDir, { release: 'v2.0.0' }), /标签/);
+    await assert.rejects(verifyBundle(bundleDir, { gitSha: 'f'.repeat(40) }), /提交/);
 
     // 篡改扩展资产字节后，verifyBundle 必须 fail-closed
     const extAssetPath = join(bundleDir, manifest.components.extension.stagehand.asset);

@@ -49,12 +49,15 @@ export async function sha256NormalizedTextFile(filePath) {
 }
 
 async function resolveGitSha(root, explicitSha) {
-  if (explicitSha) return explicitSha;
+  if (explicitSha && !/^[a-f0-9]{40}$/.test(explicitSha)) throw new Error('源提交格式无效。');
   try {
     const { stdout } = await exec('git', ['rev-parse', 'HEAD'], { cwd: root, windowsHide: true, timeout: 10000 });
-    return stdout.trim();
-  } catch {
-    return '0'.repeat(40);
+    const actual = stdout.trim();
+    if (explicitSha && explicitSha !== actual) throw new Error('指定提交与检出提交不符。');
+    return actual;
+  } catch (error) {
+    if (explicitSha && !error.code) throw error;
+    return explicitSha ?? '0'.repeat(40);
   }
 }
 
@@ -69,7 +72,9 @@ async function resolveTarBinary() {
 async function createTarGz(sourceDir, outFile) {
   await mkdir(dirname(outFile), { recursive: true });
   const tarBin = await resolveTarBinary();
-  await exec(tarBin, ['-czf', outFile, '-C', sourceDir, '.'], { windowsHide: true, timeout: 120000 });
+  const stable = process.platform === 'linux' && process.env.SOURCE_DATE_EPOCH
+    ? ['--sort=name', '--mtime=@' + process.env.SOURCE_DATE_EPOCH, '--owner=0', '--group=0', '--numeric-owner'] : [];
+  await exec(tarBin, [...stable, '-czf', outFile, '-C', sourceDir, '.'], { windowsHide: true, timeout: 120000 });
   const info = await stat(outFile);
   return {
     bytes: info.size,
@@ -235,7 +240,7 @@ export async function packBundle({ root = DEFAULT_ROOT, outDir, releaseTag, gitS
       minReaderVersion: 1,
       release,
       gitSha: sha,
-      createdAt: new Date().toISOString(),
+      createdAt: new Date(process.env.SOURCE_DATE_EPOCH ? Number(process.env.SOURCE_DATE_EPOCH) * 1000 : Date.now()).toISOString(),
       node: pkg.engines?.node ?? '>=22.18.0',
       components: {
         cli: {
@@ -273,16 +278,18 @@ export async function packBundle({ root = DEFAULT_ROOT, outDir, releaseTag, gitS
 /**
  * 校验 Release 产物目录中的 release-manifest.json 及全部资产文件的大小与 SHA-256。
  */
-export async function verifyBundle(bundleDir) {
+export async function verifyBundle(bundleDir, { release, gitSha } = {}) {
   const dir = resolve(bundleDir);
   const manifestPath = join(dir, 'release-manifest.json');
   const manifest = JSON.parse(await readFile(manifestPath, 'utf8'));
   if (!manifest || manifest.schemaVersion !== 1 || (manifest.minReaderVersion ?? 1) > 1 || !manifest.components) {
     throw new Error('release-manifest.json 格式无效或 schemaVersion 不受支持。');
   }
+  if (release && manifest.release !== release) throw new Error('发行标签与清单不符。');
+  if (gitSha && manifest.gitSha !== gitSha) throw new Error('源提交与清单不符。');
   const assets = [];
   const collectAsset = (label, item) => {
-    if (!item || typeof item.asset !== 'string' || !DIGEST.test(item.sha256 ?? '') || !Number.isSafeInteger(item.bytes)) {
+    if (!item || !/^[A-Za-z0-9_][A-Za-z0-9._-]*\.tar\.gz$/.test(item.asset ?? '') || !DIGEST.test(item.sha256 ?? '') || !Number.isSafeInteger(item.bytes) || item.bytes <= 0) {
       throw new Error(`release-manifest.json 组件 ${label} 元数据无效。`);
     }
     assets.push({ label, ...item });
@@ -341,7 +348,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   try {
     const args = parseCliArgs(process.argv.slice(2));
     if (args.verify) {
-      const result = await verifyBundle(args.verify);
+      const result = await verifyBundle(args.verify, { release: args.release, gitSha: args.sha });
       console.log(JSON.stringify(result, null, 2));
     } else {
       const { manifestPath, manifest } = await packBundle({
