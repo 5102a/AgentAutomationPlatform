@@ -73,17 +73,25 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Build and exercise isolated Windows fixtures
-        shell: pwsh
-        env:
-          AAP_DATA_DIR: ${{ runner.temp }}/aap-windows-tests
-          AAP_SKIP_GLOBAL_BIN: '1'
+      - name: Build CLI
         run: |
-          $ErrorActionPreference = 'Stop'
-          $env:AAP_PYTHONW = (Get-Command pythonw.exe -CommandType Application).Source
           pnpm install --frozen-lockfile --ignore-scripts
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           pnpm run build
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          node --test tests/windows-tree.test.ts tests/update.test.ts
+      - name: Test process-tree timeout and cancellation
+        run: |
+          $env:AAP_PYTHONW = (Get-Command pythonw.exe -CommandType Application).Source
+          node --test tests/windows-tree.test.ts
+      - name: Exercise isolated updater and self-rewriting shim
+        env:
+          AAP_DATA_DIR: ${{ runner.temp }}/aap-windows-tests
+          AAP_SKIP_GLOBAL_BIN: '1'
+          GH_CONFIG_DIR: ${{ runner.temp }}/aap-gh
+          GH_PROMPT_DISABLED: '1'
+          GIT_CONFIG_GLOBAL: ${{ runner.temp }}/empty.gitconfig
+          GIT_CONFIG_NOSYSTEM: '1'
+          GIT_TERMINAL_PROMPT: '0'
+          GCM_INTERACTIVE: never
+        run: |
+          node --test --test-timeout=120000 tests/update.test.ts
           exit $LASTEXITCODE
