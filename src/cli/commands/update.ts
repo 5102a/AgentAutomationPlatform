@@ -176,7 +176,7 @@ export async function runUpdateCommand(
     skipBuild,
     env: ctx.env,
   });
-  if (!dryRun) {
+  if (!dryRun && result.applied.length > 0) {
     await loadSharedModule<TraceEngineModule>('trace-engine.mjs', ctx.env)
       .then(mod => mod.appendRuntimeEvent({
         component: 'cli_update',

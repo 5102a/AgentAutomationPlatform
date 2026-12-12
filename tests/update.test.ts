@@ -205,6 +205,12 @@ test('GitHub Releases 更新闭环：check -> apply -> 扩展自动重载 -> rol
       };
     };
 
+    if (url.pathname.includes('/commits/')) {
+      const ref = decodeURIComponent(url.pathname.split('/commits/')[1]!);
+      const item = releases.get(ref.replace(/^refs\/tags\//, ''));
+      res.writeHead(item ? 200 : 404).end(JSON.stringify({ sha: item?.manifest.gitSha }));
+      return;
+    }
     if (url.pathname === '/repos/5102a/AgentAutomationPlatform/releases/latest') {
       res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(renderRelease('v1.0.2', v2.manifest)));
       return;
@@ -468,6 +474,7 @@ test('GitHub Releases 更新闭环：check -> apply -> 扩展自动重载 -> rol
       fetchImpl: (async (url: string | URL | Request, init?: RequestInit) => {
         const auth = String((init?.headers as Record<string, string> | undefined)?.Authorization ?? '');
         const href = String(url);
+        if (href.includes('/commits/')) return Response.json({ sha: v2.manifest.gitSha });
         if (href.includes('/releases/tags/')) {
           seenAuths.push(auth);
           if (auth === 'Bearer bad-pat-token') {
@@ -911,3 +918,106 @@ test('Wave 4 corner-case audit: pruneOldSnapshots protects live pointers, doctor
 
 
 
+
+test('release identity binds requested tag, returned tag and source commit', async () => {
+  const tag = 'v2.0.0';
+  const sha = 'a'.repeat(40);
+  const query = (requested: string, returned: string, release: string, commit: string) => fetchGitHubRelease({
+    repo: 'example/aap', version: requested, apiBaseUrl: 'https://fixture.invalid',
+    env: { AAP_GITHUB_TOKEN: 'fixture' },
+    fetchImpl: async url => {
+      if (String(url).includes('/commits/')) return Response.json({ sha });
+      if (String(url).includes('/releases/')) return Response.json({ tag_name: returned,
+        assets: [{ name: 'release-manifest.json', url: 'https://fixture.invalid/manifest' }] });
+      return Response.json({ schemaVersion: 1, components: {}, release, gitSha: commit });
+    },
+  });
+  await assert.rejects(query('v1.0.0', tag, tag, sha), /标签/);
+  await assert.rejects(query(tag, tag, 'v1.0.0', sha), /标签/);
+  await assert.rejects(query(tag, tag, tag, 'b'.repeat(40)), /提交/);
+});
+
+test('isolated candidates reject conflicts, recover interrupted activation and verify rollback contents', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'aap-candidates-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const updateHome = join(root, 'updates');
+  const browser = join(root, 'local.json');
+  const env = { ...process.env, AAP_DATA_DIR: root, AAP_UPDATE_HOME: updateHome, AAP_SKIP_GLOBAL_BIN: '1',
+    AAP_BROWSER_TASK_CONFIG: browser };
+  const config = JSON.stringify({ browserProviders: [], sentinel: 'preserve' });
+  await writeFile(browser, config);
+  const { packBundle } = await import('../scripts/aap-bundle.mjs');
+  const candidate = async (release: string, version: string, message: string) => {
+    const repo = join(root, release);
+    const outDir = join(repo, 'bundle');
+    const extension = join(repo, 'mcp', 'browser_task', 'stagehand-extension');
+    await mkdir(extension, { recursive: true });
+    await mkdir(join(repo, 'dist', 'cli'), { recursive: true });
+    await mkdir(join(repo, 'mcp', 'shared'), { recursive: true });
+    await mkdir(join(repo, 'scripts'));
+    await writeFile(join(repo, 'scripts', 'windows.pyw'), '# fixture');
+    await writeFile(join(repo, 'package.json'), JSON.stringify({ version }));
+    await writeFile(join(repo, 'dist', 'cli', 'index.js'), 'console.log(' + JSON.stringify(message) + ')');
+    await writeFile(join(repo, 'mcp', 'browser_task', 'stagehand-native-host.mjs'), '// fixture');
+    await writeFile(join(extension, 'manifest.json'), await readFile(join(REPO_ROOT, 'mcp/browser_task/stagehand-extension/manifest.json')));
+    const { manifestPath } = await packBundle({ root: repo, outDir, releaseTag: release, gitSha: 'c'.repeat(40) });
+    return { manifestPath, env, only: ['cli'] as const };
+  };
+  const a = await candidate('v2.0.0', '1.0.0', 'A');
+  const b = await candidate('v2.1.0', '1.1.0', 'B');
+  const conflict = await candidate('v2.0.1', '1.0.0', 'conflict');
+  const first = await applyUpdate(a);
+  const entry = join(updateHome, 'current', 'platform', 'dist', 'cli', 'index.js');
+  const call = async () => (await execFileAsync(process.execPath, [entry], { windowsHide: true, env })).stdout.trim();
+  const state = () => readFile(join(updateHome, 'state.json'), 'utf8');
+  const active = await state();
+  assert.equal(await call(), 'A');
+  assert.equal(first.plan[0]?.toVersion, '1.0.0');
+  assert.deepEqual((await applyUpdate(a)).applied, []);
+  assert.equal(await state(), active);
+  await assert.rejects(applyUpdate(conflict), /同版/);
+  await assert.rejects(applyUpdate({ ...a, version: 'v9.0.0' }), /标签/);
+
+  // The pointer switches before the shim is inspected. Inject a failure at that boundary.
+  const shim = first.cliBinPath!;
+  const shimBody = await readFile(shim);
+  await rm(shim);
+  await mkdir(shim);
+  await assert.rejects(applyUpdate(b));
+  assert.equal(await realpath(join(updateHome, 'current', 'platform')), await realpath(join(first.snapshotDir, 'platform')));
+  assert.equal(await state(), active);
+  assert.equal(await readFile(browser, 'utf8'), config);
+  assert.equal(await call(), 'A');
+  await rm(shim, { recursive: true });
+  await writeFile(shim, shimBody, { mode: 0o755 });
+  // Simulate process death after switching the fixed pointer, before committing state.json.
+  const crash = [
+    "import { checkpoint } from " + JSON.stringify(new URL('../mcp/shared/update-snapshot.mjs', import.meta.url).href),
+    "import { switchPlatformAndInstallShim } from " + JSON.stringify(new URL('../src/cli/update-engine.ts', import.meta.url).href),
+    "const [home, snap] = process.argv.slice(1)",
+    "await checkpoint(home, {}, new Set(['cli']))",
+    "await switchPlatformAndInstallShim(home, snap)",
+    "process.exit(73)",
+  ].join(';\n');
+  await assert.rejects(execFileAsync(process.execPath, ['--input-type=module', '-e', crash, updateHome,
+    join(updateHome, 'snapshots', 'v2.1.0')], { windowsHide: true, env }), { code: 73 });
+  assert.equal(await call(), 'B');
+  assert.equal(await state(), active);
+  assert.deepEqual((await applyUpdate(a)).applied, []);
+  assert.equal(await call(), 'A');
+  assert.equal(await state(), active);
+  assert.equal(await readFile(browser, 'utf8'), config);
+  assert.ok(!(await readdir(updateHome)).includes('.activation'));
+
+  await applyUpdate(b);
+  assert.equal(await call(), 'B');
+  await rollbackUpdate({ env });
+  assert.equal(await call(), 'A');
+  await rollbackUpdate({ env });
+  const oldEntry = join(first.snapshotDir, 'platform', 'dist', 'cli', 'index.js');
+  await writeFile(oldEntry, 'corrupt');
+  await assert.rejects(rollbackUpdate({ env }), /快照/);
+  assert.equal(await call(), 'B');
+  assert.equal(await readFile(browser, 'utf8'), config);
+  assert.equal((await readdir(join(updateHome, 'snapshots'))).some(name => name.startsWith('.staging-')), false);
+});

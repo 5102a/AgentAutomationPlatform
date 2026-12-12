@@ -1,0 +1,173 @@
+// Immutable payload receipts and local activation recovery. Callers hold the update lease.
+import { createHash } from 'node:crypto';
+import { cp, lstat, mkdir, mkdtemp, readFile, readdir, readlink, rename, rm, symlink } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
+import { atomicWriteJson } from './atomic-fs.mjs';
+
+const namePattern = /^[A-Za-z0-9_][A-Za-z0-9_.-]*$/;
+const json = async path => JSON.parse(await readFile(path, 'utf8'));
+const info = path => lstat(path).catch(error => {
+  if (error.code !== 'ENOENT') throw error;
+  return null;
+});
+
+export function validateManifest(manifest, tag) {
+  if (manifest?.schemaVersion !== 1 || (manifest.minReaderVersion ?? 1) > 1 ||
+      !namePattern.test(manifest.release ?? '') || (tag && manifest.release !== tag)) {
+    throw new Error('发行清单格式或标签不符。');
+  }
+  if (!/^[a-f0-9]{40}$/.test(manifest.gitSha)) throw new Error('发行提交无效。');
+  const c = manifest.components;
+  for (const group of [c.mcp, c.extension, c.skill]) {
+    for (const key of Object.keys(group)) if (!namePattern.test(key)) throw new Error('组件名无效。');
+  }
+  for (const { dir, entry } of Object.values(c.mcp)) {
+    if (!namePattern.test(dir ?? '') || !namePattern.test(entry ?? '')) throw new Error('MCP 组件路径无效。');
+  }
+  for (const entry of [c.cli, ...Object.values(c.mcp), ...Object.values(c.extension), ...Object.values(c.skill)]) {
+    if (entry.asset === '' && entry === c.cli && entry.bytes === 0) continue; // local --only
+    if (!namePattern.test(entry.asset ?? '') || !/^[a-f0-9]{64}$/.test(entry.sha256) ||
+        !Number.isSafeInteger(entry.bytes) || entry.bytes <= 0 || !entry.version) throw new Error('发行资产元数据无效。');
+  }
+}
+
+// Archive timestamps and entry order do not identify component content.
+async function digest(root) {
+  const hash = createHash('sha256');
+  async function visit(dir, prefix) {
+    for (const name of (await readdir(dir)).sort()) {
+      const file = join(dir, name);
+      const stat = await lstat(file);
+      const rel = prefix + name;
+      if (stat.isDirectory()) await visit(file, rel + '/');
+      else if (stat.isFile()) hash.update(JSON.stringify([rel, stat.size])).update(await readFile(file));
+      else if (stat.isSymbolicLink()) hash.update(JSON.stringify([rel, await readlink(file)]));
+      else throw new Error('快照含不支持的文件类型');
+    }
+  }
+  await visit(root, '');
+  return hash.digest('hex');
+}
+
+function components(c) {
+  return [
+    ['platform', c.cli, 'package.json', 'dist/cli/index.js'],
+    ...Object.entries(c.mcp).map(([key, item]) => ['mcp/' + key, item, 'mcp/' + item.dir + '/mcp.json', 'mcp/' + item.dir + '/' + item.entry]),
+    ...Object.entries(c.extension).map(([key, item]) => ['extensions/' + key, item, 'manifest.json']),
+    ...Object.entries(c.skill).map(([key, item]) => ['skills/' + key, item, 'skill.json', 'SKILL.md']),
+  ];
+}
+
+async function inspect(dir, manifest) {
+  const hashes = {};
+  for (const [key, entry, metadata, executable] of components(manifest.components)) {
+    const root = join(dir, key);
+    if (!await info(root)) continue;
+    if ((await json(join(root, metadata))).version !== entry.version ||
+        (executable && !(await info(join(root, executable)))?.isFile())) {
+      throw new Error('快照组件版本或入口不符：' + key);
+    }
+    hashes[key] = await digest(root);
+  }
+  return hashes;
+}
+
+export async function verifySnapshot(dir, release, gitSha) {
+  const manifest = await json(join(dir, 'release-manifest.json'));
+  validateManifest(manifest, release);
+  const receipt = await json(join(dir, 'integrity.json'));
+  if (manifest.gitSha !== gitSha || receipt.manifest !== JSON.stringify(manifest) ||
+      JSON.stringify(receipt.hashes) !== JSON.stringify(await inspect(dir, manifest))) {
+    throw new Error('快照完整性校验失败：' + release);
+  }
+  return receipt.hashes;
+}
+
+export async function sealCandidate(dir, manifest, previous, immutable) {
+  const hashes = await inspect(dir, manifest);
+  if (immutable && previous) {
+    const old = await verifySnapshot(previous.snapshotDir, previous.release, previous.gitSha);
+    const versions = new Map(components((await json(join(previous.snapshotDir, 'release-manifest.json'))).components)
+      .map(([key, item]) => [key, item.version]));
+    for (const [key, item] of components(manifest.components)) {
+      if (hashes[key] && old[key] && versions.get(key) === item.version && hashes[key] !== old[key]) {
+        throw new Error('同版组件内容冲突：' + key + '@' + item.version);
+      }
+    }
+  }
+  await atomicWriteJson(join(dir, 'integrity.json'), { manifest: JSON.stringify(manifest), hashes }, { backupLastGood: false });
+  return hashes;
+}
+
+// Back up the fixed paths only. Never follow a junction into a versioned package.
+async function copyTree(from, to) {
+  const stat = await lstat(from);
+  if (stat.isSymbolicLink()) {
+    await symlink(await readlink(from), to, process.platform === 'win32' ? 'junction' : 'dir');
+  } else if (stat.isDirectory()) {
+    await mkdir(to, { recursive: true });
+    for (const child of await readdir(from)) await copyTree(join(from, child), join(to, child));
+  } else {
+    await cp(from, to);
+  }
+}
+
+function activationPaths(c, selected) {
+  const paths = [];
+  if (selected.has('cli')) paths.push('current/platform', process.platform === 'win32' ? 'bin/aap.cmd' : 'bin/aap');
+  if (selected.has('extension')) paths.push('extensions/stagehand/current');
+  if (selected.has('skill')) for (const key of Object.keys(c.skill)) paths.push('skills/' + key + '/current');
+  if (selected.has('mcp')) paths.push('current/mcp');
+  return paths;
+}
+
+export async function checkpoint(home, manifest, selected) {
+  const dir = await mkdtemp(join(home, '.prepare-'));
+  const paths = activationPaths(manifest.components, selected);
+  const existing = [];
+  try {
+    for (const [i, path] of paths.entries()) {
+      const present = Boolean(await info(join(home, path)));
+      existing.push(present);
+      if (present) await copyTree(join(home, path), join(dir, String(i)));
+    }
+    const state = await readState(home);
+    await atomicWriteJson(join(dir, 'pending.json'), { paths, existing, state }, { backupLastGood: false });
+    await rename(dir, join(home, '.activation'));
+  } catch (error) {
+    await rm(dir, { recursive: true, force: true });
+    throw error;
+  }
+}
+
+const readState = async home => {
+  const path = join(home, 'state.json');
+  return await info(path) ? readFile(path, 'utf8') : null;
+};
+
+// state.json is the commit point. A later lease holder may finish recovery after process termination.
+export async function recover(home) {
+  const dir = join(home, '.activation');
+  if (!await info(dir)) return;
+  const pending = join(dir, 'pending.json');
+  if (!(await info(dir)).isDirectory() || !await info(pending)) throw new Error('激活检查点不完整。');
+  const { paths, existing, state } = await json(pending);
+  for (const [i, path] of paths.entries()) {
+    if (!/^(?:current\/(?:platform|mcp)|bin\/aap(?:\.cmd)?|extensions\/stagehand\/current|skills\/[A-Za-z0-9_][A-Za-z0-9_.-]*\/current)$/.test(path) ||
+        existing[i] !== Boolean(await info(join(dir, String(i))))) throw new Error('激活恢复路径或备份无效。');
+  }
+  if (state === await readState(home)) {
+    for (const [i, path] of paths.entries()) {
+      const target = join(home, path);
+      const saved = join(dir, String(i));
+      await rm(target, { recursive: true, force: true, maxRetries: 4 });
+      if (existing[i]) {
+        await mkdir(dirname(target), { recursive: true });
+        await copyTree(saved, target);
+      }
+    }
+  }
+  const retired = await mkdtemp(join(home, '.retired-'));
+  await rename(dir, join(retired, 'activation'));
+  await rm(retired, { recursive: true, force: true, maxRetries: 4 });
+}
