@@ -135,17 +135,18 @@ function environmentOwned(pathname) {
   return name === '.env' || name.startsWith('.env.');
 }
 
-async function walk(directory, accept, found = []) {
+async function walk(directory, accept, found = [], strict = false) {
   let entries;
   try {
     entries = await readdir(directory, { withFileTypes: true });
-  } catch {
+  } catch (error) {
+    if (strict) throw error;
     return found;
   }
   for (const entry of entries) {
     if (SKIP_DIRECTORIES.has(entry.name)) continue;
     const path = join(directory, entry.name);
-    if (entry.isDirectory()) await walk(path, accept, found);
+    if (entry.isDirectory()) await walk(path, accept, found, strict);
     else if (entry.isFile() && accept(entry.name)) found.push(path);
   }
   return found;
@@ -678,7 +679,7 @@ async function checkAntiEvalOverfittingRedlines(root, report) {
 async function checkTestInventory(root, report) {
   const { scripts } = JSON.parse(await readFile(join(root, 'package.json'), 'utf8'));
   const testFile = /\.(?:test|spec)\.[cm]?[jt]s$/i;
-  const files = new Set((await walk(root, name => testFile.test(name))).map(file => shownPath(root, file)));
+  const files = new Set((await walk(root, name => testFile.test(name), [], true)).map(file => shownPath(root, file)));
   const manual = new Map([
     ['mcp/browser_task/test/browser-task.e2e.test.mjs', 'test:browser-mcp'],
     ['mcp/computer_use/test/computer-task.e2e.test.mjs', 'test:computer-mcp'],
@@ -688,7 +689,7 @@ async function checkTestInventory(root, report) {
   const declared = new Map();
   for (const suite of ['test', 'test:mcp-unit', 'test:browser-mcp', 'test:computer-mcp']) {
     const command = scripts[suite] ?? '';
-    const prefix = suite === 'test:mcp-unit' ? 'node scripts/check-modules.mjs && node --test '
+    const prefix = suite === 'test:mcp-unit' ? 'node scripts/check-modules.mjs && node --test --test-concurrency=4 '
       : suite === 'test' ? 'node scripts/run-node-test.mjs ' : 'node scripts/run-node-test.mjs --test-force-exit ';
     if (!command.startsWith(prefix)) {
       report(suite + ' 缺少显式测试入口');
@@ -707,11 +708,13 @@ async function checkTestInventory(root, report) {
   for (const file of files) if (!declared.has(file)) report('未归类测试：' + file);
   for (const file of manual.keys()) if (!files.has(file)) report('手工测试不存在：' + file);
   if (declared.get('tests/windows-tree.test.ts') !== 'test') report('Windows 进程树回归必须保留在 test');
-  const verify = scripts.verify.split(/\s*&&\s*/);
-  for (const step of ['pnpm test', 'pnpm run test:mcp-unit']) {
-    if (!verify.includes(step)) report('verify 缺少 ' + step);
+  const verify = scripts.verify
+    .split(/\s*&&\s*/);
+  const expected = ['pnpm run check:node', 'pnpm run build', 'pnpm run check', 'pnpm run check:docs',
+    'pnpm run check:harness', 'pnpm test', 'pnpm run test:mcp-unit'];
+  if (verify.length !== expected.length || verify.some((step, i) => step !== expected[i])) {
+    report('verify 仅允许既定静态检查和默认测试，禁止直接运行手工测试');
   }
-  if (/test:(browser|computer)-mcp/.test(scripts.verify)) report('verify 禁止调用手工浏览器或桌面测试');
   return files.size;
 }
 

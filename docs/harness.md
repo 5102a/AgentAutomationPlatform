@@ -49,7 +49,7 @@ pnpm run verify
 
 | 类别 | 入口与范围 |
 | --- | --- |
-| 默认 | `pnpm test` 覆盖 CLI、Harness、Trace 和更新，`pnpm run test:mcp-unit` 包含模拟页面导航及 MCP 单测。两项都由 `verify` 执行。 |
+| 默认 | `pnpm test` 覆盖 CLI、Harness、Trace 和更新，`pnpm run test:mcp-unit` 包含模拟页面导航及 MCP 单测。两项都由 `verify` 执行。MCP 单测并行文件数上限为 4，避免大量并发启动挤占模拟 Helper 的响应时间。 |
 | 平台限定 | 默认清单保留 `tests/windows-tree.test.ts` 及 `tests/update.test.ts` 的 Windows 垫片用例。非 Windows 跳过相应场景。Windows 需要 pythonw 和 cmd。 |
 | 手工浏览器 | `test:browser-mcp` 单列 browser-task.e2e，需独立配对环境。 |
 | 手工桌面 | `test:computer-mcp` 单列 computer-task.e2e、windows-helper 和 video-recorder，需独占可用的图形桌面及相应系统组件。 |

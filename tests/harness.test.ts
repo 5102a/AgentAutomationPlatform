@@ -245,12 +245,14 @@ test('guardrail detects unclassified tests without running them and keeps manual
     const packagePath = join(folder, 'package.json');
     const pkg = JSON.parse(await readFile(packagePath, 'utf8'));
     const manual = 'mcp/computer_use/test/windows-helper.test.mjs';
+    pkg.scripts.verify += ' && node --test ' + manual;
     pkg.scripts.test += ' ' + manual;
     pkg.scripts['test:computer-mcp'] = pkg.scripts['test:computer-mcp'].replace(manual, '');
     pkg.scripts['test:mcp-unit'] += ' tests/missing.test.ts tests/cli.test.ts';
     await writeFile(packagePath, JSON.stringify(pkg));
     const mixed = await runHarness(folder);
     assert.notEqual(mixed.code, 0, mixed.output);
+    assert.match(mixed.output, /verify.*手工/);
     assert.match(mixed.output, /手工.*windows-helper/);
     assert.match(mixed.output, /不存在.*missing\.test/);
     assert.match(mixed.output, /重复.*cli\.test/);
