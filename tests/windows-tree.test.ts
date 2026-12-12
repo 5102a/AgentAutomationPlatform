@@ -70,13 +70,13 @@ const child = spawn(process.execPath, [process.argv[2], process.argv[4]], {
   detached: false, windowsHide: true, stdio: 'ignore',
 });
 writeFileSync(process.argv[3], JSON.stringify([process.pid, child.pid]));
-setInterval(() => {}, 1000);
+setTimeout(() => process.exit(1), 30000);
 `;
 
 const childSource = `
 const { writeFileSync } = require('node:fs');
 writeFileSync(process.argv[2], String(process.pid));
-setInterval(() => {}, 1000);
+setTimeout(() => process.exit(1), 30000);
 `;
 
 async function resolveWindowsPythonw(): Promise<string> {
