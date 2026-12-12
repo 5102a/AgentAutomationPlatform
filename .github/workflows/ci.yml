@@ -22,7 +22,18 @@ jobs:
         uses: actions/checkout@v4
         with:
           persist-credentials: false
-          fetch-depth: ${{ github.event_name == 'pull_request' && 0 || 1 }}
+          fetch-depth: 0
+
+      - name: Meta-gate check (PR governance & anti-bypass)
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          git cat-file -e "$HEAD_SHA^{commit}"
+          git show "$BASE_SHA:scripts/check-meta-gate.mjs" > "$RUNNER_TEMP/base-meta-gate.mjs"
+          node "$RUNNER_TEMP/base-meta-gate.mjs" --root "$GITHUB_WORKSPACE" --base "$BASE_SHA" --head "$HEAD_SHA"
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
@@ -42,10 +53,6 @@ jobs:
         run: |
           npm --prefix mcp/browser_task audit --omit=dev --audit-level=high
           npm --prefix mcp/computer_use audit --omit=dev --audit-level=high
-
-      - name: Meta-gate check (PR governance & anti-bypass)
-        if: github.event_name == 'pull_request'
-        run: node scripts/check-meta-gate.mjs --base "origin/${{ github.base_ref }}"
 
       - name: Run unified verification suite
         run: pnpm run verify
