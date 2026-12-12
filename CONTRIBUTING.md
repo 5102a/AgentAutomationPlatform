@@ -40,3 +40,9 @@ Keep [English](README.md) and [Simplified Chinese](README.zh-CN.md) instructions
 3. Run affected manual suites separately. `pnpm run test:browser-mcp` needs an isolated paired browser. `pnpm run test:computer-mcp` needs a dedicated graphical desktop and permissions. Keep real accounts and shared input out of tests.
 4. Push with `git push -u origin HEAD` and open a draft PR against the project’s `main` with scope, commands, outcomes and remaining gaps. For failures include the first failing step, platform, minimal reproduction and sanitized error. Mark unrun checks explicitly.
 5. [CI](.github/workflows/ci.yml) requires the Ubuntu Node 22 and 24 jobs, including production dependency audits. Verify Windows results separately for platform changes. Sync with current `main`, resolve review threads and obtain required code-owner approval before merging. Check the merged commit on `main`. Releases are separate.
+
+## Respond to automated reviews
+
+For the maintainer’s own same-repository PRs, the [review workflow](.github/workflows/pr-agent-review.yml) checks the public diff for correctness, session isolation and recovery. GitHub Actions posts line comments and updates a single PR summary. A local Codex session receives the feedback, checks small corrections and replies as the maintainer. Cloud review continues if that computer is offline.
+
+For a cancellation bug, include separate cases for a call stopped before dispatch and a write with an unknown outcome. Use isolated inputs and keep the regression result in the original thread. Push a new commit for another review. Only the bot’s own verified findings are eligible for automatic resolution. Incomplete evidence and disputed findings require a maintainer. Forks keep the normal contributor review process. A bot comment does not grant approval.
