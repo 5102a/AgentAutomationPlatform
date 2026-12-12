@@ -290,7 +290,8 @@ test('release preflight requires complete exact-commit CI and immutable assets',
 test('meta-gate checks the short branch and every new non-merge subject against the base', async () => {
   const folder = await mkdtemp(join(tmpdir(), 'aap-harness-'));
   const env = {
-    ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: join(folder, 'empty.config'),
+    ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^GIT_/i.test(key))),
+    GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: join(folder, 'empty.config'),
     GIT_AUTHOR_NAME: 'Test', GIT_AUTHOR_EMAIL: 'test@example.invalid',
     GIT_COMMITTER_NAME: 'Test', GIT_COMMITTER_EMAIL: 'test@example.invalid',
   };
@@ -343,6 +344,7 @@ test('CLI and shared declarations and direct process launches follow the code co
     const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest);
     const errors: string[] = [];
     const launchers = new Set<string>();
+    const wrappers = new Set<string>();
     for (const stmt of source.statements) {
       if (ts.isFunctionDeclaration(stmt) && stmt.name && !/^[a-z][a-zA-Z0-9]*$/.test(stmt.name.text)) {
         errors.push(stmt.name.text);
@@ -351,12 +353,14 @@ test('CLI and shared declarations and direct process launches follow the code co
           && stmt.name && !/^[A-Z][a-zA-Z0-9]*$/.test(stmt.name.text)) {
         errors.push(stmt.name.text);
       }
-      if (!ts.isImportDeclaration(stmt) || !ts.isStringLiteral(stmt.moduleSpecifier)
-          || stmt.moduleSpecifier.text !== 'node:child_process') continue;
+      if (!ts.isImportDeclaration(stmt) || !ts.isStringLiteral(stmt.moduleSpecifier)) continue;
+      const moduleName = stmt.moduleSpecifier.text;
       const names = stmt.importClause?.namedBindings;
       if (!names || !ts.isNamedImports(names)) continue;
       for (const item of names.elements) {
-        if (/^(?:exec|execFile|spawn)(?:Sync)?$/.test((item.propertyName ?? item.name).text)) {
+        const imported = (item.propertyName ?? item.name).text;
+        if (moduleName === 'node:util' && imported === 'promisify') wrappers.add(item.name.text);
+        if (moduleName === 'node:child_process' && /^(?:exec|execFile|spawn)(?:Sync)?$/.test(imported)) {
           launchers.add(item.name.text);
         }
       }
@@ -372,7 +376,7 @@ test('CLI and shared declarations and direct process launches follow the code co
     }
     function visit(node: ts.Node) {
       if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer
-          && ts.isCallExpression(node.initializer) && node.initializer.expression.getText(source) === 'promisify'
+          && ts.isCallExpression(node.initializer) && wrappers.has(node.initializer.expression.getText(source))
           && launchers.has(node.initializer.arguments[0]?.getText(source))) launchers.add(node.name.text);
       if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && launchers.has(node.expression.text)) {
         const options = node.arguments.find(ts.isObjectLiteralExpression);
@@ -389,8 +393,9 @@ test('CLI and shared declarations and direct process launches follow the code co
 
   assert.deepEqual(problems('probe.ts', [
     'function Wrong_name() {}', 'type lower = string;',
-    "import { spawn as run } from 'node:child_process';", "run('tool', [], { windowsHide: true, ...opts });",
-  ].join('\n')), ['Wrong_name', 'lower', 'run needs windowsHide: true']);
+    "import { spawn as run, execFile } from 'node:child_process';", "run('tool', [], { windowsHide: true, ...opts });",
+    "import { promisify as wrap } from 'node:util';", "const runAsync = wrap(execFile); runAsync('tool');",
+  ].join('\n')), ['Wrong_name', 'lower', 'run needs windowsHide: true', 'runAsync needs windowsHide: true']);
   for (const dir of ['src/cli', 'mcp/shared']) {
     const folder = join(root, dir);
     for (const file of await readdir(folder, { recursive: true })) {
