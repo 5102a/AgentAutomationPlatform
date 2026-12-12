@@ -341,6 +341,7 @@ test('GitHub Releases 更新闭环：check -> apply -> 扩展自动重载 -> rol
         : ['doctor', '--json'],
       {
         cwd: workDir,
+        timeout: 60_000,
         env: {
           PATH: process.env.PATH,
           HOME: process.env.HOME,
@@ -350,6 +351,14 @@ test('GitHub Releases 更新闭环：check -> apply -> 扩展自动重载 -> rol
             PATHEXT: process.env.PATHEXT,
             SystemRoot: process.env.SystemRoot,
           } : {}),
+          // No account helpers or interactive prompts in the detached doctor process.
+          GIT_CONFIG_NOSYSTEM: '1',
+          GIT_CONFIG_GLOBAL: join(workDir, 'empty.gitconfig'),
+          GIT_TERMINAL_PROMPT: '0',
+          GCM_INTERACTIVE: 'never',
+          GH_CONFIG_DIR: join(workDir, 'gh'),
+          GH_PROMPT_DISABLED: '1',
+          AAP_DATA_DIR: workDir,
           AAP_UPDATE_HOME: updateHome,
           AAP_BROWSER_TASK_CONFIG: browserConfigFile,
           HTTP_PROXY: 'http://127.0.0.1:1',

@@ -56,3 +56,42 @@ jobs:
 
       - name: Run unified verification suite
         run: pnpm run verify
+
+  windows-update:
+    name: Windows process tree and update regressions
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: pnpm
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Build CLI
+        run: |
+          pnpm install --frozen-lockfile --ignore-scripts
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          pnpm run build
+      - name: Test process-tree timeout and cancellation
+        run: |
+          $env:AAP_PYTHONW = (Get-Command pythonw.exe -CommandType Application).Source
+          node --test tests/windows-tree.test.ts
+      - name: Exercise isolated updater and self-rewriting shim
+        env:
+          AAP_DATA_DIR: ${{ runner.temp }}/aap-windows-tests
+          AAP_SKIP_GLOBAL_BIN: '1'
+          GH_CONFIG_DIR: ${{ runner.temp }}/aap-gh
+          GH_PROMPT_DISABLED: '1'
+          GIT_CONFIG_GLOBAL: ${{ runner.temp }}/empty.gitconfig
+          GIT_CONFIG_NOSYSTEM: '1'
+          GIT_TERMINAL_PROMPT: '0'
+          GCM_INTERACTIVE: never
+        run: |
+          node --test --test-timeout=120000 tests/update.test.ts
+          exit $LASTEXITCODE
