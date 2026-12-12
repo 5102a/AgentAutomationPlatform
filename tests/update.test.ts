@@ -350,6 +350,7 @@ test('GitHub Releases 更新闭环：check -> apply -> 扩展自动重载 -> rol
           GCM_INTERACTIVE: 'never',
           GH_CONFIG_DIR: join(workDir, 'gh'),
           GH_PROMPT_DISABLED: '1',
+          AAP_DATA_DIR: workDir,
           AAP_UPDATE_HOME: updateHome,
           AAP_BROWSER_TASK_CONFIG: browserConfigFile,
           HTTP_PROXY: 'http://127.0.0.1:1',
