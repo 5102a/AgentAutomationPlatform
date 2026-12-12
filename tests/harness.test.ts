@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
-import { cp, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { execFile, execFileSync, spawnSync } from 'node:child_process';
+import { cp, mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, join, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
+import ts from 'typescript';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const script = join(root, 'scripts', 'check-harness.mjs');
@@ -284,4 +285,118 @@ test('release preflight requires complete exact-commit CI and immutable assets',
   assert.deepEqual(pendingAssets(local, [asset]), []);
   assert.throws(() => pendingAssets(local, [{ ...asset, digest: 'sha256:' + 'b'.repeat(64) }]), /Refusing/);
   assert.throws(() => pendingAssets(local, [{ ...asset, digest: null }]), /Refusing/);
+});
+
+test('meta-gate checks the short branch and every new non-merge subject against the base', async () => {
+  const folder = await mkdtemp(join(tmpdir(), 'aap-harness-'));
+  const env = {
+    ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: join(folder, 'empty.config'),
+    GIT_AUTHOR_NAME: 'Test', GIT_AUTHOR_EMAIL: 'test@example.invalid',
+    GIT_COMMITTER_NAME: 'Test', GIT_COMMITTER_EMAIL: 'test@example.invalid',
+  };
+  const options = { cwd: folder, env, windowsHide: true, encoding: 'utf8' as const };
+  const git = (...args: string[]) => execFileSync('git', args, options).trim();
+  const gate = (base: string, head: string, branch = 'fix/relay-v2') =>
+    spawnSync(process.execPath, [join(root, 'scripts/check-meta-gate.mjs'), '--root', folder, '--base', base, '--head', head],
+      { ...options, env: { ...env, AAP_PR_HEAD_REF: branch } });
+  try {
+    git('init', '-q');
+    const tree = git('write-tree');
+    const commit = (title: string, ...parents: string[]) =>
+      git('commit-tree', tree, ...parents.flatMap(p => ['-p', p]), '-m', title);
+    const base = commit('unrestricted history');
+    const good = commit('fix(sync)!: 修复同步', base);
+    const side = commit('docs: #12 document setup', base);
+    const merge = commit('Merge side', good, side);
+    const ok = gate(base, merge);
+    assert.equal(ok.status, 0, ok.stderr);
+    for (const branch of ['', 'docs/', 'fix/123', 'feat/a/b', 'user/fix/task', 'refs/heads/fix/task',
+      'origin/fix/task', 'Fix/task', 'feat/文', 'feat//a', 'fix/-a', 'fix/a-', 'fix/a--b', 'fix/a_b', 'fix/a b', 'fix/topic\u00a0']) {
+      const result = gate(base, good, branch);
+      assert.equal(result.status, 1, branch);
+      assert.match(result.stderr, /分支短名/);
+    }
+    for (const title of ['Merge side', 'fix(): x', 'fix( ): x', 'feat:   ', 'docs:no', 'other: x', 'fix:\nbody', 'fix: \u00a0']) {
+      const bad = commit(title, base);
+      const result = gate(base, commit('test: add coverage', bad));
+      assert.equal(result.status, 1, title);
+      assert.ok(result.stderr.includes(bad.slice(0, 12)), result.stderr);
+    }
+    assert.equal(gate('missing-base', good).status, 1);
+    await mkdir(join(folder, 'scripts'));
+    await writeFile(join(folder, 'scripts/check-meta-gate.mjs'), 'process.exit(0);\n');
+    git('add', 'scripts/check-meta-gate.mjs');
+    const change = (title: string) => git('commit-tree', git('write-tree'), '-p', base, '-m', title);
+    assert.equal(gate(base, change('fix: change gate')).status, 1);
+    const governance = change('ci: change gate');
+    assert.equal(gate(base, governance, 'ci/branch-checks').status, 0);
+    const sync = commit('ci: sync', base);
+    const protectedMerge = git('commit-tree', git('write-tree'), '-p', governance, '-p', sync, '-m', 'Merge sync');
+    assert.equal(gate(base, protectedMerge, 'ci/branch-checks').status, 1);
+  } finally {
+    await dispose(folder);
+  }
+});
+
+test('CLI and shared declarations and direct process launches follow the code conventions', async () => {
+  function problems(file: string, text: string) {
+    const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest);
+    const errors: string[] = [];
+    const launchers = new Set<string>();
+    for (const stmt of source.statements) {
+      if (ts.isFunctionDeclaration(stmt) && stmt.name && !/^[a-z][a-zA-Z0-9]*$/.test(stmt.name.text)) {
+        errors.push(stmt.name.text);
+      }
+      if ((ts.isTypeAliasDeclaration(stmt) || ts.isInterfaceDeclaration(stmt) || ts.isClassDeclaration(stmt))
+          && stmt.name && !/^[A-Z][a-zA-Z0-9]*$/.test(stmt.name.text)) {
+        errors.push(stmt.name.text);
+      }
+      if (!ts.isImportDeclaration(stmt) || !ts.isStringLiteral(stmt.moduleSpecifier)
+          || stmt.moduleSpecifier.text !== 'node:child_process') continue;
+      const names = stmt.importClause?.namedBindings;
+      if (!names || !ts.isNamedImports(names)) continue;
+      for (const item of names.elements) {
+        if (/^(?:exec|execFile|spawn)(?:Sync)?$/.test((item.propertyName ?? item.name).text)) {
+          launchers.add(item.name.text);
+        }
+      }
+    }
+    function mayOverrideHide(expr: ts.Expression): boolean {
+      if (ts.isParenthesizedExpression(expr)) return mayOverrideHide(expr.expression);
+      if (ts.isConditionalExpression(expr)) return mayOverrideHide(expr.whenTrue) || mayOverrideHide(expr.whenFalse);
+      return !ts.isObjectLiteralExpression(expr) || expr.properties.some(affectsHide);
+    }
+    function affectsHide(p: ts.ObjectLiteralElementLike): boolean {
+      if (ts.isSpreadAssignment(p)) return mayOverrideHide(p.expression);
+      return !p.name || ts.isComputedPropertyName(p.name) || p.name.getText(source).replace(/['"]/g, '') === 'windowsHide';
+    }
+    function visit(node: ts.Node) {
+      if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer
+          && ts.isCallExpression(node.initializer) && node.initializer.expression.getText(source) === 'promisify'
+          && launchers.has(node.initializer.arguments[0]?.getText(source))) launchers.add(node.name.text);
+      if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && launchers.has(node.expression.text)) {
+        const options = node.arguments.find(ts.isObjectLiteralExpression);
+        const hide = options?.properties.findLast(affectsHide);
+        if (!hide || !ts.isPropertyAssignment(hide) || ts.isComputedPropertyName(hide.name) || hide.initializer.kind !== ts.SyntaxKind.TrueKeyword) {
+          errors.push(node.expression.text + ' needs windowsHide: true');
+        }
+      }
+      ts.forEachChild(node, visit);
+    }
+    visit(source);
+    return errors;
+  }
+
+  assert.deepEqual(problems('probe.ts', [
+    'function Wrong_name() {}', 'type lower = string;',
+    "import { spawn as run } from 'node:child_process';", "run('tool', [], { windowsHide: true, ...opts });",
+  ].join('\n')), ['Wrong_name', 'lower', 'run needs windowsHide: true']);
+  for (const dir of ['src/cli', 'mcp/shared']) {
+    const folder = join(root, dir);
+    for (const file of await readdir(folder, { recursive: true })) {
+      if (!/\.(?:ts|[cm]?js)$/.test(file) || file.includes('.test.')) continue;
+      const errors = problems(file, await readFile(join(folder, file), 'utf8'));
+      assert.deepEqual(errors, [], join(dir, file) + ': ' + errors.join(', '));
+    }
+  }
 });

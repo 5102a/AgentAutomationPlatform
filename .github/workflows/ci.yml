@@ -29,11 +29,18 @@ jobs:
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          AAP_PR_HEAD_REF: ${{ github.event.pull_request.head.ref }}
         run: |
           set -euo pipefail
+          test -n "$AAP_PR_HEAD_REF"
           git cat-file -e "$HEAD_SHA^{commit}"
           git show "$BASE_SHA:scripts/check-meta-gate.mjs" > "$RUNNER_TEMP/base-meta-gate.mjs"
           node "$RUNNER_TEMP/base-meta-gate.mjs" --root "$GITHUB_WORKSPACE" --base "$BASE_SHA" --head "$HEAD_SHA"
+          # Exercise changes to the checker on the real PR only after the trusted gate passes.
+          if ! git diff --quiet "$BASE_SHA" "$HEAD_SHA" -- scripts/check-meta-gate.mjs; then
+            git show "$HEAD_SHA:scripts/check-meta-gate.mjs" > "$RUNNER_TEMP/head-meta-gate.mjs"
+            node "$RUNNER_TEMP/head-meta-gate.mjs" --root "$GITHUB_WORKSPACE" --base "$BASE_SHA" --head "$HEAD_SHA"
+          fi
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v4

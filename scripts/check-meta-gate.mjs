@@ -1,6 +1,6 @@
 // 防改闸元门禁（Meta-Gate）：拦截业务 PR 偷偷削弱类型检查、跳过测试、净减少测试断言或未经治理声明修改受保护门禁文件。
 // 零外部依赖，仅使用 node:* 与 git CLI。
-// 用法：node scripts/check-meta-gate.mjs --base <base_ref> [--head <head_ref>] [--allow-governance] [--root <dir>]
+// 用法：node scripts/check-meta-gate.mjs --base <base_ref> [--head <head_ref> --branch <short_name>] [--allow-governance] [--root <dir>]
 import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
@@ -18,6 +18,38 @@ const PROTECTED_GOVERNANCE_PATHS = [
   'docs/control-partition.md',
 ];
 const PROTECTED_GOVERNANCE_PREFIXES = ['.github/workflows/'];
+
+const TYPES = 'feat|fix|docs|refactor|test|chore|ci|build|perf|style|revert';
+const BRANCH_RE = new RegExp('^(?:' + TYPES + ')/(?=[a-z0-9-]*[a-z])[a-z0-9]+(?:-[a-z0-9]+)*$');
+const SUBJECT_RE = new RegExp('^(?:' + TYPES + ')(?:\\([^\\s()]+\\))?!?: \\S.*$');
+
+function newCommits(root, base, head) {
+  // %s 会把首段折叠为一行。按 NUL 分隔记录，保留原始首行及分支短名的空白。
+  const log = runGit(root, ['log', '--no-show-signature', '-z', '--format=%H%x00%P%x00%B', base + '..' + (head || 'HEAD'), '--']);
+  const fields = log.split('\0');
+  const commits = [];
+  for (let i = 0; i < fields.length - 1; i += 3) {
+    commits.push({
+      sha: fields[i],
+      merge: fields[i + 1].includes(' '),
+      subject: fields[i + 2].split(/\r?\n/, 1)[0],
+    });
+  }
+  return commits;
+}
+
+function checkPullRequest({ root, base, head }, commits, violations) {
+  for (const { sha, merge, subject } of commits) {
+    if (!merge && !SUBJECT_RE.test(subject)) {
+      violations.push(sha.slice(0, 12) + ' 提交标题应为 type(scope): summary，scope 可省略。');
+    }
+  }
+  try {
+    runGit(root, ['diff', '--check', base + '...' + head, '--']);
+  } catch {
+    violations.push('请用 git diff --check 检查新增空白错误或冲突标记。');
+  }
+}
 
 const GOVERNANCE_COMMIT_RE = /^(?:chore\(harness\)|ci|build\(gate\))(?:\([^)]+\))?:\s+/i;
 
@@ -38,6 +70,7 @@ function parseArgs(argv) {
     root: DEFAULT_ROOT,
     base: '',
     head: '',
+    branch: process.env.AAP_PR_HEAD_REF,
     allowGovernance: false,
   };
   for (let i = 0; i < argv.length; i += 1) {
@@ -50,6 +83,8 @@ function parseArgs(argv) {
       opts.head = argv[++i];
     } else if (arg.startsWith('--head=')) {
       opts.head = arg.slice('--head='.length);
+    } else if (arg === '--branch' && argv[i + 1]) {
+      opts.branch = argv[++i];
     } else if (arg === '--root' && argv[i + 1]) {
       opts.root = argv[++i];
     } else if (arg.startsWith('--root=')) {
@@ -63,7 +98,17 @@ function parseArgs(argv) {
   if (!opts.base) {
     throw new Error('必须指定 --base <base_ref>（例如 --base origin/main 或 --base oss-release）');
   }
+  if (opts.branch !== undefined && !opts.head) throw new Error('分支短名检查必须指定 --head');
+  if (opts.head && !BRANCH_RE.test(opts.branch ?? '')) {
+    throw new Error('分支短名应为 type/short-topic，例如 fix/update-replay。');
+  }
   opts.root = resolve(opts.root);
+  if (opts.head && runGit(opts.root, ['rev-parse', '--is-shallow-repository']).trim() !== 'false') {
+    throw new Error('PR 检查需要完整历史，请先补全浅检出。');
+  }
+  const commit = ref => runGit(opts.root, ['rev-parse', '--verify', '--end-of-options', ref + '^{commit}']).trim();
+  opts.base = commit(opts.base);
+  if (opts.head) opts.head = commit(opts.head);
   return opts;
 }
 
@@ -114,18 +159,8 @@ function countAssertions(lines) {
   return count;
 }
 
-function hasGovernanceCommitIntent(root, base, head) {
-  const range = head ? `${base}..${head}` : `${base}..HEAD`;
-  let subjects = [];
-  try {
-    subjects = runGit(root, ['log', '--format=%s', range])
-      .split(/\r?\n/)
-      .map(s => s.trim())
-      .filter(Boolean);
-  } catch {
-    return false;
-  }
-  if (subjects.length === 0) return false;
+function hasGovernanceCommitIntent(root, head, commits) {
+  if (commits.length === 0) return false;
   // 若工作区仍有未提交变更且未显式 --allow-governance，不能仅靠历史 commit 蒙混过关
   if (!head) {
     const dirtyProtected = runGit(root, ['status', '--porcelain'])
@@ -135,7 +170,7 @@ function hasGovernanceCommitIntent(root, base, head) {
       .some(isProtectedGovernancePath);
     if (dirtyProtected) return false;
   }
-  return subjects.every(s => GOVERNANCE_COMMIT_RE.test(s));
+  return commits.every(({ subject }) => GOVERNANCE_COMMIT_RE.test(subject));
 }
 
 function collectUntrackedFiles(root) {
@@ -168,7 +203,9 @@ function main() {
   }
 
   const violations = [];
-  const governanceAuthorized = opts.allowGovernance || hasGovernanceCommitIntent(opts.root, opts.base, opts.head);
+  const commits = newCommits(opts.root, opts.base, opts.head);
+  if (opts.head) checkPullRequest(opts, commits, violations);
+  const governanceAuthorized = opts.allowGovernance || hasGovernanceCommitIntent(opts.root, opts.head, commits);
 
   for (const [relPath, entry] of files) {
     if (isProtectedGovernancePath(relPath) && !governanceAuthorized) {
