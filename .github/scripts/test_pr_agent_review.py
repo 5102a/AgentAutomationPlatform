@@ -230,6 +230,37 @@ class CloudReview(unittest.TestCase):
         self.assertEqual(out["evidence"]["agents"], out["agents"])
         self.assertEqual(len(out["evidence"]["findings"]), 2)
 
+    def test_review_coverage_ids_and_reasons(self):
+        cases = [
+            (self.response(confidence="low"), "low_confidence"),
+            (self.response(status="pending"), "model_pending"),
+            (self.response(reviewed=[True]), "coverage_mismatch"),
+            (self.response(reviewed=[1, 1]), "coverage_mismatch"),
+            (self.response(reviewed=[]), "coverage_mismatch"),
+            (self.response(instruction="extra"), "invalid_schema"),
+        ]
+        invalid = self.response()
+        invalid["choices"][0]["message"]["content"] = '{"status":'
+        cases.append((invalid, "invalid_model_json"))
+        for answer, expected in cases:
+            with self.subTest(expected=expected):
+                out = self.review(answer)
+                self.assertEqual(out["reason"], expected)
+                self.assertEqual(out["status"], "pending")
+                self.assertEqual(out["findings"], [])
+        self.review(self.response(), self.response())
+        files = json.loads(self.calls[0]["messages"][1]["content"])
+        self.assertEqual([f["id"] for f in files], [1])
+
+    def test_message_accepts_only_one_whole_json_document(self):
+        text = self.response()["choices"][0]["message"]["content"]
+        for prefix, suffix, ok in [("```json\n", "\n```", True),
+                                  ("draft\n", "", False), ("", text, False)]:
+            result = self.response()
+            result["choices"][0]["message"]["content"] = prefix + text + suffix
+            out = self.review(result, self.response())
+            self.assertEqual(out["status"], "clean" if ok else "pending")
+
     def test_clean_explicit_alias_and_blind_roles(self):
         out = self.review(self.response(), self.response(model="beta-real"),
                           PR_REVIEW_SECONDARY_MODEL="beta", PR_REVIEW_SECONDARY_EFFORT="medium",
@@ -552,7 +583,14 @@ class Workflow(unittest.TestCase):
         path = Path(__file__).resolve().parents[1] / "workflows/pr-agent-review.yml"
         self.assertTrue(path.is_file())
         workflow = path.read_text(encoding="utf-8")
-        self.assertEqual(workflow.count("uses:"), 1)
+        self.assertEqual(workflow.count("uses:"), 2)
+        self.assertRegex(workflow, r"uses: actions/download-artifact@[0-9a-f]{40}\b")
+        self.assertIn("pull-requests: write", workflow.split("\n  publish:")[1])
+        publish = workflow.split("\n  publish:")[1]
+        self.assertIn("name: pr-review-publish", publish)
+        self.assertEqual(publish.count("secrets."), 1)
+        self.assertIn("secrets.PR_REVIEW_SIGNING_KEY", publish)
+        self.assertNotIn("secrets.OPENDESIGN", publish)
         self.assertRegex(workflow, r"uses: actions/upload-artifact@[0-9a-f]{40}\b")
         self.assertNotIn("checkout", workflow)
         self.assertNotIn("write", workflow.split("permissions:")[1].split("concurrency:")[0])
@@ -562,7 +600,7 @@ class Workflow(unittest.TestCase):
         self.assertIn("refs/heads/main", workflow)
         self.assertIn("?ref=$GITHUB_SHA", workflow)
         self.assertIn("path: review.json", workflow)
-        self.assertEqual(workflow.count("secrets."), 2)
+        self.assertEqual(workflow.count("secrets."), 3)
         self.assertNotIn("secrets.", workflow.split("steps.prepare.outputs.eligible")[0])
         self.assertIn("if-no-files-found: error", workflow)
 

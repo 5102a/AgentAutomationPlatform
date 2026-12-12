@@ -28,8 +28,16 @@ jobs:
   screen:
     if: >-
       github.repository_owner == '5102a' && github.ref == 'refs/heads/main' &&
-      (github.event_name == 'pull_request_target' ||
-       (github.event_name == 'workflow_dispatch' && github.actor == '5102a'))
+      github.actor == '5102a' && github.triggering_actor == '5102a' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event_name == 'pull_request_target' &&
+        github.event.pull_request.base.ref == 'main' &&
+        github.event.pull_request.user.login == '5102a' &&
+        github.event.pull_request.draft == false &&
+        github.event.pull_request.head.repo.fork == false &&
+        github.event.pull_request.head.repo.full_name == github.repository &&
+        !(github.repository == '5102a/personal-skills' && github.event.number == 34) &&
+        !(github.repository == '5102a/AgentAutomationPlatform' && github.event.number == 16)))
     runs-on: ubuntu-24.04
     timeout-minutes: 3
     outputs:
@@ -102,14 +110,17 @@ jobs:
       name: pr-review
       deployment: false
     runs-on: ubuntu-24.04
-    timeout-minutes: 8
+    timeout-minutes: 11
+    outputs:
+      digest: ${{ steps.evidence.outputs.digest }}
+      proofs: ${{ steps.verify.outputs.proofs }}
     steps:
       - *trusted-script
       - *preflight
       - name: Review public text changes
         if: steps.prepare.outputs.eligible == 'true'
         timeout-minutes: 6
-        env:
+        env: &review-env
           GITHUB_TOKEN: ${{ github.token }}
           OPENDESIGN_API_KEY: ${{ secrets.OPENDESIGN_API_KEY }}
           OPENDESIGN_BASE_URL: ${{ secrets.OPENDESIGN_BASE_URL }}
@@ -119,7 +130,81 @@ jobs:
           PR_REVIEW_SECONDARY_MODEL: ${{ vars.PR_REVIEW_SECONDARY_MODEL }}
           PR_REVIEW_SECONDARY_EFFORT: ${{ vars.PR_REVIEW_SECONDARY_EFFORT }}
           PR_REVIEW_MODEL_ALIASES: ${{ vars.PR_REVIEW_MODEL_ALIASES }}
+          PR_REVIEW_PUBLISHER: ${{ vars.PR_REVIEW_PUBLISHER }}
         run: python3 -I -B pr_agent_review.py review
 
       - *warn
       - *upload
+
+      - name: Bind the artifact bytes
+        id: evidence
+        if: >-
+          vars.PR_REVIEW_PUBLISHER == 'bot' && github.event_name == 'pull_request_target'
+        run: echo "digest=$(sha256sum review.json | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+
+      - &publisher-script
+        name: Load trusted publisher at the event SHA
+        if: >-
+          vars.PR_REVIEW_PUBLISHER == 'bot' && github.event_name == 'pull_request_target'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_API_URL" == https://api.github.com && "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
+          code=$(curl --disable --silent --fail --max-time 20 --noproxy '*' --proto '=https' \
+            --header "Authorization: Bearer $GITHUB_TOKEN" \
+            --header "Accept: application/vnd.github.raw+json" \
+            --output pr_agent_publish.py --write-out '%{http_code}' \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/contents/.github/scripts/pr_agent_publish.py?ref=$GITHUB_SHA")
+          [[ "$code" == 200 ]]
+
+      - name: Independently reassess previously identified defects
+        id: verify
+        if: >-
+          steps.evidence.outputs.digest != '' && steps.prepare.outputs.eligible == 'true'
+        timeout-minutes: 2
+        continue-on-error: true
+        env: *review-env
+        run: REPORT_SHA256=${{ steps.evidence.outputs.digest }} python3 -I -B pr_agent_publish.py verify
+
+  publish:
+    name: PR agent publish (bot-v1)
+    needs: review
+    environment:
+      name: pr-review-publish
+      deployment: false
+    if: >-
+      vars.PR_REVIEW_PUBLISHER == 'bot' &&
+      github.repository_owner == '5102a' && github.ref == 'refs/heads/main' &&
+      github.actor == '5102a' && github.triggering_actor == '5102a' &&
+      github.event_name == 'pull_request_target' &&
+      github.event.pull_request.base.ref == 'main' &&
+      github.event.pull_request.user.login == '5102a' &&
+      github.event.pull_request.draft == false &&
+      github.event.pull_request.head.repo.fork == false &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      !(github.repository == '5102a/personal-skills' && github.event.number == 34) &&
+      !(github.repository == '5102a/AgentAutomationPlatform' && github.event.number == 16)
+    permissions:
+      contents: read
+      pull-requests: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    steps:
+      - *trusted-script
+      - *publisher-script
+      - name: Retrieve only this run's review
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: pr-review-v1-${{ github.event.number }}-${{ github.event.pull_request.head.sha }}
+          path: evidence
+          digest-mismatch: error
+      - name: Verify the live PR and publish discussion
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PR_REVIEW_PUBLISHER: ${{ vars.PR_REVIEW_PUBLISHER }}
+          REPORT_SHA256: ${{ needs.review.outputs.digest }}
+          FIX_PROOFS: ${{ needs.review.outputs.proofs }}
+          PR_REVIEW_SIGNING_KEY: ${{ secrets.PR_REVIEW_SIGNING_KEY }}
+        run: python3 -I -B pr_agent_publish.py publish
