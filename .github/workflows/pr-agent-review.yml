@@ -53,12 +53,14 @@ jobs:
           set -euo pipefail
           [[ "$GITHUB_API_URL" == https://api.github.com && "$GITHUB_SHA" == "$BASE_SHA" ]]
           [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
-          code=$(curl --disable --silent --fail --max-time 20 --noproxy '*' --proto '=https' \
-            --header "Authorization: Bearer $GITHUB_TOKEN" \
-            --header "Accept: application/vnd.github.raw+json" \
-            --output pr_agent_review.py --write-out '%{http_code}' \
-            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/contents/.github/scripts/pr_agent_review.py?ref=$GITHUB_SHA")
-          [[ "$code" == 200 ]]
+          for file in pr_agent_review.py pr-review-roles.json; do
+            code=$(curl --disable --silent --fail --max-time 20 --noproxy '*' --proto '=https' \
+              --header "Authorization: Bearer $GITHUB_TOKEN" \
+              --header "Accept: application/vnd.github.raw+json" \
+              --output "$file" --write-out '%{http_code}' \
+              "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/contents/.github/scripts/$file?ref=$GITHUB_SHA")
+            [[ "$code" == 200 ]]
+          done
 
       - &preflight
         name: Bind the PR and check eligibility without model credentials
@@ -117,13 +119,14 @@ jobs:
     steps:
       - *trusted-script
       - *preflight
-      - name: Review public text changes
+      - name: Run independent correctness and project reviews
         if: steps.prepare.outputs.eligible == 'true'
         timeout-minutes: 6
         env: &review-env
           GITHUB_TOKEN: ${{ github.token }}
           OPENDESIGN_API_KEY: ${{ secrets.OPENDESIGN_API_KEY }}
           OPENDESIGN_BASE_URL: ${{ secrets.OPENDESIGN_BASE_URL }}
+          PR_REVIEW_STRICT_SCHEMA: ${{ vars.PR_REVIEW_STRICT_SCHEMA || 'true' }}
           PR_REVIEW_PROPOSE: ${{ vars.PR_REVIEW_PROPOSE }}
           PR_REVIEW_MODEL: ${{ vars.PR_REVIEW_MODEL }}
           PR_REVIEW_EFFORT: ${{ vars.PR_REVIEW_EFFORT }}

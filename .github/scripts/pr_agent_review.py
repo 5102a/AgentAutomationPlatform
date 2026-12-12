@@ -1,6 +1,7 @@
 """Produce read-only PR evidence. Only run the version from the trusted main SHA."""
 import ast
 import base64
+from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha1
 from http.client import HTTPSConnection
 import json
@@ -14,10 +15,8 @@ from urllib.parse import urlsplit
 
 
 PROJECTS = {
-    "5102a/personal-skills": "检查技能触发与职责边界、引用完整性、分发兼容性及误触发的反例。",
-    "5102a/AgentAutomationPlatform": "检查跨平台行为、会话隔离、目标确认、写锁、故障恢复及操作回执。",
-    "5102a/aether-desk": "检查设备身份、跨端协议兼容、重连清理、隐私、输入与渲染的回归。",
-    "5102a/spatial-workbench": "检查应用与共享包边界、设备权限、生命周期、资源释放和兼容性。",
+    "5102a/personal-skills", "5102a/AgentAutomationPlatform",
+    "5102a/aether-desk", "5102a/spatial-workbench",
 }
 RECEIPT = Path("review.json")
 ENV = os.environ
@@ -36,6 +35,32 @@ def unique(pairs):
     result = dict(pairs)
     require(len(result) == len(pairs), "duplicate_key")
     return result
+
+
+def role_profiles(repo):
+    """Read only the trusted, repository-bound sibling of this script."""
+    try:
+        source = Path(__file__).resolve().with_name("pr-review-roles.json")
+        data = json.loads(source.read_text(encoding="utf-8"), object_pairs_hook=unique)
+    except (OSError, ValueError, RecursionError, Pending) as exc:
+        raise Pending("invalid_profiles") from exc
+    require(isinstance(data, dict) and set(data) == {"schema", "repo", "roles"}
+            and type(data["schema"]) is int and data["schema"] == 1
+            and isinstance(repo, str) and repo in PROJECTS and data["repo"] == repo, "invalid_profiles")
+    roles = data["roles"]
+    require(isinstance(roles, dict) and set(roles) == {"correctness", "project", "verification"},
+            "invalid_profiles")
+    names = set()
+    for item in roles.values():
+        require(isinstance(item, dict) and set(item) == {"name", "focus"}, "invalid_profiles")
+        name, focus = item["name"], item["focus"]
+        require(isinstance(name, str) and name == name.strip()
+                and re.fullmatch(r"[\u4e00-\u9fffA-Za-z0-9 ]{2,20}", name)
+                and isinstance(focus, str) and focus == focus.strip()
+                and re.fullmatch(r"[\u4e00-\u9fffA-Za-z0-9 ，。！？、（）()]{8,240}", focus)
+                and name.casefold() not in names, "invalid_profiles")
+        names.add(name.casefold())
+    return roles
 
 
 def request(host, path, token, data=None):
@@ -188,14 +213,51 @@ def config():
     return target.netloc, path + "/chat/completions", key, roles, aliases
 
 
-def model_json(answer, expected, effort):
-    require(answer.get("model") in expected and answer.get("reasoning_effort", effort) == effort
-            and not answer.get("error") and len(answer["choices"]) == 1, "model_mismatch")
-    choice = answer["choices"][0]
-    message = choice["message"]
-    require(choice["finish_reason"] == "stop" and message["role"] == "assistant"
+REVIEW_MAX_TOKENS = 6144
+
+
+def review_format():
+    if ENV.get("PR_REVIEW_STRICT_SCHEMA") != "true":
+        return {"type": "json_object"}
+
+    def closed(fields):
+        return dict(type="object", additionalProperties=False, required=list(fields), properties=fields)
+
+    finding = closed({
+        "path": {"type": "string"},
+        "line": {"type": "integer"},
+        "severity": {"type": "string", "enum": ["low", "medium", "high"]},
+        **{key: {"type": "string"} for key in ("trigger", "impact", "fix", "test")},
+    })
+    schema = closed({
+        "status": {"type": "string", "enum": ["clean", "findings", "pending"]},
+        "confidence": {"type": "string", "enum": ["high", "low"]},
+        "reviewed": {"type": "array", "items": {"type": "integer"}},
+        "findings": {"type": "array", "items": finding},
+    })
+    return {"type": "json_schema", "json_schema": {"name": "pr_review", "strict": True, "schema": schema}}
+
+
+def model_json(answer, expected, effort, budget=3000):
+    require(isinstance(answer, dict) and answer.get("model") in expected
+            and answer.get("reasoning_effort", effort) == effort and not answer.get("error"), "model_mismatch")
+    choices = answer.get("choices")
+    require(isinstance(choices, list) and len(choices) == 1 and isinstance(choices[0], dict),
+            "invalid_choices")
+    choice = choices[0]
+    finish = choice.get("finish_reason")
+    usage = answer.get("usage")
+    tokens = usage.get("completion_tokens") if isinstance(usage, dict) else None
+    if finish != "stop":
+        if finish == "length" or (type(tokens) is int and tokens >= budget):
+            raise Pending("output_limit")
+        raise Pending("incomplete_response" if finish else "missing_finish_reason")
+    message = choice.get("message")
+    require(isinstance(message, dict), "missing_message")
+    require(message.get("role") == "assistant"
             and not any(message.get(k) for k in ("tool_calls", "function_call", "refusal")),
             "incomplete_response")
+    require("content" in message, "missing_content")
     content = message.get("content")
     require(isinstance(content, str) and content.strip(), "empty_model_json")
     content = content.strip()
@@ -209,8 +271,33 @@ def model_json(answer, expected, effort):
     return result
 
 
-def validate(answer, anchors, expected, effort):
-    result = model_json(answer, expected, effort)
+def finding_text(raw, protected):
+    # Check before rewriting, so punctuation in a credential cannot disguise an echo.
+    require(isinstance(raw, str) and 3 <= len(raw) <= 300
+            and not SENSITIVE_TEXT.search(raw) and not any(s and s in raw for s in protected)
+            and not re.search(r"(?i)www\.|\.(?:com|org|net|io|dev|cn|edu|gov|invalid)\b|``", raw),
+            "unsafe_finding")
+    text = raw.strip(" ").translate(str.maketrans("()", "（）"))
+    # Preserve distinct operators through rendering and cross-role deduplication.
+    require(not re.search(r"<[/!?A-Za-z][^<>]*>", text), "unsafe_finding")
+    operators = {"=": "单等号", "==": "双等号", "===": "三等号", "!=": "不等号", "!==": "严格不等号",
+                 ">": "大于", ">=": "大于等于", "<": "小于", "<=": "小于等于"}
+    op = r"(?:={1,3}|!==?|[<>]=?)"
+    operand = r"(?:[A-Za-z0-9_（）.]+|-[0-9]+)"
+    text = re.sub(rf"`({operand}(?: *{op} *{operand})?|{op})`", r"“\1”", text)
+    # Only a sign on a decimal integer is recognized. Reject subtraction, decrement and arrows.
+    text = re.sub(r"(?<![A-Za-z0-9_）-])-(?=[0-9])", "负号", text)
+    text = re.sub(rf"(?<=[\w）“]) *({op}) *(?=[\w（”。！，、：；]|$)", lambda m: operators[m[1]], text)
+    text = re.sub(r"(?<=[A-Za-z0-9_])\.(?=[A-Za-z_])", "点", text)
+    text = re.sub(r"\.(?=$| |[\u4e00-\u9fff])", "。", text)
+    require(re.fullmatch(r"[\u4e00-\u9fffA-Za-z0-9 _，。：；、？！“”（）《》]{3,300}", text)
+            and re.search(r"[\u4e00-\u9fff]", text)
+            and not SENSITIVE_TEXT.search(text), "unsafe_finding")
+    return text
+
+
+def validate(answer, anchors, expected, effort, protected):
+    result = model_json(answer, expected, effort, REVIEW_MAX_TOKENS)
     require(set(result) == {"status", "confidence", "reviewed", "findings"}, "invalid_schema")
     require(result["status"] != "pending", "model_pending")
     require(result["confidence"] == "high", "low_confidence")
@@ -226,18 +313,14 @@ def validate(answer, anchors, expected, effort):
         require(set(item) == {"path", "line", "severity", "trigger", "impact", "fix", "test"}
                 and type(item["line"]) is int and item["line"] in anchors.get(item["path"], ())
                 and item["severity"] in ("high", "medium", "low"), "invalid_finding")
-        fields = [item[k].strip() for k in ("trigger", "impact", "fix", "test")]
-        for text in fields:
-            require(re.fullmatch(r"[\u4e00-\u9fffA-Za-z0-9 _，。：；、？！“”（）《》]{3,300}", text)
-                    and re.search(r"[\u4e00-\u9fff]", text)
-                    and not SENSITIVE_TEXT.search(text), "unsafe_finding")
+        fields = [finding_text(item[k], protected) for k in ("trigger", "impact", "fix", "test")]
         body = "触发：{}；影响：{}；修复：{}；验收：{}".format(*fields)
         findings.append(dict(path=item["path"], line=item["line"], severity=item["severity"],
                              body=body))
     return findings
 
 
-def inspect(project, payload, anchors, agents, settings, findings):
+def inspect(repo, payload, anchors, agents, settings, findings, role_results=None):
     host, path, key, roles, aliases = settings
     protected = [key, host, ENV.get("GITHUB_TOKEN")]
 
@@ -245,13 +328,19 @@ def inspect(project, payload, anchors, agents, settings, findings):
         require(not any(s and s in value for s in protected), "credential_match")
 
     reject_echo(payload)
-    for role, model, effort in roles:
-        focus = ("检查正确性、边界输入、错误处理、并发与数据丢失风险及测试盲区。"
-                 if role == "correctness" else project)
+    require(repo == ENV.get("GITHUB_REPOSITORY"), "invalid_profiles")
+    profiles = role_profiles(repo)
+    require([role for role, _, _ in roles] == ["correctness", "project"], "invalid_profiles")
+    for role, _, _ in roles:
+        reject_echo(profiles[role]["name"] + profiles[role]["focus"])
+
+    def review_role(role, model, effort):
+        profile = profiles[role]
+        focus = profile["name"] + "。" + profile["focus"]
         messages = [{"role": "system", "content": POLICY + focus},
                     {"role": "user", "content": payload}]
-        data = dict(model=model, reasoning_effort=effort, stream=False, max_tokens=3000,
-                    response_format={"type": "json_object"}, messages=messages)
+        data = dict(model=model, reasoning_effort=effort, stream=False, max_tokens=REVIEW_MAX_TOKENS,
+                    response_format=review_format(), messages=messages)
         try:
             answer = request(host, path, key, data)
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -259,23 +348,49 @@ def inspect(project, payload, anchors, agents, settings, findings):
         except OSError as exc:
             raise Pending("model_timeout" if isinstance(exc, TimeoutError) else "model_connection") from exc
         try:
-            issues = validate(answer, anchors, (model, aliases.get(model, model)), effort)
+            issues = validate(answer, anchors, (model, aliases.get(model, model)), effort, protected)
         except (KeyError, AttributeError, TypeError, IndexError) as exc:
             raise Pending("invalid_schema") from exc
         for item in issues:
             reject_echo(item["body"])
-        for item in issues:
-            if item not in findings:
-                findings.append(item)
-        agents.append(dict(role=role, requested_model=model, model=answer["model"], effort=effort))
+        agent = dict(role=role, requested_model=model, model=answer["model"], effort=effort)
+        return agent, issues
+
+    # Workers never mutate shared receipts. Collect in role order, regardless of completion time.
+    results = []
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        tasks = [(role, pool.submit(review_role, role, model, effort)) for role, model, effort in roles]
+        for role, task in tasks:
+            row = dict(role=role, status="pending", reason="incomplete_evidence", indices=[])
+            try:
+                agent, issues = task.result()
+            except Pending as exc:
+                row["reason"] = str(exc)
+            except Exception:
+                pass  # Keep the fixed public reason and still collect the other review.
+            else:
+                agents.append(agent)
+                row.update(status="findings" if issues else "clean", reason="reviewed")
+                for item in issues:
+                    if item not in findings:
+                        findings.append(item)
+                    index = findings.index(item)
+                    if index not in row["indices"]:
+                        row["indices"].append(index)
+            results.append(row)
+    if role_results is not None:
+        role_results.extend(results)
+    for row in results:
+        if row["status"] == "pending":
+            raise Pending(row["reason"])
 
 
 def probe():
     # No GitHub access, checkout, candidate input, or artifact in this mode.
     out = dict(status="pending", agents=[])
     try:
-        sample = [dict(path="note.txt", status="added", patch="@@ -0,0 +1 @@\n+Example note.")]
-        inspect("检查纯文本是否存在明显格式问题。", json.dumps(sample),
+        sample = [dict(id=1, path="note.txt", status="added", patch="@@ -0,0 +1 @@\n+Example note.")]
+        inspect(ENV.get("GITHUB_REPOSITORY"), json.dumps(sample),
                 {"note.txt": {1}}, out["agents"], config(), [])
         out.update(status="validated", reason="protocol_only")
     except Pending as exc:
@@ -575,7 +690,12 @@ def main(phase):
         blobs = {}
         payload, anchors = collect(receipt, live, blobs)
         check_pr(github(receipt), receipt)
-        inspect(PROJECTS[repo], payload, anchors, receipt["agents"], settings, findings)
+        results = []
+        try:
+            inspect(repo, payload, anchors, receipt["agents"], settings, findings, results)
+        finally:
+            if results and not manual:
+                receipt["role_results"] = results
         check_pr(github(receipt), receipt)
         if manual:
             raise Pending("manual_validation")

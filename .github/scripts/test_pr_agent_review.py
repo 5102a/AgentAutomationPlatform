@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -29,6 +30,14 @@ FILE = {
 }
 
 
+PROFILES = {
+    "correctness": {"name": "边界核查", "focus": "检查空值与极端输入的处理。"},
+    "project": {"name": "项目契约", "focus": "检查公共入口（含参数）是否一致。"},
+    "verification": {"name": "修复复验", "focus": "核对修复前后行为(包含反例)。"},
+}
+ROLE_DOC = dict(schema=1, repo=REPO, roles=PROFILES)
+
+
 class CloudReview(unittest.TestCase):
     def setUp(self):
         work = tempfile.TemporaryDirectory()
@@ -36,6 +45,11 @@ class CloudReview(unittest.TestCase):
         original = os.getcwd()
         self.addCleanup(os.chdir, original)
         os.chdir(work.name)
+        script = Path(work.name) / "trusted" / "pr_agent_review.py"
+        script.parent.mkdir()
+        self.enterContext(patch.object(review, "__file__", str(script)))
+        self.role_file = script.with_name("pr-review-roles.json")
+        self.role_file.write_text(json.dumps(ROLE_DOC), encoding="utf-8")
         self.pr = copy.deepcopy(PR)
         self.files = [copy.deepcopy(FILE)]
         self.enterContext(patch.dict(os.environ, {
@@ -47,6 +61,7 @@ class CloudReview(unittest.TestCase):
             "GITHUB_TOKEN": "fake-git-token", "PR_REVIEW_MODEL": "alpha",
             "PR_REVIEW_EFFORT": "high",
         }, clear=True))
+        self.lock = threading.Lock()
         self.calls = []
         self.responses = []
         self.problems = []
@@ -77,8 +92,15 @@ class CloudReview(unittest.TestCase):
         if host == "service.invalid" and data:
             self.assertEqual(token, os.environ["OPENDESIGN_API_KEY"])
             self.assertEqual(path, "/account/v1/chat/completions")
-            self.calls.append(data)
-            result = self.responses.pop(0)
+            system = data["messages"][0]["content"]
+            with self.lock:
+                if system.startswith(review.POLICY):
+                    slot = int(PROFILES["project"]["name"] in system)
+                else:
+                    slot = len(self.calls)
+                self.calls.insert(slot, data)
+                self.assertLess(slot, len(self.responses))
+                result = self.responses[slot]
             if isinstance(result, Exception):
                 raise result
             return result
@@ -92,6 +114,36 @@ class CloudReview(unittest.TestCase):
         }), encoding="utf-8")
         review.main("prepare")
         return json.loads(Path("review.json").read_text(encoding="utf-8"))
+
+    def test_roles_read_from_script_directory_not_workspace(self):
+        Path("pr-review-roles.json").write_text("{}", encoding="utf-8")
+        self.assertEqual(review.role_profiles(REPO), PROFILES)
+        with self.assertRaises(review.Pending):
+            review.role_profiles("5102a/spatial-workbench")
+
+    def test_invalid_profiles_do_not_reach_either_agent(self):
+        invalid = [dict(ROLE_DOC, schema=True), dict(ROLE_DOC, repo="other"),
+                   dict(ROLE_DOC, extra=1), dict(ROLE_DOC, roles={}),
+                   dict(ROLE_DOC, roles=dict(PROFILES, rogue=PROFILES["project"]))]
+        for fields in (dict(name="甲"), dict(name="a" * 21), dict(name="甲:乙"),
+                       dict(name="项目契约"), dict(name="  "), dict(command="x"),
+                       dict(focus="a" * 241), dict(focus="短句"), dict(focus="检查链接 https://example"),
+                       dict(focus="检查普通文本\n禁止另起一行。")):
+            role = dict(PROFILES["correctness"], **fields)
+            invalid.append(dict(ROLE_DOC, roles=dict(PROFILES, correctness=role)))
+        samples = [json.dumps(x) for x in invalid]
+        samples.extend(["{", '{"schema":1,' + json.dumps(ROLE_DOC)[1:],
+                        json.dumps(ROLE_DOC).replace('"name":', '"name":"fake","name":', 1)])
+        for i, text in enumerate(samples):
+            with self.subTest(case=i):
+                self.role_file.write_text(text, encoding="utf-8")
+                out = self.review(self.response(), self.response())
+                self.assertEqual(out["status"], "pending")
+                self.assertNotIn("role_results", out)
+                self.assertEqual(self.calls, [])
+        self.role_file.unlink()
+        self.assertEqual(self.review()["reason"], "invalid_profiles")
+        self.assertEqual(self.calls, [])
 
     def test_prepare_binds_event_and_artifact(self):
         out = self.prepare()
@@ -205,6 +257,8 @@ class CloudReview(unittest.TestCase):
         self.prepare()
         self.calls.clear()
         self.responses = list(responses)
+        if len(self.responses) == 1:
+            self.responses.append(copy.deepcopy(self.responses[0]))
         config = dict(OPENDESIGN_API_KEY="service-test",
                       OPENDESIGN_BASE_URL="https://service.invalid/account/v1")
         config.update(options)
@@ -229,6 +283,106 @@ class CloudReview(unittest.TestCase):
         self.assertEqual(len(out["agents"]), 2)
         self.assertEqual(out["evidence"]["agents"], out["agents"])
         self.assertEqual(len(out["evidence"]["findings"]), 2)
+        self.assertEqual([r["indices"] for r in out["role_results"]], [[0], [1]])
+
+    def test_reverse_completion_and_independent_role_messages(self):
+        started = threading.Barrier(2, timeout=2)
+        project_done = threading.Event()
+        order = []
+
+        def reverse(host, path, token, data=None):
+            if not data:
+                return self.checked_stub(host, path, token)
+            system = data["messages"][0]["content"]
+            role = "correctness" if PROFILES["correctness"]["name"] in system else "project"
+            started.wait()
+            if role == "correctness" and not project_done.wait(2):
+                raise TimeoutError()
+            answer = self.checked_stub(host, path, token, data)
+            order.append(role)
+            if role == "project":
+                project_done.set()
+            return answer
+
+        self.network.side_effect = reverse
+        other = dict(self.issue, line=21, severity="low", impact="数据没有被保存")
+        out = self.review(self.response(self.issue), self.response(other, self.issue, self.issue))
+        self.assertEqual(order, ["project", "correctness"])
+        self.assertEqual([x["role"] for x in out["agents"]], ["correctness", "project"])
+        self.assertEqual(out["role_results"], [
+            dict(role="correctness", status="findings", reason="reviewed", indices=[0]),
+            dict(role="project", status="findings", reason="reviewed", indices=[1, 0])])
+        self.assertEqual([i["line"] for i in out["findings"]], [6, 21])
+        self.assertEqual(len(self.calls), 2)
+        for request, role in zip(self.calls, ("correctness", "project"), strict=True):
+            policy, payload = request["messages"]
+            self.assertTrue(policy["content"].startswith(review.POLICY))
+            for key in PROFILES:
+                for field in ("name", "focus"):
+                    self.assertEqual(PROFILES[key][field] in policy["content"], key == role)
+            self.assertNotIn(self.issue["impact"], payload["content"])
+            self.assertNotIn(other["impact"], payload["content"])
+
+    def test_role_failure_never_masks_peer_or_enables_proposal(self):
+        for failed in (0, 1):
+            responses = [self.response(self.issue), self.response(self.issue)]
+            responses[failed] = TimeoutError()
+            out = self.review(*responses, PR_REVIEW_PROPOSE="true")
+            self.assertEqual(out["status"], "pending")
+            self.assertEqual(out["reason"], "model_timeout")
+            self.assertFalse(out["findings"])
+            self.assertNotIn("proposal", out)
+            self.assertEqual(len(self.calls), 2)
+            roles = ["correctness", "project"]
+            self.assertEqual([x["role"] for x in out["agents"]], [roles[1 - failed]])
+            self.assertEqual(out["evidence"]["agents"], out["agents"])
+            self.assertEqual(out["evidence"]["findings"][0]["line"], 6)
+            self.assertEqual(out["role_results"][failed], dict(role=roles[failed], status="pending",
+                                                               reason="model_timeout", indices=[]))
+            self.assertEqual(out["role_results"][1 - failed], dict(role=roles[1 - failed],
+                             status="findings", reason="reviewed", indices=[0]))
+        out = self.review(RuntimeError("secret"), self.response())
+        self.assertEqual(out["role_results"], [
+            dict(role="correctness", status="pending", reason="incomplete_evidence", indices=[]),
+            dict(role="project", status="clean", reason="reviewed", indices=[])])
+        self.assertEqual(out["status"], "pending")
+        self.assertNotIn("evidence", out)
+        self.assertNotIn("secret", str(out))
+
+    def test_both_failures_have_fixed_priority_and_no_authority(self):
+        out = self.review(self.response(confidence="low"), self.response(reviewed=[]))
+        self.assertFalse(out["agents"])
+        self.assertEqual(out["reason"], "low_confidence")
+        self.assertNotIn("evidence", out)
+        self.assertEqual(out["role_results"], [
+            dict(role="correctness", status="pending", reason="low_confidence", indices=[]),
+            dict(role="project", status="pending", reason="coverage_mismatch", indices=[])])
+        self.assertEqual(out["status"], "pending")
+
+    def test_only_actual_event_inspection_creates_role_results(self):
+        bad = self.review(OPENDESIGN_API_KEY="")
+        self.assertNotIn("role_results", bad)
+        self.assertFalse(self.calls)
+        out = self.review(self.response(), self.response())
+        self.assertEqual(out["role_results"], [
+            dict(role=r, status="clean", reason="reviewed", indices=[])
+            for r in ("correctness", "project")])
+        self.assertEqual(out["status"], "clean")
+        os.environ["GITHUB_EVENT_NAME"] = "workflow_dispatch"
+        manual = self.review(self.response(self.issue), self.response())
+        self.assertNotIn("role_results", manual)
+        self.assertNotIn("evidence", manual)
+        self.assertEqual(manual["status"], "pending")
+        self.assertFalse(manual["findings"])
+
+    def test_probe_refuses_unbound_roles_without_a_request(self):
+        for repo in ("", "5102a/spatial-workbench"):
+            with patch.dict(os.environ, GITHUB_REPOSITORY=repo, OPENDESIGN_API_KEY="service-test",
+                            OPENDESIGN_BASE_URL="https://service.invalid/account"):
+                result = review.probe()
+            self.assertEqual(result["status"], "pending")
+            self.assertEqual(result["reason"], "invalid_profiles")
+            self.assertFalse(self.calls)
 
     def test_review_coverage_ids_and_reasons(self):
         cases = [
@@ -277,8 +431,128 @@ class CloudReview(unittest.TestCase):
             self.assertNotIn("tools", call)
             self.assertNotIn("5102a", str(call))
             self.assertNotIn("service-test", str(call))
-            self.assertLessEqual(call["max_tokens"], 3000)
+            self.assertEqual(call["max_tokens"], 6144)
             self.assertEqual(json.loads(call["messages"][1]["content"])[0]["patch"], FILE["patch"])
+
+    def test_expression_text_is_reduced_to_plain_chinese(self):
+        issue = dict(self.issue, trigger="当 `n > 1` 且 (n) 等于一时",
+                     impact="导致边界结果出错.", fix="改为 n >= 1",
+                     test="检查 obj.value 在 n=1 和 n == 2 时的返回值")
+        result = self.review(self.response(issue), self.response())
+        self.assertEqual(result["status"], "findings")
+        body = result["findings"][0]["body"]
+        self.assertEqual(body, "触发：当 “n大于1” 且 （n） 等于一时；影响：导致边界结果出错。"
+                               "；修复：改为 n大于等于1；验收：检查 obj点value 在 n单等号1 和 n双等号2 时的返回值")
+        self.assertNotRegex(body, r"[.=<>`()]")
+
+    def test_quoted_operator_and_trailing_comparison(self):
+        for fix in ("将 `>` 改为 `>=`", "将 > 改为 >="):
+            out = self.review(self.response(dict(self.issue, fix=fix)), self.response())
+            self.assertEqual(out["status"], "findings")
+            self.assertIn("大于等于", out["findings"][0]["body"])
+
+    def test_only_repository_names_select_json_roles(self):
+        self.assertIsInstance(review.PROJECTS, (set, frozenset))
+        self.assertEqual(review.PROJECTS, {"5102a/personal-skills", "5102a/AgentAutomationPlatform",
+                                          "5102a/spatial-workbench", "5102a/aether-desk"})
+        with patch.dict(os.environ, OPENDESIGN_API_KEY="service-test",
+                        OPENDESIGN_BASE_URL="https://service.invalid/account"):
+            for other in ("5102a/spatial-workbench", "任意外部职责", PROFILES["project"]["focus"]):
+                with self.assertRaises(review.Pending):
+                    review.inspect(other, "[]", {}, [], review.config(), [])
+        self.assertFalse(self.calls)
+
+    def test_opposite_changes_are_not_a_joint_finding(self):
+        for old, new in (("=", "=="), ("==", "==="), ("!=", "!=="), (">", ">="), ("<", "<="),
+                         ("n=-1", "n=1"), ("n>=-1", "n>-1")):
+            with self.subTest(old=old, new=new):
+                left = dict(self.issue, fix=f"将 `{old}` 改为 `{new}`")
+                right = dict(self.issue, fix=f"将 `{new}` 改为 `{old}`")
+                out = self.review(self.response(left), self.response(right))
+                self.assertEqual(out["status"], "findings")
+                self.assertEqual([row["indices"] for row in out["role_results"]], [[0], [1]])
+                self.assertNotEqual(out["findings"][0]["body"], out["findings"][1]["body"])
+        first = dict(self.issue, fix="将 = 改为 ==")
+        second = dict(self.issue, fix="将 == 改为 =")
+        out = self.review(self.response(first), self.response(second))
+        self.assertEqual([row["indices"] for row in out["role_results"]], [[0], [1]])
+        self.assertIn("单等号改为双等号", out["findings"][0]["body"])
+        self.assertIn("双等号改为单等号", out["findings"][1]["body"])
+
+    def test_unsupported_operators_and_active_markup_stay_pending(self):
+        for invalid in ("n====1", "n!===1", "n--1", "n->1", "n=>1", "n = = 1",
+                        "n =- 1", "n<<1", "n>>1", "<b>内容</b>", "<script>", "<a>", "<img src=x>"):
+            with self.subTest(invalid=invalid):
+                out = self.review(self.response(dict(self.issue, fix="改为 " + invalid)), self.response())
+                self.assertEqual(out["status"], "pending")
+                self.assertFalse(out["findings"])
+                self.assertEqual(out["role_results"][0]["reason"], "unsafe_finding")
+
+    def test_normalization_preserves_rejections(self):
+        for unsafe in ("输入 <script> 内容", "输入 <b>文本</b>", "执行 ```命令```",
+                       "运行 `/run`", "执行 `git push`", "运行 `rm x`", "转发 @team", "附加 ![图片](url)", "访问 https://evil.example",
+                       "访问 www.example.com", "访问 example.org", "访问 service.invalid",
+                       "输入 secret=abcdef", "输入 API_KEY=abcdef", "校验密码 password=hello",
+                       "检查 n=1\n", "\t检查 n=1", "检查 n=1\u200d", "输入 `x``y`", "输入 `n > 1"):
+            with self.subTest(unsafe=unsafe):
+                result = self.review(self.response(dict(self.issue, test=unsafe)), self.response())
+                self.assertEqual(result["status"], "pending")
+                self.assertFalse(result["findings"])
+
+    def test_output_limit_and_explicit_message_failures(self):
+        for choice, count, reason in (
+            ({"finish_reason": "length"}, 1, "output_limit"),
+            ({}, 6144, "output_limit"),
+            ({"finish_reason": "other"}, 6200, "output_limit"),
+            ({}, 6143, "missing_finish_reason"),
+            ({"finish_reason": "other"}, 12, "incomplete_response"),
+            ({"finish_reason": "stop"}, 6144, "missing_message"),
+            ({"finish_reason": "stop", "message": {"role": "assistant"}}, 12, "missing_content"),
+            ({"finish_reason": "stop", "message": {"role": "assistant", "content": ""}},
+             12, "empty_model_json"),
+        ):
+            with self.subTest(reason=reason, count=count):
+                response = dict(self.response(), choices=[choice], usage={"completion_tokens": count})
+                out = self.review(response)
+                self.assertEqual((out["status"], out["reason"]), ("pending", reason))
+                self.assertEqual(len(self.calls), 2)
+
+    def test_valid_content_without_finish_reason_still_pending(self):
+        for n, reason in ((3000, "missing_finish_reason"), (6144, "output_limit")):
+            response = self.response()
+            del response["choices"][0]["finish_reason"]
+            response["usage"] = {"completion_tokens": n}
+            out = self.review(response)
+            self.assertEqual((out["status"], out["reason"]), ("pending", reason))
+            self.assertFalse(out["agents"])
+        self.assertEqual(self.review(dict(self.response(), choices=[]))["reason"], "invalid_choices")
+
+    def test_schema_switch_scopes_only_review_and_keeps_semantic_checks(self):
+        issue, edit, verdict = self.suggestion()
+        self.review(self.response(), self.response())
+        self.assertTrue(all(c["response_format"] == {"type": "json_object"} for c in self.calls))
+        flags = dict(PR_REVIEW_STRICT_SCHEMA="true", PR_REVIEW_PROPOSE="true")
+        result = self.review(self.response(issue), self.response(), self.auxiliary(edits=[edit]),
+                             self.auxiliary(verdicts=[verdict]), **flags)
+        self.assertIn("proposal", result)
+        self.assertEqual([c["max_tokens"] for c in self.calls], [6144, 6144, 3000, 3000])
+        for call in self.calls[:2]:
+            fmt = call["response_format"]
+            self.assertEqual(fmt["type"], "json_schema")
+            self.assertIs(fmt["json_schema"]["strict"], True)
+            schema = fmt["json_schema"]["schema"]
+            finding = schema["properties"]["findings"]["items"]
+            for obj, keys in ((schema, {"status", "confidence", "reviewed", "findings"}),
+                              (finding, set(self.issue))):
+                self.assertIs(obj["additionalProperties"], False)
+                self.assertEqual(set(obj["required"]), keys)
+                self.assertEqual(set(obj["properties"]), keys)
+        for call in self.calls[2:]:
+            self.assertEqual(call["response_format"], {"type": "json_object"})
+        for response in (self.response(confidence="low"), self.response(reviewed=[True]),
+                         self.response(extra=True), self.response(dict(issue, line=999))):
+            self.assertEqual(self.review(response, **flags)["status"], "pending")
+            self.assertEqual(len(self.calls), 2)
 
     def test_one_finding_not_outvoted_or_sent_to_second_role(self):
         out = self.review(self.response(self.issue), self.response())
@@ -309,7 +583,7 @@ class CloudReview(unittest.TestCase):
                 out = self.review(response, self.response())
                 self.assertEqual(out["status"], "pending")
                 self.assertEqual(out["findings"], [])
-                self.assertEqual(len(self.calls), 1)
+                self.assertEqual(len(self.calls), 2)
         out = self.review(self.response(self.issue), TimeoutError())
         self.assertEqual(out["status"], "pending")
         self.assertEqual(out["findings"], [])
@@ -355,13 +629,17 @@ class CloudReview(unittest.TestCase):
 
     def test_probe_does_not_require_github(self):
         self.responses = [self.response(), self.response()]
-        with patch.dict(os.environ, dict(OPENDESIGN_API_KEY="service-test",
+        with patch.dict(os.environ, dict(GITHUB_REPOSITORY=REPO, OPENDESIGN_API_KEY="service-test",
                                         OPENDESIGN_BASE_URL="https://service.invalid/account",
                                         PR_REVIEW_MODEL="alpha", PR_REVIEW_EFFORT="medium"),
                         clear=True):
             out = review.probe()
         self.assertEqual(out["status"], "validated")
         self.assertEqual(len(self.calls), 2)
+        for call in self.calls:
+            sample, = json.loads(call["messages"][1]["content"])
+            self.assertIs(type(sample["id"]), int)
+            self.assertEqual(sample["id"], 1)
         self.assertFalse(Path("review.json").exists())
         self.assertNotIn("service", str(out))
 
@@ -611,3 +889,25 @@ class Workflow(unittest.TestCase):
         self.assertIn("github.event.pull_request.draft == false", workflow)
         self.assertIn("github.triggering_actor == '5102a'", workflow)
         self.assertIn("vars.PR_REVIEW_PROPOSE", workflow)
+
+    def test_repository_role_file_is_bound_to_this_repository(self):
+        source = Path(review.__file__).resolve().with_name("pr-review-roles.json")
+        data = json.loads(source.read_text(encoding="utf-8"))
+        repo = os.environ.get("GITHUB_REPOSITORY") or data["repo"]
+        roles = review.role_profiles(repo)
+        self.assertEqual(set(roles), {"correctness", "project", "verification"})
+        self.assertEqual(len({entry["name"] for entry in roles.values()}), 3)
+        self.assertEqual(len({entry["focus"] for entry in roles.values()}), 3)
+        with self.assertRaises(review.Pending):
+            review.role_profiles("unrelated/repository")
+
+    def test_role_configuration_comes_from_the_trusted_revision(self):
+        path = Path(__file__).resolve().parents[1] / "workflows/pr-agent-review.yml"
+        workflow = path.read_text(encoding="utf-8")
+        loader = workflow.split("- &trusted-script", 1)[1].split("- &preflight", 1)[0]
+        self.assertIn("for file in pr_agent_review.py pr-review-roles.json; do", loader)
+        self.assertIn('scripts/$file?ref=$GITHUB_SHA"', loader)
+        self.assertNotIn("pull_request.head", loader)
+        self.assertEqual(workflow.count("- *trusted-script"), 2)
+        self.assertIn("vars.PR_REVIEW_STRICT_SCHEMA", workflow.split("env: &review-env")[1].split("run:", 1)[0])
+        self.assertIn("env: *review-env", workflow.split("id: verify", 1)[1])
