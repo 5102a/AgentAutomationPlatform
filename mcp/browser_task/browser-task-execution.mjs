@@ -47,14 +47,15 @@ export async function runBrowserTaskWithinDeadline(root, run, args, signal, budg
   const deadline = AbortSignal.any([signal, budgetSignal]);
   const status = {};
   let onAbort;
-  let runPromise;
+  const runPromise = runCheckedBrowserTask(root, (trace, guard, authContext) => run(trace, guard, deadline, authContext), args, deadline, status, stateOptions);
   const cancelled = new Promise(resolve => {
     onAbort = () => {
-      const finishCancelled = () => {
+      // 先固定首次中断的来源。宽限期内预算也可能到期，副作用则要在返回时再判断。
+      const isCallerCancel = !budgetSignal.aborted;
+      status.abortFailure = () => {
         const unknown = status.mayHaveEffect?.() ?? true;
         const canReconcile = Boolean(args.operation?.statusUrl);
-        const isCallerCancel = Boolean(signal?.aborted && !budgetSignal.aborted);
-        const failure = unknown
+        return unknown
           ? browserFailure('RECONCILIATION_REQUIRED', 'reconcile', 'The deadline ended with a possibly dispatched operation. Cleanup is continuing.',
             canReconcile ? 'agent' : 'human', canReconcile
               ? 'Use the same operation ID to reconcile after cleanup releases the operation lease.'
@@ -64,29 +65,26 @@ export async function runBrowserTaskWithinDeadline(root, run, args, signal, budg
               'agent', 'Retry only if the caller still requires this task.')
             : browserFailure('TASK_TIMEOUT_OR_CANCELLED', 'browser', 'The browser task reached its deadline or was cancelled before any write was dispatched.',
               'agent', 'Inspect the trace and retry after the page is reachable.');
-        resolve(failedBrowserTask(failure, status.traceId, {
+      };
+      const finishCancelled = () => {
+        resolve(failedBrowserTask(status.abortFailure(), status.traceId, {
           ...(args.operation && { operationId: args.operation.id }),
           tabCleanup: { status: 'pending' }, budget,
         }));
       };
       // 给内层 catch 留短宽限，让已分类的根因错误与 CDP 零写证明优先返回，避免死线瞬间竞态吞错
-      if (runPromise) {
-        Promise.race([
-          runPromise.catch(() => null),
-          new Promise(r => setTimeout(() => r(null), 800)),
-        ]).then(settled => {
-          if (settled && settled.isError) resolve(settled);
-          else finishCancelled();
-        });
-      } else {
-        finishCancelled();
-      }
+      Promise.race([
+        runPromise.catch(() => null),
+        new Promise(r => setTimeout(() => r(null), 800)),
+      ]).then(settled => {
+        if (settled && settled.isError) resolve(settled);
+        else finishCancelled();
+      });
     };
     if (deadline.aborted) onAbort();
     else deadline.addEventListener('abort', onAbort, { once: true });
   });
 
-  runPromise = runCheckedBrowserTask(root, (trace, guard, authContext) => run(trace, guard, deadline, authContext), args, deadline, status, stateOptions);
   try {
     return await Promise.race([runPromise, cancelled]);
   } finally {
@@ -419,8 +417,14 @@ export async function runCheckedBrowserTask(root, run, args, signal, status = {}
     if (guard.dispatched()) await ledger.set('returned');
     return result;
   } catch (error) {
+    // throwIfAborted() 原样抛出 signal.reason，其名称、错误码和消息都可能由调用方指定。
+    if (signal.aborted && status.abortFailure && error === signal.reason) return fail(status.abortFailure());
     const detail = String(error?.message ?? error ?? '').trim().slice(0, 300);
     const code = typeof error?.code === 'string' && /^[A-Z0-9_]+$/.test(error.code) ? error.code : null;
+    // 派发之后，底层可能用 AbortError 包装中断原因。确认副作用前，禁止直接重试。
+    if (signal.aborted && status.abortFailure && status.mayHaveEffect()) {
+      return fail({ ...status.abortFailure(), ...(code && { cause: { code } }) });
+    }
     if (signal.aborted && !status.mayHaveEffect()) {
       if (code && code !== 'ABORT_ERR') {
         return fail(browserFailure(code, 'browser', detail,
@@ -430,7 +434,8 @@ export async function runCheckedBrowserTask(root, run, args, signal, status = {}
         return fail(browserFailure('BROWSER_TASK_FAILED', 'browser', detail,
           'agent', 'Inspect the trace for the failing step, then retry the same task if the action is still required.'));
       }
-      const isCallerCancel = signal.aborted && signal.reason?.name !== 'TimeoutError';
+      if (status.abortFailure) return fail(status.abortFailure());
+      const isCallerCancel = signal.reason?.name !== 'TimeoutError';
       return fail(browserFailure(
         isCallerCancel ? 'TASK_CANCELLED' : 'TASK_TIMEOUT_OR_CANCELLED',
         'browser',
@@ -463,10 +468,12 @@ export async function runCheckedBrowserTask(root, run, args, signal, status = {}
       const isApprovalBlocked = sc?.status === 'approval_required';
       const ok = Boolean(finalResult && !finalResult.isError && !isApprovalBlocked);
       const errObj = sc?.error;
-      const isCallerCancel = signal.aborted && signal.reason?.name !== 'TimeoutError';
+      const abortCode = signal.aborted
+        ? status.abortFailure?.().code ?? (signal.reason?.name === 'TimeoutError' ? 'TASK_TIMEOUT_OR_CANCELLED' : 'TASK_CANCELLED')
+        : undefined;
       const errCode = isApprovalBlocked
         ? 'APPROVAL_REQUIRED'
-        : (!ok ? (errObj?.code || (signal.aborted ? (isCallerCancel ? 'TASK_CANCELLED' : 'TASK_TIMEOUT_OR_CANCELLED') : 'BROWSER_TASK_FAILED')) : undefined);
+        : (!ok ? (errObj?.code || abortCode || 'BROWSER_TASK_FAILED') : undefined);
       const errSummary = isApprovalBlocked
         ? String(sc?.message || 'Action requires human approval.').slice(0, 180)
         : (!ok && errObj?.message

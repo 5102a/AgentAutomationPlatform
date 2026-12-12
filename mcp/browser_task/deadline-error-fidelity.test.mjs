@@ -3,7 +3,8 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
-import { runBrowserTaskWithinDeadline } from './browser-task-execution.mjs';
+import { listBrowserTraces } from './browser-task-recovery.mjs';
+import { runBrowserTaskWithinDeadline, runCheckedBrowserTask } from './browser-task-execution.mjs';
 
 /**
  * 死线到点时，内层的真实错误不能被通用超时文案盖掉。
@@ -103,4 +104,104 @@ test('调用方主动取消时返回 TASK_CANCELLED 而非笼统超时', () => w
   );
   assert.equal(result.isError, true);
   assert.equal(result.structuredContent.error.code, 'TASK_CANCELLED');
+}));
+
+// 同一轮取消，确保信号在首次异步初始化期间触发，不依赖磁盘速度。
+for (const [label, reason] of [
+  ['AbortError', new DOMException('Caller cancelled', 'AbortError')],
+  ['TimeoutError', new DOMException('Caller deadline', 'TimeoutError')],
+  ['自定义错误码', Object.assign(new Error('Caller cancelled'), { code: 'CUSTOM_ABORT' })],
+]) {
+  test('初始化期间按调用方来源判断取消：' + label, () => withRoot(async root => {
+    const caller = new AbortController();
+    let started = false;
+    const pending = runBrowserTaskWithinDeadline(root, async () => {
+      started = true;
+      return { isError: false };
+    }, args, caller.signal, budget(5000));
+    caller.abort(reason);
+    const result = await pending;
+    assert.equal(started, false);
+    assert.equal(result.structuredContent.error.code, 'TASK_CANCELLED');
+    assert.equal((await listBrowserTraces(root))[0].errorCode, 'TASK_CANCELLED');
+  }));
+}
+
+test('初始化期间预算先到，调用方再取消仍按超时记录', t => withRoot(async root => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const caller = new AbortController();
+  const pending = runBrowserTaskWithinDeadline(root, () => assert.fail('unexpected run'), args, caller.signal, budget(100));
+  t.mock.timers.tick(100);
+  caller.abort();
+  const result = await pending;
+  assert.equal(result.structuredContent.error.code, 'TASK_TIMEOUT_OR_CANCELLED');
+  assert.equal((await listBrowserTraces(root))[0].errorCode, 'TASK_TIMEOUT_OR_CANCELLED');
+}));
+
+test('调用方先取消，宽限内预算到期不改变首次来源', { timeout: 5000 }, t => withRoot(async root => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const caller = new AbortController();
+  const started = Promise.withResolvers();
+  const pending = runBrowserTaskWithinDeadline(root, async () => {
+    started.resolve();
+    await new Promise(() => {});
+  }, args, caller.signal, budget(100));
+  await started.promise;
+  caller.abort();
+  t.mock.timers.tick(800);
+  assert.equal((await pending).structuredContent.error.code, 'TASK_CANCELLED');
+}));
+
+for (const code of ['BROWSER_STALLED', 'BROWSER_TASK_FAILED']) {
+  test('取消时保留独立异常：' + code, () => withRoot(async root => {
+    const caller = new AbortController();
+    const result = await runBrowserTaskWithinDeadline(root, async () => {
+      caller.abort(new DOMException('Caller cancelled', 'AbortError'));
+      const error = new Error('Caller cancelled');
+      if (code === 'BROWSER_STALLED') error.code = code;
+      throw error;
+    }, args, caller.signal, budget(5000));
+    assert.equal(result.structuredContent.error.code, code);
+  }));
+}
+
+test('直接调用 runCheckedBrowserTask 保留原有结构化错误码', () => withRoot(async root => {
+  const reason = Object.assign(new Error('Stopped'), { code: 'CUSTOM_ABORT' });
+  const result = await runCheckedBrowserTask(root, () => assert.fail('unexpected run'), args, AbortSignal.abort(reason));
+  assert.equal(result.structuredContent.error.code, 'CUSTOM_ABORT');
+}));
+
+test('开始前已经取消也保留调用方来源', () => withRoot(async root => {
+  const caller = AbortSignal.abort(new DOMException('Caller deadline', 'TimeoutError'));
+  const result = await runBrowserTaskWithinDeadline(root, () => assert.fail('unexpected run'), args, caller, budget(5000));
+  assert.equal(result.structuredContent.error.code, 'TASK_CANCELLED');
+  assert.equal((await listBrowserTraces(root))[0].errorCode, 'TASK_CANCELLED');
+}));
+
+test('写操作派发后抛出取消原因仍需先对账', () => withRoot(async root => {
+  const caller = new AbortController();
+  const result = await runBrowserTaskWithinDeadline(root, async (_trace, guard, signal) => {
+    await guard.callTool('run', { actions: [{ op: 'click', id: '0-1' }] },
+      async () => ({ content: [{ type: 'text', text: 'Clicked' }] }));
+    caller.abort(new DOMException('Caller cancelled', 'AbortError'));
+    signal.throwIfAborted();
+  }, args, caller.signal, budget(5000));
+  assert.equal(result.structuredContent.error.code, 'RECONCILIATION_REQUIRED');
+  assert.equal(result.structuredContent.error.effect, 'unknown');
+  assert.equal((await listBrowserTraces(root))[0].errorCode, 'RECONCILIATION_REQUIRED');
+}));
+
+test('已派发时内层包装的取消异常仍需先对账', () => withRoot(async root => {
+  const caller = new AbortController();
+  const result = await runBrowserTaskWithinDeadline(root, async (_trace, guard, signal) => {
+    await guard.callTool('run', { actions: [{ op: 'click', id: '0-1' }] },
+      async () => ({ content: [{ type: 'text', text: 'Clicked' }] }));
+    caller.abort(new DOMException('Caller cancelled', 'AbortError'));
+    throw Object.assign(new Error('The operation was aborted', { cause: signal.reason }),
+      { name: 'AbortError', code: 'ABORT_ERR' });
+  }, args, caller.signal, budget(5000));
+  assert.equal(result.structuredContent.error.code, 'RECONCILIATION_REQUIRED');
+  assert.equal(result.structuredContent.error.cause.code, 'ABORT_ERR');
+  assert.equal(result.structuredContent.error.effect, 'unknown');
+  assert.equal((await listBrowserTraces(root))[0].errorCode, 'RECONCILIATION_REQUIRED');
 }));
