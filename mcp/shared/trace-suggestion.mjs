@@ -31,7 +31,7 @@ function validate(sample) {
 
 const uncertain = /[?？]|可能|疑似|也许|或许|不确定|猜测|尚未核实|\b(may|maybe|possibly|might|could|perhaps|uncertain|suspected)\b/i;
 const missing = /缺证|(?:信息|证据|线索|材料|记录)(?:不足|缺失|不全|不够)|(?:缺乏|缺少|没有|无)(?:任何|足够)?(?:证据|线索|信息|事件记录)|无法(?:确认|判断|确定)|原因(?:不明|不详|未知)|未知原因|\b(unknown|unclear|missing (?:evidence|information|details)|insufficient|not enough|no evidence|no information|no details|cannot determine)\b/i;
-const negation = /没|未|并非|无|不(?!符|一致|同|匹配|相符|正确)|\b(?:no|neither|never|without|not)\b|n't\b/i;
+const negation = /没|未|并非|无|不(?!符|一致|同|匹配|相符|正确)|\b(?:no|neither|never|without|not|cannot)\b|n't\b/i;
 const covered = /(?:蒙层|弹窗|浮层|遮罩|弹层|对话框).{0,8}(?:遮住|挡住|覆盖|拦截|遮挡)|\b(?:overlay|modal|dialog|banner|header|popup)\b.{0,24}\b(?:cover|block|hide|intercept)(?:s|ed|ing)?\b/i;
 const different = /(?:数据|结果|字段|内容|数量|实际值|金额).{0,12}(?:不符|不一致|不同|不匹配|有误)|\b(?:value|total|count|result|quantity|data)\b.{0,24}\b(?:differs? from|mismatch|is incorrect)\b/i;
 

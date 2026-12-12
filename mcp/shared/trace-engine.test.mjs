@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -393,6 +394,7 @@ test('trace suggestions keep negation, uncertainty and explicit missing evidence
     '弹窗不遮挡目标。', '弹窗或许遮住了按钮。', '遮罩没挡住按钮。', '没有证据。', '无法判断原因。', '缺证。', '信息不够。', 'Missing evidence.',
     'The overlay didn’t block the button.', "The dialog didn't cover the target.",
     'The modal may block the button.', 'No layer blocked the click.', 'Not enough evidence.',
+    'The dialog cannot block the button.', 'The banner can’t cover the button.', 'A modal can not intercept a click.',
     'The actual value does not differ from the expected value.', '未发现实际值与预期不符。',
   ]) {
     const result = await diagnoseFailure({ status: 'failed', observation }, host);
@@ -474,7 +476,7 @@ test('trace suggestion replay rejects duplicate, orphan, missing or malformed ev
     new URL('../../tests/fixtures/' + name + '.json', import.meta.url), 'utf8')).dev;
   const samples = await fixture('trace-diagnosis');
   const receipts = await fixture('trace-decisions');
-  assert.equal((await replay(samples, receipts)).baseline.eligible, 10);
+  assert.equal((await replay(samples, receipts, replayDigest(samples, receipts))).baseline.eligible, 10);
   for (const mutate of [
     (s, r) => s.push(s[0]), (s, r) => r.push(r[0]), (s, r) => r.pop(),
     (s, r) => { r[0].id = 'unknown'; }, (s, r) => { r[0].ms.rules = 'invalid'; }, (s, r) => { r[2].ms.assisted = -10; },
@@ -484,6 +486,47 @@ test('trace suggestion replay rejects duplicate, orphan, missing or malformed ev
   ]) {
     const copy = structuredClone([samples, receipts]);
     mutate(...copy);
-    await assert.rejects(replay(...copy));
+    await assert.rejects(replay(...copy, replayDigest(...copy)));
   }
+});
+
+function replayDigest(cases, rows) {
+  return createHash('sha256').update(JSON.stringify([cases, rows])).digest('hex');
+}
+
+test('trace suggestion replay detects removal or relabeling even for retired calls', async () => {
+  const { replay } = await import('../../scripts/trace-diagnosis.mjs');
+  const load = async name => JSON.parse(await readFile(
+    new URL('../../tests/fixtures/' + name + '.json', import.meta.url), 'utf8')).dev;
+  const cases = await load('trace-diagnosis');
+  const rows = await load('trace-decisions');
+  const seal = replayDigest(cases, rows);
+  const index = cases.findIndex(({ id }) => id === 'dev-7');
+  assert.ok(rows[index].call);
+  for (const mutate of [
+    row => { delete row.call; },
+    row => { row.assisted = 'occlusion'; },
+    row => { row.call.cost_usd = 0; },
+  ]) {
+    const changed = structuredClone(rows);
+    mutate(changed[index]);
+    await assert.rejects(replay(cases, changed, seal));
+  }
+});
+
+test('trace suggestion evaluation without probabilities survives JSON round trip', async () => {
+  const { evaluate, replay } = await import('../../scripts/trace-diagnosis.mjs');
+  const cases = JSON.parse(await readFile(
+    new URL('../../tests/fixtures/trace-diagnosis.json', import.meta.url), 'utf8')).dev;
+  const rows = [];
+  await evaluate('dev', {
+    chooseOne: ({ options }) => ({ structuredContent: {
+      choice: options[1], confidence: 0.9, needs_review: false, elapsed_ms: 1, cost_usd: 0,
+    } }),
+    record: row => rows.push(row),
+  });
+  const seal = replayDigest(cases, rows);
+  const stored = JSON.parse(JSON.stringify(rows));
+  assert.deepEqual(rows, stored);
+  assert.deepEqual(await replay(cases, rows, seal), await replay(cases, stored, seal));
 });

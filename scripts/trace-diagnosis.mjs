@@ -64,7 +64,7 @@ function paidDecision(reply) {
   const call = readDecision(reply);
   assert.ok(Number.isFinite(call.cost_usd) && Number.isSafeInteger(call.elapsed_ms));
   assert.ok(call.needs_review || call.confidence >= 0.8);
-  return call;
+  return Object.fromEntries(Object.entries(call).filter(([, value]) => value !== undefined));
 }
 
 function totals(rows) {
@@ -79,7 +79,9 @@ function totals(rows) {
 }
 
 // Validate even receipts that current rules no longer need. Historical timings stay separate.
-export async function replay(cases, receipts) {
+export async function replay(cases, receipts, expectedSha256) {
+  // Bind the full historical ledger before selecting responses eligible for reuse.
+  assert.equal(digest([cases, receipts]), expectedSha256, 'Frozen samples or receipts changed');
   checkCases(cases);
   const saved = unique(receipts);
   assert.equal(saved.size, cases.length);
@@ -97,9 +99,7 @@ export async function replay(cases, receipts) {
       assert.ok(prior.rules === 'review' && prior.call.hash === digest({ state: sample.observation, ...failureQuestion }), id);
       const reply = asReply(prior.call);
       const checked = paidDecision(reply);
-      const fields = Object.entries(checked).filter(([, value]) => value !== undefined);
-      assert.ok(Object.keys(prior.call).length === fields.length + 1);
-      assert.deepEqual({ hash: prior.call.hash, ...Object.fromEntries(fields) }, prior.call);
+      assert.deepEqual({ hash: prior.call.hash, ...checked }, prior.call);
       if (request) {
         assert.equal(digest(request.arguments), prior.call.hash);
         const result = await diagnoseFailure(sample, { approved: true, chooseOne: () => reply });
@@ -123,7 +123,8 @@ export async function evaluate(split, { chooseOne, record } = {}) {
     const receipts = await fixture('trace-decisions');
     assert.deepEqual(Object.keys(receipts).sort(), Object.keys(samples).sort());
     unique(Object.values(receipts).flat());
-    return replay(cases, receipts[split]);
+    const pins = await fixture('trace-replay-sha256');
+    return replay(cases, receipts[split], pins[split]);
   }
   checkCases(cases);
   const rows = [];
