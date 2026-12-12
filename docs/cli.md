@@ -82,10 +82,13 @@ aap recipe policy-mode [standard|strict] [--json]
 aap trace list [--source all|hub|browser|desktop] [--aap-version <ver>] [--tool <name>] [--status ok|failed|blocked] [--operation <id>] [--recipe <name>] [--anomaly <tag>] [--limit N] [--json]
 aap trace show <traceId> [--source all|hub|browser|desktop] [--tree] [--events] [--limit N] [--json]
 aap trace analyze [--source all|hub|browser|desktop] [--aap-version <ver>] [--tool <name>] [--by-version] [--days N] [--since <Nh|Nd>] [--include-localhost] [--compare <vA>..<vB>] [--json]
+aap trace suggest --sample <file> [--mode rules|prepare|system-one] [--json]
 aap trace runtime [--component <name>] [--kind <name>] [--limit N] [--json]
 ```
 
 - 默认 `--source all` 聚合 Hub、Browser Use 与 Computer Use 全部工具的脱敏轨迹；`show` 输出耗时瀑布、关联截图、父子调用树与自动根因诊断；`analyze` 输出阶段耗时归因、定位健康度、Recipe 沉淀候选与版本回归对比；`runtime` 查看 Supervisor / Helper / CLI 更新生命周期事件。
+
+- `suggest` 仅接受一条经人工脱敏的独立失败样本。默认 rules 离线运行，prepare 预览最小请求，system-one 仅在嵌入式宿主注入已授权的 MCP 回调时可外发一次。JSON 保留 `category`，在 `outcome` 中给出跳过、复核或细分建议。详见[输入限制、接入示例和离线回放](trace-diagnosis.md)。
 
 ## 6. `aap version` — 离线全组件版本查询
 

@@ -62,3 +62,7 @@ node mcp/computer_use/benchmarks/run.mjs --pass-k 3 --check-baseline
 - **禁止并行跑两套 Benchmark**：防止 Chrome 与桌面应用争抢前台焦点。
 - **Windows UIPI 检查**：跑 Computer Use 65 条前确认前台无管理员权限（`TokenElevation=1`）全屏窗口占用，否则非提权 Helper 会触发 `FOREGROUND_LOCKED_BY_ELEVATED_WINDOW`。
 - **禁止特化拟合**：任何 Benchmark 失败修复必须基于通用机制，不得针对具体测试用例 ID 或固定标题写特判。
+
+## Trace 离线诊断回归
+
+调整 [失败细分](../../../docs/trace-diagnosis.md) 时运行 `node scripts/trace-diagnosis.mjs` 离线回放。保留错误码跳过、默认零外发和人工复核边界。真实 MCP 验证仅用已授权合成样本，禁止自动重发。
