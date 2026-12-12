@@ -2,11 +2,11 @@
 
 ## Start with one change
 
-Open a pull request against `main`. Work from a fresh base in your own checkout. Keep one intent per branch and separate governance from runtime fixes.
+Open a pull request against `main`. Keep one intent per branch and separate governance from runtime fixes. For a fork, clone your fork as `origin`, then run `git remote add upstream https://github.com/5102a/AgentAutomationPlatform.git` once. If you cloned the project directly, substitute `origin` for `upstream` below.
 
 ```bash
-git fetch origin main
-git switch -c fix/update-replay origin/main
+git fetch upstream main
+git switch -c fix/update-replay upstream/main
 pnpm install --frozen-lockfile --ignore-scripts
 pnpm run setup:deps
 pnpm run verify
@@ -32,7 +32,7 @@ For [governance changes](docs/control-partition.md), use `chore(harness):`, `ci:
 ## Verify and submit
 
 1. Reproduce the problem, add a focused failure case and verify the fix. Register new test files in the [test inventory](docs/harness.md). For updates or persistent changes, show a damaged or interrupted candidate, recovery of the active pointer, state and configuration, and a working call after recovery.
-2. Run `pnpm run verify` and, after committing, `node scripts/check-meta-gate.mjs --base origin/main --head HEAD`. The first command builds, type-checks, checks docs and architecture, and runs CLI and MCP unit suites. Windows tree cancellation and shim exit codes require Windows and Python 3 with pythonw. A native desktop build also needs the .NET Framework compiler on Windows or Rust on macOS.
+2. Run `pnpm run verify` and, after committing, `node scripts/check-meta-gate.mjs --base upstream/main --head HEAD`. The local meta-gate uses your working copy of the checker. PR CI loads the checker from the exact base commit and evaluates the PR head. The first command builds, type-checks, checks docs and architecture, and runs CLI and MCP unit suites. Windows tree cancellation and shim exit codes require Windows and Python 3 with pythonw. A native desktop build also needs the .NET Framework compiler on Windows or Rust on macOS.
 3. Run affected manual suites separately. `pnpm run test:browser-mcp` needs an isolated paired browser. `pnpm run test:computer-mcp` needs a dedicated graphical desktop and permissions. Keep real accounts and shared input out of tests.
-4. Push your branch and open a draft PR with scope, commands, outcomes and remaining gaps. For failures include the first failing step, platform, minimal reproduction and sanitized error. Mark unrun checks explicitly.
+4. Push with `git push -u origin HEAD` and open a draft PR against the project’s `main` with scope, commands, outcomes and remaining gaps. For failures include the first failing step, platform, minimal reproduction and sanitized error. Mark unrun checks explicitly.
 5. [CI](.github/workflows/ci.yml) requires the Ubuntu Node 22 and 24 jobs, including production dependency audits. Verify Windows results separately for platform changes. Sync with current `main`, resolve review threads and obtain required code-owner approval before merging. Check the merged commit on `main`. Releases are separate.
