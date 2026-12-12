@@ -114,7 +114,7 @@ if [ "${AAP_PAIR_CHROME:-0}" = "1" ]; then
 fi
 
 BIN_DIR="${UPDATE_HOME}/bin"
-EXT_DIR="${UPDATE_HOME}/current/extension/stagehand"
+EXT_DIR="${UPDATE_HOME}/extensions/stagehand/current"
 echo ""
 echo "✅ AAP ${TAG_NAME} installed successfully!"
 echo "   CLI binary      : ${BIN_DIR}/aap"
