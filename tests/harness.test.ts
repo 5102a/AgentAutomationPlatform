@@ -260,3 +260,28 @@ test('guardrail detects unclassified tests without running them and keeps manual
     await dispose(base);
   }
 });
+
+test('release preflight requires complete exact-commit CI and immutable assets', async () => {
+  const { verifiedRun, requireJobs, pendingAssets } = await import(new URL('../scripts/release-assets.mjs', import.meta.url).href) as {
+    verifiedRun(runs: object[], sha: string): number;
+    requireJobs(jobs: object[]): void;
+    pendingAssets(local: Map<string, string>, remote: object[]): string[];
+  };
+  const sha = 'a'.repeat(40);
+  const run = { id: 10, event: 'push', head_branch: 'main', head_sha: sha, status: 'completed', conclusion: 'success', run_number: 5 };
+  assert.equal(verifiedRun([run], sha), 10);
+  assert.throws(() => verifiedRun([run], 'b'.repeat(40)), /Missing/);
+  assert.throws(() => verifiedRun([{ ...run, event: 'pull_request' }], sha), /Missing/);
+  assert.throws(() => verifiedRun([run, { ...run, run_number: 6, conclusion: 'failure' }], sha), /Missing/);
+  const jobs = ['Build, Harness & Tests (Node 22)', 'Build, Harness & Tests (Node 24)',
+    'Windows process tree and update regressions'].map(name => ({ name, conclusion: 'success' }));
+  assert.doesNotThrow(() => requireJobs(jobs));
+  assert.throws(() => requireJobs(jobs.slice(0, 2)), /Windows/);
+  assert.throws(() => requireJobs([{ ...jobs[0], conclusion: 'skipped' }, ...jobs.slice(1)]), /Node 22/);
+  const local = new Map([['cli.tar.gz', 'a'.repeat(64)]]);
+  const asset = { name: 'cli.tar.gz', digest: 'sha256:' + 'a'.repeat(64), state: 'uploaded' };
+  assert.deepEqual(pendingAssets(local, []), ['cli.tar.gz']);
+  assert.deepEqual(pendingAssets(local, [asset]), []);
+  assert.throws(() => pendingAssets(local, [{ ...asset, digest: 'sha256:' + 'b'.repeat(64) }]), /Refusing/);
+  assert.throws(() => pendingAssets(local, [{ ...asset, digest: null }]), /Refusing/);
+});
