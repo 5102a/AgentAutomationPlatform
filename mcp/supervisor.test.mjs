@@ -783,7 +783,7 @@ rl.on('line', line => {
   }
 });
 
-test('managed Hub rechecks activation after stopping its old worker', async t => {
+test('managed Hub retains the live worker on failure and isolates overlapping activations', async t => {
   const home = await mkdtemp(join(tmpdir(), 'aap-sup-overlap-'));
   const root = join(home, 'current', 'mcp');
   const hub = join(root, 'hub.mjs');
@@ -798,6 +798,7 @@ test('managed Hub rechecks activation after stopping its old worker', async t =>
   await writeFile(hub, makeMockWorkerScript('v1', []) + `
 import fs from 'node:fs';
 function overlap() {
+  if (!fs.existsSync(${JSON.stringify(join(home, 'arm'))})) process.exit(0);
   fs.mkdirSync(${JSON.stringify(pending)}, { recursive: true });
   fs.writeFileSync(${JSON.stringify(join(pending, 'pending.json'))}, JSON.stringify({ paths: ['current/mcp'] }));
   fs.writeFileSync(${JSON.stringify(hub)}, ${JSON.stringify(next)});
@@ -823,10 +824,21 @@ process.stdin.once('end', overlap);
   });
   const rpc = createJsonRpcClient(child);
   assert.equal((await rpc.request('initialize', {})).serverInfo.version, 'v1');
+  const preSwitch = JSON.parse((await rpc.request('tools/call', { name: 'ping' })).content[0].text);
+  await writeFile(hub, 'process.exit(9)');
+  await writeFile(generation, 'bad');
+  for (let i = 0; i < 2; i++) {
+    const fallback = JSON.parse((await rpc.request('tools/call', { name: 'ping' })).content[0].text);
+    assert.equal(fallback.version, 'v1');
+    assert.equal(fallback.pid, preSwitch.pid, 'a mutable path cannot restore the previous Hub');
+  }
+  await writeFile(join(home, 'arm'), '1');
   await writeFile(hub, makeMockWorkerScript('v2', []));
   await writeFile(generation, 'v2');
-  await assert.rejects(rpc.request('tools/call', { name: 'ping' }), /激活尚未完成/);
+  const switched = await rpc.request('tools/call', { name: 'ping' });
+  assert.equal(JSON.parse(switched.content[0].text).version, 'v2');
   const { readFile } = await import('node:fs/promises');
+  assert.match(await readFile(join(pending, 'pending.json'), 'utf8'), /current\/mcp/);
   await assert.rejects(readFile(marker), { code: 'ENOENT' });
   await writeFile(hub, makeMockWorkerScript('v2', []));
   await rm(pending, { recursive: true });

@@ -516,18 +516,20 @@ function attachWorkerHandlers(child) {
   });
 }
 
-async function spawnFreshWorker(target, replayHandshake) {
-  // Stopping the previous child can yield to another update. Recheck here,
-  // including retries and rollback. A fixed Hub path may now name new code.
-  if (managed) {
-    if (activationPending()) throw new ActivationChanged();
-    if (target.realEntry === entryPath) {
-      let generation;
-      try { generation = readFileSync(generationFile, 'utf8').trim(); }
-      catch (error) { if (error.code !== 'ENOENT') throw error; }
-      if ((generation ?? '') !== target.generation) throw new ActivationChanged();
-    }
+function assertLaunchable(target) {
+  if (!managed) return;
+  if (activationPending()) throw new ActivationChanged();
+  // A mutable Hub path may name different code after stop or handshake.
+  if (serverName === 'aap' || target.realEntry === entryPath) {
+    let generation;
+    try { generation = readFileSync(generationFile, 'utf8').trim(); }
+    catch (error) { if (error.code !== 'ENOENT') throw error; }
+    if ((generation ?? '') !== target.generation) throw new ActivationChanged();
   }
+}
+
+async function spawnFreshWorker(target, replayHandshake) {
+  assertLaunchable(target);
   const child = spawn(process.execPath, [target.realEntry], {
     stdio: ['pipe', 'pipe', 'inherit'],
     windowsHide: true,
@@ -619,17 +621,27 @@ async function triggerReload(reason) {
     }
     const prevTarget = workerTarget ?? lastGoodTarget;
     const oldWorker = worker;
-    worker = null;
-    workerReady = false;
-    resetSessionLease();
-
-    if (oldWorker) {
-      await stopWorker(oldWorker);
+    // The managed Hub is overwritten in place. Only its live process can
+    // serve the previous generation if the candidate fails its handshake.
+    const retainHub = managed && serverName === 'aap' && oldWorker?.exitCode === null && workerReady;
+    if (!retainHub) {
+      worker = null;
+      workerReady = false;
+      resetSessionLease();
+      if (oldWorker) await stopWorker(oldWorker);
     }
 
     try {
       const verifiedInit = Boolean(savedInitializeParams);
       const { child, toolsChanged } = await spawnFreshWorker(target, verifiedInit);
+      try {
+        if (shuttingDown) throw new ActivationChanged();
+        assertLaunchable(target);
+      } catch (error) {
+        await stopWorker(child);
+        throw error;
+      }
+      if (retainHub) resetSessionLease();
       worker = child;
       workerFingerprint = target.fingerprint;
       workerTarget = target;
@@ -638,6 +650,7 @@ async function triggerReload(reason) {
       if (!lastGoodTarget && verifiedInit && !isFingerprintBad(target.fingerprint)) {
         lastGoodTarget = target;
       }
+      if (retainHub) await stopWorker(oldWorker);
       logInfo(`已热重载新版 worker（reason=${reason}，entry=${target.realEntry}）`);
       void appendRuntimeEvent({
         component: `supervisor:${serverName}`,
@@ -659,6 +672,7 @@ async function triggerReload(reason) {
         reason,
         error: String(reloadErr?.message || reloadErr).slice(0, 200),
       });
+      if (retainHub && worker === oldWorker && oldWorker.exitCode === null) return;
       if (prevTarget) {
         const { child } = await spawnFreshWorker(prevTarget, Boolean(savedInitializeParams));
         worker = child;
