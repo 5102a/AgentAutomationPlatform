@@ -41,7 +41,15 @@ pnpm run setup:deps
 pnpm run verify
 ```
 
-等价于依次执行：`check:node` → `build` → `check` → `check:docs` → `check:harness` → `test` → `test:mcp-unit`。PR 门禁还会自动运行 `node scripts/check-meta-gate.mjs --base origin/<base>` 校验防改闸与断言不退化。
+等价于依次执行：`check:node` → `build` → `check` → `check:docs` → `check:harness` → `test` → `test:mcp-unit`。
+
+PR 用事件中的基线 SHA、头 SHA 和分支短名，从基线提取 Meta-Gate，检查[分支和标题格式](../CONTRIBUTING.md)、新增空白错误、治理路径及断言退化。修改检查器时，基线通过后再用新版本复查同一组输入。普通标题只检查新增的非合并提交，治理前缀仍覆盖合并提交。主线推送和标签不追溯命名。提交后可在工作分支运行以下命令复现（按实际远端替换 `origin`）。
+
+```bash
+node scripts/check-meta-gate.mjs --base origin/main --head HEAD --branch "$(git branch --show-current)"
+```
+
+仅传 `--base` 时检查本地工作区，含未跟踪文件。默认单测复用 TypeScript 解析 CLI 与共享底座的声明命名及直接子进程调用。资源归属、异常恢复和敏感信息处理需结合专项测试与人工审查。
 
 ### 测试清单
 
