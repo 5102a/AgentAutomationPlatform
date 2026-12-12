@@ -12,7 +12,7 @@ AAP 是面向任意 Personal Agent（Claude Code、Codex、T3 Code、Pi、OMP、
 
 ### 从首次调用到接入
 
-先按[免注册试用步骤](../README.zh-CN.md)核对 CLI 版本并查询策略。完整安装会写入本地快照，默认注册检测到的客户端。仅试用时优先使用独立平台包。只需跳过注册可在运行安装器的终端设置环境变量 `AAP_CLIENT=none`。
+先按[免注册试用步骤](../README.zh-CN.md)核对 CLI 版本并查询策略。完整安装会写入本地快照，默认注册检测到的客户端。仅试用时优先使用独立平台包。跳过 MCP 注册时，Release 安装脚本读取环境变量 `AAP_CLIENT=none`，源码安装使用 `pnpm run setup --client none`。两者仍可能更新 Skill 链接、切换运行组件和重载扩展。
 
 - CLI 负责版本、更新和诊断。Release 标签标识整组组件，每个组件保留自己的版本。核对清单中的 `release`、标签指向的提交与 `gitSha`，再逐项检查版本和摘要。
 - MCP 通过 stdio 向宿主提供工具。适配新客户端时先用 `aap mcp config aap` 查看配置，保留命令、参数和工作目录。用测试配置完成初始化和 `tools/list`，重启后再核对。Skill 提供调用说明，安装它不会授权工具执行。

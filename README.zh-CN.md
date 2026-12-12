@@ -29,7 +29,7 @@
 
 ### 先在空目录试用 CLI
 
-在新终端中进入空目录，从[同一发行页](https://github.com/5102a/AgentAutomationPlatform/releases/tag/v0.1.116)下载 `release-manifest.json` 和 `components.cli.asset` 指定的压缩包。下例固定发行标签 `v0.1.116`，对应的 CLI 版本为 `0.1.115`。换版时按清单替换标签和文件名。先确认来源可信，再逐行执行，任一步失败立即停止。摘要校验依赖清单本身可信。
+在新终端中进入空目录，先将环境变量 `AAP_DATA_DIR` 设为另一空目录的绝对路径，以隔离 SQLite 数据。从[同一发行页](https://github.com/5102a/AgentAutomationPlatform/releases/tag/v0.1.116)下载 `release-manifest.json` 和 `components.cli.asset` 指定的压缩包。下例固定发行标签 `v0.1.116`，对应的 CLI 版本为 `0.1.115`。换版时按清单替换标签和文件名。先确认来源可信，再逐行执行，任一步失败立即停止。摘要校验依赖清单本身可信。
 
 ```sh
 node -e "const fs=require('node:fs'), c=require('node:crypto'), m=require('./release-manifest.json'), a=m.components.cli, b=fs.readFileSync(a.asset); if(m.release!==process.argv[1] || b.length!==a.bytes || c.createHash('sha256').update(b).digest('hex')!==a.sha256) throw Error('Release mismatch'); console.log(a.asset, a.version)" v0.1.116
@@ -38,9 +38,9 @@ node dist/cli/index.js version --json
 node dist/cli/index.js recipe policies --json
 ```
 
-预期 `cli.version` 与清单一致，策略查询返回 `ok: true` 和 `policies` 数组。查询会初始化本地 SQLite，可在当前终端将 `AAP_DATA_DIR` 指向空目录的绝对路径。此流程无需模型密钥、客户端注册、浏览器配对或桌面权限。
+预期 `cli.version` 与清单一致，策略查询返回 `ok: true` 和 `policies` 数组。查询会初始化本地 SQLite。此流程无需模型密钥、客户端注册、浏览器配对或桌面权限。
 
-下方完整安装默认注册检测到的客户端，可设环境变量 `AAP_CLIENT=none` 跳过注册。[接入指南](docs/usage-guide.md)说明组件职责、权限与故障报告。
+下方完整安装默认注册检测到的客户端。只跳过 MCP 注册时，Release 安装脚本使用环境变量 `AAP_CLIENT=none`，源码安装使用 `pnpm run setup --client none`。两者仍可能更新 Skill 链接、切换运行组件和重载扩展。[接入指南](docs/usage-guide.md)说明组件职责、权限与故障报告。
 
 ### 方式一：终端一键安装（推荐，基于 GitHub Releases）
 
