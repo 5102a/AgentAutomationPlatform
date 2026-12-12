@@ -51,7 +51,9 @@ aap update rollback [--to <release>] [--json]
 ```
 
 - 本地源码改完 MCP / 扩展后执行 `aap update --source local --only mcp,extension,native-host --json`，引擎自动同步 `updates/current/*`、写入 `.generation` 触发 Supervisor 热重载，并向在线扩展发 `POST /reload`（无头实例自动重启）。
-- 升级与回滚过程均受跨进程文件租约锁（`leases/update__lifecycle.lease.json`）保护，解包后自动清理临时归档并仅保留最近 5 个可回滚快照。
+- GitHub 更新核对请求标签、发行清单和标签对应的提交。无法确认提交时停止更新。发行标签与组件独立版本可以不同。同一发行标识不得替换内容，同版组件内容冲突会中止更新。
+- 更新与回滚共用跨进程租约。`activeUpdate.sources` 逐项记录组件来源，清理时保留当前、上一版本所引用的快照和最近五份快照。显式回滚需要完整的激活记录与来源快照。
+- 重复应用已验证的活动包且入口完整时，`applied` 为空。进程中断后重新执行更新或回滚，持锁后先恢复未提交的本地切换。客户端配置、全局链接和主机注册发生在本地提交之后，失败时先核对实际状态再处理。单独更新 Native Host 需要匹配的活动 MCP 脚本。
 
 ## 4. `aap recipe` — 确定性执行配方与安全拦截策略
 
