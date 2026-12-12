@@ -138,31 +138,6 @@ export async function fetchGitHubRelease(options: {
 
   if (!res || !res.ok) {
     const status = res?.status ?? 0;
-    // 公开仓库在共享出口 IP 遇到 api.github.com 限流（403/429）且无可用 token 时，自动降级走 github.com 直链下载
-    if (!activeToken && apiBase === DEFAULT_GITHUB_API && (status === 403 || status === 429)) {
-      const directManifestUrl = options.version
-        ? `https://github.com/${options.repo}/releases/download/${encodeURIComponent(options.version)}/release-manifest.json`
-        : `https://github.com/${options.repo}/releases/latest/download/release-manifest.json`;
-      const directRes = await fetchImpl(directManifestUrl, { headers: { 'User-Agent': 'aap-cli-updater' }, redirect: 'follow' });
-      if (directRes.ok) {
-        const manifest = (await directRes.json()) as ReleaseManifest;
-        if (manifest?.schemaVersion !== 1 || (manifest.minReaderVersion ?? 1) > 1 || !manifest.components) {
-          throw new Error('远端 release-manifest.json 格式无效或 schemaVersion 不受支持。');
-        }
-        const tagBase = `https://github.com/${options.repo}/releases/download/${encodeURIComponent(manifest.release)}`;
-        const directAssets = new Map<string, GitHubReleaseAsset>();
-        const registerAsset = (name: string) => {
-          const url = `${tagBase}/${encodeURIComponent(name)}`;
-          directAssets.set(name, { name, url, browser_download_url: url });
-        };
-        registerAsset('release-manifest.json');
-        registerAsset(manifest.components.cli.asset);
-        for (const item of Object.values(manifest.components.mcp)) registerAsset(item.asset);
-        for (const item of Object.values(manifest.components.extension)) registerAsset(item.asset);
-        for (const item of Object.values(manifest.components.skill)) registerAsset(item.asset);
-        return { manifest, assets: directAssets };
-      }
-    }
     const hint = (status === 401 || status === 403 || status === 404) && !activeToken
       ? '（如为私有仓库或触发 GitHub API 限流，请配置 GITHUB_TOKEN 或登录 gh auth login）'
       : '';
@@ -170,8 +145,12 @@ export async function fetchGitHubRelease(options: {
   }
 
   const release = (await res.json()) as GitHubReleaseResponse;
+  if (!release.tag_name || (options.version && options.version !== release.tag_name)) {
+    throw new Error('GitHub 返回的发行标签与请求不符。');
+  }
   const assets = new Map<string, GitHubReleaseAsset>();
   for (const asset of release.assets ?? []) {
+    if (assets.has(asset.name)) throw new Error(`重复的发行资产：${asset.name}`);
     assets.set(asset.name, asset);
   }
   const manifestAsset = assets.get('release-manifest.json');
@@ -190,6 +169,13 @@ export async function fetchGitHubRelease(options: {
   const manifest = (await manifestRes.json()) as ReleaseManifest;
   if (manifest?.schemaVersion !== 1 || (manifest.minReaderVersion ?? 1) > 1 || !manifest.components) {
     throw new Error('远端 release-manifest.json 格式无效或 schemaVersion 不受支持。');
+  }
+  if (manifest.release !== release.tag_name) throw new Error('发行清单与 GitHub 标签不符。');
+  // Resolve the tag itself. target_commitish may be a moving branch.
+  const ref = encodeURIComponent('refs/tags/' + release.tag_name);
+  const commit = await fetchImpl(`${apiBase}/repos/${options.repo}/commits/${ref}`, { headers: lastHeaders });
+  if (!commit.ok || !/^[a-f0-9]{40}$/.test(manifest.gitSha) || (await commit.json()).sha !== manifest.gitSha) {
+    throw new Error('无法核对发行标签的源提交，已停止更新。');
   }
   return { manifest, assets, ...(activeToken ? { token: activeToken } : {}) };
 }
