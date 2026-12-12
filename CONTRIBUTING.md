@@ -1,56 +1,38 @@
 # Contributing to AAP
 
-Thank you for your interest in contributing to **Agent Automation Platform (AAP)**!
+## Start with one change
 
-## Prerequisites
-
-- **Node.js `>= 22.18.0`** (uses built-in `node:sqlite` and native TypeScript type stripping)
-- **pnpm** (`corepack enable` or `npm i -g pnpm`)
-- **Windows only**: Python 3 (`pythonw.exe`) for windowless background execution; `.NET Framework 4.x` (`csc.exe`, built into Windows) for the native Desktop Helper
-- **macOS only (optional)**: Rust toolchain (`cargo`) if building `mcp/computer_use/helper` from source
-
-## Local Development Setup
+Open a pull request against `main`. Work from a fresh base in your own checkout. Keep one intent per branch and separate governance from runtime fixes.
 
 ```bash
-git clone https://github.com/5102a/AgentAutomationPlatform.git
-cd AgentAutomationPlatform
+git fetch origin main
+git switch -c fix/update-replay origin/main
 pnpm install --frozen-lockfile --ignore-scripts
-pnpm run setup
+pnpm run setup:deps
+pnpm run verify
 ```
 
-For day-to-day hot-swapping local MCP / Extension / Native Host changes without pushing a release:
+Use Node.js 22.18+ and the pnpm version pinned in [package.json](package.json). The commands install locked development dependencies and run local checks. Full `pnpm run setup` activates components and can register clients. See the [first-call guide](README.md) before using it.
 
-```bash
-pnpm run build
-aap update --source local --only mcp,extension,native-host --json
-```
+Name branches `type/short-topic` with lowercase English words separated by hyphens. Codex keeps the `codex/` prefix, as in `codex/docs/contribution-guide`. Avoid `fix/123`, `myChanges` and personal identifiers. Apply this convention going forward without rewriting published history.
 
-## Architectural Redlines (Enforced Automatically)
+## Write reviewable commits
 
-AAP enforces strict architectural guardrails via [scripts/check-harness.mjs](scripts/check-harness.mjs):
+Use `type(scope): summary` with an optional scope. Choose `fix`, `feat`, `test`, `docs` or `refactor`. Describe the observable change, for example `fix(update): restore the active CLI after a failed switch`. Avoid `fix: stuff`. Explain the cause, risk and recovery in the body when useful. Mark incompatible changes with a `BREAKING CHANGE:` footer.
 
-1. **Zero root runtime dependencies**: Root `package.json` `dependencies` must remain `{}`; `src/cli/` and `mcp/shared/` must only import `node:*` built-ins and relative modules.
-2. **Minimal stateful surface**: Embedded SQLite is strictly capped at `<= 5` tables in [mcp/shared/state-kernel.mjs](mcp/shared/state-kernel.mjs). Do not introduce external databases or always-on background servers.
-3. **Low AI context tax**: `mcp/hub.mjs` stays compact (`<= 12` tools, `< 8KB` schema source) and `skills/aap/SKILL.md` stays `<= 12KB`.
-4. **No hardcoded private domains, credentials, or benchmark overfitting**: Production runtime code must never hardcode company-specific domains, private gateway ports/names, personal absolute paths, or benchmark fixture IDs.
-5. **Cross-platform parity**: Keep MCP & CLI contracts identical across Windows, macOS, and Linux, isolating OS differences in platform adapters.
+For [governance changes](docs/control-partition.md), use `chore(harness):`, `ci:` or `build(gate):` on every commit in the PR, including branch syncs. For example, `ci: verify the pull request against the base checker`. The [meta-gate](scripts/check-meta-gate.mjs) checks commit subjects across the range. It grants no automatic exemption to merge commits or bots. Outside that rule, generated merge and bot subjects can retain their standard form. A prefix records intent and does not grant approval.
 
-## Pull Request Checklist
+## Keep the boundary clear
 
-Before opening a pull request, run all static gates and test suites:
+- Follow nearby TypeScript and Node.js ESM conventions. Use descriptive camelCase functions, PascalCase types and explicit imports. Keep argument handling in [the CLI](src/cli/index.ts), tool routing in [the hub](mcp/hub.mjs), and OS-specific behavior in the relevant adapter. Keep root runtime dependencies empty. Review lockfile changes and exclude generated builds, local state and recordings.
+- Preserve public names and JSON semantics. Update the [CLI guide](docs/cli.md), [product Skill](skills/aap/SKILL.md), examples and tests together when a contract changes. Follow the [architecture limits](docs/harness.md).
+- Await asynchronous work, propagate failures and preserve exit codes. Use `windowsHide: true` for spawned processes and the [Windows launcher](scripts/windows.pyw) for cancellable process trees. Stop only owned tasks and release leases, tabs and temporary files in cleanup paths. Reconcile uncertain writes before retrying.
+- Use isolated test data and a mock source. Never commit profile data, secrets or raw traces. Redact local paths and account details from failure reports. Follow [SECURITY.md](SECURITY.md) for sensitive reports.
 
-```bash
-pnpm run build
-pnpm run check
-pnpm run check:docs
-pnpm run check:harness
-pnpm test
-pnpm run test:mcp-unit
-```
+## Verify and submit
 
-When modifying Browser or Desktop runtime behavior, also run the relevant E2E suite:
-
-```bash
-pnpm run test:browser-mcp
-pnpm run test:computer-mcp
-```
+1. Reproduce the problem, add a focused failure case and verify the fix. Register new test files in the [test inventory](docs/harness.md). For updates or persistent changes, show a damaged or interrupted candidate, recovery of the active pointer, state and configuration, and a working call after recovery.
+2. Run `pnpm run verify` and, after committing, `node scripts/check-meta-gate.mjs --base origin/main --head HEAD`. The first command builds, type-checks, checks docs and architecture, and runs CLI and MCP unit suites. Windows tree cancellation and shim exit codes require Windows and Python 3 with pythonw. A native desktop build also needs the .NET Framework compiler on Windows or Rust on macOS.
+3. Run affected manual suites separately. `pnpm run test:browser-mcp` needs an isolated paired browser. `pnpm run test:computer-mcp` needs a dedicated graphical desktop and permissions. Keep real accounts and shared input out of tests.
+4. Push your branch and open a draft PR with scope, commands, outcomes and remaining gaps. For failures include the first failing step, platform, minimal reproduction and sanitized error. Mark unrun checks explicitly.
+5. [CI](.github/workflows/ci.yml) requires the Ubuntu Node 22 and 24 jobs, including production dependency audits. Verify Windows results separately for platform changes. Sync with current `main`, resolve review threads and obtain required code-owner approval before merging. Check the merged commit on `main`. Releases are separate.
