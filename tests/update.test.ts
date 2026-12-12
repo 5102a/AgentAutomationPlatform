@@ -966,11 +966,12 @@ test('isolated candidates reject conflicts, recover interrupted activation and v
   const a = await candidate('v2.0.0', '1.0.0', 'A');
   const b = await candidate('v2.1.0', '1.1.0', 'B');
   const conflict = await candidate('v2.0.1', '1.0.0', 'conflict');
+  await assert.rejects(applyUpdate({ ...a, only: ['native-host'] }), /Native Host/);
   const first = await applyUpdate(a);
   const entry = join(updateHome, 'current', 'platform', 'dist', 'cli', 'index.js');
   const call = async () => (await execFileAsync(process.execPath, [entry], { windowsHide: true, env })).stdout.trim();
   const state = () => readFile(join(updateHome, 'state.json'), 'utf8');
-  const active = await state();
+  let active = await state();
   assert.equal(await call(), 'A');
   assert.equal(first.plan[0]?.toVersion, '1.0.0');
   assert.deepEqual((await applyUpdate(a)).applied, []);
@@ -978,6 +979,20 @@ test('isolated candidates reject conflicts, recover interrupted activation and v
   await assert.rejects(applyUpdate(conflict), /同版/);
   await assert.rejects(applyUpdate({ ...a, version: 'v9.0.0' }), /标签/);
 
+
+  await rm(first.cliBinPath!);
+  await applyUpdate(a);
+  assert.ok((await readFile(first.cliBinPath!, 'utf8')).includes('index.js'));
+  const intermediate = await candidate('v2.0.2', '1.0.1', 'unused');
+  await applyUpdate({ ...intermediate, only: ['extension'] });
+  await assert.rejects(applyUpdate(conflict), /同版/);
+  await applyUpdate(b);
+  await rollbackUpdate({ env });
+  assert.equal(await call(), 'A');
+  assert.equal(JSON.parse(await state()).current.release, 'v2.0.2');
+  await applyUpdate(a);
+
+  active = await state();
   // The pointer switches before the shim is inspected. Inject a failure at that boundary.
   const shim = first.cliBinPath!;
   const shimBody = await readFile(shim);

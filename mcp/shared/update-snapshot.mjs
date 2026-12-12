@@ -1,6 +1,6 @@
 // Immutable payload receipts and local activation recovery. Callers hold the update lease.
 import { createHash } from 'node:crypto';
-import { cp, lstat, mkdir, mkdtemp, readFile, readdir, readlink, rename, rm, symlink } from 'node:fs/promises';
+import { cp, lstat, mkdir, mkdtemp, readFile, readdir, readlink, realpath, rename, rm, symlink } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { atomicWriteJson } from './atomic-fs.mjs';
 
@@ -58,7 +58,7 @@ function components(c) {
   ];
 }
 
-async function inspect(dir, manifest) {
+export async function inspect(dir, manifest) {
   const hashes = {};
   for (const [key, entry, metadata, executable] of components(manifest.components)) {
     const root = join(dir, key);
@@ -76,27 +76,85 @@ export async function verifySnapshot(dir, release, gitSha) {
   const manifest = await json(join(dir, 'release-manifest.json'));
   validateManifest(manifest, release);
   const receipt = await json(join(dir, 'integrity.json'));
-  if (manifest.gitSha !== gitSha || receipt.manifest !== JSON.stringify(manifest) ||
-      JSON.stringify(receipt.hashes) !== JSON.stringify(await inspect(dir, manifest))) {
-    throw new Error('快照完整性校验失败：' + release);
+  if (manifest.gitSha !== gitSha || receipt.manifest !== JSON.stringify(manifest)) {
+    throw new Error('快照清单校验失败：' + release);
   }
-  return receipt.hashes;
-}
-
-export async function sealCandidate(dir, manifest, previous, immutable) {
   const hashes = await inspect(dir, manifest);
-  if (immutable && previous) {
-    const old = await verifySnapshot(previous.snapshotDir, previous.release, previous.gitSha);
-    const versions = new Map(components((await json(join(previous.snapshotDir, 'release-manifest.json'))).components)
-      .map(([key, item]) => [key, item.version]));
-    for (const [key, item] of components(manifest.components)) {
-      if (hashes[key] && old[key] && versions.get(key) === item.version && hashes[key] !== old[key]) {
-        throw new Error('同版组件内容冲突：' + key + '@' + item.version);
+  const pending = join(dir, '.adding.json');
+  if (await info(pending)) {
+    // Only missing groups are ever added. A crash may have committed a subset of them.
+    const adding = await json(pending);
+    for (const [key, hash] of Object.entries(adding.hashes)) {
+      if (hashes[key] === hash && !receipt.hashes[key]) {
+        receipt.hashes[key] = hash;
+        receipt.payloads[key] = adding.payloads[key];
       }
     }
+    await atomicWriteJson(join(dir, 'integrity.json'), receipt, { backupLastGood: false });
+    await rm(pending);
   }
-  await atomicWriteJson(join(dir, 'integrity.json'), { manifest: JSON.stringify(manifest), hashes }, { backupLastGood: false });
-  return hashes;
+  if (Object.keys(hashes).length !== Object.keys(receipt.hashes).length ||
+      Object.keys(hashes).some(key => hashes[key] !== receipt.hashes[key])) throw new Error('快照完整性校验失败：' + release);
+  return { ...receipt, manifest };
+}
+
+const groupFor = key => key === 'platform' ? 'cli' : key.split('/')[0].replace(/s$/, '');
+export async function sourceSnapshots(home, current) {
+  const result = {};
+  const verified = new Map();
+  for (const [group, release] of Object.entries(current?.sources ?? {})) {
+    if (!namePattern.test(release)) throw new Error('组件来源快照无效');
+    const dir = join(home, 'snapshots', release);
+    if (!verified.has(release)) {
+      const { gitSha } = await json(join(dir, 'release-manifest.json'));
+      verified.set(release, await verifySnapshot(dir, release, gitSha));
+    }
+    result[group] = { ...verified.get(release), dir };
+  }
+  return result;
+}
+
+export async function matchesActive(home, dir, receipt, selected) {
+  try {
+    const { hashes, manifest } = receipt;
+    for (const [key, item] of components(manifest.components)) {
+      if (!selected.has(groupFor(key))) continue;
+      if (!hashes[key]) return false;
+      if (key === 'platform') {
+        const shim = join(home, 'bin', process.platform === 'win32' ? 'aap.cmd' : 'aap');
+        if (!(await info(shim))?.isFile() || await realpath(join(home, 'current/platform')) !== await realpath(join(dir, key))) return false;
+      } else if (key.startsWith('mcp/')) {
+        if (await realpath(join(home, 'current/mcp', item.dir)) !== await realpath(join(dir, key, 'mcp', item.dir))) return false;
+      } else if (await digest(join(home, key, 'current')) !== hashes[key]) return false;
+    }
+    return true;
+  } catch { return false; }
+}
+
+export async function sealCandidate(dir, manifest, previous, rawMcp) {
+  const hashes = await inspect(dir, manifest);
+  const payloads = { ...hashes, ...rawMcp };
+  for (const [key, item] of components(manifest.components)) {
+    const source = previous[groupFor(key)];
+    if (!source || !hashes[key]) continue;
+    const old = components(source.manifest.components).find(([id]) => id === key)?.[1];
+    if (old?.version === item.version && source.payloads[key] && source.payloads[key] !== payloads[key]) {
+      throw new Error('同版组件内容冲突：' + key + '@' + item.version);
+    }
+  }
+  const receipt = { manifest: JSON.stringify(manifest), hashes, payloads };
+  await atomicWriteJson(join(dir, 'integrity.json'), receipt, { backupLastGood: false });
+  return receipt;
+}
+
+export async function extendSnapshot(dir, candidate, manifest, receipt) {
+  await atomicWriteJson(join(dir, '.adding.json'), receipt, { backupLastGood: false });
+  for (const group of ['platform', 'mcp', 'extensions', 'skills']) {
+    if (await info(join(candidate, group)) && !await info(join(dir, group))) {
+      await rename(join(candidate, group), join(dir, group));
+    }
+  }
+  await verifySnapshot(dir, manifest.release, manifest.gitSha);
 }
 
 // Back up the fixed paths only. Never follow a junction into a versioned package.
