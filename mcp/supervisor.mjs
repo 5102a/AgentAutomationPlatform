@@ -548,11 +548,17 @@ async function spawnFreshWorker(target, replayHandshake) {
       if (savedClientInitialized) {
         sendToWorker(child, { jsonrpc: '2.0', method: 'notifications/initialized' });
       }
-      const toolsRes = await sendInternalRequest(child, 'tools/list', {}).catch(() => null);
+      const toolsRes = await sendInternalRequest(child, 'tools/list', {}).catch(error => {
+        if (managed && serverName === 'aap') throw error;
+        return null;
+      });
+      if (child.exitCode !== null || child.signalCode !== null) throw new Error('MCP worker exited during handshake');
+      if (managed && serverName === 'aap' && !Array.isArray(toolsRes?.tools)) throw new Error('Invalid Hub tool list');
+      if (shuttingDown) throw new ActivationChanged();
+      assertLaunchable(target);
       const nextHash = toolsRes ? hashTools(toolsRes) : null;
       const toolsChanged = Boolean(lastToolsHash && nextHash && nextHash !== lastToolsHash);
-      if (nextHash) lastToolsHash = nextHash;
-      return { child, toolsChanged };
+      return { child, toolsChanged, nextHash };
     } catch (err) {
       await stopWorker(child);
       throw err;
@@ -570,7 +576,8 @@ async function ensureWorkerStarted(replayHandshake) {
       target = lastGoodTarget;
     }
     try {
-      const { child } = await spawnFreshWorker(target, replayHandshake);
+      const { child, nextHash } = await spawnFreshWorker(target, replayHandshake);
+      if (nextHash) lastToolsHash = nextHash;
       worker = child;
       workerFingerprint = target.fingerprint;
       workerTarget = target;
@@ -590,7 +597,8 @@ async function ensureWorkerStarted(replayHandshake) {
           error: String(err?.message || err).slice(0, 200),
           restoredEntry: lastGoodTarget.realEntry,
         });
-        const { child } = await spawnFreshWorker(lastGoodTarget, replayHandshake);
+        const { child, nextHash } = await spawnFreshWorker(lastGoodTarget, replayHandshake);
+        if (nextHash) lastToolsHash = nextHash;
         worker = child;
         workerFingerprint = lastGoodTarget.fingerprint;
         workerTarget = lastGoodTarget;
@@ -633,7 +641,7 @@ async function triggerReload(reason) {
 
     try {
       const verifiedInit = Boolean(savedInitializeParams);
-      const { child, toolsChanged } = await spawnFreshWorker(target, verifiedInit);
+      const { child, toolsChanged, nextHash } = await spawnFreshWorker(target, verifiedInit);
       try {
         if (shuttingDown) throw new ActivationChanged();
         assertLaunchable(target);
@@ -641,6 +649,7 @@ async function triggerReload(reason) {
         await stopWorker(child);
         throw error;
       }
+      if (nextHash) lastToolsHash = nextHash;
       if (retainHub) resetSessionLease();
       worker = child;
       workerFingerprint = target.fingerprint;
@@ -674,7 +683,8 @@ async function triggerReload(reason) {
       });
       if (retainHub && worker === oldWorker && oldWorker.exitCode === null) return;
       if (prevTarget) {
-        const { child } = await spawnFreshWorker(prevTarget, Boolean(savedInitializeParams));
+        const { child, nextHash } = await spawnFreshWorker(prevTarget, Boolean(savedInitializeParams));
+        if (nextHash) lastToolsHash = nextHash;
         worker = child;
         workerFingerprint = prevTarget.fingerprint;
         workerTarget = prevTarget;

@@ -824,6 +824,7 @@ process.stdin.once('end', overlap);
   });
   const rpc = createJsonRpcClient(child);
   assert.equal((await rpc.request('initialize', {})).serverInfo.version, 'v1');
+  await rpc.request('tools/list', {});
   const preSwitch = JSON.parse((await rpc.request('tools/call', { name: 'ping' })).content[0].text);
   await writeFile(hub, 'process.exit(9)');
   await writeFile(generation, 'bad');
@@ -832,15 +833,35 @@ process.stdin.once('end', overlap);
     assert.equal(fallback.version, 'v1');
     assert.equal(fallback.pid, preSwitch.pid, 'a mutable path cannot restore the previous Hub');
   }
+  const failList = makeMockWorkerScript('bad-list', []).replace(
+    "if (msg.method === 'tools/list') {", "if (msg.method === 'tools/list') { process.exit(9);");
+  await writeFile(hub, failList);
+  await writeFile(generation, 'bad-list');
+  const afterFailedList = await rpc.request('tools/call', { name: 'ping' });
+  assert.equal(JSON.parse(afterFailedList.content[0].text).pid, preSwitch.pid);
+
+  const candidate = makeMockWorkerScript('v2', [{ name: 'new-tool' }]);
+  const interrupted = "import fs from 'node:fs';\n" + candidate.replace(
+    "if (msg.method === 'tools/list') {", `if (msg.method === 'tools/list') {
+      fs.mkdirSync(${JSON.stringify(pending)}, { recursive: true });
+      fs.writeFileSync(${JSON.stringify(join(pending, 'pending.json'))}, JSON.stringify({ paths: ['current/mcp'] }));
+    `);
+  await writeFile(hub, interrupted);
+  await writeFile(generation, 'interrupted-list');
+  const afterInterruptedList = await rpc.request('tools/call', { name: 'ping' });
+  assert.equal(JSON.parse(afterInterruptedList.content[0].text).pid, preSwitch.pid);
+  assert.equal(rpc.notifications.length, 0);
+  await rm(pending, { recursive: true });
   await writeFile(join(home, 'arm'), '1');
-  await writeFile(hub, makeMockWorkerScript('v2', []));
+  await writeFile(hub, candidate);
   await writeFile(generation, 'v2');
   const switched = await rpc.request('tools/call', { name: 'ping' });
   assert.equal(JSON.parse(switched.content[0].text).version, 'v2');
+  assert.deepEqual(rpc.notifications.map(n => n.method), ['notifications/tools/list_changed']);
   const { readFile } = await import('node:fs/promises');
   assert.match(await readFile(join(pending, 'pending.json'), 'utf8'), /current\/mcp/);
   await assert.rejects(readFile(marker), { code: 'ENOENT' });
-  await writeFile(hub, makeMockWorkerScript('v2', []));
+  await writeFile(hub, candidate);
   await rm(pending, { recursive: true });
   const call = await rpc.request('tools/call', { name: 'ping' });
   assert.equal(JSON.parse(call.content[0].text).version, 'v2');
