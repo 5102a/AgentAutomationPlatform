@@ -56,3 +56,34 @@ jobs:
 
       - name: Run unified verification suite
         run: pnpm run verify
+
+  windows-update:
+    name: Windows process tree and update regressions
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: pnpm
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Build and exercise isolated Windows fixtures
+        shell: pwsh
+        env:
+          AAP_DATA_DIR: ${{ runner.temp }}/aap-windows-tests
+          AAP_SKIP_GLOBAL_BIN: '1'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:AAP_PYTHONW = (Get-Command pythonw.exe -CommandType Application).Source
+          pnpm install --frozen-lockfile --ignore-scripts
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          pnpm run build
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          node --test tests/windows-tree.test.ts tests/update.test.ts
+          exit $LASTEXITCODE
