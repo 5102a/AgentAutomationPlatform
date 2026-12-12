@@ -27,6 +27,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       commit: ${{ steps.identity.outputs.commit }}
+      policy: ${{ steps.identity.outputs.policy }}
     steps:
       - name: Validate release tag
         run: |
@@ -50,11 +51,15 @@ jobs:
           export COMMIT="$(git rev-parse HEAD)"
           test "$COMMIT" = "$(git rev-parse "refs/tags/$TAG^{commit}")"
           if [[ "$GITHUB_EVENT_NAME" == push ]]; then test "$COMMIT" = "$EVENT_SHA"; fi
-          git merge-base --is-ancestor "$COMMIT" origin/main
+          POLICY="$(git rev-parse refs/remotes/origin/main)"
+          git merge-base --is-ancestor "$COMMIT" "$POLICY"
+          mkdir "$RUNNER_TEMP/policy"
+          git archive "$POLICY" scripts/release-assets.mjs scripts/aap-bundle.mjs mcp/browser_task/stagehand-native-state.mjs | tar -x -C "$RUNNER_TEMP/policy"
+          echo "policy=$POLICY" >> "$GITHUB_OUTPUT"
           gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?event=push&branch=main&head_sha=$COMMIT" > "$RUNNER_TEMP/runs.json"
-          RUN_ID="$(node scripts/release-assets.mjs run "$RUNNER_TEMP/runs.json")"
+          RUN_ID="$(node "$RUNNER_TEMP/policy/scripts/release-assets.mjs" run "$RUNNER_TEMP/runs.json")"
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/jobs?filter=latest&per_page=100" > "$RUNNER_TEMP/jobs.json"
-          node scripts/release-assets.mjs jobs "$RUNNER_TEMP/jobs.json"
+          node "$RUNNER_TEMP/policy/scripts/release-assets.mjs" jobs "$RUNNER_TEMP/jobs.json"
           echo "commit=$COMMIT" >> "$GITHUB_OUTPUT"
       - uses: pnpm/action-setup@v4
       - name: Rebuild and verify the candidate
@@ -87,7 +92,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ needs.verify.outputs.commit }}
+          ref: ${{ needs.verify.outputs.policy }}
           persist-credentials: false
       - uses: actions/setup-node@v4
         with:
@@ -102,7 +107,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$(gh api "repos/$GITHUB_REPOSITORY/commits/refs%2Ftags%2F$TAG" --jq .sha)" = "$COMMIT"
-          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" | jq -r --arg tag "$TAG" '.[][] | select(.tag_name == $tag) | .id' > "$RUNNER_TEMP/release-id"
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" | jq -r --arg tag "$TAG" '.[][] | select(.tag_name == $tag) | if .draft then error("Reconcile existing draft before publication") else .id end' > "$RUNNER_TEMP/release-id"
           ID="$(cat "$RUNNER_TEMP/release-id")"
           if [[ -n "$ID" ]]; then
             gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases/$ID/assets?per_page=100" | jq 'add // []' > "$RUNNER_TEMP/assets.json"
@@ -112,6 +117,7 @@ jobs:
           node scripts/release-assets.mjs assets "$RUNNER_TEMP/assets.json" > "$RUNNER_TEMP/missing"
           mapfile -t files < "$RUNNER_TEMP/missing"
           if [[ -z "$ID" ]]; then
+            (( ${#files[@]} > 1 ))
             gh release create "$TAG" --verify-tag --title "AAP $TAG" --generate-notes "${files[@]}"
           elif (( ${#files[@]} )); then
             gh release upload "$TAG" "${files[@]}"
