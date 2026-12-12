@@ -42,6 +42,10 @@ jobs:
             node "$RUNNER_TEMP/head-meta-gate.mjs" --root "$GITHUB_WORKSPACE" --base "$BASE_SHA" --head "$HEAD_SHA"
           fi
 
+      - name: Test PR reviewer offline
+        if: matrix.node == '22'
+        run: python3 -I -B -m unittest discover -s .github/scripts -p test_pr_agent_review.py
+
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
 

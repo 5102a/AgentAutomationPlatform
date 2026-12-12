@@ -1,0 +1,125 @@
+name: PR agent review
+run-name: pr-review-v1-${{ github.event.pull_request.number || inputs.number }}-${{ github.event.pull_request.head.sha || github.sha }}
+
+on:
+  pull_request_target:
+    branches: [main]
+    types: [opened, reopened, synchronize, ready_for_review]
+  workflow_dispatch:
+    inputs:
+      number:
+        description: Same-repository PR number for validation only
+        type: string
+        required: true
+      offline:
+        description: Validate the GitHub diff only, without model requests
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: pr-review-v1-${{ github.event_name }}-${{ github.event.pull_request.number || inputs.number }}
+  cancel-in-progress: true
+
+jobs:
+  screen:
+    if: >-
+      github.repository_owner == '5102a' && github.ref == 'refs/heads/main' &&
+      (github.event_name == 'pull_request_target' ||
+       (github.event_name == 'workflow_dispatch' && github.actor == '5102a'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    outputs:
+      eligible: ${{ steps.prepare.outputs.eligible }}
+    steps:
+      - &trusted-script
+        name: Load trusted main script at the event SHA
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_API_URL" == https://api.github.com && "$GITHUB_SHA" == "$BASE_SHA" ]]
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
+          code=$(curl --disable --silent --fail --max-time 20 --noproxy '*' --proto '=https' \
+            --header "Authorization: Bearer $GITHUB_TOKEN" \
+            --header "Accept: application/vnd.github.raw+json" \
+            --output pr_agent_review.py --write-out '%{http_code}' \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/contents/.github/scripts/pr_agent_review.py?ref=$GITHUB_SHA")
+          [[ "$code" == 200 ]]
+
+      - &preflight
+        name: Bind the PR and check eligibility without model credentials
+        id: prepare
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 -I -B pr_agent_review.py prepare
+
+      - &warn
+        name: Flag pending reviews
+        if: >-
+          !cancelled() && steps.prepare.outputs.artifact != '' &&
+          (github.job == 'review' || steps.prepare.outputs.eligible != 'true')
+        run: |
+          python3 -I -B - <<'PY'
+          import json
+          with open("review.json", encoding="utf-8") as source:
+              result = json.load(source)
+          if result["status"] == "pending":
+              print("::warning::Review pending. Check review.json and arrange local follow-up.")
+          PY
+
+      - &upload
+        name: Upload version-bound review evidence
+        if: >-
+          !cancelled() && steps.prepare.outputs.artifact != '' &&
+          (github.job == 'review' || steps.prepare.outputs.eligible != 'true')
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.prepare.outputs.artifact }}
+          path: review.json
+          if-no-files-found: error
+          retention-days: 7
+
+  review:
+    needs: screen
+    if: >-
+      needs.screen.outputs.eligible == 'true' &&
+      github.repository_owner == '5102a' && github.ref == 'refs/heads/main' &&
+      github.actor == '5102a' && github.triggering_actor == '5102a' &&
+      ((github.event_name == 'workflow_dispatch' && inputs.offline == false) ||
+       (github.event_name == 'pull_request_target' &&
+        github.event.pull_request.base.ref == 'main' &&
+        github.event.pull_request.user.login == '5102a' &&
+        github.event.pull_request.draft == false &&
+        github.event.pull_request.head.repo.fork == false &&
+        github.event.pull_request.head.repo.full_name == github.repository))
+    environment:
+      name: pr-review
+      deployment: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - *trusted-script
+      - *preflight
+      - name: Review public text changes
+        if: steps.prepare.outputs.eligible == 'true'
+        timeout-minutes: 6
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          OPENDESIGN_API_KEY: ${{ secrets.OPENDESIGN_API_KEY }}
+          OPENDESIGN_BASE_URL: ${{ secrets.OPENDESIGN_BASE_URL }}
+          PR_REVIEW_PROPOSE: ${{ vars.PR_REVIEW_PROPOSE }}
+          PR_REVIEW_MODEL: ${{ vars.PR_REVIEW_MODEL }}
+          PR_REVIEW_EFFORT: ${{ vars.PR_REVIEW_EFFORT }}
+          PR_REVIEW_SECONDARY_MODEL: ${{ vars.PR_REVIEW_SECONDARY_MODEL }}
+          PR_REVIEW_SECONDARY_EFFORT: ${{ vars.PR_REVIEW_SECONDARY_EFFORT }}
+          PR_REVIEW_MODEL_ALIASES: ${{ vars.PR_REVIEW_MODEL_ALIASES }}
+        run: python3 -I -B pr_agent_review.py review
+
+      - *warn
+      - *upload
