@@ -145,11 +145,15 @@ function collectUntrackedFiles(root) {
 
 function main() {
   const opts = parseArgs(process.argv.slice(2));
-  // Treat renames as delete/add so a move cannot hide a protected source path.
   const range = opts.head ? `${opts.base}...${opts.head}` : opts.base;
-  const diffArgs = ['diff', '--no-ext-diff', '--no-renames', '--unified=0', range, '--'];
+  const diffArgs = ['diff', '--no-ext-diff', '--find-renames', '--unified=0', range, '--'];
   const diffText = runGit(opts.root, diffArgs);
   const files = parseUnifiedDiff(diffText);
+  // Inspect both paths of moves for governance, preserving rename-aware assertion counts.
+  const paths = runGit(opts.root, ['diff', '--no-renames', '--name-only', '-z', range, '--']);
+  for (const path of paths.split('\0')) {
+    if (isProtectedGovernancePath(path) && !files.has(path)) files.set(path, { path, added: [], removed: [] });
+  }
 
   // 本地未指定 --head 时，也将未追踪新文件纳入检查（防止新建文件夹带绕过标记）
   if (!opts.head) {
