@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import sys
+import time
 
 BOT = "github-actions[bot]"
 OWNER = "5102a"
@@ -265,7 +266,7 @@ query($repo:String!,$number:Int!) {
       reviews { totalCount }
       reviewThreads(first:100) {
         totalCount nodes {
-          id isResolved isOutdated comments(first:100) { totalCount nodes { id lastEditedAt } }
+          id isResolved isOutdated viewerCanResolve comments(first:100) { totalCount nodes { id lastEditedAt } }
         }
       }
     }
@@ -277,6 +278,22 @@ mutation($id:ID!) {
 }"""
 
 
+class ResolveForbidden(Exception):
+    """An explicit GitHub authorization denial for this one mutation."""
+
+
+def resolution_denied(status, result):
+    message = "Resource not accessible by integration"
+    if result.get("data") not in (None, {"resolveReviewThread": None}):
+        return False
+    if status == 403:
+        return result.get("message") == message and not result.get("errors")
+    errors = result.get("errors")
+    return (status == 200 and type(errors) is list and bool(errors)
+            and all(e.get("path", ["resolveReviewThread"]) == ["resolveReviewThread"]
+                    and (e.get("type") == "FORBIDDEN" or e.get("message") == message) for e in errors))
+
+
 def api(path, method="GET", data=None):
     import pr_agent_review as review
     conn = HTTPSConnection("api.github.com", timeout=15)
@@ -286,8 +303,12 @@ def api(path, method="GET", data=None):
             "Content-Type": "application/json", "Accept": "application/vnd.github+json"})
         response = conn.getresponse()
         raw = response.read(4_000_001)
-        check(response.status in (200, 201) and len(raw) <= 4_000_000, "github request failed")
+        check(response.status in (200, 201, 403) and len(raw) <= 4_000_000, "github request failed")
         result = json.loads(raw.decode(), object_pairs_hook=review.unique)
+        if path == "/graphql" and method == "POST" and data["query"] == RESOLVE:
+            if resolution_denied(response.status, result):
+                raise ResolveForbidden()
+        check(response.status != 403, "github request failed")
         check(path != "/graphql" or not result.get("errors"), "incomplete thread response")
         return result
     finally:
@@ -301,6 +322,15 @@ def live(s):
     ref = api(f"/repos/{s['repo']}/git/ref/heads/main")
     check(ref["ref"] == "refs/heads/main" and ref["object"]["sha"] == s["base"], "main changed")
     return pr
+
+
+class VisibilityLag(ValueError):
+    """A read can temporarily lack a mutation already committed by GitHub."""
+
+
+def visible(value, reason):
+    if not value:
+        raise VisibilityLag(reason)
 
 
 def snapshot(s):
@@ -326,11 +356,12 @@ def snapshot(s):
     variables = dict(repo=s["repo"].split("/")[1], number=n)
     pull = api("/graphql", "POST", dict(query=THREADS, variables=variables))["data"]["repository"]["pullRequest"]
     threads = pull["reviewThreads"]
-    check(pull["state"] == "OPEN" and pull["headRefOid"] == s["head"] and pull["baseRefOid"] == s["base"]
-          and len(discussion["inline"]) == pr["review_comments"]
-          and len(discussion["summary"]) == pr["comments"]
-          and len(discussion["reviews"]) == pull["reviews"]["totalCount"]
-          and len(threads["nodes"]) == threads["totalCount"], "incomplete discussion")
+    check(pull["state"] == "OPEN" and pull["headRefOid"] == s["head"] and pull["baseRefOid"] == s["base"],
+          "stale pull")
+    visible(len(discussion["inline"]) == pr["review_comments"]
+            and len(discussion["summary"]) == pr["comments"]
+            and len(discussion["reviews"]) == pull["reviews"]["totalCount"]
+            and len(threads["nodes"]) == threads["totalCount"], "incomplete discussion")
     by_node = {r["node_id"]: r for r in discussion["inline"]}
     check(len(by_node) == len(discussion["inline"]), "duplicate comment node")
     discussion["threads"] = []
@@ -338,15 +369,16 @@ def snapshot(s):
         comments = []
         for node in t["comments"]["nodes"]:
             row = by_node.pop(node["id"], None)
-            check(row and node["id"], "mismatched comment node")
+            visible(row and node["id"], "mismatched comment node")
             if "lastEditedAt" in node:
                 row["last_edited_at"] = node["lastEditedAt"]
             comments.append(row["id"])
-        check(comments and len(comments) == t["comments"]["totalCount"]
-              and type(t["isResolved"]) is bool and type(t["isOutdated"]) is bool, "partial thread")
+        visible(comments and len(comments) == t["comments"]["totalCount"], "partial thread")
+        check(type(t["isResolved"]) is bool and type(t["isOutdated"]) is bool, "invalid thread state")
         discussion["threads"].append(dict(id=t["id"], comments=comments,
-                                          resolved=t["isResolved"], outdated=t["isOutdated"]))
-    check(not by_node, "missing thread")
+                                          resolved=t["isResolved"], outdated=t["isOutdated"],
+                                          viewer_can_resolve=t.get("viewerCanResolve")))
+    visible(not by_node, "missing thread")
     return dict(s, discussion=discussion)
 
 
@@ -485,7 +517,25 @@ def same_revision(row, s):
     return all(row["meta"][key] == s[key] for key in ("head", "base"))
 
 
-def role_summary(s, roots, owned):
+HANDOFF = "待本机关闭的已复验讨论编号"
+
+
+def delegated_roots(summary):
+    """Read only after verifying the summary and the matching publication log."""
+    if summary is None:
+        return []
+    lines = [line for line in summary["text"].split("\n") if HANDOFF in line]
+    if not lines:
+        return []
+    check(summary["meta"]["kind"] == "summary" and summary["meta"]["status"] == "clean"
+          and len(lines) == 1 and re.fullmatch(HANDOFF + r"：[1-9][0-9]{0,19}(?:、[1-9][0-9]{0,19}){0,11}",
+                                             lines[0]), "invalid handoff")
+    roots = [int(item) for item in lines[0].split("：")[1].split("、")]
+    check(roots == sorted(set(roots)), "ambiguous handoff")
+    return roots
+
+
+def role_summary(s, roots, owned, verified_now=()):
     roles = profiles(s)
     efforts = {a["role"]: EFFORT[a["effort"]] for a in s["agents"]}
     rows = {r["role"]: r for r in s.get("role_results", [])}
@@ -508,6 +558,7 @@ def role_summary(s, roots, owned):
     confirmed = {row["reply_to"] for row in owned["inline"].values()
                  if row["reply_to"] and all(row["meta"][k] == s[k] for k in BOUND)
                  and row["text"] == f"复评 {s['head'][:12]} · {FIXED}"}
+    confirmed.update(verified_now)
     if confirmed:
         outcome = f"本轮已确认 {len(confirmed)} 项修复"
     elif not any(not r["thread"]["resolved"] and not same_revision(r, s) for r in roots.values()):
@@ -539,7 +590,7 @@ def issue_key(text, sources):
     return sorted(issues)
 
 
-def plan(s, findings, proofs):
+def plan(s, findings, proofs, denied=frozenset()):
     owned = observe(s, authenticate=True)
     roots = owned_threads(s, owned)
     summary = owned["summary"]
@@ -589,10 +640,10 @@ def plan(s, findings, proofs):
         return "POST", pull + "/reviews", payload, "reviews", None
 
     verified = cases(s, roots) if proofs else {}
-    statuses = []
+    statuses, delegated, verified_now = [], [], set()
     for rid, row in sorted(roots.items()):
         thread = row["thread"]
-        fixed = rid in verified and proof(s, rid, verified[rid]) in proofs
+        fixed = s["status"] == "clean" and rid in verified and proof(s, rid, verified[rid]) in proofs
         if thread["resolved"]:
             status = "讨论已关闭"
         elif rid in matched:
@@ -612,17 +663,26 @@ def plan(s, findings, proofs):
         if rid in matched:
             detail += "\n\n" + matched[rid]
         prior = [r for r in owned["inline"].values() if r["reply_to"] == rid and same_revision(r, s)]
-        if not any(r["text"] == detail for r in prior):
+        if not any(r["text"] == detail and (not fixed or r["meta"]["status"] == "clean") for r in prior):
             payload = dict(body=render(s, "reply", detail, rid))
             return "POST", f"{pull}/comments/{rid}/replies", payload, "inline", None
         if fixed:
-            return "POST", "/graphql", dict(query=RESOLVE, variables=dict(id=thread["id"])), "resolve", thread["id"]
+            verified_now.add(rid)
+            capability = thread.get("viewer_can_resolve")
+            if capability is False or thread["id"] in denied:
+                delegated.append(rid)
+            elif capability is True:
+                return "POST", "/graphql", dict(query=RESOLVE, variables=dict(id=thread["id"])), "resolve", thread["id"]
+            else:
+                statuses[-1] += "，关闭权限未知，需人工核实"
 
     verdict = {"clean": "双角色静态评审未发现可定位的新问题。",
                "findings": "发现可定位的问题，请逐条核对行内讨论。",
                "pending": "评审未完成，需人工复核。当前结果不能作为放行依据。"}[s["status"]]
     text = f"### PR 自动评审 · {s['head'][:12]}\n\n{verdict}"
-    text += "\n\n" + role_summary(s, roots, owned)
+    text += "\n\n" + role_summary(s, roots, owned, verified_now)
+    if delegated:
+        text += "\n\n" + HANDOFF + "：" + "、".join(map(str, delegated))
     if statuses:
         text += "\n\n" + "\n".join(statuses)
     text += "\n\n检查、审批和合并条件需单独核验。"
@@ -637,20 +697,28 @@ def plan(s, findings, proofs):
 
 def confirm(after, action, response):
     _, _, payload, kind, expected = action
+    if kind == "reviews":
+        # The inline REST surface can become visible before its parent review.
+        visible(any(r["author"] == BOT and r["body"] == payload["body"]
+                    for r in after["discussion"]["reviews"]), "missing review")
     owned = observe(after, authenticate=True)
     if kind == "resolve":
         if response is not None:
             result = response["data"]["resolveReviewThread"]["thread"]
             check(result["id"] == expected and result["isResolved"] is True, "resolution mismatch")
-        check(any(t["id"] == expected and t["resolved"] for t in after["discussion"]["threads"]),
-              "unconfirmed resolution")
+        visible(any(t["id"] == expected and t["resolved"] for t in after["discussion"]["threads"]),
+                "unconfirmed resolution")
         return
     rows = [owned[kind]] if kind == "summary" else owned[kind].values()
-    row, = [r for r in rows if r and r["body"] == payload["body"]]
+    matches = [r for r in rows if r and r["body"] == payload["body"]]
+    visible(matches, "missing write")
+    row, = matches
     check((not expected or row["id"] == expected) and (response is None or row["id"] == response["id"]),
           "unconfirmed write")
     if kind == "reviews":
         actual = [r for r in owned["inline"].values() if r["review_id"] == row["id"]]
+        visible(len(actual) >= len(payload["comments"]) and all(r["line"] is not None for r in actual),
+                "review comments not yet visible")
         keys = ("path", "line", "side", "body")
         check(sorted(tuple(item[k] for k in keys) for item in actual) ==
               sorted(tuple(item[k] for k in keys) for item in payload["comments"]), "review line mismatch")
@@ -682,26 +750,119 @@ def publication_digest(s, owned):
     return digest(evidence)
 
 
-def publish(s, findings, proofs):
+def can_replan(before, after):
+    """Recompute for capability changes or exact new owner ACKs and their empty wrappers."""
+    old, new = before["discussion"], after["discussion"]
+    known = {r["id"] for r in old["inline"]}
+    added = [r for r in new["inline"] if r["id"] not in known]
+    roots = owned_threads(after, observe(after, authenticate=True))
+    for row in added:
+        root = roots.get(row["reply_to"])
+        if not (row["author"] == OWNER and root and root["safe"]
+                and row["id"] == root["thread"]["comments"][-1]):
+            return False
+    old_reviews = {r["id"] for r in old["reviews"]}
+    wrappers = {r.get("review_id") for r in added} - old_reviews
+    for row in new["reviews"]:
+        if row["id"] in wrappers and not (row["author"] == OWNER and row["body"] == ""
+                                          and row["state"] == "COMMENTED" and row["head"] == after["head"]):
+            return False
+    reduced = dict(new, inline=[r for r in new["inline"] if r["id"] in known],
+                   reviews=[r for r in new["reviews"] if r["id"] not in wrappers],
+                   threads=[dict(t, comments=[i for i in t["comments"] if i in known]) for t in new["threads"]])
+    def comparable(view, discussion):
+        threads = [dict(t, viewer_can_resolve=None) for t in discussion["threads"]]
+        return dict(view, discussion=dict(discussion, threads=threads))
+
+    return comparable(after, reduced) == comparable(before, old)
+
+
+def publication_view(s):
     view = snapshot(s)
-    for _ in range(32):
-        action = plan(view, findings, proofs)
-        if not action:
-            live(s)
-            final = snapshot(s)
-            check(final == view, "discussion changed after publication")
-            owned = observe(final, authenticate=True)
-            print("PR_AGENT_PUBLICATION_V1=" + publication_digest(final, owned))
-            return
-        check(snapshot(s) == view, "concurrent discussion change")
+    # REST also bumps updated_at for bookkeeping. Edits are independently bound
+    # to the GraphQL node's lastEditedAt, body and author.
+    for row in view["discussion"]["inline"]:
+        row.pop("updated", None)
+    return view
+
+
+def check_progress(before, after, action):
+    """An observed write may add data, never erase an earlier receipt or reopen a thread."""
+    previous, current = before["discussion"], after["discussion"]
+    for kind in SLUG:
+        by_id = {r["id"]: r for r in current[kind]}
+        for row in previous[kind]:
+            if kind == action[3] == "summary" and row["id"] == action[4]:
+                continue  # confirm() verifies the exact replacement.
+            check(by_id.get(row["id"]) == row, "earlier comment changed or missing")
+    threads = {t["id"]: t for t in current["threads"]}
+    for old in previous["threads"]:
+        new = threads.get(old["id"])
+        resolving = action[3] == "resolve" and old["id"] == action[4] and not old["resolved"]
+        check(new and new["comments"][:len(old["comments"])] == old["comments"]
+              and new["outdated"] == old["outdated"]
+              and (new["resolved"] == old["resolved"] or resolving), "thread state regressed")
+
+
+def readback(s, before, action, response):
+    """One mutation only. Wait for GitHub's independent read surfaces to agree."""
+    for delay in (0, 0.5, 1.5, 3):
+        if delay:
+            time.sleep(delay)
         try:
-            response = api(action[1], action[0], action[2])
-        except Exception:
-            # A timeout may follow a committed mutation. Reconcile once; never replay blindly.
-            response = None
-        view = snapshot(s)
-        confirm(view, action, response)
-    raise ValueError("write budget")
+            after = publication_view(s)
+            check_progress(before, after, action)
+            confirm(after, action, response)
+            return after
+        except VisibilityLag:
+            continue
+    raise ValueError("write visibility unconfirmed")
+
+
+def publish(s, findings, proofs):
+    stage = "SNAPSHOT"
+    try:
+        view = publication_view(s)
+        confirmed, denied = set(), set()
+        for _ in range(32):
+            stage = "PLAN"
+            action = plan(view, findings, proofs, denied)
+            stage = "BEFORE_WRITE" if action else "FINAL"
+            if not action:
+                live(s)
+            fresh = publication_view(s)
+            if fresh != view:
+                check(can_replan(view, fresh), "concurrent discussion change")
+                view = fresh
+                continue
+            if not action:
+                owned = observe(fresh, authenticate=True)
+                print("PR_AGENT_PUBLICATION_V1=" + publication_digest(fresh, owned))
+                return
+            # The reply endpoint identifies its root; the mutation target identifies a resolution.
+            target = (action[3], action[1], action[4])
+            check(target not in confirmed, "already confirmed in this publication")
+            kind = {"reviews": "REVIEW", "inline": "REPLY", "summary": "SUMMARY", "resolve": "RESOLVE"}[action[3]]
+            try:
+                response = api(action[1], action[0], action[2])
+            except ResolveForbidden:
+                check(kind == "RESOLVE", "unexpected permission failure")
+                denied.add(action[4])
+                stage = "RESOLVE_DENIED"
+                after = publication_view(s)
+                check_progress(view, after, action)
+                view = after
+                continue
+            except Exception:
+                # A timeout may follow a committed mutation. Never replay this write.
+                response = None
+            stage = kind + ("_UNKNOWN" if response is None else "_READBACK")
+            view = readback(s, view, action, response)
+            confirmed.add(target)
+        raise ValueError("publication budget")
+    except Exception:
+        print("::warning::PR_AGENT_PUBLISH_" + stage, file=sys.stderr)
+        raise
 
 
 def run(phase):

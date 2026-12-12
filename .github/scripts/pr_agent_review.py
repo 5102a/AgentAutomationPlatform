@@ -117,8 +117,8 @@ HUNK = re.compile(r"@@ -([0-9]+)(?:,([0-9]+))? \+([0-9]+)(?:,([0-9]+))? @@.*")
 
 
 def right_lines(file):
-    """Validate both hunk ranges and file totals before accepting any RIGHT anchor."""
-    left = right = removed = 0
+    """Count every changed line, but expose only visible additions as RIGHT anchors."""
+    left = right = additions = removed = 0
     added = set()
     remaining = [0, 0]
     header = False
@@ -135,10 +135,12 @@ def right_lines(file):
                     and start_left - left == start_right - right, "invalid_hunk")
             left, right = start_left, start_right
             header = True
-        elif row != r"\ No newline at end of file":
+        elif row.removesuffix("\r") != r"\ No newline at end of file":
             require(header and row and row[0] in " +-", "invalid_hunk")
             if row[0] == "+":
-                added.add(right)
+                additions += 1
+                if any(c.isprintable() and not c.isspace() for c in row[1:]):
+                    added.add(right)
             if row[0] == "-":
                 removed += 1
             if row[0] != "+":
@@ -148,9 +150,9 @@ def right_lines(file):
                 right += 1
                 remaining[1] -= 1
             require(min(remaining) >= 0, "invalid_hunk")
-    require(header and not any(remaining) and len(added) == file["additions"]
-            and removed == file["deletions"] and len(added) + removed > 0
-            and (file["status"] != "removed" or not added)
+    require(header and not any(remaining) and additions == file["additions"]
+            and removed == file["deletions"] and additions + removed > 0
+            and (file["status"] != "removed" or not additions)
             and (file["status"] != "added" or not removed), "partial_patch")
     return added
 
@@ -159,7 +161,7 @@ def collect(receipt, pr, blobs=None):
     count = pr["changed_files"]
     require(0 < count <= 60 and 0 < pr["additions"] + pr["deletions"] <= 1500, "diff_budget")
     files, anchors = [], {}
-    removed = 0
+    additions = removed = 0
     for page in range((count + 19) // 20):
         batch = github(receipt, f"/files?per_page=20&page={page + 1}")
         require(len(batch) == min(20, count - page * 20), "partial_page")
@@ -178,11 +180,13 @@ def collect(receipt, pr, blobs=None):
             require(diff and len(diff) <= 48_000 and not SENSITIVE_TEXT.search(diff),
                     "unsupported_or_sensitive_diff")
             anchors[name] = right_lines(file)
+            change["right_lines"] = sorted(anchors[name])
             if blobs is not None:
                 blobs[name] = file.get("sha")
             files.append(change)
+            additions += file["additions"]
             removed += file["deletions"]
-    require(sum(map(len, anchors.values())) == pr["additions"] and removed == pr["deletions"],
+    require(additions == pr["additions"] and removed == pr["deletions"],
             "incomplete_diff")
     payload = json.dumps(files, ensure_ascii=False, separators=(",", ":"))
     require(len(payload.encode()) <= 48_000, "diff_budget")
@@ -200,7 +204,9 @@ status 取 clean、findings 或 pending。confidence 取 high 或 low。reviewed
 请逐个使用输入文件的整数 id，禁止猜测、漏报或重复。findings 是问题数组，最多 6 项，无问题时为空。
 示例格式 {"status":"pending","confidence":"low","reviewed":[1],"findings":[]}，实际判断须根据证据作出。
 每个问题恰好含以下字段：
-path 为原路径，line 为右侧新版本中由加号新增的绝对行号，severity 取 high、medium 或 low，
+path 为原路径。line 必须取自该文件的 right_lines，即新版本有正文的新增行绝对行号。
+核对原始补丁，精确指向引入问题的正文。禁止猜测或借用邻行，无法定位时返回 pending。
+即使 right_lines 为空也要审查该文件并记录覆盖。severity 取 high、medium 或 low，
 trigger、impact、fix、test 分别写触发条件、影响、可执行的修复思路和验收断言。
 四段各用 3 至 300 字中文单行纯文本，允许英文标识符、数字、中文标点，禁止网址、命令、代码、Markdown、提及和引用。
 本轮职责："""
@@ -407,7 +413,8 @@ def probe():
     # No GitHub access, checkout, candidate input, or artifact in this mode.
     out = dict(status="pending", agents=[])
     try:
-        sample = [dict(id=1, path="note.txt", status="added", patch="@@ -0,0 +1 @@\n+Example note.")]
+        sample = [dict(id=1, path="note.txt", status="added", right_lines=[1],
+                       patch="@@ -0,0 +1 @@\n+Example note.")]
         inspect(ENV.get("GITHUB_REPOSITORY"), json.dumps(sample),
                 {"note.txt": {1}}, out["agents"], config(), [])
         out.update(status="validated", reason="protocol_only")

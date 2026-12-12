@@ -201,6 +201,75 @@ class CloudReview(unittest.TestCase):
         self.assertEqual(len(json.loads(payload)), 21)
         self.assertTrue(self.network.call_args.args[1].endswith("per_page=20&page=2"))
 
+    def test_bilingual_markdown_blank_anchor_never_moves_to_text(self):
+        patch = (
+            "@@ -12,6 +12,8 @@\n First\n Second\n Third\n"
+            "+Each of the two roles reports one different issue on the same line. "
+            "The summary counts three issues in one discussion.\n+\n Fourth\n Fifth\n Sixth\n"
+            "@@ -30,6 +32,8 @@\n 甲\n 乙\n 丙\n"
+            "+例如，两名评审分别指出同一行的一个不同问题。汇总列出两个问题，它们共用一条行内讨论。\n"
+            "+\n 丁\n 戊\n 己"
+        )
+        self.pr.update(additions=4, deletions=0)
+        self.files = [dict(FILE, filename="README.md", patch=patch, additions=4, deletions=0)]
+        issue = dict(self.issue, path="README.md", line=15, trigger="两个角色各指出一个问题",
+                     impact="英文汇总误计三个问题", fix="改为两个问题", test="中英文计数一致")
+        bad = dict(issue, line=16)
+        out = self.review(self.response(issue), self.response(bad))
+        self.assertEqual((out["status"], out["reason"]), ("pending", "invalid_finding"))
+        self.assertEqual(out["findings"], [])
+        self.assertEqual([i["line"] for i in out["evidence"]["findings"]], [15])
+        self.assertEqual(out["role_results"][1]["indices"], [])
+        for call in self.calls:
+            file, = json.loads(call["messages"][1]["content"])
+            self.assertEqual(file, dict(id=1, path="README.md", status="modified",
+                                        patch=patch, right_lines=[15, 35]))
+            self.assertIn("right_lines", call["messages"][0]["content"])
+        out = self.review(self.response(issue), self.response(issue))
+        self.assertEqual(out["status"], "findings")
+        self.assertEqual([i["line"] for i in out["findings"]], [15])
+        self.assertEqual([row["indices"] for row in out["role_results"]], [[0], [0]])
+
+    def test_crlf_context_and_whitespace_keep_absolute_line_count(self):
+        patch = ("@@ -7,2 +7,5 @@\r\n context\r\n-old\r\n+\t \r\n+正文\r\n+　\r\n+\r\n"
+                 "@@ -20 +23,2 @@\r\n context\r\n+末行\r\n\\ No newline at end of file\r\n")
+        self.files = [dict(FILE, patch=patch, additions=5)]
+        self.pr.update(additions=5)
+        self.assertEqual(review.right_lines(self.files[0]), {9, 24})
+        payload, anchors = review.collect(self.prepare(), self.pr)
+        self.assertEqual(anchors, {"src/x.py": {9, 24}})
+        self.assertEqual(json.loads(payload)[0]["patch"], patch)
+        self.assertEqual(json.loads(payload)[0]["right_lines"], [9, 24])
+        for count in (2, 4, 6):
+            with self.assertRaises(review.Pending):
+                review.collect(self.prepare(), dict(self.pr, additions=count))
+        with self.assertRaises(review.Pending):
+            review.right_lines(dict(self.files[0], additions=2))
+
+    def test_blank_only_file_requires_coverage_and_has_no_anchor(self):
+        self.files = [dict(FILE, patch="@@ -5,0 +6,3 @@\n+\n+  \n+\t", additions=3, deletions=0)]
+        self.pr.update(additions=3, deletions=0)
+        payload, anchors = review.collect(self.prepare(), self.pr)
+        self.assertEqual(anchors, {"src/x.py": set()})
+        self.assertEqual(json.loads(payload)[0]["right_lines"], [])
+        for answer, reason in ((self.response(self.issue), "invalid_finding"),
+                               (self.response(status="pending"), "model_pending"),
+                               (self.response(reviewed=[]), "coverage_mismatch")):
+            out = self.review(answer, self.response())
+            self.assertEqual((out["status"], out["reason"]), ("pending", reason))
+            self.assertFalse(out["findings"])
+        out = self.review(self.response(), self.response())
+        self.assertEqual((out["status"], len(out["agents"])), ("clean", 2))
+
+    def test_anchor_numbers_share_original_payload_budget(self):
+        patch = "@@ -0,0 +1,1100 @@\n" + "\n".join(["+" + "x" * 39] * 1100)
+        self.files = [dict(FILE, status="added", additions=1100, deletions=0, patch=patch)]
+        self.pr.update(additions=1100, deletions=0)
+        self.assertLess(len(json.dumps(self.files).encode()), 48000)
+        out = self.review()
+        self.assertEqual((out["status"], out["reason"]), ("pending", "diff_budget"))
+        self.assertEqual(self.calls, [])
+
     def test_unusable_or_sensitive_evidence(self):
         receipt = self.prepare()
         tests = [
@@ -676,6 +745,7 @@ class CloudReview(unittest.TestCase):
             sample, = json.loads(call["messages"][1]["content"])
             self.assertIs(type(sample["id"]), int)
             self.assertEqual(sample["id"], 1)
+            self.assertEqual(sample["right_lines"], [1])
         self.assertFalse(Path("review.json").exists())
         self.assertNotIn("service", str(out))
 
@@ -1028,6 +1098,28 @@ class Workflow(unittest.TestCase):
         self.assertIn("github.event.pull_request.draft == false", workflow)
         self.assertIn("github.triggering_actor == '5102a'", workflow)
         self.assertIn("vars.PR_REVIEW_PROPOSE", workflow)
+
+    def test_repository_role_file_is_bound_to_this_repository(self):
+        source = Path(review.__file__).resolve().with_name("pr-review-roles.json")
+        data = json.loads(source.read_text(encoding="utf-8"))
+        repo = os.environ.get("GITHUB_REPOSITORY") or data["repo"]
+        roles = review.role_profiles(repo)
+        self.assertEqual(set(roles), {"correctness", "project", "verification"})
+        self.assertEqual(len({entry["name"] for entry in roles.values()}), 3)
+        self.assertEqual(len({entry["focus"] for entry in roles.values()}), 3)
+        with self.assertRaises(review.Pending):
+            review.role_profiles("unrelated/repository")
+
+    def test_role_configuration_comes_from_the_trusted_revision(self):
+        path = Path(__file__).resolve().parents[1] / "workflows/pr-agent-review.yml"
+        workflow = path.read_text(encoding="utf-8")
+        loader = workflow.split("- &trusted-script", 1)[1].split("- &preflight", 1)[0]
+        self.assertIn("for file in pr_agent_review.py pr-review-roles.json; do", loader)
+        self.assertIn('scripts/$file?ref=$GITHUB_SHA"', loader)
+        self.assertNotIn("pull_request.head", loader)
+        self.assertEqual(workflow.count("- *trusted-script"), 2)
+        self.assertIn("vars.PR_REVIEW_STRICT_SCHEMA", workflow.split("env: &review-env")[1].split("run:", 1)[0])
+        self.assertIn("env: *review-env", workflow.split("id: verify", 1)[1])
 
     def test_repository_role_file_is_bound_to_this_repository(self):
         source = Path(review.__file__).resolve().with_name("pr-review-roles.json")

@@ -1,5 +1,5 @@
 """Offline tests. No GitHub connection, token, workflow runner or model required."""
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from copy import deepcopy
 from io import StringIO
 import json
@@ -11,6 +11,8 @@ from unittest.mock import patch
 
 import pr_agent_publish as bot
 import pr_agent_review as review
+
+GITHUB_API = bot.api
 
 REPO, HEAD, BASE, NEXT = "5102a/personal-skills", "a" * 40, "b" * 40, "c" * 40
 FINDING = dict(path="example.py", line=2, severity="medium",
@@ -80,7 +82,7 @@ class Snapshot(unittest.TestCase):
         pr = dict(comments=0, review_comments=2)
         rest = [dict(id=2, node_id="reply", user={}, html_url="reply_url"), dict(id=1, node_id="root", user={}, html_url="root_url")]
         nodes = [dict(id="root", lastEditedAt="edited"), dict(id="reply", lastEditedAt=None)]
-        thread = dict(id="one", isResolved=False, isOutdated=False, comments=dict(totalCount=2, nodes=nodes))
+        thread = dict(id="one", isResolved=False, isOutdated=False, viewerCanResolve=False, comments=dict(totalCount=2, nodes=nodes))
         view = dict(state="OPEN", headRefOid=HEAD, baseRefOid=BASE, reviews=dict(totalCount=0),
                     reviewThreads=dict(totalCount=1, nodes=[thread]))
         graph = dict(data=dict(repository=dict(pullRequest=view)))
@@ -89,6 +91,8 @@ class Snapshot(unittest.TestCase):
             discussion = bot.snapshot(report())["discussion"]
             self.assertIn("nodes { id lastEditedAt }", api.call_args.args[2]["query"])
             self.assertEqual(discussion["threads"][0]["comments"], [1, 2])
+            self.assertIn("viewerCanResolve", api.call_args.args[2]["query"])
+            self.assertIs(discussion["threads"][0]["viewer_can_resolve"], False)
             self.assertIsNone(discussion["inline"][0]["last_edited_at"])
             self.assertEqual(discussion["inline"][1]["last_edited_at"], "edited")
             del nodes[1]["lastEditedAt"]
@@ -122,6 +126,8 @@ class Publication(unittest.TestCase):
         self.enterContext(patch.object(review, "request", side_effect=AssertionError("offline")))
         self.timeout = False
         self.log = self.enterContext(redirect_stdout(StringIO()))
+        self.warnings = self.enterContext(redirect_stderr(StringIO()))
+        self.backoff = self.enterContext(patch("time.sleep"))
 
     def view(self, s):
         return dict(s, discussion=deepcopy(self.rows))
@@ -149,7 +155,7 @@ class Publication(unittest.TestCase):
                 row = self.add("inline", **c, original_head=data["commit_id"], reply_to=None,
                                original_line=c["line"], review_id=res["id"])
                 self.rows["threads"].append(dict(id="node" + str(row["id"]), comments=[row["id"]],
-                                                 resolved=False, outdated=False))
+                                                 resolved=False, outdated=False, viewer_can_resolve=True))
             self.actions.append("review")
         elif path.endswith("/replies"):
             rid = int(path.split("/")[-2])
@@ -743,6 +749,368 @@ class Publication(unittest.TestCase):
             self.assertIn(message, body)
             self.assertNotIn(reason, body)
         self.assertFalse(self.rows["inline"])
+
+    def acknowledgement(self, s, rid, wrapper=True):
+        review_id = None
+        if wrapper:
+            r = self.add("reviews", "", state="COMMENTED", head=s["head"])
+            r.update(author=bot.OWNER)
+            review_id = r["id"]
+        text = (f"<!-- pr-agent-fix:v1 {REPO} #43 root={rid} head={s['head']} -->\n"
+                "已提交修复，请结合当前提交和检查结果复核。")
+        reply = self.add("inline", text, reply_to=rid, review_id=review_id, last_edited_at=None)
+        reply["author"] = bot.OWNER
+        thread = next(t for t in self.rows["threads"] if t["comments"][0] == rid)
+        thread["comments"].append(reply["id"])
+        return reply
+
+    def test_second_revision_lag_keeps_one_review_and_replies_in_place(self):
+        def finding(line):
+            return dict(FINDING, line=line, body=FINDING["body"] + f"第{line}行", severity="low")
+
+        first = dict(report(), findings=[finding(15), finding(16)])
+        for role in first["role_results"]:
+            role["indices"] = [0, 1]
+        bot.publish(first, bot.grouped(first, {"example.py": {15, 16}}), [])
+        s = dict(report(NEXT, 78), findings=[finding(35)])
+        self.rows["threads"][0]["outdated"] = True
+        self.rows["inline"][0]["line"] = None
+        self.acknowledgement(s, 2)
+        self.acknowledgement(s, 4)
+        pending = self.view(s)
+        def delayed(report):
+            nonlocal pending
+            if pending and self.actions == ["review", "summary", "review"]:
+                after, pending = pending, None
+                return after
+            return self.view(report)
+
+        with patch.object(bot, "snapshot", side_effect=delayed):
+            for _ in range(2):
+                bot.publish(s, bot.grouped(s, {"example.py": {35}}), [])
+        self.assertEqual(self.actions, ["review", "summary", "review", "reply", "reply", "update"])
+        self.assertEqual([r["reply_to"] for r in self.rows["inline"][-2:]], [2, 4])
+        self.assertEqual(self.backoff.call_count, 1)
+
+    def test_inline_visible_before_review_and_cross_surface_count_lag(self):
+        reads = 0
+        def delayed(s):
+            nonlocal reads
+            view = self.view(s)
+            if self.actions == ["review"]:
+                reads += 1
+                if reads == 1:
+                    view["discussion"]["reviews"].clear()
+                elif reads == 2:
+                    raise bot.VisibilityLag("incomplete discussion")
+            return view
+        with patch.object(bot, "snapshot", side_effect=delayed):
+            self.publish(report())
+        self.assertEqual(self.actions, ["review", "summary"])
+        self.assertEqual(self.backoff.call_count, 2)
+        self.assertEqual(self.warnings.getvalue(), "")
+
+    def test_read_lag_after_timeout_for_every_write_never_replays(self):
+        self.timeout = True
+        original = self.send
+        pending = None
+
+        def send(*args):
+            nonlocal pending
+            if len(args) >= 2 and args[1] != "GET":
+                pending = deepcopy(self.rows)
+            return original(*args)
+
+        def delayed(s):
+            nonlocal pending
+            if pending is not None:
+                result, pending = pending, None
+                return dict(s, discussion=result)
+            return self.view(s)
+
+        with patch.object(bot, "api", side_effect=send), patch.object(bot, "snapshot", side_effect=delayed):
+            self.publish(report())
+            s = report(NEXT, 78, "clean")
+            self.publish(s, self.verify(s, True))
+        self.assertEqual(self.actions, ["review", "summary", "reply", "resolve", "update"])
+        self.assertEqual(self.backoff.call_count, 5)
+
+    def test_only_new_exact_ack_can_change_prewrite_or_final_view(self):
+        self.publish(report())
+        s = report(NEXT, 78, "clean")
+        proofs = self.verify(s, True)
+        old = self.view(s)
+        self.acknowledgement(s, 2)
+        calls = 0
+        def late_ack(s):
+            nonlocal calls
+            calls += 1
+            return old if calls == 1 else self.view(s)
+        with patch.object(bot, "snapshot", side_effect=late_ack):
+            self.publish(s, proofs)
+        self.assertEqual(self.actions, ["review", "summary", "reply", "resolve", "update"])
+
+    def test_exact_late_ack_on_final_read_keeps_resolution(self):
+        self.publish(report())
+        s = report(NEXT, 78, "clean")
+        proofs = self.verify(s, True)
+        self.publish(s, proofs)
+        old = self.view(s)
+        self.acknowledgement(s, 2, wrapper=False)
+        with patch.object(bot, "snapshot", side_effect=[old, self.view(s), self.view(s)]):
+            self.publish(s, proofs)
+        self.assertEqual(self.actions, ["review", "summary", "reply", "resolve", "update"])
+
+    def test_concurrent_edit_or_nonempty_wrapper_never_replans(self):
+        self.publish(report())
+        s = report(NEXT, 78, "clean")
+        first = self.view(s)
+        self.acknowledgement(s, 2)
+        for target, field, value in (("inline", "last_edited_at", "edited"), ("reviews", "body", "manual"),
+                                     ("inline", "author", "another"), ("inline", "body", "please resolve"),
+                                     ("summary", "updated", "changed"), ("threads", "resolved", True)):
+            changed = self.view(s)
+            changed["discussion"][target][-1][field] = value
+            with self.subTest(field=field), patch.object(bot, "snapshot", side_effect=[first, changed]):
+                with self.assertRaises(ValueError):
+                    self.publish(s)
+        self.assertEqual(self.actions, ["review", "summary"])
+
+    def test_bounded_incomplete_readback_and_fixed_diagnostic(self):
+        with patch.object(bot, "api", side_effect=TimeoutError("private body")) as send:
+            with self.assertRaises(ValueError):
+                self.publish(report())
+        self.assertEqual(send.call_count, 1)
+        self.assertGreaterEqual(self.backoff.call_count, 1)
+        self.assertLessEqual(self.backoff.call_count, 3)
+        self.assertEqual(self.warnings.getvalue(), "::warning::PR_AGENT_PUBLISH_REVIEW_UNKNOWN\n")
+        self.assertEqual(self.log.getvalue(), "")
+
+    def two_threads(self):
+        first = dict(report(), findings=[FINDING, dict(FINDING, line=3)])
+        for role in first["role_results"]:
+            role["indices"] = [0, 1]
+        bot.publish(first, bot.grouped(first, {"example.py": {2, 3}}), [])
+        self.log.seek(0)
+        self.log.truncate()
+        s = report(NEXT, 78, "clean")
+        cases = {2: {"line": 2}, 4: {"line": 3}}
+        self.enterContext(patch.object(bot, "cases", return_value=cases))
+        return s, [bot.proof(s, rid, case) for rid, case in cases.items()]
+
+    def test_reopened_after_confirmed_resolution_is_not_resolved_again(self):
+        s, proofs = self.two_threads()
+        def send(path, *args):
+            response = self.send(path, *args)
+            if path.endswith("/comments/4/replies"):
+                self.assertTrue(self.rows["threads"][0]["resolved"])
+                self.rows["threads"][0]["resolved"] = False
+            return response
+
+        with patch.object(bot, "api", side_effect=send), self.assertRaises(ValueError):
+            self.publish(s, proofs)
+        self.assertEqual(self.actions, ["review", "summary", "reply", "resolve", "reply"])
+        self.assertFalse(self.rows["threads"][0]["resolved"])
+        self.assertEqual(self.log.getvalue(), "")
+
+    def test_previously_closed_thread_cannot_regress_during_another_reply(self):
+        s, proofs = self.two_threads()
+        self.rows["threads"][0]["resolved"] = True
+        def send(path, *args):
+            response = self.send(path, *args)
+            if path.endswith("/comments/4/replies"):
+                self.rows["threads"][0]["resolved"] = False
+            return response
+
+        with patch.object(bot, "api", side_effect=send), self.assertRaises(ValueError):
+            self.publish(s, proofs)
+        self.assertEqual(self.actions, ["review", "summary", "reply"])
+        self.assertEqual(self.log.getvalue(), "")
+
+    def test_disappearing_confirmed_reply_cannot_be_replayed(self):
+        s, _ = self.two_threads()
+        attempted = []
+        def send(path, *args):
+            attempted.append(path)
+            response = self.send(path, *args)
+            if path.endswith("/comments/4/replies"):
+                removed = self.rows["threads"][0]["comments"].pop()
+                self.rows["inline"] = [r for r in self.rows["inline"] if r["id"] != removed]
+            return response
+
+        with patch.object(bot, "api", side_effect=send), self.assertRaises(ValueError):
+            self.publish(s)
+        self.assertEqual(len(attempted), 2)
+        self.assertEqual(self.log.getvalue(), "")
+
+    def test_recovery_after_reply_committed_before_resolution(self):
+        self.publish(report())
+        s = report(NEXT, 78, "clean")
+        proofs = self.verify(s, True)
+        def before_resolve(path, *args):
+            if path == "/graphql":
+                raise TimeoutError()
+            return self.send(path, *args)
+
+        with patch.object(bot, "api", side_effect=before_resolve), self.assertRaises(ValueError):
+            self.publish(s, proofs)
+        self.assertEqual(self.actions, ["review", "summary", "reply"])
+        retry = dict(s, run_attempt=2)
+        self.publish(retry, self.verify(retry, True))
+        self.assertEqual(self.actions, ["review", "summary", "reply", "resolve", "update"])
+        self.assertTrue(self.rows["threads"][0]["resolved"])
+
+    def test_timestamp_only_drift_does_not_repeat_or_block_writes(self):
+        s, proofs = self.two_threads()
+        count = 0
+        def drift(s):
+            nonlocal count
+            count += 1
+            view = self.view(s)
+            view["discussion"]["inline"][0]["updated"] = str(count)
+            return view
+        with patch.object(bot, "snapshot", side_effect=drift):
+            self.publish(s, proofs)
+        self.assertEqual(self.actions, ["review", "summary", "reply", "resolve", "reply", "resolve", "update"])
+
+    def handoff(self, s):
+        view = self.view(s)
+        summary = bot.observe(view, authenticate=True)["summary"]
+        return bot.delegated_roots(summary)
+
+    def test_delegation_requires_explicit_false_and_current_proof(self):
+        self.publish(report())
+        s = report(NEXT, 78, "clean")
+        self.rows["threads"][0]["viewer_can_resolve"] = False
+        proofs = self.verify(s, True)
+        self.publish(s, proofs)
+        self.publish(s, proofs)
+        self.assertEqual(self.handoff(s), [2])
+        self.assertEqual(self.actions, ["review", "summary", "reply", "update"])
+        self.assertFalse(self.rows["threads"][0]["resolved"])
+        self.assertIn("待本机关闭的已复验讨论编号：2", self.rows["summary"][0]["body"])
+        later = dict(s, run_attempt=2)
+        self.publish(later, proofs)  # a previous attempt's proof is not current
+        self.assertEqual(self.handoff(later), [])
+        self.assertNotIn("resolve", self.actions)
+
+    def test_missing_capability_does_not_mutate_or_delegate(self):
+        self.publish(report())
+        s = report(NEXT, 78, "clean")
+        del self.rows["threads"][0]["viewer_can_resolve"]
+        self.publish(s, self.verify(s, True))
+        self.assertEqual(self.actions, ["review", "summary", "reply", "update"])
+        self.assertEqual(self.handoff(s), [])
+
+    def test_capability_change_replans_before_mutation_without_relaxing_hmac(self):
+        self.publish(report())
+        s = report(NEXT, 78, "clean")
+        proofs = self.verify(s, True)
+        reads_after_reply = 0
+        def revoked(s):
+            nonlocal reads_after_reply
+            if self.actions[-1] == "reply":
+                reads_after_reply += 1
+                if reads_after_reply > 1:
+                    self.rows["threads"][0]["viewer_can_resolve"] = False
+            return self.view(s)
+        with patch.object(bot, "snapshot", side_effect=revoked):
+            self.publish(s, proofs)
+        self.assertEqual(self.handoff(s), [2])
+        self.assertEqual(self.actions, ["review", "summary", "reply", "update"])
+
+    def test_only_explicit_permission_denial_can_delegate(self):
+        self.publish(report())
+        s = report(NEXT, 78, "clean")
+        proofs = self.verify(s, True)
+        initial = deepcopy(self.rows)
+        denied = "Resource not accessible by integration"
+        for status, result, allowed in (
+                (200, {"errors": [{"type": "FORBIDDEN", "path": ["resolveReviewThread"]}]}, True),
+                (200, {"errors": [{"message": denied}]}, True),
+                (403, {"message": denied}, True),
+                (401, {"message": denied}, False), (500, {"message": denied}, False),
+                (403, {"message": "API rate limit exceeded"}, False),
+                (200, {"errors": [{"type": "FORBIDDEN", "path": ["unrelated"]}]}, False),
+                (200, {"errors": [{"type": "FORBIDDEN"}, {"type": "INTERNAL"}]}, False),
+                (200, {"errors": [{"type": "NOT_FOUND"}]}, False),
+                (200, {"errors": [{"message": denied + " some other text"}]}, False)):
+            with self.subTest(status=status, result=result):
+                self.rows = deepcopy(initial)
+                self.actions = []
+                self.log.truncate(0)
+                self.log.seek(0)
+                def send(path, *args):
+                    if path == "/graphql":
+                        self.actions.append("attempt")
+                        return GITHUB_API(path, *args)
+                    return self.send(path, *args)
+
+                with patch.dict(os.environ, {"GITHUB_TOKEN": "offline"}), \
+                        patch.object(bot, "api", side_effect=send), \
+                        patch.object(bot, "HTTPSConnection") as conn:
+                    response = conn.return_value.getresponse.return_value
+                    response.status = status
+                    response.read.return_value = json.dumps(result).encode()
+                    if allowed:
+                        self.publish(s, proofs)
+                        self.assertEqual(self.handoff(s), [2])
+                        self.assertEqual(self.actions, ["reply", "attempt", "update"])
+                        self.assertRegex(self.log.getvalue(), r"^PR_AGENT_PUBLICATION_V1=[a-f0-9]{64}\n$")
+                    else:
+                        with self.assertRaises(ValueError):
+                            self.publish(s, proofs)
+                        self.assertEqual(self.log.getvalue(), "")
+                        self.assertEqual(self.actions, ["reply", "attempt"])
+                    self.assertFalse(self.rows["threads"][0]["resolved"])
+                    self.assertEqual(conn.return_value.request.call_count, 1)
+
+    def test_delegation_keeps_only_open_verified_standalone_threads(self):
+        s, proofs = self.two_threads()
+        self.rows["threads"][0]["viewer_can_resolve"] = False
+        self.publish(s, proofs)
+        self.assertEqual(self.handoff(s), [2])
+        self.assertTrue(self.rows["threads"][1]["resolved"])
+        self.assertEqual(self.actions.count("resolve"), 1)
+        old = self.receipt(s)
+        self.rows["threads"][0]["resolved"] = True
+        self.assertNotEqual(old, self.receipt(s))
+        self.publish(s, proofs)
+        self.assertEqual(self.handoff(s), [])
+
+    def test_same_head_reuses_fixed_replies_but_reauthenticates_all_candidates(self):
+        s, proofs = self.two_threads()
+        for t in self.rows["threads"]:
+            t["viewer_can_resolve"] = False
+        self.publish(s, proofs)
+        self.assertEqual(self.handoff(s), [2, 4])
+        again = dict(s, run_attempt=2)
+        proofs = [bot.proof(again, i, case) for i, case in bot.cases(again, {}).items()]
+        self.publish(again, proofs)
+        self.assertEqual(self.handoff(again), [2, 4])
+        self.assertEqual(self.actions.count("reply"), 2)
+        self.assertIn("本轮已确认 2 项修复", self.rows["summary"][0]["body"])
+        manual = self.add("inline", "manual review", reply_to=2)
+        manual["author"] = "reviewer"
+        self.rows["threads"][0]["comments"].append(manual["id"])
+        self.publish(again, proofs)
+        self.assertEqual(self.handoff(again), [4])
+        self.rows["inline"][3]["body"] += "伪造"
+        with self.assertRaises(ValueError):
+            self.publish(again, proofs)
+
+    def test_handoff_parser_is_strict(self):
+        prefix = "待本机关闭的已复验讨论编号："
+        def summary(text, status="clean"):
+            return dict(text=text, meta=dict(kind="summary", status=status))
+        self.assertEqual(bot.delegated_roots(summary("其他说明")), [])
+        self.assertEqual(bot.delegated_roots(summary(prefix + "123、456")), [123, 456])
+        for text in ("", "0", "-1", "01", "1,2", "2、1", "1、1", "1 ", "1\n" + prefix + "2",
+                     "1。", "１", "1、", "1 2", "1\n>" + prefix + "3"):
+            with self.subTest(text=text), self.assertRaises(ValueError):
+                bot.delegated_roots(summary(prefix + text))
+        with self.assertRaises(ValueError):
+            bot.delegated_roots(summary(prefix + "123", "pending"))
 
     def test_workflow_isolation(self):
         text = (Path(__file__).resolve().parents[1] / "workflows/pr-agent-review.yml").read_text(encoding="utf-8")
