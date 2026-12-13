@@ -3,7 +3,7 @@ import { createServer } from 'node:http';
 import { once } from 'node:events';
 import test from 'node:test';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
-import { prepareProgress, readProgress } from './browser-progress.mjs';
+import { checkProgress, prepareProgress, readProgress } from './browser-progress.mjs';
 import { z } from 'zod';
 import {
   applyPromptCacheBreakpoints,
@@ -251,7 +251,7 @@ test('runInProcessBrowserAgent runs end-to-end with initialImages and cache_read
   assert.equal(outcome.usage.cache_read_input_tokens, 300);
 });
 
-async function runSnapshotLoop(t, { progressCheck, snapshots = ['Same', 'Same', 'Same'], vary = false, fail = false, tool = 'snapshot', deadlineAt, signal } = {}) {
+async function runSnapshotLoop(t, { capture, budgetMs, progressCheck, snapshots = ['Same', 'Same', 'Same'], vary = false, fail = false, tool = 'snapshot', deadlineAt, signal } = {}) {
   const mcpServer = new McpServer({ name: 'test-loop-guard', version: '1.0.0' });
   mcpServer.registerTool(tool, { description: 'snap', inputSchema: { full: z.boolean().optional() } }, async () => ({
     isError: fail,
@@ -262,6 +262,7 @@ async function runSnapshotLoop(t, { progressCheck, snapshots = ['Same', 'Same', 
   const gateway = createServer(async (req, res) => {
     turn += 1;
     const body = JSON.parse(await new Response(req).text());
+    capture?.messages.push(body.messages);
     if (JSON.stringify(body.messages).includes('[LOOP GUARD:')) sawLoopGuard = true;
     res.writeHead(200, { 'content-type': 'text/event-stream' });
     const draft = snapshots[turn - 1] === null;
@@ -291,11 +292,16 @@ async function runSnapshotLoop(t, { progressCheck, snapshots = ['Same', 'Same', 
     initialPrompt: 'test loop',
     allowedTools: ['mcp__stagehand__' + tool],
     progressCheck,
+    budgetMs,
     deadlineAt,
     maxTurns: 6,
     signal: signal ?? AbortSignal.timeout(10_000),
   });
   assert.equal(outcome.subtype, 'success');
+  if (capture) {
+    const { timings, ...stable } = outcome;
+    capture.outcome = stable;
+  }
   return sawLoopGuard;
 }
 
@@ -360,6 +366,107 @@ test('a single approved comparison can correct both guard directions without for
   progressCheck.decisionBatch = args => { calls.push(args); return progressReply(false, true, false, args.items[0].state); };
   assert.equal(await runSnapshotLoop(t, { ...noisy, progressCheck }), true);
   assert.equal(calls.length, 2);
+});
+
+test('shadow ablation preserves the baseline transcript and outcome in both directions', async t => {
+  const clock = { ...released, before: 'clock 2', after: 'clock 3', state: 'Pending, clock 2 to clock 3.' };
+  for (const [options, summary, expected] of [
+    [{ snapshots: growing }, released, { baseline: 'exact_repeat', candidate: null, change: 'remove', verdict: 'progress' }],
+    [{ snapshots: ['clock 1', 'clock 2', 'clock 3'], vary: true }, clock,
+      { baseline: null, candidate: 'observation_noise', change: 'add', verdict: 'stalled' }],
+  ]) {
+    const baseline = { messages: [] };
+    const shadow = { messages: [] };
+    const records = [];
+    const calls = [];
+    const progressCheck = {
+      mode: 'shadow', turn: 3, evidence: () => summary,
+      decisionBatch: args => {
+        calls.push(args);
+        return progressReply(summary === released, summary === clock, false, summary.state);
+      },
+      onShadow: async record => { records.push(record); throw new Error('observer failure'); },
+    };
+    const original = await runSnapshotLoop(t, { ...options, capture: baseline });
+    assert.equal(await runSnapshotLoop(t, { ...options, capture: shadow, progressCheck }), original);
+    assert.deepEqual(shadow, baseline);
+    assert.deepEqual(records, [{ turn: 3, ...expected, risk: 'none' }]);
+    assert.deepEqual(calls, [prepareProgress(summary.state)]);
+  }
+});
+
+test('shadow skips disabled or risky checks and withholds ambiguous decisions', async t => {
+  const records = [];
+  let calls = 0;
+  let evidenceCalls = 0;
+  const progressCheck = {
+    mode: 'shadow', turn: 3, onShadow: record => records.push(record),
+    evidence: () => { evidenceCalls++; return released; },
+    decisionBatch: () => { calls++; return progressReply(true, true); },
+  };
+  for (const patch of [{ mode: undefined }, { mode: 'Shadow' }, { mode: null }, { onShadow: undefined }]) {
+    assert.equal(await runSnapshotLoop(t, { snapshots: growing, progressCheck: { ...progressCheck, ...patch } }), true);
+  }
+  assert.deepEqual(records, []);
+  for (const [options, risk] of [
+    [{ snapshots: ['[ACCESS_GATE_DETECTED: private]', '40%', '60%'] }, 'guarded'],
+    [{ snapshots: ['20%', '40%', '40%'] }, 'guarded'],
+    [{ deadlineAt: Date.now() + 5000 }, 'review'],
+    [{ progressCheck: { ...progressCheck, evidence: () => ({ ...released, approvedForExport: false }) } }, 'review'],
+    [{ progressCheck: { ...progressCheck, evidence: () => ({ ...released, before: '20%' }) } }, 'review'],
+    [{}, 'review'],
+  ]) {
+    assert.equal(await runSnapshotLoop(t, { snapshots: growing, progressCheck, ...options }), true);
+    assert.deepEqual(records.splice(0), [{ turn: 3, baseline: 'exact_repeat', candidate: 'exact_repeat',
+      change: 'keep', verdict: 'review', risk }]);
+  }
+  assert.equal(evidenceCalls, 1);
+  assert.equal(calls, 1);
+});
+
+test('dynamic stop warning bars dispatch, including evidence that crosses the threshold', async t => {
+  let calls = 0;
+  let evidenceCalls = 0;
+  const progressCheck = {
+    turn: 3, evidence: () => { evidenceCalls++; return released; },
+    decisionBatch: () => { calls++; return progressReply(true, false); },
+  };
+  const records = [];
+  for (const check of [progressCheck, { ...progressCheck, mode: 'shadow', onShadow: record => records.push(record) }]) {
+    const capture = { messages: [] };
+    assert.equal(await runSnapshotLoop(t, { snapshots: growing, progressCheck: check, capture,
+      budgetMs: 300_000, deadlineAt: Date.now() + 60_000 }), true);
+    assert.match(capture.messages.at(-1).at(-1).content[0].content, /TIME BUDGET WARNING/);
+  }
+  assert.equal(evidenceCalls, 0);
+  assert.equal(records[0].risk, 'review');
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  progressCheck.evidence = () => { evidenceCalls++; now += 2000; return released; };
+  const context = { turn: 3, deadlineAt: now + 72_000, warnThresholdMs: 66_000, previous: '40%', current: '60%' };
+  assert.equal(await checkProgress(progressCheck, context), 'review');
+  assert.equal(evidenceCalls, 1);
+  assert.equal(calls, 0);
+});
+
+test('shadow never waits for evidence or dispatch, starts no late request and honors abort', { timeout: 3000 }, async t => {
+  for (const holdEvidence of [true, false]) {
+    const controller = new AbortController();
+    const pending = Promise.withResolvers();
+    const observed = Promise.withResolvers();
+    let calls = 0;
+    const progressCheck = {
+      mode: 'shadow', turn: 3, onShadow: observed.resolve,
+      evidence: () => holdEvidence ? pending.promise : released,
+      decisionBatch: () => { calls++; return pending.promise; },
+    };
+    assert.equal(await runSnapshotLoop(t, { snapshots: growing, progressCheck, signal: controller.signal }), true);
+    if (holdEvidence) pending.resolve(released);
+    else controller.abort(new Error('private'));
+    assert.deepEqual(await observed.promise, { turn: 3, baseline: 'exact_repeat', candidate: 'exact_repeat',
+      change: 'keep', verdict: 'review', risk: 'review' });
+    assert.equal(calls, holdEvidence ? 0 : 1);
+  }
 });
 
 test('unchanged observations, access gates, failed calls, non-snapshots and unapproved summaries never dispatch', async t => {

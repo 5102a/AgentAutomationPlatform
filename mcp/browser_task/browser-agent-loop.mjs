@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { checkProgress } from './browser-progress.mjs';
+import { checkProgress, progressHint, progressMode, shadowProgress } from './browser-progress.mjs';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { callAnthropicMessages } from '../shared/messages-client.mjs';
@@ -421,6 +421,7 @@ export async function runInProcessBrowserAgent({
   let modelRequests = 0;
   let upgradedMaxTokens = false;
   let jsonFinalizedOnce = false;
+  const shadowWindow = { closed: false };
 
   const summarizeTimings = () => ({
     requests: modelRequests,
@@ -467,7 +468,9 @@ export async function runInProcessBrowserAgent({
     const recentCallSigs = [];
     const recentStateHashes = [];
     let consecutiveErrorTurns = 0;
-    const progressTurn = progressCheck?.turn;
+    const mode = progressMode(progressCheck);
+    const progressTurn = mode ? progressCheck.turn : undefined;
+    const warnThresholdMs = Number.isFinite(budgetMs) ? Math.max(25_000, Math.round(budgetMs * 0.22)) : 25_000;
     let snapshotStreak = 0;
     let previousSnapshot;
     let lastLoopGuardTurn = -10;
@@ -678,6 +681,7 @@ export async function runInProcessBrowserAgent({
         recentStateHashes.length = 0;
       }
       let stagnation = detectLoopStagnation({ recentCallSigs, recentStateHashes, consecutiveErrorTurns });
+      const canAdd = turn - lastLoopGuardTurn >= 2;
       if (progressTurn && turn < progressTurn && turn + 1 < maxTurns) {
         const snapshot = toolResults[0]?.content;
         const safeObservation = toolUses.length === 1 && resolveAllowedToolName(toolUses[0].name) === 'snapshot'
@@ -685,22 +689,29 @@ export async function runInProcessBrowserAgent({
           && !/\[(?:ACCESS_GATE_DETECTED|NEW FAILED REQUEST|NEW PAGE ERROR|NEW CONSOLE ERROR|TIME BUDGET WARNING)\b/.test(snapshot);
         snapshotStreak = safeObservation ? snapshotStreak + 1 : 0;
         // A changed hash alone is insufficient. An unchanged observation vetoes a progress claim.
-        if (turn + 1 === progressTurn && snapshotStreak >= 3
-            && recentStateHashes.at(-2) !== stateHash && (!stagnation || stagnation.kind === 'exact_repeat')) {
-          const verdict = await checkProgress(progressCheck, {
-            turn: progressTurn, deadlineAt, signal, previous: previousSnapshot, current: snapshot,
-          });
-          if (verdict === 'progress') stagnation = null;
-          if (verdict === 'stalled' && !stagnation) {
-            stagnation = {
-              kind: 'observation_noise',
-              nudge: '\n\n[LOOP GUARD: Recent snapshots may show only unrelated changes. Verify progress against the goal before repeating an observation.]',
-            };
+        if (turn + 1 === progressTurn) {
+          const eligible = snapshotStreak >= 3 && recentStateHashes.at(-2) !== stateHash
+            && (!stagnation || stagnation.kind === 'exact_repeat');
+          const context = { turn: progressTurn, deadlineAt, warnThresholdMs, signal, previous: previousSnapshot, current: snapshot };
+          if (mode === 'shadow') {
+            const baseline = canAdd || stagnation?.kind === 'exact_repeat' ? stagnation?.kind ?? null : null;
+            // Neither wait for a verdict nor let observer errors enter the tool loop.
+            void Promise.resolve().then(() => shadowProgress(progressCheck, { ...context, window: shadowWindow },
+              { eligible, baseline, canAdd })).catch(() => {});
+          } else if (eligible) {
+            const hint = progressHint(stagnation?.kind ?? null, await checkProgress(progressCheck, context));
+            if (!hint) stagnation = null;
+            if (hint === 'observation_noise') {
+              stagnation = {
+                kind: 'observation_noise',
+                nudge: '\n\n[LOOP GUARD: Recent snapshots may show only unrelated changes. Verify progress against the goal before repeating an observation.]',
+              };
+            }
           }
         }
         previousSnapshot = safeObservation ? snapshot : undefined;
       }
-      if (stagnation && toolResults.length > 0 && (turn - lastLoopGuardTurn >= 2 || stagnation.kind === 'exact_repeat')) {
+      if (stagnation && toolResults.length > 0 && (canAdd || stagnation.kind === 'exact_repeat')) {
         lastLoopGuardTurn = turn;
         const lastRes = toolResults[toolResults.length - 1];
         if (typeof lastRes.content === 'string') {
@@ -716,7 +727,6 @@ export async function runInProcessBrowserAgent({
       // 防止长时间只做视觉/DevTools 巡检时收不到倒计时提示而硬撞死线。
       if (Number.isFinite(deadlineAt) && Number.isFinite(budgetMs) && toolResults.length > 0) {
         const remainingMs = deadlineAt - Date.now();
-        const warnThresholdMs = Math.max(25_000, Math.round(budgetMs * 0.22));
         if (remainingMs > 0 && remainingMs <= warnThresholdMs) {
           const alreadyWarned = toolResults.some(r => (
             (typeof r.content === 'string' && r.content.includes('[TIME BUDGET WARNING:'))
@@ -747,6 +757,7 @@ export async function runInProcessBrowserAgent({
       timings: summarizeTimings(),
     };
   } finally {
+    shadowWindow.closed = true;
     await client.close().catch(() => {});
     await mcpServer.close().catch(() => {});
   }

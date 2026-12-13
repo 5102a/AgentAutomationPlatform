@@ -52,12 +52,21 @@ export function readProgress(reply, state) {
   return 'review';
 }
 
+// Supplying an observer without an explicit shadow mode must never enable live hints.
+export function progressMode(check) {
+  if (!check || typeof check !== 'object') return null;
+  if (check.mode === 'shadow' && typeof check.onShadow === 'function') return 'shadow';
+  return check.mode === undefined && !('onShadow' in check) ? 'active' : null;
+}
+
 // Only the host knows the goal and may release a separately prepared, per-turn summary.
 // The counter-question and local state check require no retries or additional observations.
-export async function checkProgress(check, { turn, deadlineAt, signal, previous, current }) {
-  const remaining = Number.isFinite(deadlineAt) ? deadlineAt - Date.now() : Infinity;
-  if (remaining <= 25_000 || signal?.aborted) return 'review';
-  const timeout = AbortSignal.timeout(5_000);
+export async function checkProgress(check, { turn, deadlineAt, signal, previous, current, window, warnThresholdMs = 25_000 }) {
+  const timeoutMs = 5_000;
+  const permitted = () => progressMode(check) === (window ? 'shadow' : 'active') && !window?.closed
+    && (!Number.isFinite(deadlineAt) || deadlineAt - Date.now() > warnThresholdMs + timeoutMs);
+  if (!permitted() || signal?.aborted) return 'review';
+  const timeout = AbortSignal.timeout(timeoutMs);
   const bounded = signal ? AbortSignal.any([signal, timeout]) : timeout;
   let cancel;
   try {
@@ -76,6 +85,8 @@ export async function checkProgress(check, { turn, deadlineAt, signal, previous,
         || state.indexOf(before) + before.length > state.indexOf(after)
         || !unique(previous, before) || previous.includes(after)
         || !unique(current, after) || current.includes(before)) return 'review';
+    // A late shadow summary cannot start a request after the task has returned.
+    if (!permitted() || bounded.aborted) return 'review';
     const reply = await Promise.race([check.decisionBatch(args, { signal: bounded }), cancelled]);
     return bounded.aborted ? 'review' : readProgress(reply, state);
   } catch {
@@ -84,4 +95,30 @@ export async function checkProgress(check, { turn, deadlineAt, signal, previous,
     bounded.removeEventListener('abort', cancel);
     signal?.throwIfAborted();
   }
+}
+
+export function progressHint(baseline, verdict) {
+  if (verdict === 'progress' && baseline === 'exact_repeat') return null;
+  if (verdict === 'stalled' && !baseline) return 'observation_noise';
+  return baseline;
+}
+
+// Keep the comparison off the execution path. Report only guard names and fixed labels.
+// The host owns accounting and any outstanding request, including cancellation.
+export async function shadowProgress(check, context, { eligible, baseline, canAdd }) {
+  let verdict = 'review';
+  if (eligible && !context.window.closed) {
+    try {
+      verdict = await checkProgress(check, context);
+    } catch {
+      // Parent cancellation after dispatch is a non-decision, never a retry.
+    }
+  }
+  const candidate = baseline || canAdd ? progressHint(baseline, verdict) : null;
+  await check.onShadow({
+    turn: context.turn, baseline, candidate,
+    change: candidate === baseline ? 'keep' : candidate ? 'add' : 'remove',
+    verdict,
+    risk: !eligible ? 'guarded' : verdict === 'review' ? 'review' : 'none',
+  });
 }

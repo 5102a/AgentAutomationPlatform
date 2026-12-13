@@ -75,7 +75,21 @@ const progressCheck = {
 
 仅限单个低风险任务。先由宿主独立核准并准备合成或人工脱敏的简短摘要，确认两个片段确实对应本轮和上轮同一指标。摘要最多 1200 个 UTF-16 单元，禁止放入网址、凭据、日志、原始页面或工具参数。宿主负责绑定本次调用和账目。`source` 仅允许 synthetic 或 redacted，授权标志不能代替人工审查。回调只收到指定的轮号和取消信号，外部请求仅含摘要、摘要与问题的散列标识和固定三题。接入已连接的 System One 客户端会外发并可能产生费用。
 
-指定一个从 1 开始的轮次，连续三轮仅有成功的单个 snapshot，中途没有纯文本草稿，末两轮指纹改变、前后片段分别独有且在摘要中各出现一次并按先后排列，才允许一次比较。错误、访问门、预算告警、相同观察、非快照和末轮均跳过。三题检查推进、噪声和阻塞。只有确认推进才可撤下本轮 exact_repeat，只有确认停滞且无原有提示才补充核验提醒。模型不决定是否完成，不改变执行许可或写入对账。冲突、置信度低于 0.8、缺账、异常或超时保留原路径。取证与请求合计最多五秒，不重试。超时取消未必阻止计费，先由宿主核账。删除 progressCheck 即回退。
+指定一个从 1 开始的轮次，连续三轮仅有成功的单个 snapshot，中途没有纯文本草稿，末两轮指纹改变、前后片段分别独有且在摘要中各出现一次并按先后排列，才允许一次比较。错误、访问门、预算告警、相同观察、非快照和末轮均跳过。三题检查推进、噪声和阻塞。只有确认推进才可撤下本轮 exact_repeat，只有确认停滞且无原有提示才补充核验提醒。模型不决定是否完成，不改变执行许可或写入对账。冲突、置信度低于 0.8、缺账、异常或超时保留原路径。取证与请求合计最多五秒，不重试。取证前和派发前各检查一次余量，必须超过停止探索预警线（25 秒与总预算的 22% 取较大值）并额外留出五秒。超时取消未必阻止计费，先由宿主核账。删除 progressCheck 即回退。
+
+**影子验证**。保留上述回调并显式传入 `mode: 'shadow'` 和 `onShadow`。同时不传 mode 和 onShadow 时，原实验仍可改变提示。仅传 onShadow、非法 mode 或影子模式缺少观察回调时不取证、不请求。关闭实验请移除整个 progressCheck。
+
+```js
+const records = [];
+const result = await runInProcessBrowserAgent({
+  ...task,
+  progressCheck: { ...progressCheck, mode: 'shadow', onShadow: record => records.push(record) },
+});
+```
+
+影子模式不会等待比较，也不改写提示、截止时间或任务结果。宿主须提供非阻塞回调，避免占用 Node 事件循环。指定轮有工具结果且还有后续轮次时，最多回调一次。提前结束、草稿轮或末轮可能没有记录。循环返回时记录可能尚未到达，宿主如需收齐，应在任务之外限时等待并保持客户端可用。循环结束后尚未完成的取证不能发起新请求。已发请求继续受原五秒上限与任务 signal 约束，宿主退出时应取消并核账。影子模式同样可能产生外发和费用。离线回放请传入本地模拟的 decisionBatch。
+
+每条记录只含轮号 turn、原提示与候选提示类别 baseline 和 candidate（无提示为 null，考虑提示冷却）、变化 change（add、remove、keep）、判断 verdict（progress、stalled、review）和风险 risk（guarded 表示观察条件未满足，review 表示未能确认，none 表示通过本次校验）。不含原文、错误消息或网络信息。none 不代表完成、获准写入或可免除对账。
 
 离线复现用 `node --test mcp/browser_task/browser-agent-loop.test.mjs`。单问对照使用相同 state，调用 choose_one，question 为 “Is there verified progress toward the stated goal? Use review for blocked, contradictory or insufficient evidence.”，options 为 progress、stalled、review。仅在无复核标记且置信度至少 0.8 时接受有效标签。与 [三题判断](../mcp/browser_task/browser-progress.mjs) 分开记录正确数、弃权、耗时与账目。
 
