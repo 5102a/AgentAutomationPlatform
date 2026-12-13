@@ -708,6 +708,9 @@ class CloudReview(unittest.TestCase):
         invalid = self.response()
         invalid["choices"][0]["message"]["content"] = '{"status":'
         cases.append((invalid, "invalid_model_json"))
+        oversized = self.response()
+        oversized["choices"][0]["message"]["content"] = "{}".ljust(128_001)
+        cases.append((oversized, "response_too_large"))
         for answer, expected in cases:
             with self.subTest(expected=expected):
                 out = self.review(answer)
@@ -1229,19 +1232,12 @@ class ReviewTransport(unittest.TestCase):
         return review.request("private.invalid", "/v1/chat/completions", "test-token",
                               {"model": "demo"}, review_call=True)
 
-    def test_budget_for_response_and_decision(self):
-        for size, extra, valid in ((1_048_576, "", True), (1_048_577, "", False), (0, " ", False)):
-            content = "{}".ljust(128_000) + extra
-            payload = json.dumps({"choices": [{"message": {"content": content}}]}).encode()
-            self.wire([(200, None)])
-            reply = self.connections[0].getresponse.return_value
-            reply.read.return_value = payload.ljust(size)
-            if valid:
-                self.assertEqual(self.call()["choices"][0]["message"]["content"], content)
-            else:
-                with self.assertRaisesRegex(review.Pending, "response_too_large"):
-                    self.call()
-            reply.read.assert_called_once_with(1_048_577)
+    def test_bounded_provider_metadata(self):
+        self.wire([(200, None)])
+        response = self.connections[0].getresponse.return_value
+        response.read.return_value = b'{"ok":true}'.ljust(1_024_000)
+        self.assertEqual(self.call(), {"ok": True})
+        response.read.assert_called_once_with(1_024_001)
 
     def test_retry_once_only_for_explicit_rate_limit(self):
         for header in (None, "0", "3", "8"):
