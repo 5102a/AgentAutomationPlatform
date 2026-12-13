@@ -251,7 +251,8 @@ jobs:
                   for job in executed:
                       row = actual[job["name"]]
                       conclusion = r["conclusion"] if job["name"] == "PR Review Gate" else "success"
-                      require(row["status"] == job["status"] == "completed"
+                      require(job["run_id"] == r["id"] and job["run_attempt"] == r["run_attempt"]
+                              and row["status"] == job["status"] == "completed"
                               and row["conclusion"] == job["conclusion"] == conclusion
                               and row["head_sha"] == job["head_sha"] == head
                               and row["app"]["id"] == 15368 and row["id"] == job["id"]
@@ -315,7 +316,8 @@ jobs:
                     "output": {"title": "Two independent reviews verified", "summary": text}}
           saved = api(prefix + "check-runs", record)
           for row in (saved, get("check-runs/" + str(saved["id"]))):
-              require(row["app"]["id"] == 15368 and all(row[k] == v for k, v in record.items() if k != "output"),
+              require(row["app"]["id"] == 15368 and row["id"] == saved["id"]
+                      and all(row[k] == v for k, v in record.items() if k != "output"),
                       "check response mismatch")
           print(external)
           print(f"Verified independent review check {saved['id']}.")
