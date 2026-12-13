@@ -22,6 +22,7 @@
 - `observation` 为人工改写的单句，最多 160 个 UTF-16 单元，仅允许文字、空格和有限标点。文件上限 2048 字节。校验可拦截常见敏感格式，不能识别人名和所有隐私。审批须绑定实际样本，宿主应只使用受信任的本地文件。
 - `aap trace suggest --sample sample.json --json` 默认仅跑规则。`--mode prepare` 仅在需要判断时额外打印 `request`，其中含原样的 observation。请保护标准输出。
 - 当区分遮挡和数据不符会改变核查步骤，且人工确认没有矛盾、缺证或多种原因时，才考虑语义辅助。规则能识别部分显式冲突和缺少基准的说法，不能验证事实。下述两种接入方式只选一种。
+- 若其他元素收到点击、目标未收到，同时列表应有十二张、实际只有十张，先核对事件接收者和列表计数口径。此类双重证据返回 `review`（`reason=conflict`），`prepare` 不生成请求，`replay` 也不会采纳旧的高置信单选。中文计数线索仅比较同量词的常见写法，单独出现不作归因。其他表述可能漏检，人工发现多因时即使有请求也不要发送或重试动作。
 - 普通 CLI 可离线接回一次已授权调用的结果。仅在 `prepare` 给出请求、获准外发该条摘要后，由宿主按原 `request.arguments` 调用 System One 的 `choose_one` 一次。将该 `request` 和同次返回的 `reply` 保存为私有本地 JSON 对象（字段为 `request` 和 `reply`，UTF-8，最多 16384 字节）。要求 `reply.isError` 为 false，`reply.structuredContent` 含原决策、`cost_usd` 和 `elapsed_ms`。不要补造缺失字段。
 - 运行 `aap trace suggest --sample sample.json --mode replay --receipt receipt.json --json`。命令不调用客户端，重跑本地规则，仅在仍需判断时读取文件，逐项匹配完整请求（含选项顺序），沿用在线判断阈值。错配、缺账或无法读取回执均转复核。文件包含脱敏原句，用后按隐私要求清理。匹配仅检查本地一致性，不能鉴别回执真伪。
 - 在线用法需要宿主提供已经连接的 System One 客户端，显式选择 `system-one`，可能产生外发和费用。独立命令行没有注入时回退到复核。AAP 不加载宿主配置、不接受启动命令、不创建服务。以下示例从项目根目录运行，使用支持 AbortSignal 的 MCP 客户端。

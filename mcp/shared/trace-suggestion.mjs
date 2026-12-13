@@ -38,6 +38,19 @@ const negation = /没|未|并非|无|不(?!符|一致|同|匹配|相符|正确)|
 const covered = /(?:蒙层|弹窗|浮层|遮罩|弹层|对话框).{0,8}(?:遮住|挡住|覆盖|拦截|遮挡)|\b(?:overlay|modal|dialog|banner|header|popup)\b.{0,24}\b(?:cover|block|hide|intercept)(?:s|ed|ing)?\b/i;
 const different = /(?:数据|结果|字段|内容|数量|实际值|金额).{0,12}(?:不符|不一致|不同|不匹配|有误)|\b(?:value|total|count|result|quantity|data)\b.{0,24}\b(?:differs? from|mismatch|is incorrect)\b/i;
 
+// These indirect clues can veto a single-cause suggestion, never establish one.
+function redirectedEvent(facts, clauses) {
+  return facts.some(part => /(?:点击|触摸|事件|点按).{0,16}(?:收到|接收|接走|落在)|(?:收到|接收|接走).{0,12}(?:点击|触摸|事件|点按)/.test(part))
+    && clauses.some(part => /(?:目标|按钮|卡片|控件|链接|入口).{0,8}(?:没有|没|未)(?:能)?(?:收到|接收)/.test(part));
+}
+
+function differingCounts(facts) {
+  const text = facts.join('，').replaceAll('两', '二');
+  const expected = /(?:应有|应为|预期|期望)(?:数量)?(?:有|为)?([零一二三四五六七八九十百千万]+)([个张条件项行页份])/u.exec(text);
+  const actual = /(?:实际|实有|回读)(?:数量)?(?:只有|仅有|仅|有|为)?([零一二三四五六七八九十百千万]+)([个张条件项行页份])/u.exec(text);
+  return expected && actual && expected[2] === actual[2] && expected[1] !== actual[1];
+}
+
 function rule(text) {
   if (uncertain.test(text)) return 'ambiguous';
   if (missing.test(text) || noBaseline.test(text)) return 'missing';
@@ -48,7 +61,7 @@ function rule(text) {
   const facts = clauses.filter(part => !negation.test(part));
   const cover = facts.some(part => covered.test(part));
   const mismatch = facts.some(part => different.test(part));
-  if (cover && mismatch) return 'conflict';
+  if ((cover || redirectedEvent(facts, clauses)) && (mismatch || differingCounts(facts))) return 'conflict';
   if (clauses.some(part => negation.test(part)
     && ((cover && covered.test(part)) || (mismatch && different.test(part))))) return 'conflict';
   if (cover) return 'occlusion';

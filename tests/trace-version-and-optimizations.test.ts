@@ -262,7 +262,8 @@ test('trace suggest replay accepts only the prepared request and an accounted lo
     { request, reply: { structuredContent } },
     { request, reply: { ...reply, isError: true } },
     ...[{ cost_usd: undefined }, { elapsed_ms: undefined }, { confidence: 0.5 },
-      { needs_review: true }, { probabilities: {} }]
+      { needs_review: true }, { probabilities: {} },
+      { probabilities: { [args.options[0]]: 0.02, [args.options[1]]: 0.98, [args.options[2]]: 0 } }]
       .map(patch => ({ request, reply: { ...reply, structuredContent: { ...structuredContent, ...patch } } })),
   ]) assert.equal((await replay(invalid)).outcome, 'review');
   for (const flags of [['--mode', 'replay'], ['--receipt', receipt], ['--mode', 'system-one', '--receipt', receipt]]) {
