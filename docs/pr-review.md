@@ -14,6 +14,15 @@ The checks are static. A pending result requires a maintainer to investigate. Co
 
 If both roles flag the same retry on the same line, check the proposed changes together. Verify that a single fix handles every reported case before closing the discussion.
 
+### Before merging
+
+`main` requires a current pull request, including for administrators. No second approval is required for the sole maintainer's own PR. Every required check must match the latest revision. Resolve every conversation in GitHub.
+
+- **PR Review Gate** waits for both roles and publication of the result. Each push needs a fresh decision. A queued run, a canceled job, missing evidence or a pending result blocks the merge. Closing a thread cannot substitute for verification.
+- **CI Complete** checks the actual business jobs for this run and attempt. Inspect the failing job before retrying. For a transient error, rerun all jobs. If the base changed, update the branch and review the new revision.
+- Large text changes are split at file or line boundaries. Both roles must account for every part. The review budget is 60 files, 8,000 added and deleted lines combined and up to eight parts of 48,000 encoded bytes each. The first limit reached applies. A missing patch, excluded content or incomplete result keeps the gate closed. Split oversized changes by responsibility and verify any omitted material separately.
+- Only eligible, ready PRs from the maintainer in this repository use the credentialed review workflow. Forks never receive those credentials. Contact the maintainer for independent review when the automated workflow cannot cover a contribution. A comment, label or approval cannot turn an incomplete run into a passing check.
+
 ### Adjust the roles
 
 Edit the [role definitions](../.github/scripts/pr-review-roles.json) in a separate change. Keep the repository identifier and the three keys above. Change each role’s display name and focus as needed. Reviews use the base revision, so a PR cannot change its own review rules.
@@ -33,6 +42,15 @@ GitHub Actions 发布一份汇总。两名评审各自阅读可见差异，每�
 以上均为静态检查。结果待定时，由维护者补充核查。评论不计作投票。
 
 若两名评审在同一行指出同一次重试的问题，请一起核对两份建议。关闭讨论前，应确认修复覆盖了两者提出的所有情况。
+
+### 合入前检查
+
+所有人向 `main` 合入都要经过 PR，管理员同样受约束。单人维护期间，本人提交无需第二人批准。所有必需检查都要对应最新版本，并在 GitHub 上解决全部讨论。
+
+- **PR Review Gate** 等待两路独立评审和结果发布。每次推送都要取得新的结论。排队、取消、证据不全或待复核都会阻断合入。单独关闭讨论不能代替修复复验。
+- **CI Complete** 核对这次运行和尝试中实际完成的各项业务检查。先看失败作业。遇到临时故障时重跑全部作业。如果基线已变，请更新分支并重新评审。
+- 大型文本差异按文件或行分片，两路都需覆盖每一片。最多 60 个文件，增删合计最多 8,000 行，最多 8 片，每片编码后不超过 48,000 字节。先触及的限制生效。补丁缺失、内容被排除或结论不完整时，门禁保持关闭。请按职责拆分超限改动，单独核实遗漏材料。
+- 只有维护者在同仓发起且已就绪的合格 PR 才进入带凭据的评审流程。Fork 不会获得这些凭据。自动评审无法覆盖时，请联系维护者安排独立复核。评论、标签和批准都不能将不完整的评审变成通过。
 
 ### 调整角色
 

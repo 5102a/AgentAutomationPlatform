@@ -112,7 +112,7 @@ jobs:
       name: pr-review
       deployment: false
     runs-on: ubuntu-24.04
-    timeout-minutes: 13
+    timeout-minutes: 31
     outputs:
       digest: ${{ steps.evidence.outputs.digest }}
       proofs: ${{ steps.verify.outputs.proofs }}
@@ -121,7 +121,7 @@ jobs:
       - *preflight
       - name: Run independent correctness and project reviews
         if: steps.prepare.outputs.eligible == 'true'
-        timeout-minutes: 6
+        timeout-minutes: 12
         env: &review-env
           GITHUB_TOKEN: ${{ github.token }}
           OPENDESIGN_API_KEY: ${{ secrets.OPENDESIGN_API_KEY }}
@@ -166,7 +166,7 @@ jobs:
         id: verify
         if: >-
           steps.evidence.outputs.digest != '' && steps.prepare.outputs.eligible == 'true'
-        timeout-minutes: 3
+        timeout-minutes: 15
         continue-on-error: true
         env: *review-env
         run: REPORT_SHA256=${{ steps.evidence.outputs.digest }} python3 -I -B pr_agent_publish.py verify
@@ -174,6 +174,12 @@ jobs:
   publish:
     name: PR agent publish (bot-v1)
     needs: review
+    outputs:
+      gate: ${{ steps.comment.outputs.gate }}
+      gate_head: ${{ steps.comment.outputs.gate_head }}
+      gate_base: ${{ steps.comment.outputs.gate_base }}
+      gate_run: ${{ steps.comment.outputs.gate_run }}
+      gate_attempt: ${{ steps.comment.outputs.gate_attempt }}
     environment:
       name: pr-review-publish
       deployment: false
@@ -204,6 +210,7 @@ jobs:
           path: evidence
           digest-mismatch: error
       - name: Verify the live PR and publish discussion
+        id: comment
         env:
           GITHUB_TOKEN: ${{ github.token }}
           PR_REVIEW_PUBLISHER: ${{ vars.PR_REVIEW_PUBLISHER }}
@@ -211,3 +218,37 @@ jobs:
           FIX_PROOFS: ${{ needs.review.outputs.proofs }}
           PR_REVIEW_SIGNING_KEY: ${{ secrets.PR_REVIEW_SIGNING_KEY }}
         run: python3 -I -B pr_agent_publish.py publish
+
+  gate:
+    name: PR Review Gate
+    needs: [screen, review, publish]
+    # A skipped dependent job can satisfy branch protection. Always issue an explicit verdict.
+    if: ${{ always() && github.event_name == 'pull_request_target' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    permissions: {}
+    steps:
+      - name: Require a clean published review for this revision
+        env:
+          SCREEN: ${{ needs.screen.result }}
+          REVIEW: ${{ needs.review.result }}
+          PUBLISH: ${{ needs.publish.result }}
+          VERDICT: ${{ needs.publish.outputs.gate }}
+          REVIEWED_HEAD: ${{ needs.publish.outputs.gate_head }}
+          REVIEWED_BASE: ${{ needs.publish.outputs.gate_base }}
+          REVIEWED_RUN: ${{ needs.publish.outputs.gate_run }}
+          REVIEWED_ATTEMPT: ${{ needs.publish.outputs.gate_attempt }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$SCREEN" != success || "$REVIEW" != success || "$PUBLISH" != success ||
+                "$VERDICT" != clean || "$REVIEWED_HEAD" != "$HEAD_SHA" ||
+                "$REVIEWED_BASE" != "$BASE_SHA" || "$BASE_SHA" != "$GITHUB_SHA" ||
+                "$REVIEWED_RUN" != "$GITHUB_RUN_ID" || "$REVIEWED_ATTEMPT" != "$GITHUB_RUN_ATTEMPT" ||
+                ! "$HEAD_SHA" =~ ^[0-9a-f]{40}$ || ! "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Review incomplete for this revision. Check the PR summary and run all jobs after correcting the cause."
+            exit 1
+          fi
+          echo "Both reviewers and all applicable fix checks passed for $HEAD_SHA." >> "$GITHUB_STEP_SUMMARY"

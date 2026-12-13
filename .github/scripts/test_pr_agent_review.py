@@ -75,7 +75,7 @@ class CloudReview(unittest.TestCase):
             self.problems.append(str(exc))
             raise
 
-    def stub(self, host, path, token, data=None, *, review_call=False):
+    def stub(self, host, path, token, data=None, *, review_call=False, deadline=None):
         if host == "api.github.com":
             self.assertEqual(token, "fake-git-token")
             self.assertIsNone(data)
@@ -116,6 +116,22 @@ class CloudReview(unittest.TestCase):
         }), encoding="utf-8")
         review.main("prepare")
         return json.loads(Path("review.json").read_text(encoding="utf-8"))
+
+    def test_initial_and_intermediate_exclusions_keep_remaining_ids_dense(self):
+        self.files = [
+            dict(filename="images/logo.png", status="added", additions=0, deletions=0),
+            dict(FILE),
+            dict(FILE, filename="secret.txt"),
+            dict(FILE, filename="src/y.py"),
+        ]
+        self.pr.update(changed_files=4, additions=6, deletions=3)
+        out = self.review(self.response(reviewed=[1, 2]))
+        self.assertEqual((out["status"], out["reason"]), ("pending", "partial_coverage"))
+        self.assertEqual([r["status"] for r in out["role_results"]], ["clean", "clean"])
+        self.assertEqual(len(self.calls), 2)
+        for call in self.calls:
+            current = json.loads(call["messages"][1]["content"])
+            self.assertEqual([(f["id"], f["path"]) for f in current], [(1, "src/x.py"), (2, "src/y.py")])
 
     def test_roles_read_from_script_directory_not_workspace(self):
         Path("pr-review-roles.json").write_text("{}", encoding="utf-8")
@@ -261,14 +277,239 @@ class CloudReview(unittest.TestCase):
         out = self.review(self.response(), self.response())
         self.assertEqual((out["status"], len(out["agents"])), ("clean", 2))
 
+    def test_large_single_file_uses_disjoint_absolute_anchors_and_verbatim_rows(self):
+        rows = ["+正文 " + str(n) + " 一二三四五六七八九十" for n in range(2000)]
+        rows[1100] = "+   "
+        patch = ("@@ -5,2 +5,2001 @@ sample\r\n context\r\n-old\r\n"
+                 + "\r\n".join(rows) + "\r\n\\ No newline at end of file\r\n"
+                 "@@ -20 +2019 @@ next\r\n-last\r\n+end\r\n")
+        self.files = [dict(FILE, status="renamed", previous_filename="old.py",
+                           patch=patch, additions=2001, deletions=2)]
+        self.pr.update(additions=2001, deletions=2)
+        by_role = {name: [] for name in ("correctness", "project")}
+
+        def answer(host, path, token, data=None, **kwargs):
+            if data is None:
+                return self.checked_stub(host, path, token)
+            system, user = data["messages"]
+            role = "project" if PROFILES["project"]["name"] in system["content"] else "correctness"
+            body = user["content"]
+            self.assertLessEqual(len(body.encode()), 48000)
+            part, = json.loads(body)
+            by_role[role].append(part)
+            issues = [dict(self.issue, line=2019)] if 2019 in part["right_lines"] else []
+            return self.response(*issues, reviewed=[part["id"]])
+
+        self.network.side_effect = answer
+        out = self.review()
+        self.assertEqual((out["status"], out["reason"]), ("findings", "reviewed"))
+        self.assertEqual([r["indices"] for r in out["role_results"]], [[0], [0]])
+        for parts in by_role.values():
+            self.assertGreater(len(parts), 1)
+            parts.sort(key=lambda part: part["id"])
+            self.assertEqual("".join(item["patch"] for item in parts), patch)
+            self.assertEqual([n for item in parts for n in item["right_lines"]],
+                             [n for n in range(6, 2006) if n != 1106] + [2019])
+            self.assertTrue(all(item["previous"] == "old.py" for item in parts))
+        self.assertEqual(by_role["correctness"], by_role["project"])
+
     def test_anchor_numbers_share_original_payload_budget(self):
         patch = "@@ -0,0 +1,1100 @@\n" + "\n".join(["+" + "x" * 39] * 1100)
         self.files = [dict(FILE, status="added", additions=1100, deletions=0, patch=patch)]
         self.pr.update(additions=1100, deletions=0)
         self.assertLess(len(json.dumps(self.files).encode()), 48000)
+        # Replaying the first shard's coverage on the second must not count.
+        out = self.review(self.response())
+        self.assertEqual((out["status"], out["reason"]), ("pending", "coverage_mismatch"))
+        self.assertEqual(len(self.calls), 4)
+        for call in self.calls:
+            self.assertLessEqual(len(call["messages"][1]["content"].encode()), 48000)
+
+    def test_excluded_files_never_sent_or_authorize_the_readable_subset(self):
+        self.files += [
+            dict(filename="art/icon.png", status="added", additions=0, deletions=0),
+            dict(filename="docs/guide.md", status="added", additions=1, deletions=0,
+                 patch="@@ -0,0 +1 @@\n+password = 'forbidden'"),
+        ]
+        self.pr.update(changed_files=3, additions=3)
+        out = self.review(self.response(self.issue), self.response(), PR_REVIEW_PROPOSE="true")
+        self.assertEqual((out["status"], out["reason"]), ("pending", "partial_coverage"))
+        self.assertEqual(out["findings"], [])
+        self.assertEqual([i["line"] for i in out["evidence"]["findings"]], [6])
+        self.assertEqual(len(self.calls), 2)
+        self.assertNotIn("proposal", out)
+        for call in self.calls:
+            self.assertEqual([f["path"] for f in json.loads(call["messages"][1]["content"])],
+                             ["src/x.py"])
+        for text in ("art/icon.png", "guide.md", "forbidden"):
+            self.assertNotIn(text, str(self.calls) + str(out))
+        out = self.review(self.response())
+        self.assertEqual((out["status"], out["reason"]), ("pending", "partial_coverage"))
+        self.assertNotIn("evidence", out)
+        with self.assertRaises(review.Pending):
+            review.collect(self.prepare(), self.pr)  # Publishers may never consume a partial diff.
+
+    def test_bad_patch_or_accounting_never_becomes_an_exclusion(self):
+        self.files += [dict(FILE, filename="y.py", patch=None)]
+        self.pr.update(changed_files=2, additions=4, deletions=2)
+        for bad in (dict(patch=None), dict(patch="@@ -1 +1 @@\n+password = 'test'"),
+                    dict(patch=FILE["patch"], additions=True), dict(patch=FILE["patch"], filename="src/x.py")):
+            self.files[1] = dict(dict(FILE, filename="y.py"), **bad)
+            self.assertEqual(self.review()["status"], "pending")
+            self.assertEqual(self.calls, [])
+
+    def large_files(self, count):
+        self.files = [
+            dict(filename=f"src/file{i}.txt", status="added", additions=600, deletions=0,
+                 patch="@@ -0,0 +1,600 @@\n" + "\n".join(["+text " * 8] * 600))
+            for i in range(count)]
+        self.pr.update(changed_files=count, additions=count * 600, deletions=0)
+
+    def test_two_blind_roles_cover_every_file_with_bounded_concurrency(self):
+        self.large_files(5)
+        barrier = threading.Barrier(4, timeout=2)
+        active = peak = 0
+        pairs = []
+
+        def respond(host, path, token, data=None, **kwargs):
+            nonlocal active, peak
+            if data is None:
+                return self.checked_stub(host, path, token)
+            system, user = data["messages"]
+            file, = json.loads(user["content"])
+            role = "project" if PROFILES["project"]["name"] in system["content"] else "correctness"
+            with self.lock:
+                active += 1
+                peak = max(peak, active)
+                pairs.append((role, file["path"]))
+                first = len(pairs) <= 4
+            if first:
+                barrier.wait()
+            with self.lock:
+                active -= 1
+            return self.response(reviewed=[file["id"]])
+
+        self.network.side_effect = respond
         out = self.review()
-        self.assertEqual((out["status"], out["reason"]), ("pending", "diff_budget"))
-        self.assertEqual(self.calls, [])
+        self.assertEqual(out["status"], "clean")
+        self.assertEqual(peak, 4)
+        self.assertCountEqual(pairs, [(role, f["filename"]) for role in ("correctness", "project")
+                                     for f in self.files])
+
+    def test_shard_rejection_preserves_only_the_complete_role(self):
+        self.large_files(2)
+
+        def respond(host, path, token, data=None, **kwargs):
+            if data is None:
+                return self.checked_stub(host, path, token)
+            system, user = data["messages"]
+            file, = json.loads(user["content"])
+            n = file["id"]
+            item = dict(self.issue, path=file["path"])
+            if PROFILES["project"]["name"] in system["content"]:
+                if n == 2:
+                    return failure
+                return self.response(*(dict(item, line=i) for i in range(1, 7)), reviewed=[1])
+            return self.response(item, reviewed=[n])
+
+        self.network.side_effect = respond
+        for failure, reason in [
+            (self.response(reviewed=[1]), "coverage_mismatch"),
+            (self.response(reviewed=[2], model="alias"), "model_mismatch"),
+            (self.response(reviewed=[2], confidence="low"), "low_confidence"),
+            (self.response(dict(self.issue, path="src/file0.txt"), reviewed=[2]), "invalid_finding"),
+            (self.response(dict(self.issue, path="src/file1.txt"), reviewed=[2]), "uncertain_result"),
+        ]:
+            out = self.review(PR_REVIEW_MODEL_ALIASES='{"alpha":"alias"}')
+            self.assertEqual((out["status"], out["reason"]), ("pending", reason))
+            self.assertEqual([a["role"] for a in out["agents"]], ["correctness"])
+            self.assertEqual(len(out["evidence"]["findings"]), 2)
+            self.assertEqual([row["indices"] for row in out["role_results"]], [[0, 1], []])
+
+    def test_oversized_plan_or_single_line_never_calls_the_model(self):
+        self.large_files(9)
+        self.assertEqual(self.review()["reason"], "diff_budget")
+        self.assertFalse(self.calls)
+        self.files = [dict(FILE, patch=FILE["patch"].replace("+b", "+" + "中文 " * 10000))]
+        self.pr.update(changed_files=1, additions=2, deletions=1)
+        self.assertEqual(self.review()["reason"], "diff_budget")
+        self.assertFalse(self.calls)
+
+    def test_stalled_request_cannot_extend_the_review_deadline(self):
+        release = threading.Event()
+        finished = threading.Event()
+
+        def delayed(host, path, token, data=None, **kwargs):
+            if data is None:
+                return self.checked_stub(host, path, token)
+            if PROFILES["project"]["name"] in data["messages"][0]["content"]:
+                release.wait(2)
+                finished.set()
+            return self.response()
+
+        self.network.side_effect = delayed
+        try:
+            with patch.object(review, "REVIEW_SECONDS", 0.25):
+                out = self.review()
+                self.assertFalse(finished.is_set())
+                self.assertEqual((out["status"], out["reason"]), ("pending", "model_timeout"))
+                self.assertEqual([a["role"] for a in out["agents"]], ["correctness"])
+        finally:
+            release.set()
+            self.assertTrue(finished.wait(1))
+
+    def test_safe_components_of_a_long_path_never_expose_that_path_or_create_authority(self):
+        long_name = "app/src/main/java/com/example/team/workspace/subgroup/components/Feature.kt"
+        self.files = [
+            dict(FILE, filename=long_name),
+            dict(FILE, filename="secrets/project.kt", patch=FILE["patch"].replace("context", "withheld")),
+        ]
+        self.pr.update(changed_files=2, additions=4, deletions=2)
+        out = self.review(self.response(), PR_REVIEW_PROPOSE="true")
+        self.assertEqual((out["status"], out["reason"]), ("pending", "partial_coverage"))
+        self.assertEqual(len(self.calls), 2)
+        for call in self.calls:
+            single, = json.loads(call["messages"][1]["content"])
+            self.assertEqual(single["patch"], FILE["patch"])
+            self.assertNotIn("Feature", single["path"])
+            self.assertNotIn("component", str(call))
+            self.assertNotIn("withheld", str(call))
+            self.assertNotIn("secret", str(call))
+        alias = single["path"]
+        out = self.review(self.response(dict(self.issue, path=alias)), self.response())
+        self.assertEqual((out["status"], out["findings"]), ("pending", []))
+        self.assertNotIn("evidence", out)
+        self.assertNotIn("proposal", out)
+        self.assertNotIn(long_name, str(out))
+
+    def test_literal_credentials_are_rejected_before_json_escaping(self):
+        key = 'opaque"user-key'
+        self.files = [dict(FILE, patch=FILE["patch"].replace("context", key))]
+        out = self.review(self.response(), OPENDESIGN_API_KEY=key)
+        self.assertEqual((out["status"], out["reason"]), ("pending", "credential_match"))
+        self.assertFalse(self.calls)
+
+    def test_missing_or_altered_planned_piece_stops_before_any_request(self):
+        self.large_files(2)
+        original = review.shards
+        for mode in ("missing", "altered", "anchors", "duplicate"):
+            def broken(payload, anchors):
+                plan = original(payload, anchors)
+                body, local, ids = plan[0]
+                if mode == "missing":
+                    return plan[:-1]
+                if mode == "duplicate":
+                    return [plan[0], plan[0]]
+                if mode == "altered":
+                    body = body.replace("text", "junk", 1)
+                if mode == "anchors":
+                    local["src/file0.txt"].add(601)
+                return [(body, local, ids), *plan[1:]]
+
+            with self.subTest(mode=mode), patch.object(review, "shards", broken):
+                out = self.review(self.response())
+                self.assertEqual((out["status"], out["reason"]), ("pending", "coverage_mismatch"))
+                self.assertEqual(len(self.calls), 0)
 
     def test_unusable_or_sensitive_evidence(self):
         receipt = self.prepare()
@@ -693,10 +934,10 @@ class CloudReview(unittest.TestCase):
     def test_each_role_owns_its_retry_and_http_errors_stay_private(self):
         counts = {"correctness": 0, "project": 0}
 
-        def send(host, path, token, data=None, *, review_call=False):
+        def send(host, path, token, data=None, *, review_call=False, deadline=None):
             if data is None:
                 return self.checked_stub(host, path, token)
-            return DIRECT_REQUEST(host, path, token, data, review_call=review_call)
+            return DIRECT_REQUEST(host, path, token, data, review_call=review_call, deadline=deadline)
 
         def connect(host, timeout):
             conn = MagicMock()

@@ -185,6 +185,95 @@ class Publication(unittest.TestCase):
     def publish(self, s, proofs=()):
         bot.publish(s, bot.grouped(s, {"example.py": {2}}), proofs)
 
+
+    def test_gate_only_after_complete_matching_clean_publication(self):
+        clean = report(status="clean")
+        self.assertTrue(bot.publish(clean, {}, []))
+        self.assertIn("PR Review Gate", self.rows["summary"][0]["body"])
+        self.assertIn("等待 CI", self.rows["summary"][0]["body"])
+        with self.assertRaises(ValueError):
+            self.publish(dict(clean, role_results=clean["role_results"][:1]))
+        with patch.object(bot, "live", side_effect=ValueError("stale")):
+            with self.assertRaises(ValueError):
+                bot.publish(clean, {}, [])
+        self.rows["summary"][0]["body"] += "edited"
+        with self.assertRaises(ValueError):
+            bot.publish(clean, {}, [])
+
+    def test_gate_holds_pending_partial_and_inconclusive(self):
+        partial = dict(report(status="clean"), status="pending", reason="partial_coverage")
+        self.assertFalse(bot.publish(partial, {}, []))
+        self.assertIn("未覆盖", self.rows["summary"][0]["body"])
+        self.assertIn("阻断", self.rows["summary"][0]["body"])
+        clean = report(NEXT, 78, "clean")
+        self.assertFalse(bot.publish(clean, {}, [], verification_complete=False))
+        self.assertIn("复验未完成", self.rows["summary"][0]["body"])
+
+    def test_gate_holds_findings_until_the_exact_repair_is_verified(self):
+        first = report()
+        findings = bot.grouped(first, {"example.py": {2}})
+        self.assertFalse(bot.publish(first, findings, []))
+        self.assertIn("修复后", self.rows["summary"][0]["body"])
+        clean = report(NEXT, 78, "clean")
+        self.assertFalse(bot.publish(clean, {}, []))
+        self.assertIn("仍需复核", self.rows["summary"][0]["body"])
+        self.assertFalse(bot.publish(clean, {}, self.verify(dict(clean, run_id=79), True)))
+        self.assertTrue(bot.publish(clean, {}, self.verify(clean, True)))
+        self.assertTrue(self.rows["threads"][0]["resolved"])
+        self.assertIn("本轮已确认", self.rows["summary"][0]["body"])
+        self.assertFalse(bot.publish(dict(clean, run_attempt=2), {}, []))
+
+    def test_gate_never_reuses_a_resolution_from_an_earlier_attempt_or_commit(self):
+        self.publish(report())
+        first = report(NEXT, 78, "clean")
+        original = self.verify(first, True)
+        self.assertTrue(bot.publish(first, {}, original))
+        self.assertTrue(self.rows["threads"][0]["resolved"])
+        for later in [dict(first, run_attempt=2), report(FINAL, 79, "clean")]:
+            with self.subTest(revision=later["head"]):
+                self.assertFalse(bot.publish(later, {}, original))
+                current = self.verify(later, True)
+                self.assertEqual(len(current), 1)
+                self.assertNotEqual(current, original)
+                self.assertTrue(bot.publish(later, {}, current))
+        self.assertEqual(self.actions.count("reply"), 1)
+        self.assertEqual(self.actions.count("resolve"), 1)
+
+    def test_gate_manual_resolution_alone_is_not_a_verification_receipt(self):
+        self.publish(report())
+        self.rows["threads"][0]["resolved"] = True
+        s = report(NEXT, 78, "clean")
+        self.assertFalse(bot.publish(s, {}, []))
+        self.assertIn("阻断", self.rows["summary"][0]["body"])
+
+    def test_gate_verified_delegation_leaves_platform_resolution_mandatory(self):
+        self.publish(report())
+        self.rows["threads"][0]["viewer_can_resolve"] = False
+        clean = report(NEXT, 78, "clean")
+        proofs = self.verify(clean, True)
+        self.assertTrue(bot.publish(clean, {}, proofs))
+        self.assertEqual([2], self.handoff(clean))
+        self.assertFalse(self.rows["threads"][0]["resolved"])
+        self.assertIn("等待关闭", self.rows["summary"][0]["body"])
+        later = dict(clean, run_attempt=2)
+        self.assertFalse(bot.publish(later, {}, proofs))
+
+    def test_gate_outputs_blocked_for_empty_verification_and_no_implicit_success(self):
+        from unittest.mock import mock_open
+        clean = report(status="clean")
+        raw = json.dumps(clean).encode()
+        with patch.dict(os.environ, GITHUB_EVENT_PATH="event", GITHUB_OUTPUT="out",
+                        REPORT_SHA256=bot.sha256(raw).hexdigest()), \
+                patch.object(Path, "read_bytes", return_value=raw), \
+                patch.object(Path, "read_text", return_value=json.dumps(event())), \
+                patch.object(review, "collect", return_value=("[]", {})):
+            for proofs, result in [("", "blocked"), ("[]", "clean")]:
+                with patch.dict(os.environ, FIX_PROOFS=proofs), patch("builtins.open", mock_open()) as writer:
+                    bot.run("publish")
+                    lines = "".join(x.args[0] for x in writer().write.call_args_list).splitlines()
+                    self.assertEqual(lines, ["gate=" + result, "gate_head=" + HEAD, "gate_base=" + BASE,
+                                             "gate_run=77", "gate_attempt=1"])
+
     def test_bind_event_and_receipt(self):
         bot.bind(report(), event(), os.environ)
         for key, value in dict(run_id=1, run_attempt=True, base=NEXT, head=NEXT, repo="other",
@@ -626,6 +715,163 @@ class Publication(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.publish(dict(report(), agents=[dict(AGENTS[0], effort="|wrong|"), AGENTS[1]]))
         self.assertEqual(self.actions, [])
+
+    def verification_files(self, *, split_target=False):
+        main = commit()["files"][0]
+        files = [main]
+        for n in range(3):
+            patch_text = "@@ -0,0 +1,600 @@\n" + "\n".join(["+example text for verification " * 2] * 600)
+            files.append(dict(filename=f"other{n}.txt", status="added", patch=patch_text,
+                              additions=600, deletions=0))
+        if split_target:
+            files[0] = dict(main, patch="@@ -2 +2,1500 @@\n-return n < limit\n+return n <= limit\n"
+                            + "\n".join(["+extra information " * 3] * 1499), additions=1500)
+        with patch.object(review, "github", return_value=files):
+            totals = dict(additions=sum(f["additions"] for f in files), deletions=1, changed_files=4)
+            return review.collect({}, totals)[0]
+
+    def verify_large(self, current, mutate=None, strict="true", finish="stop"):
+        settings = ("example.invalid", "/v1", "example-private", [("project", "example", "high")], {})
+        self.sent = []
+
+        def answer(host, path, key, data, **kwargs):
+            content = data["messages"][1]["content"]
+            body = json.loads(content)
+            self.sent.append((body, data, kwargs))
+            result = dict(shard=body["shard"], reviewed=[f["id"] for f in body["current"]],
+                          checks=[dict(issue=item["id"], verdict="fixed" if item["owner"] == body["shard"]
+                                       else "no_conflict") for item in body["issues"]])
+            if mutate:
+                mutate(body, result)
+            choice = dict(finish_reason=finish, message=dict(role="assistant", content=json.dumps(result)))
+            return dict(model="example", choices=[choice])
+
+        env = dict(GITHUB_TOKEN="offline-placeholder", PR_REVIEW_STRICT_SCHEMA=strict)
+        with patch.dict(os.environ, env, clear=True), patch.object(review, "config", return_value=settings), \
+                patch.object(review, "request", side_effect=answer):
+            return bot.verify(report(NEXT, 78, "clean"), current)
+
+    def test_directed_shards_verify_target_and_all_cross_file_risks_before_resolution(self):
+        self.publish(report())
+        current = self.verification_files()
+        s = report(NEXT, 78, "clean")
+        view = self.view(s)
+        cases = bot.cases(s, bot.owned_threads(view, bot.observe(view)))
+        (rid, case), = cases.items()
+        proofs = self.verify_large(current)
+        self.assertEqual(proofs, [bot.proof(s, rid, case)])
+        self.assertEqual(len(self.sent), 3)
+        original = json.loads(current)
+        visited = []
+        for body, data, kwargs in sorted(self.sent, key=lambda row: row[0]["shard"]):
+            self.assertEqual(body["issues"], [dict(case, owner=1, id=1)])
+            self.assertEqual(body["inventory"], [["example.py", "other0.txt"], ["other1.txt"], ["other2.txt"]])
+            self.assertLessEqual(len(data["messages"][1]["content"].encode()), 64000)
+            self.assertIn("禁止执行", data["messages"][0]["content"])
+            self.assertIn(PROFILES["verification"]["focus"], data["messages"][0]["content"])
+            self.assertTrue(data["response_format"]["json_schema"]["strict"])
+            self.assertEqual(kwargs, {"model_timeout": 110})
+            visited.extend(body["current"])
+        self.assertEqual(visited, original)
+        self.assertTrue(bot.publish(s, {}, proofs))
+        self.assertTrue(self.rows["threads"][0]["resolved"])
+
+    def test_shard_veto_is_per_issue_and_never_a_positive_verdict_for_another_file(self):
+        self.publish(report())
+        current = self.verification_files()
+        s = report(NEXT, 78, "clean")
+        view = self.view(s)
+        cases = bot.cases(s, bot.owned_threads(view, bot.observe(view)))
+        (rid, case), = cases.items()
+        cases[999] = dict(case, path="other1.txt")
+
+        def veto(body, result):
+            if body["shard"] == 3:
+                result["checks"][0]["verdict"] = "blocked"
+
+        with patch.object(bot, "cases", return_value=cases):
+            proofs = self.verify_large(current, veto, strict="false")
+            self.assertEqual(proofs, [bot.proof(s, 999, cases[999])])
+            self.assertNotIn(bot.proof(s, rid, case), proofs)
+            self.assertTrue(all(data["response_format"] == {"type": "json_object"}
+                                for _, data, _ in self.sent))
+
+    def test_directed_shards_fail_closed_for_wrong_binding_or_transport(self):
+        self.publish(report())
+        current = self.verification_files()
+
+        def timeout(_):
+            raise TimeoutError("untrusted")
+
+        mutations = [
+            lambda r: r.update(shard=1), lambda r: r.update(reviewed=[]),
+            lambda r: r.update(checks=[]), lambda r: r.update(extra=True),
+            lambda r: r["checks"][0].update(issue=True),
+            lambda r: r["checks"][0].update(verdict="fixed"), timeout,
+        ]
+        for mutation in mutations:
+            def mutate(body, result):
+                if body["shard"] == 3:
+                    mutation(result)
+
+            with self.subTest(mutation=mutation), self.assertRaises((ValueError, review.Pending)):
+                self.verify_large(current, mutate)
+        self.assertFalse(self.rows["threads"][0]["resolved"])
+
+    def test_directed_verification_rejects_missing_target_and_late_credentials_before_requests(self):
+        self.publish(report())
+        files = json.loads(self.verification_files())
+        for bad in (self.verification_files(split_target=True), bot.encode(files[1:]),
+                    bot.encode(files).replace("other2.txt", "private/.env"),
+                    bot.encode(files).replace("other2.txt", "example-private"),
+                    bot.encode(files).replace("other2.txt", "offline-placeholder"),
+                    bot.encode(files[:-1] + [dict(files[-1], previous=".env")])):
+            with self.subTest(length=len(bad)), self.assertRaises((ValueError, review.Pending)):
+                self.verify_large(bad)
+            self.assertEqual(len(self.sent), 0)
+
+    def test_verification_batches_keep_every_issue_on_every_shard(self):
+        self.publish(report())
+        current = self.verification_files()
+        s = report(NEXT, 78, "clean")
+        case = dict(path="example.py", line=2, patch=commit()["files"][0]["patch"],
+                    issue="旧问题及复验断言。" * 490)
+        cases = {i: case for i in range(1, 4)}
+        with patch.object(bot, "cases", return_value=cases):
+            self.assertEqual(self.verify_large(current), [bot.proof(s, i, case) for i in cases])
+        self.assertGreater(len(self.sent), 3)
+        self.assertLessEqual(len(self.sent), 16)
+        self.assertCountEqual([(entry["id"], body["shard"]) for body, _, _ in self.sent
+                               for entry in body["issues"]], [(i, j) for i in cases for j in range(1, 4)])
+        with patch.object(bot, "cases", return_value={i: case for i in range(1, 13)}), \
+                self.assertRaises(ValueError):
+            self.verify_large(current)
+        self.assertEqual(len(self.sent), 0)
+
+    def test_missing_verification_frame_never_generates_proof(self):
+        self.publish(report())
+        plan = bot.verification_inputs
+        for missing in (0, 2):
+            def altered(files, candidates):
+                frames = plan(files, candidates)
+                del frames[missing]
+                return frames
+
+            with patch.object(bot, "verification_inputs", side_effect=altered), \
+                    self.assertRaises((ValueError, review.Pending)):
+                self.verify_large(self.verification_files())
+            self.assertEqual(len(self.sent), 0)
+
+    def test_verification_shard_deadline_and_truncation_leave_the_original_thread_open(self):
+        self.publish(report())
+        current = self.verification_files()
+        for finish in ("length", None):
+            with self.assertRaises(review.Pending):
+                self.verify_large(current, finish=finish)
+        with patch.object(review, "REVIEW_SECONDS", 0), self.assertRaises(ValueError):
+            self.verify_large(current)
+        self.assertEqual(len(self.sent), 0)
+        self.assertFalse(self.rows["threads"][0]["resolved"])
 
     def test_verification_profile_and_schema(self):
         self.publish(report())
@@ -1257,9 +1503,53 @@ class Publication(unittest.TestCase):
         self.assertEqual(lines, [])
         output().write.assert_any_call("proofs=[]")
 
+    def test_gate_job_only_accepts_current_results(self):
+        import subprocess
+        import tempfile
+        from textwrap import dedent
+
+        path = Path(__file__).resolve().parents[1] / "workflows/pr-agent-review.yml"
+        gate = path.read_text(encoding="utf-8").split("\n  gate:\n")[1]
+        script = dedent(gate.split("        run: |\n")[1])
+        self.assertNotIn("$" + "{{", script)
+        bash = r"C:\Program Files\Git\bin\bash.exe" if os.name == "nt" else "/bin/bash"
+        with tempfile.TemporaryDirectory() as directory:
+            env = {k: v for k, v in os.environ.items() if k.upper() in
+                   {"PATH", "PATHEXT", "COMSPEC", "SYSTEMROOT", "TEMP", "TMP"}}
+            env.update(SCREEN="success", REVIEW="success", PUBLISH="success", VERDICT="clean",
+                       HEAD_SHA=HEAD, BASE_SHA=BASE, GITHUB_SHA=BASE, GITHUB_RUN_ID="77",
+                       GITHUB_RUN_ATTEMPT="1", REVIEWED_HEAD=HEAD, REVIEWED_BASE=BASE, REVIEWED_RUN="77",
+                       REVIEWED_ATTEMPT="1", GITHUB_STEP_SUMMARY=Path(directory, "summary").as_posix())
+
+            def execute(**updates):
+                result = subprocess.run([bash, "--noprofile", "--norc", "-c", script],
+                                        cwd=directory, env={**env, **updates}, timeout=10, capture_output=True,
+                                        stdin=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                return result.returncode
+
+            self.assertEqual(execute(), 0)
+            for name in ("SCREEN", "REVIEW", "PUBLISH"):
+                for state in ("skipped", "failure", "cancelled", "neutral", ""):
+                    with self.subTest(name=name, state=state):
+                        self.assertNotEqual(execute(**{name: state}), 0)
+            for name, value in dict(VERDICT="blocked", REVIEWED_HEAD=NEXT, REVIEWED_BASE=NEXT,
+                                    GITHUB_SHA=HEAD, REVIEWED_RUN="76", REVIEWED_ATTEMPT="2").items():
+                with self.subTest(name=name):
+                    self.assertNotEqual(execute(**{name: value}), 0)
+                    self.assertNotEqual(execute(**{name: ""}), 0)
+
     def test_workflow_isolation(self):
         text = (Path(__file__).resolve().parents[1] / "workflows/pr-agent-review.yml").read_text(encoding="utf-8")
         readonly, publish = text.split("\n  publish:\n")
+        publish, gate = publish.split("\n  gate:\n")
+        self.assertIn("name: PR Review Gate", gate)
+        self.assertIn("needs: [screen, review, publish]", gate)
+        self.assertIn("always() && github.event_name == 'pull_request_target'", gate)
+        self.assertIn("permissions: {}", gate)
+        self.assertNotIn("secrets.", gate)
+        for key in ("gate", "gate_head", "gate_base", "gate_run", "gate_attempt"):
+            self.assertIn("steps.comment.outputs." + key, publish)
+            self.assertIn("needs.publish.outputs." + key, gate)
         self.assertNotIn("pull-requests: write", readonly)
         self.assertNotIn("PR_REVIEW_SIGNING_KEY", readonly)
         self.assertIn("environment:\n      name: pr-review-publish\n      deployment: false", publish)
