@@ -1,6 +1,9 @@
+安全问题只走[私密报告](https://github.com/5102a/AgentAutomationPlatform/blob/main/SECURITY.md)。请勿在公开 Issue 或 PR 披露细节。
+Report security issues only through [private channels](https://github.com/5102a/AgentAutomationPlatform/blob/main/SECURITY.md). Keep details out of public issues and PRs.
+
 <!-- 用一种语言替换花括号。只勾选属实项，标注未测或不适用的原因。Fill in one language. Check only verified items and explain omissions. -->
 
-[场景与评审模板 / PR and review templates](https://github.com/5102a/AgentAutomationPlatform/blob/main/docs/pr-review.md#templates) · [贡献指南 / Contributing](https://github.com/5102a/AgentAutomationPlatform/blob/main/CONTRIBUTING.md) · [安全问题私报 / Report privately](https://github.com/5102a/AgentAutomationPlatform/blob/main/SECURITY.md)
+[场景与评审模板 / PR and review templates](https://github.com/5102a/AgentAutomationPlatform/blob/main/docs/pr-review.md#templates) · [贡献指南 / Contributing](https://github.com/5102a/AgentAutomationPlatform/blob/main/CONTRIBUTING.md)
 
 ## Summary / 目的
 
@@ -8,6 +11,8 @@
 - {Risk, preserved behavior and rollback / 风险、保留行为与回退}
 
 ## Type of Change / 类型
+
+选择主要类型，移除其余选项。 / Select the main type and remove the other options.
 
 - [ ] Bug fix / 缺陷
 - [ ] New feature / 功能
@@ -17,6 +22,8 @@
 治理与运行时分开提 PR。 / Separate governance from runtime changes.
 
 ## Verification / 验证
+
+- {未测或不适用的检查及原因，无则填“无” / List untested or inapplicable checks and reasons, or write “none”}
 
 - {base/head SHA, platform, regression case and expected vs actual / 版本、平台、回归样例、预期与实测}
 - [ ] `pnpm run build`

@@ -60,7 +60,7 @@ GitHub Actions 发布一份汇总。两名评审各自阅读可见差异，每�
 
 ## Templates
 
-[PR 正文 / PR description](../.github/PULL_REQUEST_TEMPLATE.md) · [评审 / CR](#review) · [行内意见 / Inline](#inline) · [回复 / Replies](#replies) · [总结 / Summary](#summary)
+[PR 正文 / PR description](../.github/PULL_REQUEST_TEMPLATE.md) · [PR 范例 / PR examples](#pr) · [评审 / CR](#review) · [行内意见 / Inline](#inline) · [回复 / Replies](#replies) · [总结 / Summary](#summary) · [恢复 / Recovery](#recovery)
 
 按需复制，用任一语言替换花括号。只贴脱敏证据，敏感问题走[私密报告](../SECURITY.md)。
 Replace placeholders in either language. Redact evidence and [report sensitive issues privately](../SECURITY.md).
@@ -128,6 +128,9 @@ Use one thread per issue. Add evidence to existing threads. If no diff line fits
 
 选一条回复原讨论。修复待验、持有分歧或证据不足时保持开放。回复与 GitHub 解决状态分开核对。
 Use one line in the original thread. Keep disputed or unverified issues open. Check resolution separately from replies.
+
+人工意见由维护者或原评审者核对修复证据后手动关闭。机器人仅复验自己发布的适用意见。新提交仍需完整评审。
+The maintainer or original reviewer verifies the evidence before manually resolving a human comment. The bot only rechecks eligible findings it posted. Each new commit still requires a full review.
 
 ```md
 已修待验 / Fixed, awaiting review — {fix SHA} · {改动 / change} · {用例、结果与链接 / test, result and link}
