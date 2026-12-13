@@ -119,6 +119,11 @@ jobs:
                   and len({v["report"] for v in reviews}) == 2 and len({v["role"] for v in reviews}) == 2,
                   "two independent reviewers required")
           for v in reviews:
+              reviewed = dict(v)
+              report_hash = reviewed.pop("report")
+              document = (json.dumps(reviewed, indent=2, ensure_ascii=False) + "\n").encode()
+              require(report_hash == digest(document) and reviewed["number"] == n and reviewed["repo"] == repo
+                      and 40 <= len(reviewed["summary"]) <= 2000, "review document does not match its digest")
               require(v["head"] == head and v["base"] == base and v["tree"] == tree
                       and v["decision"] == "CLEAN" and v["complete"] is True
                       and re.fullmatch("[a-f0-9]{64}", v["report"])
@@ -154,9 +159,16 @@ jobs:
               rules = get("rules/branches/main")
               by_type = {r["type"]: r.get("parameters", {}) for r in rules}
               require(len(rules) == 4 and set(by_type) == {"pull_request", "required_status_checks", "deletion", "non_fast_forward"}
-                      and all(row["ruleset_id"] == 29399368 and row["ruleset_source"] == repo for row in rules)
-                      and by_type["pull_request"]["required_review_thread_resolution"] is True
-                      and by_type["pull_request"]["required_approving_review_count"] == 0
+                      and all(row["ruleset_id"] == 29399368 and row["ruleset_source"] == repo
+                              and row["ruleset_source_type"] == "Repository" for row in rules)
+                      and not by_type["deletion"] and not by_type["non_fast_forward"]
+                      and by_type["pull_request"] == dict(allowed_merge_methods=["merge", "squash", "rebase"],
+                          dismiss_stale_reviews_on_push=True, require_code_owner_review=False,
+                          require_extra_approval_for_unattributed_changes=True, require_last_push_approval=False,
+                          required_approving_review_count=0, required_review_thread_resolution=True, required_reviewers=[])
+                      and set(by_type["required_status_checks"]) == {"strict_required_status_checks_policy",
+                          "do_not_enforce_on_create", "required_status_checks"}
+                      and by_type["required_status_checks"]["do_not_enforce_on_create"] is False
                       and by_type["required_status_checks"]["strict_required_status_checks_policy"] is True
                       and sorted((r["context"], r["integration_id"]) for r in by_type["required_status_checks"]["required_status_checks"])
                       == [(k, 15368) for k in expected], "effective main rules")
@@ -170,6 +182,16 @@ jobs:
               files = [[x["filename"], x["sha"], x["status"], x.get("previous_filename"),
                         x["additions"], x["deletions"]] for x in items(pr + "/files")]
               require(0 < len(files) == e["count"] and json_hash(sorted(files)) == e["files"], "changed files")
+              materials = []
+              for _, blob, *_ in sorted(files):
+                  row = get("git/blobs/" + blob)
+                  require(row["encoding"] == "base64" and row["sha"] == blob and row["size"] <= 16 * 1024 * 1024,
+                          "unsupported material")
+                  content = base64.b64decode(row["content"])
+                  require(len(content) == row["size"] and hashlib.sha1(f"blob {len(content)}\0".encode() + content).hexdigest()
+                          == blob, "material bytes")
+                  materials.append([blob, len(content), digest(content)])
+              require(json_hash(materials) == e["material"], "material manifest")
 
 
           def check_discussion():
@@ -254,8 +276,16 @@ jobs:
                       and report["run_attempt"] == cloud["attempt"]
                       and report["status"] == cloud["status"] and report["status"] in ("pending", "clean")
                       and report["findings"] == [] and report.get("reason") == cloud["reason"]
+                      and not (report.get("evidence") or {}).get("findings")
+                      and not (report.get("evidence") or {}).get("issues")
+                      and not any(row.get("findings") or row.get("indices") for row in report.get("agents", []))
                       and all(row.get("indices") == [] and row["status"] in ("pending", "clean")
-                              for row in report.get("role_results", [])), "unresolved cloud finding")
+                              and not row.get("findings") for row in report.get("role_results", [])), "unresolved cloud finding")
+              roles = report.get("role_results") or []
+              require(sorted(r["role"] for r in roles) == ["correctness", "project"]
+                      or (not roles and report["status"] == "pending" and report["reason"] in
+                          ("incomplete_coverage", "partial_coverage", "sensitive", "diff_too_large", "unsafe_diff", "too_large")),
+                      "missing cloud roles")
 
 
           check_refs()
@@ -278,6 +308,8 @@ jobs:
           text = "\n\n".join(summary)
           with open(env["GITHUB_STEP_SUMMARY"], "a") as f:
               print(text, file=f)
+          require(not items(f"commits/{head}/check-runs?check_name=Agent%20Review%20Complete", "check_runs"),
+                  "an aggregate already exists")
           record = {"name": name, "head_sha": head, "external_id": external,
                     "details_url": url, "status": "completed", "conclusion": "success",
                     "output": {"title": "Two independent reviews verified", "summary": text}}
@@ -286,4 +318,5 @@ jobs:
               require(row["app"]["id"] == 15368 and all(row[k] == v for k, v in record.items() if k != "output"),
                       "check response mismatch")
           print(external)
+          print(f"Verified independent review check {saved['id']}.")
           PY
