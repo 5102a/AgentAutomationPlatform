@@ -86,11 +86,13 @@ def request(host, path, token, data=None, *, review_call=False, model_timeout=60
             response = conn.getresponse()
             status = response.status
             if status == 200:
-                if data and path.endswith("/v1/chat/completions"):
-                    # Initial review, verification and proposals share the same decision parser.
-                    limit = MODEL_ENVELOPE_BYTES
-                payload = response.read(limit + 1)
-                require(len(payload) <= limit, "response_too_large")
+                # Only the validated primary review may carry larger provider metadata.
+                wire_limit = 1_048_576 if review_call is True else limit
+                payload = response.read(wire_limit + 1)
+                require(len(payload) <= wire_limit, "response_too_large")
+                if review_call is True:
+                    remaining = getattr(response, "length", None)
+                    require(type(remaining) is not int or remaining == 0, "incomplete_response")
                 return json.loads(payload.decode("utf-8"), object_pairs_hook=unique)
             require(data, "github_http")
             require(status != 400, "model_bad_request")
@@ -386,8 +388,6 @@ def config():
     return target.netloc, path + "/chat/completions", key, roles, aliases
 
 
-MODEL_ENVELOPE_BYTES = 1_048_576
-MODEL_CONTENT_BYTES = 128_000
 REVIEW_MAX_TOKENS = 12288
 
 
@@ -434,9 +434,13 @@ def model_json(answer, expected, effort, budget=3000):
             "incomplete_response")
     require("content" in message, "missing_content")
     content = message.get("content")
-    require(isinstance(content, str) and content.strip(), "empty_model_json")
-    require(len(content.encode("utf-8")) <= MODEL_CONTENT_BYTES, "response_too_large")
+    require(isinstance(content, str), "empty_model_json")
+    try:
+        require(len(content.encode("utf-8")) <= 128_000, "response_too_large")
+    except UnicodeEncodeError:
+        raise Pending("invalid_model_json") from None
     content = content.strip()
+    require(content, "empty_model_json")
     # One envelope is accepted. Never scan prose for an embedded object.
     fenced = re.fullmatch(r"`{3}(?:json)?\s*\n(.*)\n`{3}", content, re.S)
     try:
