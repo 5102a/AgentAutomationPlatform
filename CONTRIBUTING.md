@@ -39,11 +39,13 @@ Keep [English](README.md) and [Simplified Chinese](README.zh-CN.md) instructions
 2. Run `pnpm run verify` and, after committing, `node scripts/check-meta-gate.mjs --base upstream/main --head HEAD --branch "$(git branch --show-current)"`. The local meta-gate uses your working copy of the checker. PR CI runs the exact base checker against the event’s branch name and commit range, including `git diff --check`. A modified checker also runs after the base check. The first command builds, type-checks, checks docs and architecture, and runs CLI and MCP unit suites. Windows tree cancellation and shim exit codes require Windows and Python 3 with pythonw. A native desktop build also needs the .NET Framework compiler on Windows or Rust on macOS.
 3. Run affected manual suites separately. `pnpm run test:browser-mcp` needs an isolated paired browser. `pnpm run test:computer-mcp` needs a dedicated graphical desktop and permissions. Keep real accounts and shared input out of tests.
 4. Push with `git push -u origin HEAD` and open a draft PR against the project’s `main` with scope, commands, outcomes and remaining gaps. For failures include the first failing step, platform, minimal reproduction and sanitized error. Mark unrun checks explicitly.
-5. [CI](.github/workflows/ci.yml) requires the Ubuntu Node 22 and 24 jobs, including production dependency audits. The Windows regression job, `CI Complete` and `Agent Review Complete` are also required. Sync with current `main`, verify the latest review, and resolve every thread before merging. Check the merged commit on `main`. Releases are separate.
+5. [CI](.github/workflows/ci.yml) requires the Ubuntu Node 22 and 24 jobs, including production dependency audits. The Windows regression job and `CI Complete` are also required. Sync with current `main`, verify the latest review, and resolve every thread before merging. Check the merged commit on `main`. Releases are separate.
 
 ## Respond to automated reviews
 
 See [review roles and configuration](docs/pr-review.md) for the scope of each review and how to read the results.
+
+**Automated review is paused.** Resolve open discussions and wait for the required business checks. The workflow described below applies when automated review is enabled.
 
 For the maintainer’s own same-repository PRs, the [review workflow](.github/workflows/pr-agent-review.yml) checks the public diff for correctness, session isolation and recovery. Mark the draft ready for review. Later pushes by the maintainer trigger another review while the PR remains ready. GitHub Actions posts line comments and updates a single PR summary. Cloud review continues when the workstation is offline.
 
