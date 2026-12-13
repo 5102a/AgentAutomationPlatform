@@ -20,6 +20,13 @@ AAP 定位为 **Personal Agent 物理外骨骼（Exoskeleton）**：空闲态零
 - `src/cli/index.ts`：极简本机外骨骼 CLI（`aap mcp|doctor|update|recipe|trace|version`，纯 `node:*` 零外部依赖）；详见 [CLI 手册](docs/cli.md)。
 - `scripts/windows.pyw`：Windows 无黑框隐藏执行链（`exec-argv` / `media-argv` / `tree-argv` Win32 Job Object 树强杀）。
 
+## 工程协作与复验
+
+- 交接时注明任务修订、负责人、基线和当前提交、在制改动及下一步。先查会话再确认文件归属。按需用 `session-coordinator` 交接、`engineering-controls-auditor` 核对工程控制、`quality-assurance-coordinator` 设计验收。
+- [通用 Skill 版本清单](.harness/skills.json) 记录已评估的目录 SHA-256。使用时核对来源和指纹，另记实际读取的版本。同名目录不能证明版本或加载状态。缺少实读证据时标为未验证。下表两项是仓内专用 Skill，`skills/aap` 是产品使用指南，均不替代通用 Skill。
+- 无需安装通用 Skill，运行 `node scripts/check-harness.mjs` 即可离线检查清单结构和仓内引用。完整验证用 `pnpm run verify`。PR 须通过 Node 22、24、Windows 回归与 `CI Complete`，见[贡献指南](CONTRIBUTING.md#verify-and-submit)。可选自动评审已暂停，保留独立复核。
+- 浏览器或 MCP 返回成功只说明工具调用结果。按授权核对目标端状态，写入结果未知时先对账。遇到漏检、误选或返工，用 `skill-evaluator` 复盘，脱敏记录触发方式、版本、预期与实际、证据和复验条件，区分项目、环境、权限与 Skill 问题。
+
 ## 仓库级 Skills 索引
 
 高频工程作业已固化为可被 AI 直接加载的 Skill。进入对应任务前先读该 Skill，再按其中点名的源码入口动手。

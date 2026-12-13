@@ -5,7 +5,7 @@
 // 3. 有状态面红线：禁止重引入已移除旧目录（migrations/、src/postgres/、src/server/ 等）；state-kernel.mjs 表数 <= 5；
 // 4. AI 上下文税与打包同步红线：skills/aap/SKILL.md <= 12KB 且与公开工具/CLI 入口同步；aap-bundle.mjs 白名单完整；
 // 5. 薄 CLI 代码规模棘轮：src/cli 生产源码总行数 <= 3,800 行，防止重造服务端与软件工厂。
-import { readFile, readdir, stat } from 'node:fs/promises';
+import { lstat, readFile, readdir, stat } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -280,6 +280,7 @@ async function checkLinks(root, report) {
   const source = new Map();
   for (const file of files) source.set(file, await readFile(file, 'utf8'));
   let links = 0;
+  let manifestLinked = false;
   for (const [file, body] of source) {
     const shown = shownPath(root, file) || file;
     for (const { line, number } of prose(body)) {
@@ -303,6 +304,7 @@ async function checkLinks(root, report) {
             const markdown = source.get(destination) ?? await readFile(destination, 'utf8');
             if (!headings(markdown).has(fragment)) throw new Error('Markdown 锚点不存在');
           }
+          if (shown === 'AGENTS.md' && pathname === SKILL_MANIFEST && !fragment) manifestLinked = true;
           links += 1;
         } catch (error) {
           report(`${shown}:${number} 链接 ${target}（${error.message}）`);
@@ -310,7 +312,53 @@ async function checkLinks(root, report) {
       }
     }
   }
+  if (!manifestLinked) report(`AGENTS.md 必须链接到 ${SKILL_MANIFEST}`);
   return links;
+}
+
+const SKILL_MANIFEST = '.harness/skills.json';
+const SHARED_SKILLS = [
+  'session-coordinator', 'engineering-controls-auditor', 'quality-assurance-coordinator', 'skill-evaluator',
+];
+
+async function checkSkillManifest(root, report) {
+  // Use only repository-owned paths. Never follow or execute a path supplied by the manifest.
+  for (const path of [SKILL_MANIFEST, 'AGENTS.md', 'scripts/check-harness.mjs']) {
+    const parent = dirname(path);
+    const local = parent === '.' || (await lstat(join(root, parent)).catch(() => null))?.isDirectory();
+    if (!local || !(await lstat(join(root, path)).catch(() => null))?.isFile()) {
+      report(`${path} 必须是仓库内的普通文件`);
+      return;
+    }
+  }
+
+  let manifest;
+  try {
+    manifest = JSON.parse(await readFile(join(root, SKILL_MANIFEST), 'utf8'));
+  } catch {
+    report(`${SKILL_MANIFEST} 缺失或不是有效 JSON`);
+    return;
+  }
+  if (manifest?.schema !== 1) {
+    report(`${SKILL_MANIFEST} 的 schema 必须为数字 1`);
+    return;
+  }
+  if (manifest.guide !== 'AGENTS.md') report(`${SKILL_MANIFEST} 的 guide 必须指向 AGENTS.md`);
+  if (manifest.check !== 'scripts/check-harness.mjs') report(`${SKILL_MANIFEST} 的 check 必须指向 scripts/check-harness.mjs`);
+
+  const { skills } = manifest;
+  if (!skills || typeof skills !== 'object' || Array.isArray(skills)) {
+    report(`${SKILL_MANIFEST} 的 skills 必须是对象`);
+    return;
+  }
+  for (const name of SHARED_SKILLS) {
+    if (typeof skills[name] !== 'string' || !/^[0-9a-f]{64}$/.test(skills[name])) {
+      report(`${SKILL_MANIFEST} 缺少 ${name} 或其目录 SHA-256 格式错误`);
+    }
+  }
+  for (const name of Object.keys(skills)) {
+    if (!SHARED_SKILLS.includes(name)) report(`${SKILL_MANIFEST} 含未知通用 Skill：${name}`);
+  }
 }
 
 async function checkSkills(root, report) {
@@ -725,6 +773,7 @@ async function main() {
   const testCount = await checkTestInventory(root, report);
   const required = await checkRequired(root, report);
   const links = await checkLinks(root, report);
+  await checkSkillManifest(root, report);
   const skills = await checkSkills(root, report);
   const cliLines = await checkExoskeletonRedlines(root, report);
   const syncChecks = await checkMcpAndProductSkillSync(root, report);
@@ -736,7 +785,7 @@ async function main() {
     return;
   }
   console.log(
-    `工程 Harness 检查通过：测试归类 ${testCount} 个、入口 ${required} 个、库内链接 ${links} 个、Skill ${skills} 个、`
+    `工程 Harness 检查通过：测试归类 ${testCount} 个、入口 ${required} 个、库内链接 ${links} 个、仓内 Skill ${skills} 个、通用 Skill 指纹格式 ${SHARED_SKILLS.length} 项、`
     + `薄 CLI ${cliLines}/${MAX_CLI_LINES} 行、`
     + `外骨骼红线通过（0 PG/Fastify、state-kernel <= ${MAX_STATE_KERNEL_TABLES} 表）、上下游同步检查 ${syncChecks} 项、反过拟合生产源码检查 ${antiOverfitFiles} 个文件。`,
   );

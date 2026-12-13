@@ -1,0 +1,11 @@
+{
+  "schema": 1,
+  "skills": {
+    "session-coordinator": "c1ee63581018c9fde00963ec9b3fb716108791f72fec4b14b7117167f2ddeebe",
+    "engineering-controls-auditor": "effb8d80c89661c7c3880de6919f46757192122ad179f706e56ca7e6324c6c43",
+    "quality-assurance-coordinator": "5c7d68805af506be1152a75fc518634831c4a4983039fd11703c9d39c43c5487",
+    "skill-evaluator": "03d8160b2de43aade03ab4d0f0f01b591618b8da43cfe1cc2e669ef46db8832f"
+  },
+  "guide": "AGENTS.md",
+  "check": "scripts/check-harness.mjs"
+}

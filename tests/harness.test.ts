@@ -57,6 +57,50 @@ test('guardrail passes on the current repository', async () => {
   assert.match(result.output, /工程 Harness 检查通过/);
 });
 
+test('guardrail checks the shared Skill manifest without loading external Skills', async () => {
+  const { base, root: folder } = await copyRepository();
+  try {
+    const file = join(folder, '.harness', 'skills.json');
+    const manifest = JSON.parse(await readFile(file, 'utf8'));
+    const guide = join(folder, 'AGENTS.md');
+    const expectFailure = async (pattern: RegExp) => {
+      const result = await runHarness(folder);
+      assert.equal(result.code, 1, result.output);
+      assert.match(result.output, pattern);
+    };
+
+    const { 'skill-evaluator': fingerprint, ...other } = manifest.skills;
+    for (const [change, error] of [
+      [{ schema: '1' }, /schema/],
+      [{ skills: other }, /skill-evaluator/],
+      [{ skills: { ...other, 'skill-evaluator': fingerprint.slice(1) } }, /skill-evaluator/],
+      [{ skills: { ...manifest.skills, 'mcp-and-benchmark': fingerprint } }, /mcp-and-benchmark/],
+      [{ skills: { ...other, 'skill-evaluator': 'F'.repeat(64) } }, /skill-evaluator/],
+      [{ skills: { ...other, 'skill-evaluator': [fingerprint] } }, /skill-evaluator/],
+      [{ guide: '../AGENTS.md' }, /guide/],
+      [{ check: 'scripts/check-docs.mjs' }, /skills\.json 的 check/],
+    ] as const) {
+      await writeFile(file, JSON.stringify({ ...manifest, ...change }));
+      await expectFailure(error);
+    }
+    await writeFile(file, '{');
+    await expectFailure(/skills\.json.*JSON/);
+    await rm(file);
+    await expectFailure(/skills\.json.*普通文件/);
+    await writeFile(file, JSON.stringify(manifest));
+    const valid = await runHarness(folder);
+    assert.equal(valid.code, 0, valid.output);
+    const body = await readFile(guide, 'utf8');
+    await writeFile(guide, body.replace('](.harness/skills.json)', '](README.md)'));
+    await expectFailure(/AGENTS\.md.*\.harness\/skills\.json/);
+    await writeFile(guide, body);
+    await rm(join(folder, 'scripts/check-harness.mjs'));
+    await expectFailure(/scripts\/check-harness\.mjs/);
+  } finally {
+    await dispose(base);
+  }
+});
+
 test('guardrail rejects static/dynamic/require third-party imports in src/cli', async () => {
   const { base, root: folder } = await copyRepository();
   try {
