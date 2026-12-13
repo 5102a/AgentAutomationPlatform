@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { checkProgress } from './browser-progress.mjs';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { callAnthropicMessages } from '../shared/messages-client.mjs';
@@ -407,6 +408,7 @@ export async function runInProcessBrowserAgent({
   onToolUse,
   onToolResult,
   onModelTurn,
+  progressCheck,
 }) {
   const client = new Client({ name: 'aap-browser-inprocess-loop', version: '1.0.0' });
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
@@ -465,6 +467,9 @@ export async function runInProcessBrowserAgent({
     const recentCallSigs = [];
     const recentStateHashes = [];
     let consecutiveErrorTurns = 0;
+    const progressTurn = progressCheck?.turn;
+    let snapshotStreak = 0;
+    let previousSnapshot;
     let lastLoopGuardTurn = -10;
     let promptCacheEnabled = process.env.AAP_DISABLE_PROMPT_CACHE !== '1';
     let disableThinkingSupported = true;
@@ -590,6 +595,8 @@ export async function runInProcessBrowserAgent({
         // 保留草稿上下文并轻推一轮仅输出终态 JSON，避免白白丢失已算出的正确结果。
         if (finalText && !hasTerminalCompletedJson(finalText) && !jsonFinalizedOnce && turn + 1 < maxTurns) {
           jsonFinalizedOnce = true;
+          snapshotStreak = 0;
+          previousSnapshot = undefined;
           messages.push({
             role: 'user',
             content: 'Emit ONLY the final compact JSON object {"completed": boolean, "answer": ..., "sources": [...]} matching the task requirements, with no extra prose.',
@@ -670,7 +677,29 @@ export async function runInProcessBrowserAgent({
       } else if (hasPointerVisualOp && !turnAllErrors) {
         recentStateHashes.length = 0;
       }
-      const stagnation = detectLoopStagnation({ recentCallSigs, recentStateHashes, consecutiveErrorTurns });
+      let stagnation = detectLoopStagnation({ recentCallSigs, recentStateHashes, consecutiveErrorTurns });
+      if (progressTurn && turn < progressTurn && turn + 1 < maxTurns) {
+        const snapshot = toolResults[0]?.content;
+        const safeObservation = toolUses.length === 1 && resolveAllowedToolName(toolUses[0].name) === 'snapshot'
+          && stateHash && typeof snapshot === 'string'
+          && !/\[(?:ACCESS_GATE_DETECTED|NEW FAILED REQUEST|NEW PAGE ERROR|NEW CONSOLE ERROR|TIME BUDGET WARNING)\b/.test(snapshot);
+        snapshotStreak = safeObservation ? snapshotStreak + 1 : 0;
+        // A changed hash alone is insufficient. An unchanged observation vetoes a progress claim.
+        if (turn + 1 === progressTurn && snapshotStreak >= 3
+            && recentStateHashes.at(-2) !== stateHash && (!stagnation || stagnation.kind === 'exact_repeat')) {
+          const verdict = await checkProgress(progressCheck, {
+            turn: progressTurn, deadlineAt, signal, previous: previousSnapshot, current: snapshot,
+          });
+          if (verdict === 'progress') stagnation = null;
+          if (verdict === 'stalled' && !stagnation) {
+            stagnation = {
+              kind: 'observation_noise',
+              nudge: '\n\n[LOOP GUARD: Recent snapshots may show only unrelated changes. Verify progress against the goal before repeating an observation.]',
+            };
+          }
+        }
+        previousSnapshot = safeObservation ? snapshot : undefined;
+      }
       if (stagnation && toolResults.length > 0 && (turn - lastLoopGuardTurn >= 2 || stagnation.kind === 'exact_repeat')) {
         lastLoopGuardTurn = turn;
         const lastRes = toolResults[toolResults.length - 1];
