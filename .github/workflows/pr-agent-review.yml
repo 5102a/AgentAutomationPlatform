@@ -285,7 +285,7 @@ jobs:
               roles = report.get("role_results") or []
               require(sorted(r["role"] for r in roles) == ["correctness", "project"]
                       or (not roles and report["status"] == "pending" and report["reason"] in
-                          ("incomplete_coverage", "partial_coverage", "sensitive", "diff_too_large", "unsafe_diff", "too_large")),
+                          ("partial_coverage", "sensitive_path", "unsupported_or_sensitive_diff", "diff_budget")),
                       "missing cloud roles")
 
 
@@ -309,7 +309,7 @@ jobs:
           text = "\n\n".join(summary)
           with open(env["GITHUB_STEP_SUMMARY"], "a") as f:
               print(text, file=f)
-          require(not items(f"commits/{head}/check-runs?check_name=Agent%20Review%20Complete", "check_runs"),
+          require(not items(f"commits/{head}/check-runs?check_name=Agent%20Review%20Complete&filter=all", "check_runs"),
                   "an aggregate already exists")
           record = {"name": name, "head_sha": head, "external_id": external,
                     "details_url": url, "status": "completed", "conclusion": "success",
@@ -317,7 +317,9 @@ jobs:
           saved = api(prefix + "check-runs", record)
           for row in (saved, get("check-runs/" + str(saved["id"]))):
               require(row["app"]["id"] == 15368 and row["id"] == saved["id"]
-                      and all(row[k] == v for k, v in record.items() if k != "output"),
+                      and row["details_url"] in (url, f"https://github.com/{repo}/runs/{row['id']}")
+                      and row["output"]["summary"] == text and row["output"]["title"] == record["output"]["title"]
+                      and all(row[k] == v for k, v in record.items() if k not in ("output", "details_url")),
                       "check response mismatch")
           print(external)
           print(f"Verified independent review check {saved['id']}.")
