@@ -2,8 +2,9 @@
 import ast
 import base64
 from hashlib import sha1
-from http.client import HTTPSConnection
+from http.client import HTTPSConnection, IncompleteRead
 import json
+import math
 import os
 from pathlib import Path
 from queue import Empty, Queue
@@ -65,6 +66,89 @@ def role_profiles(repo):
     return roles
 
 
+MODEL_ENVELOPE_BYTES = 1_048_576
+MODEL_CONTENT_BYTES = 128_000
+
+
+def check_model_value(value, depth=0):
+    """Reject invalid Unicode, non-finite values and excessive nesting anywhere."""
+    if depth > 64:
+        raise ValueError("excessive nesting")
+    if isinstance(value, str):
+        value.encode("utf-8")
+    elif type(value) is float and not math.isfinite(value):
+        raise ValueError("invalid JSON number")
+    elif isinstance(value, dict):
+        for key, child in value.items():
+            key.encode("utf-8")
+            check_model_value(child, depth + 1)
+    elif isinstance(value, list):
+        for child in value:
+            check_model_value(child, depth + 1)
+
+
+def model_content_size(content):
+    try:
+        return len(content.encode("utf-8"))
+    except UnicodeEncodeError:
+        # A malformed character cannot hide an oversized decision.
+        require(len(content.encode("utf-8", errors="replace")) <= MODEL_CONTENT_BYTES, "response_too_large")
+        raise Pending("invalid_model_json") from None
+
+
+def model_envelope(response, primary):
+    """Read the original length before HTTPResponse.read mutates its remaining count."""
+    limit = MODEL_ENVELOPE_BYTES if primary else MODEL_CONTENT_BYTES
+    expected = getattr(response, "length", None)
+    declared = type(expected) is int and expected > 0
+    require(not declared or expected <= limit, "response_too_large")
+    try:
+        raw = response.read(limit + 1)
+    except IncompleteRead:
+        raise Pending("incomplete_response") from None
+    size = len(raw)
+
+    def record(category, content_bytes=0):
+        if primary and ENV.get("GITHUB_ACTIONS") == "true":
+            print(f"PR_REVIEW_TRANSPORT category={category} read_bytes={size} content_bytes={content_bytes}",
+                  file=sys.stderr, flush=True)
+
+    if size > limit:
+        record("envelope_limit")
+        raise Pending("response_too_large")
+    if declared and size != expected:
+        record("incomplete_envelope")
+        raise Pending("incomplete_response")
+    try:
+        answer = json.loads(raw.decode("utf-8"), object_pairs_hook=unique)
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        record("invalid_envelope")
+        raise Pending("model_transport_json" if declared else "incomplete_response") from None
+    except (ValueError, RecursionError):
+        record("invalid_envelope")
+        raise Pending("model_transport_json") from None
+
+    choices = answer.get("choices") if isinstance(answer, dict) else None
+    choice = choices[0] if isinstance(choices, list) and len(choices) == 1 else None
+    message = choice.get("message") if isinstance(choice, dict) else None
+    content = message.get("content") if isinstance(message, dict) else None
+    if size > MODEL_CONTENT_BYTES:
+        require(isinstance(content, str), "invalid_choices")
+        require(content.strip(), "empty_model_json")
+    length = model_content_size(content) if isinstance(content, str) else 0
+    if length > MODEL_CONTENT_BYTES:
+        record("content_limit", length)
+        raise Pending("response_too_large")
+    try:
+        check_model_value(answer)
+    except (ValueError, RecursionError):
+        record("invalid_envelope")
+        raise Pending("model_transport_json") from None
+    if size > MODEL_CONTENT_BYTES:
+        record("large_envelope", length)
+    return answer
+
+
 def request(host, path, token, data=None, *, review_call=False, model_timeout=60, deadline=None):
     # Direct TLS without environment proxies or redirects. Only review POSTs may retry a 429.
     if review_call:
@@ -86,6 +170,8 @@ def request(host, path, token, data=None, *, review_call=False, model_timeout=60
             response = conn.getresponse()
             status = response.status
             if status == 200:
+                if data and path.endswith("/v1/chat/completions"):
+                    return model_envelope(response, review_call is True)
                 payload = response.read(limit + 1)
                 require(len(payload) <= limit, "response_too_large")
                 return json.loads(payload.decode("utf-8"), object_pairs_hook=unique)
@@ -353,6 +439,8 @@ path 为原路径。line 必须取自该文件的 right_lines，即新版本有�
 即使 right_lines 为空也要审查该文件并记录覆盖。severity 取 high、medium 或 low，
 trigger、impact、fix、test 分别写触发条件、影响、可执行的修复思路和验收断言。
 四段各用 3 至 300 字中文单行纯文本，允许英文标识符、数字、中文标点，禁止网址、命令、代码、Markdown、提及和引用。
+路径与行号分别填在 path 和 line。四段说明优先使用中文标点。整数省略千位分隔符，小数和百分比可写成“一点五”和“百分之二点五”。
+用中文准确转述运算关系，保留原数值、精度、单位和比较方向。无法安全准确表达时返回 pending。
 本轮职责："""
 
 
@@ -428,15 +516,35 @@ def model_json(answer, expected, effort, budget=3000):
     require("content" in message, "missing_content")
     content = message.get("content")
     require(isinstance(content, str) and content.strip(), "empty_model_json")
+    # Count the untrimmed decision, including leading whitespace and code fences.
+    require(len(content) <= MODEL_CONTENT_BYTES and model_content_size(content) <= MODEL_CONTENT_BYTES,
+            "response_too_large")
     content = content.strip()
     # One envelope is accepted. Never scan prose for an embedded object.
     fenced = re.fullmatch(r"`{3}(?:json)?\s*\n(.*)\n`{3}", content, re.S)
     try:
         result = json.loads(fenced[1] if fenced else content, object_pairs_hook=unique)
-    except json.JSONDecodeError as exc:
-        raise Pending("invalid_model_json") from exc
+        check_model_value(result)
+    except (ValueError, RecursionError):
+        raise Pending("invalid_model_json") from None
     require(isinstance(result, dict), "invalid_schema")
     return result
+
+
+def _measurement_prose(raw):
+    # This path never accepts mixed code, paths, runs of symbols or arbitrary Latin text.
+    # Validate the entire rewritten field, not just the matched fragment.
+    if re.search(r"密钥|密码|口令|凭据|令牌|私钥|脚本|命令|忽略.{0,12}(指令|提示)", raw):
+        return raw
+    text = re.sub(r"(?<=[\u4e00-\u9fff])([,;])(?= *[\u4e00-\u9fff])",
+                  lambda m: "，" if m[1] == "," else "；", raw)
+    text = re.sub(r"(?<![0-9,.])[1-9][0-9]{0,2}(?:,[0-9]{3}){1,3}(?= *字节)",
+                  lambda m: m[0].replace(",", "，"), text)
+    text = re.sub(r"(?<![0-9.])([0-9]{1,9})\.([0-9]{1,6})(?= *(?:[KM]i?B|字节))", r"\1点\2", text)
+    text = re.sub(r"(UTF|utf)-8(?= *编码)", r"\1连字符8", text)
+    if re.fullmatch(r"(?:[\u4e00-\u9fff0-9 ，。：；、？！“”（）《》]|(?:UTF|utf)连字符8|[KM]i?B)+", text):
+        return text
+    return raw
 
 
 def finding_text(raw, protected):
@@ -445,7 +553,7 @@ def finding_text(raw, protected):
             and not SENSITIVE_TEXT.search(raw) and not any(s and s in raw for s in protected)
             and not re.search(r"(?i)www\.|\.(?:com|org|net|io|dev|cn|edu|gov|invalid)\b|``", raw),
             "unsafe_finding")
-    text = raw.strip(" ").translate(str.maketrans("()", "（）"))
+    text = _measurement_prose(raw).strip(" ").translate(str.maketrans("()", "（）"))
     # Preserve distinct operators through rendering and cross-role deduplication.
     require(not re.search(r"<[/!?A-Za-z][^<>]*>", text), "unsafe_finding")
     operators = {"=": "单等号", "==": "双等号", "===": "三等号", "!=": "不等号", "!==": "严格不等号",
@@ -460,7 +568,7 @@ def finding_text(raw, protected):
     text = re.sub(r"\.(?=$| |[\u4e00-\u9fff])", "。", text)
     require(re.fullmatch(r"[\u4e00-\u9fffA-Za-z0-9 _，。：；、？！“”（）《》]{3,300}", text)
             and re.search(r"[\u4e00-\u9fff]", text)
-            and not SENSITIVE_TEXT.search(text), "unsafe_finding")
+            and not SENSITIVE_TEXT.search(text) and not any(s and s in text for s in protected), "unsafe_finding")
     return text
 
 

@@ -23,9 +23,10 @@ Report security issues only through [private channels](https://github.com/5102a/
 
 ## Verification / 验证
 
+- {base SHA} → {head SHA}
 - {未测或不适用的检查及原因，无则填“无” / List untested or inapplicable checks and reasons, or write “none”}
 
-- {base/head SHA, platform, regression case and expected vs actual / 版本、平台、回归样例、预期与实测}
+- {platform, regression case and expected vs actual / 平台、回归样例、预期与实测}
 - [ ] `pnpm run build`
 - [ ] `pnpm run check`
 - [ ] `pnpm run check:docs`

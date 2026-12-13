@@ -1,0 +1,326 @@
+name: Independent review verification
+run-name: local-review-v1-${{ fromJSON(inputs.evidence).number }}-${{ fromJSON(inputs.evidence).head }}-${{ fromJSON(inputs.evidence).base }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      evidence:
+        description: Signed review manifest for one pull request
+        type: string
+        required: true
+      signature:
+        description: Detached Ed25519 signature
+        type: string
+        required: true
+
+permissions:
+  contents: read
+  pull-requests: read
+  issues: read
+  actions: read
+  checks: write
+
+concurrency:
+  group: agent-review-complete-${{ fromJSON(inputs.evidence).head }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: Verify independent review
+    if: >-
+      github.repository == '5102a/AgentAutomationPlatform' &&
+      github.ref == 'refs/heads/main' &&
+      github.actor == '5102a' && github.triggering_actor == '5102a' &&
+      github.run_attempt == 1
+    timeout-minutes: 6
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Verify and record review
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MANIFEST: ${{ inputs.evidence }}
+          SIGNATURE: ${{ inputs.signature }}
+        run: |
+          set -euo pipefail
+          python3 -I - <<'PY'
+          """Never check out or execute PR contents. Read only pinned evidence and GitHub metadata."""
+          import base64, hashlib, io, json, os, re, subprocess, tempfile, time, zipfile
+          from pathlib import Path
+
+          env = os.environ
+          repo = "5102a/AgentAutomationPlatform"
+          prefix = "repos/" + repo + "/"
+          name = "Agent Review Complete"
+          business = ["Build, Harness & Tests (Node 22)","Build, Harness & Tests (Node 24)","Windows process tree and update regressions","CI Complete"]
+          controller = env["GITHUB_SHA"]
+          run_id, attempt = int(env["GITHUB_RUN_ID"]), int(env["GITHUB_RUN_ATTEMPT"])
+
+
+          def require(condition, reason):
+              if not condition:
+                  raise SystemExit("Review blocked: " + reason)
+
+
+          def digest(value):
+              return hashlib.sha256(value).hexdigest()
+
+
+          def json_hash(value):
+              return digest(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode())
+
+
+          def api(endpoint, data=None, *, binary=False):
+              args = ["gh", "api", "--hostname", "github.com", endpoint]
+              if data is not None:
+                  args += ["--method", "POST", "--input", "-"]
+              result = subprocess.run(args, input=json.dumps(data).encode() if data is not None else b"",
+                                      stdout=subprocess.PIPE, timeout=30, check=True).stdout
+              return result if binary else json.loads(result)
+
+
+          def get(path):
+              return api(prefix + path)
+
+
+          def items(path, key=None):
+              values = get(path + ("&" if "?" in path else "?") + "per_page=100")
+              if key:
+                  require(len(values[key]) == values["total_count"], "incomplete " + key)
+                  values = values[key]
+              require(isinstance(values, list) and len(values) < 100, "pagination")
+              return values
+
+
+          def verify_signature():
+              message = env["MANIFEST"].encode()
+              require(0 < len(message) <= 24000, "manifest size")
+              with tempfile.TemporaryDirectory() as tmp:
+                  key, sig, msg = [Path(tmp) / f for f in ("key", "signature", "input")]
+                  key.write_bytes(base64.b64decode("MCowBQYDK2VwAyEA5vqFN7BeF7AO9k4MLI2y71mkqdJOG04MWR3TmDmKumQ=", validate=True))
+                  sig.write_bytes(base64.b64decode(env["SIGNATURE"], validate=True))
+                  msg.write_bytes(message)
+                  subprocess.run(["openssl", "pkeyutl", "-verify", "-pubin", "-keyform", "DER", "-inkey",
+                                  str(key), "-rawin", "-in", str(msg), "-sigfile", str(sig)], check=True, timeout=10)
+              return json.loads(message)
+
+
+          e = verify_signature()
+          n, head, base, tree = (e[k] for k in ("number", "head", "base", "tree"))
+          pr = f"pulls/{n}"
+          require(e["version"] == 1 and e["repo"] == repo == env["GITHUB_REPOSITORY"]
+                  and e["controller"] == controller and env["GITHUB_REF"] == "refs/heads/main"
+                  and env["GITHUB_ACTOR"] == "5102a" and attempt == 1
+                  and type(n) is int and n > 0 and -60 <= time.time() - e["issued"] <= 1200
+                  and all(re.fullmatch("[a-f0-9]{40}", v) for v in (head, base, tree, e["preview"])),
+                  "identity, freshness or revision")
+          reviews = e["reviews"]
+          require(len(reviews) == 2 and len({v["reviewer"] for v in reviews}) == 2
+                  and len({v["report"] for v in reviews}) == 2 and len({v["role"] for v in reviews}) == 2,
+                  "two independent reviewers required")
+          for v in reviews:
+              reviewed = dict(v)
+              report_hash = reviewed.pop("report")
+              document = (json.dumps(reviewed, indent=2, ensure_ascii=False) + "\n").encode()
+              require(report_hash == digest(document) and reviewed["number"] == n and reviewed["repo"] == repo
+                      and 40 <= len(reviewed["summary"]) <= 2000, "review document does not match its digest")
+              require(v["head"] == head and v["base"] == base and v["tree"] == tree
+                      and v["decision"] == "CLEAN" and v["complete"] is True
+                      and re.fullmatch("[a-f0-9]{64}", v["report"])
+                      and all(re.fullmatch("[a-z][a-z0-9_-]{1,45}", v[k]) for k in ("reviewer", "role")),
+                      "incomplete independent report")
+          require(re.fullmatch("[0-9a-f]{64}", e["material"]) and e["issues_verified"] is True,
+                  "material or cloud findings")
+          cloud, ci = e["cloud"], e["ci"]
+          expected = sorted(business + [e["required_review"]])
+          require(e["required_review"] in (name,) and controller == base, "controller source")
+
+
+          def check_refs():
+              p = get(pr)
+              auto = p["auto_merge"]
+              require(p["state"] == "open" and not p["draft"] and not p["merged"]
+                      and p["user"]["login"] == "5102a" and p["user"]["id"] == 49052946
+                      and p["head"]["repo"]["full_name"] == repo == p["base"]["repo"]["full_name"]
+                      and p["base"]["ref"] == "main" and p["base"]["sha"] == base
+                      and p["head"]["sha"] == head and p["head"]["ref"] == e["branch"]
+                      and p["mergeable"] is True and p["merge_commit_sha"] == e["preview"]
+                      and p["changed_files"] == e["count"] and p["comments"] == 1
+                      and auto and auto["merge_method"] == "squash"
+                      and (auto["enabled_by"]["login"], auto["enabled_by"]["id"])
+                      in (("5102a", 49052946), ("github-actions[bot]", 41898282)), "PR or native merge intent")
+              main = get("branches/main")
+              policy = main["protection"]["required_status_checks"]
+              require(main["commit"]["sha"] == base and main["protected"] is True
+                      and main["protection"]["enabled"] is True and policy["enforcement_level"] == "everyone"
+                      and sorted(policy["contexts"]) == expected
+                      and sorted((r["context"], r["app_id"]) for r in policy["checks"]) == [(k, 15368) for k in expected],
+                      "main branch requirements")
+              rules = get("rules/branches/main")
+              by_type = {r["type"]: r.get("parameters", {}) for r in rules}
+              require(len(rules) == 4 and set(by_type) == {"pull_request", "required_status_checks", "deletion", "non_fast_forward"}
+                      and all(row["ruleset_id"] == 29399368 and row["ruleset_source"] == repo
+                              and row["ruleset_source_type"] == "Repository" for row in rules)
+                      and not by_type["deletion"] and not by_type["non_fast_forward"]
+                      and by_type["pull_request"] == dict(allowed_merge_methods=["merge", "squash", "rebase"],
+                          dismiss_stale_reviews_on_push=True, require_code_owner_review=False,
+                          require_extra_approval_for_unattributed_changes=True, require_last_push_approval=False,
+                          required_approving_review_count=0, required_review_thread_resolution=True, required_reviewers=[])
+                      and set(by_type["required_status_checks"]) == {"strict_required_status_checks_policy",
+                          "do_not_enforce_on_create", "required_status_checks"}
+                      and by_type["required_status_checks"]["do_not_enforce_on_create"] is False
+                      and by_type["required_status_checks"]["strict_required_status_checks_policy"] is True
+                      and sorted((r["context"], r["integration_id"]) for r in by_type["required_status_checks"]["required_status_checks"])
+                      == [(k, 15368) for k in expected], "effective main rules")
+
+
+          def check_material():
+              candidate = get("git/commits/" + head)
+              preview = get("git/commits/" + e["preview"])
+              require(candidate["tree"]["sha"] == tree == preview["tree"]["sha"]
+                      and [p["sha"] for p in preview["parents"]] == [base, head], "integration tree")
+              files = [[x["filename"], x["sha"], x["status"], x.get("previous_filename"),
+                        x["additions"], x["deletions"]] for x in items(pr + "/files")]
+              require(0 < len(files) == e["count"] and json_hash(sorted(files)) == e["files"], "changed files")
+              materials = []
+              for _, blob, *_ in sorted(files):
+                  row = get("git/blobs/" + blob)
+                  require(row["encoding"] == "base64" and row["sha"] == blob and row["size"] <= 16 * 1024 * 1024,
+                          "unsupported material")
+                  content = base64.b64decode(row["content"])
+                  require(len(content) == row["size"] and hashlib.sha1(f"blob {len(content)}\0".encode() + content).hexdigest()
+                          == blob, "material bytes")
+                  materials.append([blob, len(content), digest(content)])
+              require(json_hash(materials) == e["material"], "material manifest")
+
+
+          def check_discussion():
+              query = """query($name:String!, $n:Int!) {
+                repository(owner:"5102a",name:$name) {
+                  pullRequest(number:$n) {
+                    headRefOid baseRefOid reviewDecision
+                    reviewThreads(first:100){totalCount pageInfo{hasNextPage} nodes{id isResolved}}
+                  }
+                }
+              }"""
+              res = api("graphql", {"query": query, "variables": {"name": repo.split("/")[1], "n": n}})
+              require(not res.get("errors"), "discussion API")
+              status = res["data"]["repository"]["pullRequest"]
+              rows = status["reviewThreads"]
+              require(status["headRefOid"] == head and status["baseRefOid"] == base
+                      and status["reviewDecision"] not in ("CHANGES_REQUESTED", "REVIEW_REQUIRED")
+                      and not rows["pageInfo"]["hasNextPage"] and rows["totalCount"] == len(rows["nodes"])
+                      and all(row["isResolved"] is True for row in rows["nodes"])
+                      and sorted(t["id"] for t in rows["nodes"]) == e["threads"], "open or unverified discussion")
+              comments = items(f"issues/{n}/comments")
+              require(len(comments) == 1 and comments[0]["user"]["id"] == 41898282
+                      and comments[0]["user"]["login"] == "github-actions[bot]"
+                      and digest(comments[0]["body"].encode()) == e["summary"], "topic changed")
+              rows = items(pr + "/reviews")
+              require(all(r["state"] not in ("CHANGES_REQUESTED", "PENDING") for r in rows)
+                      and json_hash([[r["id"], r["state"], r["commit_id"], digest((r["body"] or "").encode())]
+                                     for r in rows]) == e["review_history"], "review history changed")
+
+
+          def check_runs():
+              runs = items("actions/runs?head_sha=" + head, "workflow_runs")
+              statuses = items(f"commits/{head}/status", "statuses")
+              require(not statuses, "unexpected legacy status")
+              check_rows = items(f"commits/{head}/check-runs", "check_runs")
+              actual = {r["name"]: r for r in check_rows}
+              gates = ["screen", "review", "PR agent publish (bot-v1)", "PR Review Gate"]
+              require(len(actual) == len(check_rows) and sorted(actual) == sorted(business + gates),
+                      "missing, extra or duplicate checks")
+              for ref, event, path, jobs in [
+                      (ci, "pull_request", ".github/workflows/ci.yml", business),
+                      (cloud, "pull_request_target", ".github/workflows/pr-agent-review.yml", gates)]:
+                  candidates = [r for r in runs if r["event"] == event]
+                  require(candidates, "run not found")
+                  r = max(candidates, key=lambda row: row["id"])
+                  require(r["id"] == ref["id"] and r["run_attempt"] == ref["attempt"]
+                          and r["path"] == path and r["head_sha"] == head and r["head_branch"] == e["branch"]
+                          and r["head_repository"]["full_name"] == repo and r["status"] == "completed"
+                          and r["actor"]["login"] == r["triggering_actor"]["login"] == "5102a"
+                          and r["conclusion"] == ref["result"] and r["conclusion"] in ("success", "failure")
+                          and (event != "pull_request" or r["conclusion"] == "success")
+                          and len(r["pull_requests"]) == 1
+                          and [(p["number"], p["base"]["sha"], p["head"]["sha"]) for p in r["pull_requests"]] == [(n, base, head)],
+                          "wrong revision, actor, run or attempt")
+                  executed = items(f"actions/runs/{r['id']}/attempts/{r['run_attempt']}/jobs", "jobs")
+                  require(sorted(j["name"] for j in executed) == sorted(jobs), "unexpected workflow jobs")
+                  for job in executed:
+                      row = actual[job["name"]]
+                      conclusion = r["conclusion"] if job["name"] == "PR Review Gate" else "success"
+                      require(job["run_id"] == r["id"] and job["run_attempt"] == r["run_attempt"]
+                              and row["status"] == job["status"] == "completed"
+                              and row["conclusion"] == job["conclusion"] == conclusion
+                              and row["head_sha"] == job["head_sha"] == head
+                              and row["app"]["id"] == 15368 and row["id"] == job["id"]
+                              and row["check_suite"]["id"] == r["check_suite_id"], "check provenance or result")
+
+
+          def check_artifact():
+              artifacts = items(f"actions/runs/{cloud['id']}/artifacts", "artifacts")
+              selected = [r for r in artifacts if r["id"] == cloud["artifact"]]
+              require(len(selected) == 1, "cloud artifact missing")
+              row = selected[0]
+              require(row["name"] == f"pr-review-v1-{n}-{head}" and not row["expired"]
+                      and row["workflow_run"]["id"] == cloud["id"] and row["workflow_run"]["head_sha"] == head
+                      and 0 < row["size_in_bytes"] <= 262144, "cloud artifact provenance")
+              raw = api(prefix + f"actions/artifacts/{row['id']}/zip", binary=True)
+              require("sha256:" + digest(raw) == row["digest"] == cloud["digest"], "archive digest")
+              with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                  require(z.namelist() == ["review.json"] and z.infolist()[0].file_size <= 262144, "archive members")
+                  report = json.loads(z.read("review.json"))
+              require(report["repo"] == repo and report["number"] == n and report["head"] == head
+                      and report["base"] == base and report["run_id"] == cloud["id"]
+                      and report["run_attempt"] == cloud["attempt"]
+                      and report["status"] == cloud["status"] and report["status"] in ("pending", "clean")
+                      and report["findings"] == [] and report.get("reason") == cloud["reason"]
+                      and not (report.get("evidence") or {}).get("findings")
+                      and not (report.get("evidence") or {}).get("issues")
+                      and not any(row.get("findings") or row.get("indices") for row in report.get("agents", []))
+                      and all(row.get("indices") == [] and row["status"] in ("pending", "clean")
+                              and not row.get("findings") for row in report.get("role_results", [])), "unresolved cloud finding")
+              roles = report.get("role_results") or []
+              require(sorted(r["role"] for r in roles) == ["correctness", "project"]
+                      or (not roles and report["status"] == "pending" and report["reason"] in
+                          ("partial_coverage", "sensitive_path", "unsupported_or_sensitive_diff", "diff_budget")),
+                      "missing cloud roles")
+
+
+          check_refs()
+          check_material()
+          check_runs()
+          check_artifact()
+          check_discussion()
+          check_runs()
+          check_refs()
+          check_discussion()
+          require(time.time() - e["issued"] <= 1200, "expired evidence")
+          external = f"local-v1:{n}:{head}:{base}:{run_id}:{attempt}"
+          url = f"https://github.com/{repo}/actions/runs/{run_id}/attempts/{attempt}"
+          summary = [
+              f"Independent fallback for #{n}, head `{head}`, base `{base}`.",
+              f"Cloud run {cloud['id']} reported {cloud['status']}. No live findings. Its original result is preserved.",
+              f"All {len(business)} business checks passed on run {ci['id']}. No unresolved threads.",
+              f"Verified {e['count']} files and integration tree {tree}. Material SHA-256 {e['material']}.",
+          ] + [f"{r['reviewer']} ({r['role']}), CLEAN, report SHA-256 {r['report']}." for r in reviews]
+          text = "\n\n".join(summary)
+          with open(env["GITHUB_STEP_SUMMARY"], "a") as f:
+              print(text, file=f)
+          require(not items(f"commits/{head}/check-runs?check_name=Agent%20Review%20Complete&filter=all", "check_runs"),
+                  "an aggregate already exists")
+          record = {"name": name, "head_sha": head, "external_id": external,
+                    "details_url": url, "status": "completed", "conclusion": "success",
+                    "output": {"title": "Two independent reviews verified", "summary": text}}
+          saved = api(prefix + "check-runs", record)
+          for row in (saved, get("check-runs/" + str(saved["id"]))):
+              require(row["app"]["id"] == 15368 and row["id"] == saved["id"]
+                      and row["details_url"] in (url, f"https://github.com/{repo}/runs/{row['id']}")
+                      and row["output"]["summary"] == text and row["output"]["title"] == record["output"]["title"]
+                      and all(row[k] == v for k, v in record.items() if k not in ("output", "details_url")),
+                      "check response mismatch")
+          print(external)
+          print(f"Verified independent review check {saved['id']}.")
+          PY

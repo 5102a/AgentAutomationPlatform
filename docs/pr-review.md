@@ -10,16 +10,20 @@ GitHub Actions publishes one summary. Two reviewers independently read the visib
 | Session isolation and recovery (`project`) | Distinguish cancellation before dispatch from a write with an unknown outcome. Check whether a retry could repeat the write. |
 | Fix verification (`verification`) | Only after both initial reviews find no new issues on the new commit, compare eligible earlier findings with the fix. Leave discussions open when evidence is incomplete. |
 
-The checks are static. A pending result requires a maintainer to investigate. Comments do not count as votes.
+Both cloud reviewers inspect the diff without running the proposed code. A maintainer investigates any pending result. Comments do not count as votes.
 
 If both roles flag the same retry on the same line, check the proposed changes together. Verify that a single fix handles every reported case before closing the discussion.
 
 ### Before merging
 
-`main` requires a current pull request, including for administrators. No second approval is required for the sole maintainer's own PR. Every required check must match the latest revision. Resolve every conversation in GitHub.
+`main` requires a current pull request, including for administrators. No human approval is required. The review workflow enables squash auto-merge for an eligible PR. GitHub waits for all required checks on the latest revision and all review threads to be resolved.
 
-- **PR Review Gate** waits for both roles and publication of the result. Each push needs a fresh decision. A queued run, a canceled job, missing evidence or a pending result blocks the merge. Closing a thread cannot substitute for verification.
-- **CI Complete** checks the actual business jobs for this run and attempt. Inspect the failing job before retrying. For a transient error, rerun all jobs. If the base changed, update the branch and review the new revision.
+Use an inline review thread to track an issue that must block merging. A general PR comment has no resolution state. A bot summary does not require a reply when there is nothing to fix.
+
+- **Agent Review Complete** is the required review check for the current commit. The cloud job **PR Review Gate** records what both reviewers found and whether the bot published the result. A pending diagnosis cannot authorize a merge.
+- If the cloud review cannot finish, the maintainer may submit two independent reviews of the same base, head and tree. A signed manifest binds the reports to that revision. A separate workflow verifies the changed files, merge preview, business checks and resolved threads. The original cloud result stays visible. Fix reported defects and push a new commit before requesting another review.
+- A new push needs a fresh decision. Once a revision has a verified result, use a new commit for a new review. Closing a discussion alone does not verify a fix.
+- **CI Complete** checks the actual business jobs for this run and attempt. Inspect the failing job before retrying. For a transient business CI error, rerun all jobs in the business workflow. If the base changed, update the branch and review the new revision.
 - Large text changes are split at file or line boundaries. Both roles must account for every part. The review budget is 60 files, 8,000 added and deleted lines combined and up to eight parts of 48,000 encoded bytes each. The first limit reached applies. A missing patch, excluded content or incomplete result keeps the gate closed. Split oversized changes by responsibility and verify any omitted material separately.
 - Only eligible, ready PRs from the maintainer in this repository use the credentialed review workflow. Forks never receive those credentials. Contact the maintainer for independent review when the automated workflow cannot cover a contribution. A comment, label or approval cannot turn an incomplete run into a passing check.
 
@@ -39,16 +43,20 @@ GitHub Actions 发布一份汇总。两名评审各自阅读可见差异，每�
 | 会话隔离与恢复（`project`） | 区分派发前取消和写入结果未知两种情况，检查重试是否可能造成重复写入。 |
 | 修复复验（`verification`） | 只有新提交的两路初审均未发现新问题时，才对照符合条件的原意见与修复差异。证据不足时保持讨论开放。 |
 
-以上均为静态检查。结果待定时，由维护者补充核查。评论不计作投票。
+两位云端评审者只读差异，不执行候选代码。结果待定时，由维护者补充核查。评论不计作投票。
 
 若两名评审在同一行指出同一次重试的问题，请一起核对两份建议。关闭讨论前，应确认修复覆盖了两者提出的所有情况。
 
 ### 合入前检查
 
-所有人向 `main` 合入都要经过 PR，管理员同样受约束。单人维护期间，本人提交无需第二人批准。所有必需检查都要对应最新版本，并在 GitHub 上解决全部讨论。
+所有人向 `main` 合入都要经过 PR，管理员同样受约束。无需人工批准。评审流程为符合条件的 PR 开启自动合入。GitHub 等待最新提交的所有必需检查通过、全部评审讨论解决后，合并为一个提交。
 
-- **PR Review Gate** 等待两路独立评审和结果发布。每次推送都要取得新的结论。排队、取消、证据不全或待复核都会阻断合入。单独关闭讨论不能代替修复复验。
-- **CI Complete** 核对这次运行和尝试中实际完成的各项业务检查。先看失败作业。遇到临时故障时重跑全部作业。如果基线已变，请更新分支并重新评审。
+需要阻断合入的问题，请开行内评审讨论。普通 PR 留言没有解决状态。机器人汇总若无待修复项，无需专门回复。
+
+- **Agent Review Complete** 是当前提交必需的评审检查。云端作业 **PR Review Gate** 记录两位评审者的发现及机器人的发布结果。待复核的结论不能放行。
+- 云端评审未能完成时，维护者可提交两份独立评审报告。两位评审者必须核对相同基线、提交和文件树。签名清单绑定两份报告，独立工作流核验实际文件、合并预览、完整业务检查及全部讨论。原云端结果保留。已指出的缺陷要先修复并推送新提交。
+- 每次推送都需要新的评审结论。已签发的提交需要重评时，请推送新提交。单独关闭讨论不能代替修复复验。
+- **CI Complete** 核对这次运行和尝试中实际完成的各项业务检查。先看失败作业。业务 CI 临时故障时，重跑该业务工作流的全部作业。如果基线已变，请更新分支并重新评审。
 - 大型文本差异按文件或行分片，两路都需覆盖每一片。最多 60 个文件，增删合计最多 8,000 行，最多 8 片，每片编码后不超过 48,000 字节。先触及的限制生效。补丁缺失、内容被排除或结论不完整时，门禁保持关闭。请按职责拆分超限改动，单独核实遗漏材料。
 - 只有维护者在同仓发起且已就绪的合格 PR 才进入带凭据的评审流程。Fork 不会获得这些凭据。自动评审无法覆盖时，请联系维护者安排独立复核。评论、标签和批准都不能将不完整的评审变成通过。
 
@@ -82,7 +90,7 @@ Use the default body for routine changes. Add relevant blocks below. Keep govern
 
 ```md
 - {CLI/MCP 兼容性、会话隔离、租约及资源清理 / CLI and MCP compatibility, isolation, lease and resource cleanup}
-- {更新中断后核对活动指针、状态、配置及恢复后的调用 / active pointer, state, settings and first call after recovery}
+- {更新中断后核对活动指针、状态、配置及恢复后的首次调用 / after interrupting an update, verify the active pointer, state, settings and first call after recovery}
 - {回退触发条件、恢复步骤和复核人 / rollback trigger, recovery steps and verifier}
 ```
 
@@ -106,8 +114,8 @@ Request changes / 要求修改 — {阻断讨论链接、影响和复验条件 /
 Comment / 评论 — {疑问、缺少的证据或可选建议 / question, missing evidence or suggestion}
 ```
 
-只保留对应的一行和版本信息。维护者自己的改动也要独立复核。只有匹配当前 base 和 head 的可信 `clean` 结果才可自动通过 **PR Review Gate**。证据不全时保持阻断。
-Keep the revision line and one decision. Maintainers also need independent review. Only a trusted `clean` result for the current base and head can pass **PR Review Gate** automatically. Missing evidence blocks merging.
+只保留对应的一行和版本信息。维护者自己的改动也要独立复核。只有匹配当前 base 和 head 的可信 `clean` 结果才可自动通过 **PR Review Gate**。最终结论和依据见 **Agent Review Complete**。
+Keep the revision line and one decision. Maintainers also need independent review. Only a trusted `clean` result for the current base and head can pass **PR Review Gate** automatically. Check **Agent Review Complete** for the final result and its evidence.
 
 ### Inline
 
@@ -154,6 +162,6 @@ The maintainer or original reviewer verifies the evidence before manually resolv
 
 如果基线已变、原补丁无法可靠对照，或同一文件跨片导致无法确定问题位置，请保留原始记录。确需按当前主线拆分重提时，逐项关联原讨论，附上复现和回归结果，请独立审查者重新核对每项结论。原问题未核实或有遗漏时停止合入。
 
-If a fix cannot be verified, keep the original discussion link, both revisions and the failing example. Add evidence to the existing PR first. Closing a thread, posting a reply or repeating a run cannot replace verification.
+If a fix cannot be verified, keep the original discussion link, the original and fix SHAs and the failing example. Add evidence to the existing PR first. Closing a thread, posting a reply or repeating a run cannot replace verification.
 
-If a base change, incomplete history or a large split file prevents reliable comparison, preserve the evidence. When a smaller replacement PR against current main is necessary, link each original issue, add reproduction and regression results, and obtain a new independent review. Keep the change blocked if any prior finding remains unverified.
+If a base change, incomplete history or a large split file prevents reliable comparison, preserve the evidence. When a smaller replacement PR against current main is necessary, link each original review thread, add reproduction and regression results, and obtain a new independent review. Keep the change blocked if any prior finding remains unverified.

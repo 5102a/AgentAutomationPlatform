@@ -124,12 +124,13 @@ jobs:
           exit $LASTEXITCODE
 
   ci-complete:
-    name: CI Complete
+    name: ${{ github.event_name == 'pull_request' && 'CI Complete' || 'CI summary (non-PR)' }}
     if: always() && github.event_name == 'pull_request'
     needs: [verify, windows-update]
     runs-on: ubuntu-24.04
     timeout-minutes: 2
     permissions:
+      checks: read
       actions: read
     steps:
       - name: Verify every job in this run attempt
@@ -159,6 +160,75 @@ jobs:
           repo = os.environ["GITHUB_REPOSITORY"]
           path = f"/repos/{repo}/actions/runs/{run}/attempts/{attempt}/jobs?per_page=100"
 
+          summary = "Agent Review Complete"
+
+          def metadata(route):
+              import subprocess
+              try:
+                  reply = subprocess.run(["gh", "api", f"repos/{repo}/{route}"], capture_output=True, timeout=10)
+              except subprocess.TimeoutExpired:
+                  raise SystemExit("Review metadata timed out.") from None
+              if reply.returncode:
+                  raise SystemExit("Cannot verify review metadata.")
+              return json.loads(reply.stdout)
+
+          def valid_summary(job):
+              # GitHub may attach a standalone check to this run. It cannot stand in for a CI job.
+              import re
+              with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as event:
+                  pr = json.load(event)["pull_request"]
+              head, base, number = pr["head"]["sha"], pr["base"]["sha"], pr["number"]
+              page = metadata(f"commits/{head}/check-runs?check_name=Agent%20Review%20Complete&filter=all&per_page=100")
+              check, = page["check_runs"]
+              if not (pr["user"]["login"] == "5102a" and pr["head"]["repo"]["full_name"] == repo
+                      and pr["base"]["ref"] == "main" and pr["base"]["repo"]["full_name"] == repo
+                      and type(page["total_count"]) is int and page["total_count"] == 1 and type(check["id"]) is int and check["id"] == job["id"]
+                      and type(check["app"]["id"]) is int and check["app"]["id"] == 15368
+                      and check["app"]["slug"] == "github-actions" and check["name"] == summary
+                      and check["head_sha"] == head == job["head_sha"]
+                      and check["status"] == job["status"] == "completed"
+                      and check["conclusion"] == job["conclusion"] == "success"):
+                  return False
+              match = re.fullmatch(r"(cloud-v1|local-v1):([1-9][0-9]*):([0-9a-f]{40}):([0-9a-f]{40}):"
+                                   r"([1-9][0-9]*):([1-9][0-9]*)", check["external_id"])
+              if not match or match.groups()[1:4] != (str(number), head, base):
+                  return False
+              source, revision = int(match[5]), int(match[6])
+              root = f"https://github.com/{repo}"
+              if source == run or check["details_url"] not in (
+                      f"{root}/runs/{job['id']}", f"{root}/actions/runs/{source}/attempts/{revision}"):
+                  return False
+              origin = metadata(f"actions/runs/{source}")
+              if not (type(origin["id"]) is int and origin["id"] == source
+                      and type(origin["run_attempt"]) is int and origin["run_attempt"] == revision
+                      and origin["repository"]["full_name"] == origin["head_repository"]["full_name"] == repo
+                      and origin["actor"]["login"] == origin["triggering_actor"]["login"] == "5102a"
+                      and (origin["status"], origin["conclusion"]) in (("in_progress", None), ("completed", "success"))):
+                  return False
+              cloud = match[1] == "cloud-v1"
+              publisher = "PR Review Gate" if cloud else "Verify independent review"
+              required = {publisher, "screen", "review", "PR agent publish (bot-v1)"} if cloud else {publisher}
+              page = metadata(f"actions/runs/{source}/attempts/{revision}/jobs?per_page=100")
+              rows = page["jobs"]
+              if not (len(required) == len(rows) == page["total_count"] == len({r["id"] for r in rows})
+                      and {r["name"] for r in rows} == required):
+                  return False
+              for row in rows:
+                  active = origin["status"] == "in_progress" and row["name"] == publisher
+                  state = (row["status"], row["conclusion"])
+                  if (type(row["id"]) is not int or row["id"] <= 0 or row["id"] == check["id"]
+                          or row["run_id"] != source or row["run_attempt"] != revision or row["head_sha"] != origin["head_sha"]
+                          or not (state == ("completed", "success") or (active and state == ("in_progress", None)))):
+                      return False
+              if cloud:
+                  return (origin["event"] == "pull_request_target" and origin["head_sha"] == head
+                          and origin["head_branch"] == pr["head"]["ref"]
+                          and origin["path"] == ".github/workflows/pr-agent-review.yml"
+                          and origin["display_title"] == f"pr-review-v1-{number}-{head}")
+              return (origin["event"] == "workflow_dispatch" and origin["head_sha"] == base and revision == 1
+                      and origin["head_branch"] == "main" and origin["path"] == ".github/workflows/independent-review.yml"
+                      and origin["display_title"] == f"local-review-v1-{number}-{head}-{base}")
+
           def complete():
               with closing(HTTPSConnection("api.github.com", timeout=10)) as api:
                   api.request("GET", path, headers={
@@ -174,15 +244,19 @@ jobs:
               names = {job["name"] for job in jobs}
               if (type(data["total_count"]) is not int or data["total_count"] != len(jobs)
                       or len(names) != len(jobs)
-                      or len({j["id"] for j in jobs}) != len(jobs) or not names <= expected):
+                      or len({j["id"] for j in jobs}) != len(jobs) or not names <= expected | {summary}):
                   raise SystemExit("Unexpected, duplicate or truncated job list.")
-              ready = names == expected
+              ready = names - {summary} == expected
               for job in jobs:
                   if (type(job["id"]) is not int or job["id"] <= 0
                           or type(job["run_id"]) is not int or job["run_id"] != run
                           or type(job["run_attempt"]) is not int or job["run_attempt"] != attempt
                           or job["head_sha"] != os.environ["PR_HEAD"]):
                       raise SystemExit("Job identity does not match this PR attempt.")
+                  if job["name"] == summary:
+                      if not valid_summary(job):
+                          raise SystemExit("Unexpected review summary or source.")
+                      continue
                   target = ("in_progress", None) if job["name"] == "CI Complete" else ("completed", "success")
                   if (job["status"], job["conclusion"]) != target:
                       if job["status"] in ("queued", "in_progress") and job["conclusion"] is None:
