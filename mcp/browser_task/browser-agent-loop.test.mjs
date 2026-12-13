@@ -3,6 +3,7 @@ import { createServer } from 'node:http';
 import { once } from 'node:events';
 import test from 'node:test';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { checkProgress, prepareProgress, readProgress } from './browser-progress.mjs';
 import { z } from 'zod';
 import {
   applyPromptCacheBreakpoints,
@@ -250,26 +251,29 @@ test('runInProcessBrowserAgent runs end-to-end with initialImages and cache_read
   assert.equal(outcome.usage.cache_read_input_tokens, 300);
 });
 
-test('runInProcessBrowserAgent injects LOOP GUARD nudge after 3 consecutive repeated tool calls', async t => {
+async function runSnapshotLoop(t, { capture, budgetMs, progressCheck, snapshots = ['Same', 'Same', 'Same'], vary = false, fail = false, tool = 'snapshot', deadlineAt, signal } = {}) {
   const mcpServer = new McpServer({ name: 'test-loop-guard', version: '1.0.0' });
-  mcpServer.registerTool('snapshot', { description: 'snap', inputSchema: {} }, async () => ({
-    content: [{ type: 'text', text: 'URL: https://example.test/\n[0-1] button Same' }],
+  mcpServer.registerTool(tool, { description: 'snap', inputSchema: { full: z.boolean().optional() } }, async () => ({
+    isError: fail,
+    content: [{ type: 'text', text: 'URL: https://example.test/\n[0-1] button ' + snapshots[turn - 1] }],
   }));
   let turn = 0;
   let sawLoopGuard = false;
   const gateway = createServer(async (req, res) => {
     turn += 1;
     const body = JSON.parse(await new Response(req).text());
+    capture?.messages.push(body.messages);
     if (JSON.stringify(body.messages).includes('[LOOP GUARD:')) sawLoopGuard = true;
     res.writeHead(200, { 'content-type': 'text/event-stream' });
-    if (turn <= 3) {
+    const draft = snapshots[turn - 1] === null;
+    if (turn <= snapshots.length && !draft) {
       res.write(`event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { model: 'm', usage: { input_tokens: 50 } } })}\n\n`);
-      res.write(`event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: `tu_${turn}`, name: 'mcp__stagehand__snapshot', input: {} } })}\n\n`);
+      res.write(`event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: `tu_${turn}`, name: 'mcp__stagehand__' + tool, input: vary ? { full: turn % 2 === 1 } : {} } })}\n\n`);
       res.write(`event: message_delta\ndata: ${JSON.stringify({ type: 'message_delta', delta: { stop_reason: 'tool_use' }, usage: { output_tokens: 10 } })}\n\n`);
       res.end();
       return;
     }
-    const done = JSON.stringify({ completed: true, answer: 'recovered', sources: ['https://example.test/'] });
+    const done = draft ? 'still computing' : JSON.stringify({ completed: true, answer: 'recovered', sources: ['https://example.test/'] });
     res.write(`event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { model: 'm', usage: { input_tokens: 50 } } })}\n\n`);
     res.write(`event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: done } })}\n\n`);
     res.write(`event: message_delta\ndata: ${JSON.stringify({ type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 20 } })}\n\n`);
@@ -286,12 +290,230 @@ test('runInProcessBrowserAgent injects LOOP GUARD nudge after 3 consecutive repe
     model: 'm',
     systemPrompt: 'sys',
     initialPrompt: 'test loop',
-    allowedTools: ['mcp__stagehand__snapshot'],
+    allowedTools: ['mcp__stagehand__' + tool],
+    progressCheck,
+    budgetMs,
+    deadlineAt,
     maxTurns: 6,
-    signal: AbortSignal.timeout(5_000),
+    signal: signal ?? AbortSignal.timeout(10_000),
   });
   assert.equal(outcome.subtype, 'success');
-  assert.equal(sawLoopGuard, true);
+  if (capture) {
+    const { timings, ...stable } = outcome;
+    capture.outcome = stable;
+  }
+  return sawLoopGuard;
+}
+
+test('runInProcessBrowserAgent injects LOOP GUARD nudge after 3 consecutive repeated tool calls', async t => {
+  assert.equal(await runSnapshotLoop(t), true);
+});
+
+function progressReply(advanced, noise, blocked = false, state = released.state) {
+  return {
+    calls: 1, elapsed_ms: 10, cost_usd: 0.01, known_cost_usd: 0.01, needs_review: false,
+    items: [{
+      id: prepareProgress(state).items[0].id, status: 'ok', advice: 'assist', needs_review: false,
+      receipts: [{ status: 'ok', wave: 1, elapsed_ms: 9, cost_usd: 0.01 }],
+      results: Object.entries({ advanced, noise, blocked }).map(([id, answer]) => ({
+        id, answer, model: 'mock-v1', confidence: 0.95, p_yes: answer ? 0.95 : 0.05, wave: 1, status: 'ok', needs_review: false,
+      })),
+    }],
+  };
+}
+
+test('progress requires unambiguous counterevidence and a complete single-batch receipt', () => {
+  assert.equal(readProgress({ structuredContent: progressReply(true, false) }, released.state), 'progress');
+  assert.equal(readProgress(progressReply(false, true), released.state), 'stalled');
+  assert.equal(readProgress(progressReply(true, false), 'different evidence'), 'review');
+  for (const reply of [null, {}, progressReply(true, true), progressReply(false, false), progressReply(true, false, true)]) {
+    assert.equal(readProgress(reply, released.state), 'review');
+  }
+  for (const corrupt of [
+    b => { b.needs_review = true; },
+    b => { b.cost_usd = null; },
+    b => { b.items[0].receipts[0].status = 'timeout'; },
+    b => { b.items[0].results[0].confidence = 0.79; },
+    b => { b.items[0].results[0].p_yes = 0.1; },
+    b => { b.items[0].results[0].id = 'noise'; },
+    b => { b.items[0].results[1].model = 'other'; },
+    b => { b.items[0].results.forEach(r => { r.model = ''; }); },
+    b => { b.items[0].results[2].needs_review = true; },
+  ]) {
+    const batch = progressReply(true, false);
+    corrupt(batch);
+    assert.equal(readProgress(batch, released.state), 'review');
+  }
+  for (const state of ['  ', 'x'.repeat(1201), {}]) assert.throws(() => prepareProgress(state));
+});
+
+const released = { source: 'synthetic', approvedForExport: true, turn: 3, before: '40%', after: '60%', state: 'Goal: finish. 20%, 40%, 60%.' };
+const growing = ['20%', '40%', '60%'];
+
+test('a single approved comparison can correct both guard directions without forwarding the tool transcript', async t => {
+  const calls = [];
+  const progressCheck = {
+    turn: 3,
+    evidence: () => ({ ...released, ignored: 'private' }),
+    decisionBatch: args => { calls.push(args); return progressReply(true, false); },
+  };
+  assert.equal(await runSnapshotLoop(t, { snapshots: growing }), true);
+  assert.equal(await runSnapshotLoop(t, { snapshots: growing, progressCheck }), false);
+  assert.deepEqual(calls, [prepareProgress(released.state)]);
+  const noisy = { snapshots: ['clock 1', 'clock 2', 'clock 3'], vary: true };
+  assert.equal(await runSnapshotLoop(t, noisy), false);
+  progressCheck.evidence = () => ({ ...released, before: 'clock 2', after: 'clock 3', state: 'Goal: finish. Only clock 2 to clock 3.' });
+  progressCheck.decisionBatch = args => { calls.push(args); return progressReply(false, true, false, args.items[0].state); };
+  assert.equal(await runSnapshotLoop(t, { ...noisy, progressCheck }), true);
+  assert.equal(calls.length, 2);
+});
+
+test('shadow ablation preserves the baseline transcript and outcome in both directions', async t => {
+  const clock = { ...released, before: 'clock 2', after: 'clock 3', state: 'Pending, clock 2 to clock 3.' };
+  for (const [options, summary, expected] of [
+    [{ snapshots: growing }, released, { baseline: 'exact_repeat', candidate: null, change: 'remove', verdict: 'progress' }],
+    [{ snapshots: ['clock 1', 'clock 2', 'clock 3'], vary: true }, clock,
+      { baseline: null, candidate: 'observation_noise', change: 'add', verdict: 'stalled' }],
+  ]) {
+    const baseline = { messages: [] };
+    const shadow = { messages: [] };
+    const records = [];
+    const calls = [];
+    const progressCheck = {
+      mode: 'shadow', turn: 3, evidence: () => summary,
+      decisionBatch: args => {
+        calls.push(args);
+        return progressReply(summary === released, summary === clock, false, summary.state);
+      },
+      onShadow: async record => { records.push(record); throw new Error('observer failure'); },
+    };
+    const original = await runSnapshotLoop(t, { ...options, capture: baseline });
+    assert.equal(await runSnapshotLoop(t, { ...options, capture: shadow, progressCheck }), original);
+    assert.deepEqual(shadow, baseline);
+    assert.deepEqual(records, [{ turn: 3, ...expected, risk: 'none' }]);
+    assert.deepEqual(calls, [prepareProgress(summary.state)]);
+  }
+});
+
+test('shadow skips disabled or risky checks and withholds ambiguous decisions', async t => {
+  const records = [];
+  let calls = 0;
+  let evidenceCalls = 0;
+  const progressCheck = {
+    mode: 'shadow', turn: 3, onShadow: record => records.push(record),
+    evidence: () => { evidenceCalls++; return released; },
+    decisionBatch: () => { calls++; return progressReply(true, true); },
+  };
+  for (const patch of [{ mode: undefined }, { mode: 'Shadow' }, { mode: null }, { onShadow: undefined }]) {
+    assert.equal(await runSnapshotLoop(t, { snapshots: growing, progressCheck: { ...progressCheck, ...patch } }), true);
+  }
+  assert.deepEqual(records, []);
+  for (const [options, risk] of [
+    [{ snapshots: ['[ACCESS_GATE_DETECTED: private]', '40%', '60%'] }, 'guarded'],
+    [{ snapshots: ['20%', '40%', '40%'] }, 'guarded'],
+    [{ deadlineAt: Date.now() + 5000 }, 'review'],
+    [{ progressCheck: { ...progressCheck, evidence: () => ({ ...released, approvedForExport: false }) } }, 'review'],
+    [{ progressCheck: { ...progressCheck, evidence: () => ({ ...released, before: '20%' }) } }, 'review'],
+    [{}, 'review'],
+  ]) {
+    assert.equal(await runSnapshotLoop(t, { snapshots: growing, progressCheck, ...options }), true);
+    assert.deepEqual(records.splice(0), [{ turn: 3, baseline: 'exact_repeat', candidate: 'exact_repeat',
+      change: 'keep', verdict: 'review', risk }]);
+  }
+  assert.equal(evidenceCalls, 1);
+  assert.equal(calls, 1);
+});
+
+test('dynamic stop warning bars dispatch, including evidence that crosses the threshold', async t => {
+  let calls = 0;
+  let evidenceCalls = 0;
+  const progressCheck = {
+    turn: 3, evidence: () => { evidenceCalls++; return released; },
+    decisionBatch: () => { calls++; return progressReply(true, false); },
+  };
+  const records = [];
+  for (const check of [progressCheck, { ...progressCheck, mode: 'shadow', onShadow: record => records.push(record) }]) {
+    const capture = { messages: [] };
+    assert.equal(await runSnapshotLoop(t, { snapshots: growing, progressCheck: check, capture,
+      budgetMs: 300_000, deadlineAt: Date.now() + 60_000 }), true);
+    assert.match(capture.messages.at(-1).at(-1).content[0].content, /TIME BUDGET WARNING/);
+  }
+  assert.equal(evidenceCalls, 0);
+  assert.equal(records[0].risk, 'review');
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  progressCheck.evidence = () => { evidenceCalls++; now += 2000; return released; };
+  const context = { turn: 3, deadlineAt: now + 72_000, warnThresholdMs: 66_000, previous: '40%', current: '60%' };
+  assert.equal(await checkProgress(progressCheck, context), 'review');
+  assert.equal(evidenceCalls, 1);
+  assert.equal(calls, 0);
+});
+
+test('shadow never waits for evidence or dispatch, starts no late request and honors abort', { timeout: 3000 }, async t => {
+  for (const holdEvidence of [true, false]) {
+    const controller = new AbortController();
+    const pending = Promise.withResolvers();
+    const observed = Promise.withResolvers();
+    let calls = 0;
+    const progressCheck = {
+      mode: 'shadow', turn: 3, onShadow: observed.resolve,
+      evidence: () => holdEvidence ? pending.promise : released,
+      decisionBatch: () => { calls++; return pending.promise; },
+    };
+    assert.equal(await runSnapshotLoop(t, { snapshots: growing, progressCheck, signal: controller.signal }), true);
+    if (holdEvidence) pending.resolve(released);
+    else controller.abort(new Error('private'));
+    assert.deepEqual(await observed.promise, { turn: 3, baseline: 'exact_repeat', candidate: 'exact_repeat',
+      change: 'keep', verdict: 'review', risk: 'review' });
+    assert.equal(calls, holdEvidence ? 0 : 1);
+  }
+});
+
+test('unchanged observations, access gates, failed calls, non-snapshots and unapproved summaries never dispatch', async t => {
+  let calls = 0;
+  let evidenceCalls = 0;
+  const progressCheck = { turn: 3, evidence: () => { evidenceCalls++; return released; }, decisionBatch: () => { calls++; } };
+  for (const options of [{ snapshots: ['1', '2', '2'] }, { fail: true }, { tool: 'run' },
+    { snapshots: ['[ACCESS_GATE_DETECTED: mfa]', '40%', '60%'] }, { deadlineAt: Date.now() + 2_000 }]) {
+    assert.equal(await runSnapshotLoop(t, { snapshots: growing, progressCheck, ...options }), true);
+  }
+  assert.equal(evidenceCalls, 0);
+  assert.equal(calls, 0);
+  for (const patch of [{ source: 'raw' }, { approvedForExport: false }, { turn: 2 }, { state: '' }, { before: '20%' }, { after: '70%' },
+    { state: 'Goal: finish. 20%, 60%, 40%.' }, { state: 'Goal: finish. 40%, 60%, 40%.' }]) {
+    progressCheck.evidence = () => ({ ...released, ...patch });
+    assert.equal(await runSnapshotLoop(t, { snapshots: growing, progressCheck }), true);
+  }
+  assert.equal(calls, 0);
+});
+
+test('a draft between snapshots breaks the consecutive evidence window', async t => {
+  let evidenceCalls = 0;
+  let decisions = 0;
+  const progressCheck = {
+    turn: 4,
+    evidence: () => { evidenceCalls++; return { ...released, turn: 4 }; },
+    decisionBatch: () => { decisions++; return progressReply(true, false); },
+  };
+  assert.equal(await runSnapshotLoop(t, { snapshots: ['20%', '40%', null, '60%'], progressCheck }), true);
+  assert.equal(evidenceCalls, 0);
+  assert.equal(decisions, 0);
+});
+
+test('failure preserves the guard without retry and parent cancellation interrupts a hanging callback', async t => {
+  let calls = 0;
+  const progressCheck = {
+    turn: 3, evidence: () => released,
+    decisionBatch: () => { calls++; throw new Error('transport'); },
+  };
+  assert.equal(await runSnapshotLoop(t, { snapshots: [...growing, '80%'], progressCheck }), true);
+  assert.equal(calls, 1);
+  const controller = new AbortController();
+  progressCheck.decisionBatch = () => {
+    controller.abort(new Error('cancel task'));
+    return new Promise(() => {});
+  };
+  await assert.rejects(runSnapshotLoop(t, { snapshots: growing, progressCheck, signal: controller.signal }), /cancel task/);
 });
 
 test('detectLoopStagnation catches A<->B oscillation, 3-step cycles, and semantic state stagnation while allowing progress', () => {

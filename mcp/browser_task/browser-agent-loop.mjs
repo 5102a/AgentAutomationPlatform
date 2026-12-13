@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { checkProgress, progressHint, progressMode, shadowProgress } from './browser-progress.mjs';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { callAnthropicMessages } from '../shared/messages-client.mjs';
@@ -407,6 +408,7 @@ export async function runInProcessBrowserAgent({
   onToolUse,
   onToolResult,
   onModelTurn,
+  progressCheck,
 }) {
   const client = new Client({ name: 'aap-browser-inprocess-loop', version: '1.0.0' });
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
@@ -419,6 +421,7 @@ export async function runInProcessBrowserAgent({
   let modelRequests = 0;
   let upgradedMaxTokens = false;
   let jsonFinalizedOnce = false;
+  const shadowWindow = { closed: false };
 
   const summarizeTimings = () => ({
     requests: modelRequests,
@@ -465,6 +468,11 @@ export async function runInProcessBrowserAgent({
     const recentCallSigs = [];
     const recentStateHashes = [];
     let consecutiveErrorTurns = 0;
+    const mode = progressMode(progressCheck);
+    const progressTurn = mode ? progressCheck.turn : undefined;
+    const warnThresholdMs = Number.isFinite(budgetMs) ? Math.max(25_000, Math.round(budgetMs * 0.22)) : 25_000;
+    let snapshotStreak = 0;
+    let previousSnapshot;
     let lastLoopGuardTurn = -10;
     let promptCacheEnabled = process.env.AAP_DISABLE_PROMPT_CACHE !== '1';
     let disableThinkingSupported = true;
@@ -590,6 +598,8 @@ export async function runInProcessBrowserAgent({
         // 保留草稿上下文并轻推一轮仅输出终态 JSON，避免白白丢失已算出的正确结果。
         if (finalText && !hasTerminalCompletedJson(finalText) && !jsonFinalizedOnce && turn + 1 < maxTurns) {
           jsonFinalizedOnce = true;
+          snapshotStreak = 0;
+          previousSnapshot = undefined;
           messages.push({
             role: 'user',
             content: 'Emit ONLY the final compact JSON object {"completed": boolean, "answer": ..., "sources": [...]} matching the task requirements, with no extra prose.',
@@ -670,8 +680,38 @@ export async function runInProcessBrowserAgent({
       } else if (hasPointerVisualOp && !turnAllErrors) {
         recentStateHashes.length = 0;
       }
-      const stagnation = detectLoopStagnation({ recentCallSigs, recentStateHashes, consecutiveErrorTurns });
-      if (stagnation && toolResults.length > 0 && (turn - lastLoopGuardTurn >= 2 || stagnation.kind === 'exact_repeat')) {
+      let stagnation = detectLoopStagnation({ recentCallSigs, recentStateHashes, consecutiveErrorTurns });
+      const canAdd = turn - lastLoopGuardTurn >= 2;
+      if (progressTurn && turn < progressTurn && turn + 1 < maxTurns) {
+        const snapshot = toolResults[0]?.content;
+        const safeObservation = toolUses.length === 1 && resolveAllowedToolName(toolUses[0].name) === 'snapshot'
+          && stateHash && typeof snapshot === 'string'
+          && !/\[(?:ACCESS_GATE_DETECTED|NEW FAILED REQUEST|NEW PAGE ERROR|NEW CONSOLE ERROR|TIME BUDGET WARNING)\b/.test(snapshot);
+        snapshotStreak = safeObservation ? snapshotStreak + 1 : 0;
+        // A changed hash alone is insufficient. An unchanged observation vetoes a progress claim.
+        if (turn + 1 === progressTurn) {
+          const eligible = snapshotStreak >= 3 && recentStateHashes.at(-2) !== stateHash
+            && (!stagnation || stagnation.kind === 'exact_repeat');
+          const context = { turn: progressTurn, deadlineAt, warnThresholdMs, signal, previous: previousSnapshot, current: snapshot };
+          if (mode === 'shadow') {
+            const baseline = canAdd || stagnation?.kind === 'exact_repeat' ? stagnation?.kind ?? null : null;
+            // Neither wait for a verdict nor let observer errors enter the tool loop.
+            void Promise.resolve().then(() => shadowProgress(progressCheck, { ...context, window: shadowWindow },
+              { eligible, baseline, canAdd })).catch(() => {});
+          } else if (eligible) {
+            const hint = progressHint(stagnation?.kind ?? null, await checkProgress(progressCheck, context));
+            if (!hint) stagnation = null;
+            if (hint === 'observation_noise') {
+              stagnation = {
+                kind: 'observation_noise',
+                nudge: '\n\n[LOOP GUARD: Recent snapshots may show only unrelated changes. Verify progress against the goal before repeating an observation.]',
+              };
+            }
+          }
+        }
+        previousSnapshot = safeObservation ? snapshot : undefined;
+      }
+      if (stagnation && toolResults.length > 0 && (canAdd || stagnation.kind === 'exact_repeat')) {
         lastLoopGuardTurn = turn;
         const lastRes = toolResults[toolResults.length - 1];
         if (typeof lastRes.content === 'string') {
@@ -687,7 +727,6 @@ export async function runInProcessBrowserAgent({
       // 防止长时间只做视觉/DevTools 巡检时收不到倒计时提示而硬撞死线。
       if (Number.isFinite(deadlineAt) && Number.isFinite(budgetMs) && toolResults.length > 0) {
         const remainingMs = deadlineAt - Date.now();
-        const warnThresholdMs = Math.max(25_000, Math.round(budgetMs * 0.22));
         if (remainingMs > 0 && remainingMs <= warnThresholdMs) {
           const alreadyWarned = toolResults.some(r => (
             (typeof r.content === 'string' && r.content.includes('[TIME BUDGET WARNING:'))
@@ -718,6 +757,7 @@ export async function runInProcessBrowserAgent({
       timings: summarizeTimings(),
     };
   } finally {
+    shadowWindow.closed = true;
     await client.close().catch(() => {});
     await mcpServer.close().catch(() => {});
   }

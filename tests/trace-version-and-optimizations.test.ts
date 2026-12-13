@@ -226,6 +226,54 @@ test('trace suggest is offline and only prepares a minimal request on explicit o
   assert.equal(calls, 1);
 });
 
+test('trace suggest replay accepts only the prepared request and an accounted local reply', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'aap-replay-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const file = join(dir, 'sample.json');
+  const receipt = join(dir, 'receipt.json');
+  const observation = 'A notification takes the tap meant for the row.';
+  await writeFile(file, JSON.stringify({ status: 'failed', observation }));
+  const argv = ['trace', 'suggest', '--sample', file, '--json'];
+  let calls = 0;
+  const invoke = async (...flags: string[]) => {
+    const io = captureIo();
+    assert.equal(await runCli([...argv, ...flags], {
+      ...io, chooseOne: async () => { calls++; },
+    }), 0, io.err);
+    return JSON.parse(io.out);
+  };
+  const { request } = await invoke('--mode', 'prepare');
+  const args = request.arguments;
+  const structuredContent = {
+    choice: args.options[0], confidence: 0.93, needs_review: false, cost_usd: 0, elapsed_ms: 37,
+  };
+  const reply = { isError: false, structuredContent };
+  const replay = async (data: unknown) => {
+    await writeFile(receipt, JSON.stringify(data));
+    const report = await invoke('--mode', 'replay', '--receipt', receipt);
+    assert.ok(!JSON.stringify(report).includes(observation));
+    return report;
+  };
+  assert.equal((await replay({ request, reply })).outcome, 'occlusion');
+  for (const invalid of [
+    { request: { ...request, name: 'other' }, reply },
+    ...[{ state: 'Other.' }, { question: 'Other?' }, { options: [...args.options].reverse() }]
+      .map(patch => ({ request: { ...request, arguments: { ...args, ...patch } }, reply })),
+    { request, reply: { structuredContent } },
+    { request, reply: { ...reply, isError: true } },
+    ...[{ cost_usd: undefined }, { elapsed_ms: undefined }, { confidence: 0.5 },
+      { needs_review: true }, { probabilities: {} },
+      { probabilities: { [args.options[0]]: 0.02, [args.options[1]]: 0.98, [args.options[2]]: 0 } }]
+      .map(patch => ({ request, reply: { ...reply, structuredContent: { ...structuredContent, ...patch } } })),
+  ]) assert.equal((await replay(invalid)).outcome, 'review');
+  for (const flags of [['--mode', 'replay'], ['--receipt', receipt], ['--mode', 'system-one', '--receipt', receipt]]) {
+    assert.notEqual(await runCli([...argv, ...flags], captureIo()), 0);
+  }
+  await writeFile(file, JSON.stringify({ status: 'failed', observation: '数据不同。' }));
+  assert.equal((await replay({ request, reply })).outcome, 'mismatch');
+  assert.equal(calls, 0);
+});
+
 test('trace suggest returns JSON errors without breaking the next embedded command', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'aap-invalid-'));
   t.after(() => rm(dir, { recursive: true, force: true }));

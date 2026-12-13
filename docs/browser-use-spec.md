@@ -57,6 +57,44 @@
   - **可自定义常驻时长的 Tab 会话复用（`keepSession` / `sessionTtlMs` / `sessionId`）**：`browser_task` 与直连工具（`browser_extract`/`browser_batch`/`browser_inspect`）共享内存级 `ephemeral-tab-pool`（零落盘、按 `sessionId` 互斥、跨会话并发）；开启 `keepSession: true` 或直接传 `sessionTtlMs` 后，任务结束不关 Tab、不断开 CDP 并返回 `sessionId`/`sessionTtlMs`/`sessionExpiresAt`，**默认空闲常驻 180 秒（`180000`ms）**，支持自定义传入 **`5000`–`7200000`ms（5 秒–2 小时）**；后续 `browser_task` 传入 `sessionId`（可省略 `startUrl`）零重载原地接续（保留 DOM、`sessionStorage`、进行中的大文件上传进度，默认自动延续并刷新倒计时，最后一步传 `keepSession: false` 立即关闭回收）；任务超时/失败时只要 Tab 仍存活且无不确定写副作用，继续保活返回 `sessionId` 供无损续跑；同时通过内部租约通知自动推迟 `supervisor.mjs` 空闲休眠直至常驻会话到期或释放，守住空闲态 0 常驻红线。
   - **显式承接用户已打开 Tab（`attachTab` + `browser_tabs` / `aap_discover(topic="tabs")`）**：默认行为仍为新开 `AAP` 分组标签页，**仅在显式传入 `attachTab` 时启用**；支持精确 `tabId`（整数或 `{ tabId }`）及便捷匹配（`"active"` 或 `{ active?, url?, urlContains?, titleContains?, windowId? }`，多候选返回 `ATTACH_TAB_AMBIGUOUS` 列出候选绝不盲猜）；全链覆盖 `browser_task` 及底层 `browser_extract`/`browser_inspect`/`browser_batch`。承接时零重载原地继续（保留已填表单与页面状态，省略 `startUrl` 即可，若显式传不同源 `startUrl` 则 `ATTACH_TAB_URL_MISMATCH` 保护）；严守零侵入红线——**不改变原 Tab 分组与位置、不写入托管回收账本、不触发自动重开替代标签、任务结束/异常/断连或叠加 `keepSession` 释放时仅干净清理临时 CDP 副作用并 `detach`，绝不关闭用户原 Tab 及其在操作中打开的新子 Tab**；未传 `laneHeaders` 时保留用户原有手动 Header Profile，显式传 `laneHeaders` 时仅在任务期内隔离覆盖。
 
+#### 可选的进展判断实验
+
+只在进程内 [Browser Agent Loop](../mcp/browser_task/browser-agent-loop.mjs) 注入下列选项。公开 MCP 和 CLI 不接收此参数。默认仍按原调用、错误和快照指纹提示。Windows、Linux、macOS 都可用 Node 运行合成回归，无需桌面或模型凭据。
+
+```js
+const progressCheck = {
+  turn: 3,
+  evidence: ({ turn }) => ({
+    turn, source: 'synthetic', approvedForExport: true,
+    before: '40%', after: '60%', state: 'Goal: finish. Observed 20%, 40%, 60%.',
+  }),
+  decisionBatch: (args, { signal }) =>
+    client.callTool({ name: 'decision_batch', arguments: args }, undefined, { signal }),
+};
+```
+
+仅限单个低风险任务。先由宿主独立核准并准备合成或人工脱敏的简短摘要，确认两个片段确实对应本轮和上轮同一指标。摘要最多 1200 个 UTF-16 单元，禁止放入网址、凭据、日志、原始页面或工具参数。宿主负责绑定本次调用和账目。`source` 仅允许 synthetic 或 redacted，授权标志不能代替人工审查。回调只收到指定的轮号和取消信号，外部请求仅含摘要、摘要与问题的散列标识和固定三题。接入已连接的 System One 客户端会外发并可能产生费用。
+
+指定一个从 1 开始的轮次，连续三轮仅有成功的单个 snapshot，中途没有纯文本草稿，末两轮指纹改变、前后片段分别独有且在摘要中各出现一次并按先后排列，才允许一次比较。错误、访问门、预算告警、相同观察、非快照和末轮均跳过。三题检查推进、噪声和阻塞。只有确认推进才可撤下本轮 exact_repeat，只有确认停滞且无原有提示才补充核验提醒。模型不决定是否完成，不改变执行许可或写入对账。冲突、置信度低于 0.8、缺账、异常或超时保留原路径。取证与请求合计最多五秒，不重试。取证前和派发前各检查一次余量，必须超过停止探索预警线（25 秒与总预算的 22% 取较大值）并额外留出五秒。超时取消未必阻止计费，先由宿主核账。删除 progressCheck 即回退。
+
+**影子验证**。保留上述回调并显式传入 `mode: 'shadow'` 和 `onShadow`。同时不传 mode 和 onShadow 时，原实验仍可改变提示。仅传 onShadow、非法 mode 或影子模式缺少观察回调时不取证、不请求。关闭实验请移除整个 progressCheck。
+
+```js
+const records = [];
+const result = await runInProcessBrowserAgent({
+  ...task,
+  progressCheck: { ...progressCheck, mode: 'shadow', onShadow: record => records.push(record) },
+});
+```
+
+影子模式不会等待比较，也不改写提示、截止时间或任务结果。宿主须提供非阻塞回调，避免占用 Node 事件循环。指定轮有工具结果且还有后续轮次时，最多回调一次。提前结束、草稿轮或末轮可能没有记录。循环返回时记录可能尚未到达，宿主如需收齐，应在任务之外限时等待并保持客户端可用。循环结束后尚未完成的取证不能发起新请求。已发请求继续受原五秒上限与任务 signal 约束，宿主退出时应取消并核账。影子模式同样可能产生外发和费用。离线回放请传入本地模拟的 decisionBatch。
+
+每条记录只含轮号 turn、原提示与候选提示类别 baseline 和 candidate（无提示为 null，考虑提示冷却）、变化 change（add、remove、keep）、判断 verdict（progress、stalled、review）和风险 risk（guarded 表示观察条件未满足，review 表示未能确认，none 表示通过本次校验）。不含原文、错误消息或网络信息。none 不代表完成、获准写入或可免除对账。
+
+离线复现用 `node --test mcp/browser_task/browser-agent-loop.test.mjs`。单问对照使用相同 state，调用 choose_one，question 为 “Is there verified progress toward the stated goal? Use review for blocked, contradictory or insufficient evidence.”，options 为 progress、stalled、review。仅在无复核标记且置信度至少 0.8 时接受有效标签。与 [三题判断](../mcp/browser_task/browser-progress.mjs) 分开记录正确数、弃权、耗时与账目。
+
+待核验异常先核对原任务回执和错误码。按 [Trace 诊断](trace-diagnosis.md) 用 `aap trace suggest --sample sample.json --json` 离线检查人工摘要。需要复现时，对获准的本地失败记录执行 `node mcp/browser_task/benchmarks/trace-to-eval.mjs --trace <file> --out <private-dir> --json`，人工检查草案脱敏与预期，再把最小反例加入循环回归。不要自动转发草案或重跑原任务。
+
 ### 6. 去重、多维度、可持续演进的端到端评测库
 - 真实端到端任务清单维护在 [benchmarks/tasks.json](../mcp/browser_task/benchmarks/tasks.json)，运行器与维度去重守卫在 [benchmarks/run.mjs](../mcp/browser_task/benchmarks/run.mjs)。
 - **新增用例准入规则**：

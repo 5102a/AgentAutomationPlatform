@@ -383,6 +383,29 @@ test('trace suggestion deadline aborts the one outstanding call without retry', 
   assert.equal(calls, 1);
 });
 
+test('trace suggestions with competing event and count evidence stay local', async () => {
+  const { prepareFailure, diagnoseFailure } = await import('./trace-suggestion.mjs');
+  const event = '本次点击由悬浮工具条收到，目标卡片没有收到。';
+  const count = '同期完整卡片列表应有十二张，实际只有十张。';
+  let calls = 0;
+  for (const observation of [
+    event + count,
+    '预期五条，实有三条。侧栏接收了点击，按钮未收到事件。',
+    event + '实际数量与预期不符。',
+    '浮层挡住目标。' + count,
+  ]) {
+    const sample = { status: 'failed', observation };
+    const expected = { category: 'execution_error', outcome: 'review', reason: 'conflict' };
+    assert.deepEqual(prepareFailure(sample), expected, observation);
+    assert.deepEqual(await diagnoseFailure(sample, { approved: true, chooseOne: () => { calls++; } }), expected);
+  }
+  assert.equal(calls, 0);
+  for (const observation of [event, count, event + '应有十二张，实际有十二张。', event + '应有两行，实际为二行。']) {
+    assert.ok(prepareFailure({ status: 'failed', observation }).request, observation);
+  }
+  assert.equal(prepareFailure({ status: 'failed', observation: '目标收到点击。数据不同。' }).outcome, 'mismatch');
+});
+
 test('trace suggestions keep negation, uncertainty and explicit missing evidence local', async () => {
   const { diagnoseFailure } = await import('./trace-suggestion.mjs');
   let calls = 0;
@@ -396,6 +419,9 @@ test('trace suggestions keep negation, uncertainty and explicit missing evidence
     'The modal may block the button.', 'No layer blocked the click.', 'Not enough evidence.',
     'The dialog cannot block the button.', 'The banner can’t cover the button.', 'A modal can not intercept a click.',
     'The actual value does not differ from the expected value.', '未发现实际值与预期不符。',
+    '浮层挡住按钮，但两份记录互相矛盾。', '实际值不同，缺少独立期望基准。', '多个原因同时存在。',
+    'The observations conflict but a modal covers the target.', 'The count differs from yesterday without a baseline.',
+    'The overlay blocked the button. Another report says the overlay did not block the button.',
   ]) {
     const result = await diagnoseFailure({ status: 'failed', observation }, host);
     assert.equal(result.outcome, 'review', observation);
