@@ -65,6 +65,22 @@ def role_profiles(repo):
     return roles
 
 
+def read_model_reply(response, limit):
+    """Keep the UTF-8 decision budget when the provider adds metadata."""
+    raw = response.read(1_048_577)
+    require(len(raw) <= 1_048_576, "response_too_large")
+    answer = json.loads(raw.decode("utf-8"), object_pairs_hook=unique)
+    if len(raw) > limit:
+        try:
+            choice, = answer["choices"]
+            content = choice["message"]["content"]
+            require(isinstance(content, str), "invalid_choices")
+            require(len(content.encode("utf-8")) <= limit, "response_too_large")
+        except (KeyError, TypeError, ValueError):
+            raise Pending("invalid_choices") from None
+    return answer
+
+
 def request(host, path, token, data=None, *, review_call=False, model_timeout=60, deadline=None):
     # Direct TLS without environment proxies or redirects. Only review POSTs may retry a 429.
     if review_call:
@@ -86,6 +102,8 @@ def request(host, path, token, data=None, *, review_call=False, model_timeout=60
             response = conn.getresponse()
             status = response.status
             if status == 200:
+                if data:
+                    return read_model_reply(response, limit)
                 payload = response.read(limit + 1)
                 require(len(payload) <= limit, "response_too_large")
                 return json.loads(payload.decode("utf-8"), object_pairs_hook=unique)

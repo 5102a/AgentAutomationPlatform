@@ -1229,6 +1229,20 @@ class ReviewTransport(unittest.TestCase):
         return review.request("private.invalid", "/v1/chat/completions", "test-token",
                               {"model": "demo"}, review_call=True)
 
+    def test_budget_for_response_and_decision(self):
+        for size, extra, valid in ((1_048_576, "", True), (1_048_577, "", False), (0, " ", False)):
+            content = "{}".ljust(128_000) + extra
+            payload = json.dumps({"choices": [{"message": {"content": content}}]}).encode()
+            self.wire([(200, None)])
+            reply = self.connections[0].getresponse.return_value
+            reply.read.return_value = payload.ljust(size)
+            if valid:
+                self.assertEqual(self.call()["choices"][0]["message"]["content"], content)
+            else:
+                with self.assertRaisesRegex(review.Pending, "response_too_large"):
+                    self.call()
+            reply.read.assert_called_once_with(1_048_577)
+
     def test_retry_once_only_for_explicit_rate_limit(self):
         for header in (None, "0", "3", "8"):
             with self.subTest(header=header):
