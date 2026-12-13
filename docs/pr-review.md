@@ -20,7 +20,8 @@ If both roles flag the same retry on the same line, check the proposed changes t
 
 Use an inline review thread to track an issue that must block merging. A general PR comment has no resolution state. A bot summary does not require a reply when there is nothing to fix.
 
-- **Agent Review Complete** is the required review check for the current commit. The cloud job **PR Review Gate** records what both reviewers found and whether the bot published the result. A pending diagnosis cannot authorize a merge.
+- **Agent Review Complete** is the only required review check. Business CI remains mandatory.
+- The cloud job **PR Review Gate** records the two roles’ findings. After both return a verified clean result for the current base and head, publication succeeds and discussions are resolved, the job issues **Agent Review Complete**. A pending result leaves this path blocked.
 - If the cloud review cannot finish, the maintainer may submit two independent reviews of the same base, head and tree. A signed manifest binds the reports to that revision. A separate workflow verifies the changed files, merge preview, business checks and resolved threads. The original cloud result stays visible. Fix reported defects and push a new commit before requesting another review.
 - A new push needs a fresh decision. Once a revision has a verified result, use a new commit for a new review. Closing a discussion alone does not verify a fix.
 - **CI Complete** checks the actual business jobs for this run and attempt. Inspect the failing job before retrying. For a transient business CI error, rerun all jobs in the business workflow. If the base changed, update the branch and review the new revision.
@@ -53,7 +54,8 @@ GitHub Actions 发布一份汇总。两名评审各自阅读可见差异，每�
 
 需要阻断合入的问题，请开行内评审讨论。普通 PR 留言没有解决状态。机器人汇总若无待修复项，无需专门回复。
 
-- **Agent Review Complete** 是当前提交必需的评审检查。云端作业 **PR Review Gate** 记录两位评审者的发现及机器人的发布结果。待复核的结论不能放行。
+- **Agent Review Complete** 是唯一必需的评审检查。各项业务 CI 仍须通过。
+- 云端作业 **PR Review Gate** 记录两位评审者的结论。两路均对当前基线和提交给出可信的通过结论，机器人成功发布结果，全部讨论已解决后，该作业才签发 **Agent Review Complete**。待复核时，这条路径保持阻断。
 - 云端评审未能完成时，维护者可提交两份独立评审报告。两位评审者必须核对相同基线、提交和文件树。签名清单绑定两份报告，独立工作流核验实际文件、合并预览、完整业务检查及全部讨论。原云端结果保留。已指出的缺陷要先修复并推送新提交。
 - 每次推送都需要新的评审结论。已签发的提交需要重评时，请推送新提交。单独关闭讨论不能代替修复复验。
 - **CI Complete** 核对这次运行和尝试中实际完成的各项业务检查。先看失败作业。业务 CI 临时故障时，重跑该业务工作流的全部作业。如果基线已变，请更新分支并重新评审。
@@ -114,8 +116,8 @@ Request changes / 要求修改 — {阻断讨论链接、影响和复验条件 /
 Comment / 评论 — {疑问、缺少的证据或可选建议 / question, missing evidence or suggestion}
 ```
 
-只保留对应的一行和版本信息。维护者自己的改动也要独立复核。只有匹配当前 base 和 head 的可信 `clean` 结果才可自动通过 **PR Review Gate**。最终结论和依据见 **Agent Review Complete**。
-Keep the revision line and one decision. Maintainers also need independent review. Only a trusted `clean` result for the current base and head can pass **PR Review Gate** automatically. Check **Agent Review Complete** for the final result and its evidence.
+只保留对应的一行和版本信息。维护者自己的改动也要独立复核。请核对 **Agent Review Complete** 是否对应当前基线和提交，并附上检查链接。
+Keep the revision line and one decision. Maintainers also need independent review. Link to **Agent Review Complete** and confirm that it covers the current base and head.
 
 ### Inline
 
