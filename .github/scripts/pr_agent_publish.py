@@ -165,6 +165,9 @@ REASONS = {
     "model_bad_request": "模型服务未接受请求格式", "model_access_denied": "模型服务访问被拒绝",
     "output_limit": "模型输出达到上限", "missing_finish_reason": "缺少结束标记",
     "incomplete_response": "模型输出未完成", "invalid_model_json": "输出格式无效",
+    "response_too_large": "响应超过字节限制，请检查服务响应大小和评审日志",
+    "model_mismatch": "模型或推理配置不符，请核对评审配置与实际响应",
+    "invalid_choices": "响应缺少唯一有效的候选结果",
     "invalid_schema": "输出结构不符合要求", "low_confidence": "置信度不足",
     "partial_coverage": "仅审查可用文本，未覆盖的文件或路径需要单独复核",
     "coverage_mismatch": "未覆盖全部变更", "invalid_finding": "问题位置或内容未通过校验",
@@ -740,7 +743,7 @@ def issue_key(text, sources):
 def gate_decision(s, roots, verified_now, delegated, verification_complete):
     """Decide on the authenticated final view. GitHub independently requires thread resolution."""
     if s["status"] == "pending":
-        return False, "阻断 · 评审证据不足。请核对下方原因，补齐覆盖后重新评审。"
+        return False, "阻断 · 评审证据不足。请核对上述原因，处理后重新评审。"
     if s["status"] == "findings":
         return False, "阻断 · 请逐条查看行内意见，修复后在原讨论回复并推送新提交。"
     if not verification_complete:

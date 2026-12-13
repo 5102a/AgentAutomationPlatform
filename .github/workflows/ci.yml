@@ -124,7 +124,7 @@ jobs:
           exit $LASTEXITCODE
 
   ci-complete:
-    name: CI Complete
+    name: ${{ github.event_name == 'pull_request' && 'CI Complete' || 'CI summary (non-PR)' }}
     if: always() && github.event_name == 'pull_request'
     needs: [verify, windows-update]
     runs-on: ubuntu-24.04
