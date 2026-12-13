@@ -86,9 +86,9 @@ def request(host, path, token, data=None, *, review_call=False, model_timeout=60
             response = conn.getresponse()
             status = response.status
             if status == 200:
-                if data:
-                    # Permit provider metadata. model_json still caps the decision at 128,000 bytes.
-                    limit *= 8
+                if data and path.endswith("/v1/chat/completions"):
+                    # Initial review, verification and proposals share the same decision parser.
+                    limit = MODEL_ENVELOPE_BYTES
                 payload = response.read(limit + 1)
                 require(len(payload) <= limit, "response_too_large")
                 return json.loads(payload.decode("utf-8"), object_pairs_hook=unique)
@@ -384,6 +384,8 @@ def config():
     return target.netloc, path + "/chat/completions", key, roles, aliases
 
 
+MODEL_ENVELOPE_BYTES = 1_048_576
+MODEL_CONTENT_BYTES = 128_000
 REVIEW_MAX_TOKENS = 12288
 
 
@@ -431,7 +433,7 @@ def model_json(answer, expected, effort, budget=3000):
     require("content" in message, "missing_content")
     content = message.get("content")
     require(isinstance(content, str) and content.strip(), "empty_model_json")
-    require(len(content.encode("utf-8")) <= 128_000, "response_too_large")
+    require(len(content.encode("utf-8")) <= MODEL_CONTENT_BYTES, "response_too_large")
     content = content.strip()
     # One envelope is accepted. Never scan prose for an embedded object.
     fenced = re.fullmatch(r"`{3}(?:json)?\s*\n(.*)\n`{3}", content, re.S)

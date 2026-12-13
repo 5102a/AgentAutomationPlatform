@@ -1232,12 +1232,21 @@ class ReviewTransport(unittest.TestCase):
         return review.request("private.invalid", "/v1/chat/completions", "test-token",
                               {"model": "demo"}, review_call=True)
 
-    def test_bounded_provider_metadata(self):
+    def test_chat_response_limit_is_scoped_and_bounded(self):
         self.wire([(200, None)])
-        response = self.connections[0].getresponse.return_value
-        response.read.return_value = b'{"ok":true}'.ljust(1_024_000)
+        reply = self.connections[0].getresponse.return_value
+        reply.read.return_value = b'{"ok":true}'.ljust(1_048_576)
         self.assertEqual(self.call(), {"ok": True})
-        response.read.assert_called_once_with(1_024_001)
+        reply.read.assert_called_once_with(1_048_577)
+        for path, limit in (("/v1/chat/completions", 1_048_576), ("/other", 128_000)):
+            self.wire([(200, None)])
+            reply = self.connections[0].getresponse.return_value
+            reply.read.return_value = b"{}".ljust(limit + 1)
+            with patch.object(review.json, "loads") as loads:
+                with self.assertRaisesRegex(review.Pending, "response_too_large"):
+                    review.request("private.invalid", path, "test-token", {"model": "demo"})
+                loads.assert_not_called()
+            reply.read.assert_called_once_with(limit + 1)
 
     def test_retry_once_only_for_explicit_rate_limit(self):
         for header in (None, "0", "3", "8"):
