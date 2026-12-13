@@ -1,254 +1,289 @@
-name: PR agent review
-run-name: pr-review-v1-${{ github.event.pull_request.number || inputs.number }}-${{ github.event.pull_request.head.sha || github.sha }}
+name: Independent review verification
+run-name: local-review-v1-${{ fromJSON(inputs.evidence).number }}-${{ fromJSON(inputs.evidence).head }}-${{ fromJSON(inputs.evidence).base }}
 
 on:
-  pull_request_target:
-    branches: [main]
-    types: [opened, reopened, synchronize, ready_for_review]
   workflow_dispatch:
     inputs:
-      number:
-        description: Same-repository PR number for validation only
+      evidence:
+        description: Signed review manifest for one pull request
         type: string
         required: true
-      offline:
-        description: Validate the GitHub diff only, without model requests
-        type: boolean
-        default: true
+      signature:
+        description: Detached Ed25519 signature
+        type: string
+        required: true
 
 permissions:
   contents: read
   pull-requests: read
+  issues: read
+  actions: read
+  checks: write
 
 concurrency:
-  group: pr-review-v1-${{ github.event_name }}-${{ github.event.pull_request.number || inputs.number }}
-  cancel-in-progress: true
+  group: agent-review-complete-${{ fromJSON(inputs.evidence).head }}
+  cancel-in-progress: false
 
 jobs:
-  screen:
+  verify:
+    name: Verify independent review
     if: >-
-      github.repository_owner == '5102a' && github.ref == 'refs/heads/main' &&
+      github.repository == '5102a/AgentAutomationPlatform' &&
+      github.ref == 'refs/heads/ci/independent-review' &&
       github.actor == '5102a' && github.triggering_actor == '5102a' &&
-      (github.event_name == 'workflow_dispatch' ||
-       (github.event_name == 'pull_request_target' &&
-        github.event.pull_request.base.ref == 'main' &&
-        github.event.pull_request.user.login == '5102a' &&
-        github.event.pull_request.draft == false &&
-        github.event.pull_request.head.repo.fork == false &&
-        github.event.pull_request.head.repo.full_name == github.repository &&
-        !(github.repository == '5102a/personal-skills' && github.event.number == 34) &&
-        !(github.repository == '5102a/AgentAutomationPlatform' && github.event.number == 16)))
-    runs-on: ubuntu-24.04
-    timeout-minutes: 3
-    outputs:
-      eligible: ${{ steps.prepare.outputs.eligible }}
-    steps:
-      - &trusted-script
-        name: Load trusted main script at the event SHA
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha || github.sha }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          [[ "$GITHUB_API_URL" == https://api.github.com && "$GITHUB_SHA" == "$BASE_SHA" ]]
-          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
-          for file in pr_agent_review.py pr-review-roles.json; do
-            code=$(curl --disable --silent --fail --max-time 20 --noproxy '*' --proto '=https' \
-              --header "Authorization: Bearer $GITHUB_TOKEN" \
-              --header "Accept: application/vnd.github.raw+json" \
-              --output "$file" --write-out '%{http_code}' \
-              "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/contents/.github/scripts/$file?ref=$GITHUB_SHA")
-            [[ "$code" == 200 ]]
-          done
-
-      - &preflight
-        name: Bind the PR and check eligibility without model credentials
-        id: prepare
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        run: python3 -I -B pr_agent_review.py prepare
-
-      - &warn
-        name: Flag pending reviews
-        if: >-
-          !cancelled() && steps.prepare.outputs.artifact != '' &&
-          (github.job == 'review' || steps.prepare.outputs.eligible != 'true')
-        run: |
-          python3 -I -B - <<'PY'
-          import json
-          with open("review.json", encoding="utf-8") as source:
-              result = json.load(source)
-          if result["status"] == "pending":
-              print("::warning::Review pending. Check review.json and arrange local follow-up.")
-          PY
-
-      - &upload
-        name: Upload version-bound review evidence
-        if: >-
-          !cancelled() && steps.prepare.outputs.artifact != '' &&
-          (github.job == 'review' || steps.prepare.outputs.eligible != 'true')
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: ${{ steps.prepare.outputs.artifact }}
-          path: review.json
-          if-no-files-found: error
-          retention-days: 7
-
-  review:
-    needs: screen
-    if: >-
-      needs.screen.outputs.eligible == 'true' &&
-      github.repository_owner == '5102a' && github.ref == 'refs/heads/main' &&
-      github.actor == '5102a' && github.triggering_actor == '5102a' &&
-      ((github.event_name == 'workflow_dispatch' && inputs.offline == false) ||
-       (github.event_name == 'pull_request_target' &&
-        github.event.pull_request.base.ref == 'main' &&
-        github.event.pull_request.user.login == '5102a' &&
-        github.event.pull_request.draft == false &&
-        github.event.pull_request.head.repo.fork == false &&
-        github.event.pull_request.head.repo.full_name == github.repository))
-    environment:
-      name: pr-review
-      deployment: false
-    runs-on: ubuntu-24.04
-    timeout-minutes: 31
-    outputs:
-      digest: ${{ steps.evidence.outputs.digest }}
-      proofs: ${{ steps.verify.outputs.proofs }}
-    steps:
-      - *trusted-script
-      - *preflight
-      - name: Run independent correctness and project reviews
-        if: steps.prepare.outputs.eligible == 'true'
-        timeout-minutes: 12
-        env: &review-env
-          GITHUB_TOKEN: ${{ github.token }}
-          OPENDESIGN_API_KEY: ${{ secrets.OPENDESIGN_API_KEY }}
-          OPENDESIGN_BASE_URL: ${{ secrets.OPENDESIGN_BASE_URL }}
-          PR_REVIEW_STRICT_SCHEMA: ${{ vars.PR_REVIEW_STRICT_SCHEMA || 'true' }}
-          PR_REVIEW_PROPOSE: ${{ vars.PR_REVIEW_PROPOSE }}
-          PR_REVIEW_MODEL: ${{ vars.PR_REVIEW_MODEL }}
-          PR_REVIEW_EFFORT: ${{ vars.PR_REVIEW_EFFORT }}
-          PR_REVIEW_SECONDARY_MODEL: ${{ vars.PR_REVIEW_SECONDARY_MODEL }}
-          PR_REVIEW_SECONDARY_EFFORT: ${{ vars.PR_REVIEW_SECONDARY_EFFORT }}
-          PR_REVIEW_MODEL_ALIASES: ${{ vars.PR_REVIEW_MODEL_ALIASES }}
-          PR_REVIEW_PUBLISHER: ${{ vars.PR_REVIEW_PUBLISHER }}
-        run: python3 -I -B pr_agent_review.py review
-
-      - *warn
-      - *upload
-
-      - name: Bind the artifact bytes
-        id: evidence
-        if: >-
-          vars.PR_REVIEW_PUBLISHER == 'bot' && github.event_name == 'pull_request_target'
-        run: echo "digest=$(sha256sum review.json | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
-
-      - &publisher-script
-        name: Load trusted publisher at the event SHA
-        if: >-
-          vars.PR_REVIEW_PUBLISHER == 'bot' && github.event_name == 'pull_request_target'
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          [[ "$GITHUB_API_URL" == https://api.github.com && "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
-          code=$(curl --disable --silent --fail --max-time 20 --noproxy '*' --proto '=https' \
-            --header "Authorization: Bearer $GITHUB_TOKEN" \
-            --header "Accept: application/vnd.github.raw+json" \
-            --output pr_agent_publish.py --write-out '%{http_code}' \
-            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/contents/.github/scripts/pr_agent_publish.py?ref=$GITHUB_SHA")
-          [[ "$code" == 200 ]]
-
-      - name: Independently reassess previously identified defects
-        id: verify
-        if: >-
-          steps.evidence.outputs.digest != '' && steps.prepare.outputs.eligible == 'true'
-        timeout-minutes: 15
-        continue-on-error: true
-        env: *review-env
-        run: REPORT_SHA256=${{ steps.evidence.outputs.digest }} python3 -I -B pr_agent_publish.py verify
-
-  publish:
-    name: PR agent publish (bot-v1)
-    needs: review
-    outputs:
-      gate: ${{ steps.comment.outputs.gate }}
-      gate_head: ${{ steps.comment.outputs.gate_head }}
-      gate_base: ${{ steps.comment.outputs.gate_base }}
-      gate_run: ${{ steps.comment.outputs.gate_run }}
-      gate_attempt: ${{ steps.comment.outputs.gate_attempt }}
-    environment:
-      name: pr-review-publish
-      deployment: false
-    if: >-
-      vars.PR_REVIEW_PUBLISHER == 'bot' &&
-      github.repository_owner == '5102a' && github.ref == 'refs/heads/main' &&
-      github.actor == '5102a' && github.triggering_actor == '5102a' &&
-      github.event_name == 'pull_request_target' &&
-      github.event.pull_request.base.ref == 'main' &&
-      github.event.pull_request.user.login == '5102a' &&
-      github.event.pull_request.draft == false &&
-      github.event.pull_request.head.repo.fork == false &&
-      github.event.pull_request.head.repo.full_name == github.repository &&
-      !(github.repository == '5102a/personal-skills' && github.event.number == 34) &&
-      !(github.repository == '5102a/AgentAutomationPlatform' && github.event.number == 16)
-    permissions:
-      contents: read
-      pull-requests: write
-    runs-on: ubuntu-24.04
+      github.run_attempt == 1
     timeout-minutes: 6
-    steps:
-      - *trusted-script
-      - *publisher-script
-      - name: Retrieve only this run's review
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: pr-review-v1-${{ github.event.number }}-${{ github.event.pull_request.head.sha }}
-          path: evidence
-          digest-mismatch: error
-      - name: Verify the live PR and publish discussion
-        id: comment
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-          PR_REVIEW_PUBLISHER: ${{ vars.PR_REVIEW_PUBLISHER }}
-          REPORT_SHA256: ${{ needs.review.outputs.digest }}
-          FIX_PROOFS: ${{ needs.review.outputs.proofs }}
-          PR_REVIEW_SIGNING_KEY: ${{ secrets.PR_REVIEW_SIGNING_KEY }}
-        run: python3 -I -B pr_agent_publish.py publish
-
-  gate:
-    name: PR Review Gate
-    needs: [screen, review, publish]
-    # A skipped dependent job can satisfy branch protection. Always issue an explicit verdict.
-    if: ${{ always() && github.event_name == 'pull_request_target' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 2
-    permissions: {}
     steps:
-      - name: Require a clean published review for this revision
-        env:
-          SCREEN: ${{ needs.screen.result }}
-          REVIEW: ${{ needs.review.result }}
-          PUBLISH: ${{ needs.publish.result }}
-          VERDICT: ${{ needs.publish.outputs.gate }}
-          REVIEWED_HEAD: ${{ needs.publish.outputs.gate_head }}
-          REVIEWED_BASE: ${{ needs.publish.outputs.gate_base }}
-          REVIEWED_RUN: ${{ needs.publish.outputs.gate_run }}
-          REVIEWED_ATTEMPT: ${{ needs.publish.outputs.gate_attempt }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      - name: Verify and record review
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MANIFEST: ${{ inputs.evidence }}
+          SIGNATURE: ${{ inputs.signature }}
         run: |
           set -euo pipefail
-          if [[ "$SCREEN" != success || "$REVIEW" != success || "$PUBLISH" != success ||
-                "$VERDICT" != clean || "$REVIEWED_HEAD" != "$HEAD_SHA" ||
-                "$REVIEWED_BASE" != "$BASE_SHA" || "$BASE_SHA" != "$GITHUB_SHA" ||
-                "$REVIEWED_RUN" != "$GITHUB_RUN_ID" || "$REVIEWED_ATTEMPT" != "$GITHUB_RUN_ATTEMPT" ||
-                ! "$HEAD_SHA" =~ ^[0-9a-f]{40}$ || ! "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "::error::Review incomplete for this revision. Check the PR summary and run all jobs after correcting the cause."
-            exit 1
-          fi
-          echo "Both reviewers and all applicable fix checks passed for $HEAD_SHA." >> "$GITHUB_STEP_SUMMARY"
+          python3 -I - <<'PY'
+          """Never check out or execute PR contents. Read only pinned evidence and GitHub metadata."""
+          import base64, hashlib, io, json, os, re, subprocess, tempfile, time, zipfile
+          from pathlib import Path
+
+          env = os.environ
+          repo = "5102a/AgentAutomationPlatform"
+          prefix = "repos/" + repo + "/"
+          name = "Agent Review Complete"
+          business = ["Build, Harness & Tests (Node 22)","Build, Harness & Tests (Node 24)","Windows process tree and update regressions","CI Complete"]
+          controller = env["GITHUB_SHA"]
+          run_id, attempt = int(env["GITHUB_RUN_ID"]), int(env["GITHUB_RUN_ATTEMPT"])
+
+
+          def require(condition, reason):
+              if not condition:
+                  raise SystemExit("Review blocked: " + reason)
+
+
+          def digest(value):
+              return hashlib.sha256(value).hexdigest()
+
+
+          def json_hash(value):
+              return digest(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode())
+
+
+          def api(endpoint, data=None, *, binary=False):
+              args = ["gh", "api", "--hostname", "github.com", endpoint]
+              if data is not None:
+                  args += ["--method", "POST", "--input", "-"]
+              result = subprocess.run(args, input=json.dumps(data).encode() if data is not None else b"",
+                                      stdout=subprocess.PIPE, timeout=30, check=True).stdout
+              return result if binary else json.loads(result)
+
+
+          def get(path):
+              return api(prefix + path)
+
+
+          def items(path, key=None):
+              values = get(path + ("&" if "?" in path else "?") + "per_page=100")
+              if key:
+                  require(len(values[key]) == values["total_count"], "incomplete " + key)
+                  values = values[key]
+              require(isinstance(values, list) and len(values) < 100, "pagination")
+              return values
+
+
+          def verify_signature():
+              message = env["MANIFEST"].encode()
+              require(0 < len(message) <= 24000, "manifest size")
+              with tempfile.TemporaryDirectory() as tmp:
+                  key, sig, msg = [Path(tmp) / f for f in ("key", "signature", "input")]
+                  key.write_bytes(base64.b64decode("MCowBQYDK2VwAyEA5vqFN7BeF7AO9k4MLI2y71mkqdJOG04MWR3TmDmKumQ=", validate=True))
+                  sig.write_bytes(base64.b64decode(env["SIGNATURE"], validate=True))
+                  msg.write_bytes(message)
+                  subprocess.run(["openssl", "pkeyutl", "-verify", "-pubin", "-keyform", "DER", "-inkey",
+                                  str(key), "-rawin", "-in", str(msg), "-sigfile", str(sig)], check=True, timeout=10)
+              return json.loads(message)
+
+
+          e = verify_signature()
+          n, head, base, tree = (e[k] for k in ("number", "head", "base", "tree"))
+          pr = f"pulls/{n}"
+          require(e["version"] == 1 and e["repo"] == repo == env["GITHUB_REPOSITORY"]
+                  and e["controller"] == controller and env["GITHUB_REF"] == "refs/heads/ci/independent-review"
+                  and env["GITHUB_ACTOR"] == "5102a" and attempt == 1
+                  and type(n) is int and n > 0 and -60 <= time.time() - e["issued"] <= 1200
+                  and all(re.fullmatch("[a-f0-9]{40}", v) for v in (head, base, tree, e["preview"])),
+                  "identity, freshness or revision")
+          reviews = e["reviews"]
+          require(len(reviews) == 2 and len({v["reviewer"] for v in reviews}) == 2
+                  and len({v["report"] for v in reviews}) == 2 and len({v["role"] for v in reviews}) == 2,
+                  "two independent reviewers required")
+          for v in reviews:
+              require(v["head"] == head and v["base"] == base and v["tree"] == tree
+                      and v["decision"] == "CLEAN" and v["complete"] is True
+                      and re.fullmatch("[a-f0-9]{64}", v["report"])
+                      and all(re.fullmatch("[a-z][a-z0-9_-]{1,45}", v[k]) for k in ("reviewer", "role")),
+                      "incomplete independent report")
+          require(re.fullmatch("[0-9a-f]{64}", e["material"]) and e["issues_verified"] is True,
+                  "material or cloud findings")
+          cloud, ci = e["cloud"], e["ci"]
+          expected = sorted(business + [e["required_review"]])
+          require(e["required_review"] in ("PR Review Gate", name) and controller != head, "controller source")
+
+
+          def check_refs():
+              p = get(pr)
+              auto = p["auto_merge"]
+              require(p["state"] == "open" and not p["draft"] and not p["merged"]
+                      and p["user"]["login"] == "5102a" and p["user"]["id"] == 49052946
+                      and p["head"]["repo"]["full_name"] == repo == p["base"]["repo"]["full_name"]
+                      and p["base"]["ref"] == "main" and p["base"]["sha"] == base
+                      and p["head"]["sha"] == head and p["head"]["ref"] == e["branch"]
+                      and p["mergeable"] is True and p["merge_commit_sha"] == e["preview"]
+                      and p["changed_files"] == e["count"] and p["comments"] == 1
+                      and auto and auto["merge_method"] == "squash"
+                      and (auto["enabled_by"]["login"], auto["enabled_by"]["id"])
+                      in (("5102a", 49052946), ("github-actions[bot]", 41898282)), "PR or native merge intent")
+              main = get("branches/main")
+              policy = main["protection"]["required_status_checks"]
+              require(main["commit"]["sha"] == base and main["protected"] is True
+                      and main["protection"]["enabled"] is True and policy["enforcement_level"] == "everyone"
+                      and sorted(policy["contexts"]) == expected
+                      and sorted((r["context"], r["app_id"]) for r in policy["checks"]) == [(k, 15368) for k in expected],
+                      "main branch requirements")
+              rules = get("rules/branches/main")
+              by_type = {r["type"]: r.get("parameters", {}) for r in rules}
+              require(len(rules) == 4 and set(by_type) == {"pull_request", "required_status_checks", "deletion", "non_fast_forward"}
+                      and all(row["ruleset_id"] == 29399368 and row["ruleset_source"] == repo for row in rules)
+                      and by_type["pull_request"]["required_review_thread_resolution"] is True
+                      and by_type["pull_request"]["required_approving_review_count"] == 0
+                      and by_type["required_status_checks"]["strict_required_status_checks_policy"] is True
+                      and sorted((r["context"], r["integration_id"]) for r in by_type["required_status_checks"]["required_status_checks"])
+                      == [(k, 15368) for k in expected], "effective main rules")
+
+
+          def check_material():
+              candidate = get("git/commits/" + head)
+              preview = get("git/commits/" + e["preview"])
+              require(candidate["tree"]["sha"] == tree == preview["tree"]["sha"]
+                      and [p["sha"] for p in preview["parents"]] == [base, head], "integration tree")
+              files = [[x["filename"], x["sha"], x["status"], x.get("previous_filename"),
+                        x["additions"], x["deletions"]] for x in items(pr + "/files")]
+              require(0 < len(files) == e["count"] and json_hash(sorted(files)) == e["files"], "changed files")
+
+
+          def check_discussion():
+              query = """query($name:String!, $n:Int!) {
+                repository(owner:"5102a",name:$name) {
+                  pullRequest(number:$n) {
+                    headRefOid baseRefOid reviewDecision
+                    reviewThreads(first:100){totalCount pageInfo{hasNextPage} nodes{id isResolved}}
+                  }
+                }
+              }"""
+              res = api("graphql", {"query": query, "variables": {"name": repo.split("/")[1], "n": n}})
+              require(not res.get("errors"), "discussion API")
+              status = res["data"]["repository"]["pullRequest"]
+              rows = status["reviewThreads"]
+              require(status["headRefOid"] == head and status["baseRefOid"] == base
+                      and status["reviewDecision"] not in ("CHANGES_REQUESTED", "REVIEW_REQUIRED")
+                      and not rows["pageInfo"]["hasNextPage"] and rows["totalCount"] == len(rows["nodes"])
+                      and all(row["isResolved"] is True for row in rows["nodes"])
+                      and sorted(t["id"] for t in rows["nodes"]) == e["threads"], "open or unverified discussion")
+              comments = items(f"issues/{n}/comments")
+              require(len(comments) == 1 and comments[0]["user"]["id"] == 41898282
+                      and comments[0]["user"]["login"] == "github-actions[bot]"
+                      and digest(comments[0]["body"].encode()) == e["summary"], "topic changed")
+              rows = items(pr + "/reviews")
+              require(all(r["state"] not in ("CHANGES_REQUESTED", "PENDING") for r in rows)
+                      and json_hash([[r["id"], r["state"], r["commit_id"], digest((r["body"] or "").encode())]
+                                     for r in rows]) == e["review_history"], "review history changed")
+
+
+          def check_runs():
+              runs = items("actions/runs?head_sha=" + head, "workflow_runs")
+              statuses = items(f"commits/{head}/status", "statuses")
+              require(not statuses, "unexpected legacy status")
+              check_rows = items(f"commits/{head}/check-runs", "check_runs")
+              actual = {r["name"]: r for r in check_rows}
+              gates = ["screen", "review", "PR agent publish (bot-v1)", "PR Review Gate"]
+              require(len(actual) == len(check_rows) and sorted(actual) == sorted(business + gates),
+                      "missing, extra or duplicate checks")
+              for ref, event, path, jobs in [
+                      (ci, "pull_request", ".github/workflows/ci.yml", business),
+                      (cloud, "pull_request_target", ".github/workflows/pr-agent-review.yml", gates)]:
+                  candidates = [r for r in runs if r["event"] == event]
+                  require(candidates, "run not found")
+                  r = max(candidates, key=lambda row: row["id"])
+                  require(r["id"] == ref["id"] and r["run_attempt"] == ref["attempt"]
+                          and r["path"] == path and r["head_sha"] == head and r["head_branch"] == e["branch"]
+                          and r["head_repository"]["full_name"] == repo and r["status"] == "completed"
+                          and r["actor"]["login"] == r["triggering_actor"]["login"] == "5102a"
+                          and r["conclusion"] == ref["result"] and r["conclusion"] in ("success", "failure")
+                          and (event != "pull_request" or r["conclusion"] == "success")
+                          and len(r["pull_requests"]) == 1
+                          and [(p["number"], p["base"]["sha"], p["head"]["sha"]) for p in r["pull_requests"]] == [(n, base, head)],
+                          "wrong revision, actor, run or attempt")
+                  executed = items(f"actions/runs/{r['id']}/attempts/{r['run_attempt']}/jobs", "jobs")
+                  require(sorted(j["name"] for j in executed) == sorted(jobs), "unexpected workflow jobs")
+                  for job in executed:
+                      row = actual[job["name"]]
+                      conclusion = r["conclusion"] if job["name"] == "PR Review Gate" else "success"
+                      require(row["status"] == job["status"] == "completed"
+                              and row["conclusion"] == job["conclusion"] == conclusion
+                              and row["head_sha"] == job["head_sha"] == head
+                              and row["app"]["id"] == 15368 and row["id"] == job["id"]
+                              and row["check_suite"]["id"] == r["check_suite_id"], "check provenance or result")
+
+
+          def check_artifact():
+              artifacts = items(f"actions/runs/{cloud['id']}/artifacts", "artifacts")
+              selected = [r for r in artifacts if r["id"] == cloud["artifact"]]
+              require(len(selected) == 1, "cloud artifact missing")
+              row = selected[0]
+              require(row["name"] == f"pr-review-v1-{n}-{head}" and not row["expired"]
+                      and row["workflow_run"]["id"] == cloud["id"] and row["workflow_run"]["head_sha"] == head
+                      and 0 < row["size_in_bytes"] <= 262144, "cloud artifact provenance")
+              raw = api(prefix + f"actions/artifacts/{row['id']}/zip", binary=True)
+              require("sha256:" + digest(raw) == row["digest"] == cloud["digest"], "archive digest")
+              with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                  require(z.namelist() == ["review.json"] and z.infolist()[0].file_size <= 262144, "archive members")
+                  report = json.loads(z.read("review.json"))
+              require(report["repo"] == repo and report["number"] == n and report["head"] == head
+                      and report["base"] == base and report["run_id"] == cloud["id"]
+                      and report["run_attempt"] == cloud["attempt"]
+                      and report["status"] == cloud["status"] and report["status"] in ("pending", "clean")
+                      and report["findings"] == [] and report.get("reason") == cloud["reason"]
+                      and all(row.get("indices") == [] and row["status"] in ("pending", "clean")
+                              for row in report.get("role_results", [])), "unresolved cloud finding")
+
+
+          check_refs()
+          check_material()
+          check_runs()
+          check_artifact()
+          check_discussion()
+          check_runs()
+          check_refs()
+          check_discussion()
+          require(time.time() - e["issued"] <= 1200, "expired evidence")
+          external = f"local-v1:{n}:{head}:{base}:{run_id}:{attempt}"
+          url = f"https://github.com/{repo}/actions/runs/{run_id}/attempts/{attempt}"
+          summary = [
+              f"Independent fallback for #{n}, head `{head}`, base `{base}`.",
+              f"Cloud run {cloud['id']} reported {cloud['status']}. No live findings. Its original result is preserved.",
+              f"All {len(business)} business checks passed on run {ci['id']}. No unresolved threads.",
+              f"Verified {e['count']} files and integration tree {tree}. Material SHA-256 {e['material']}.",
+          ] + [f"{r['reviewer']} ({r['role']}), CLEAN, report SHA-256 {r['report']}." for r in reviews]
+          text = "\n\n".join(summary)
+          with open(env["GITHUB_STEP_SUMMARY"], "a") as f:
+              print(text, file=f)
+          record = {"name": name, "head_sha": head, "external_id": external,
+                    "details_url": url, "status": "completed", "conclusion": "success",
+                    "output": {"title": "Two independent reviews verified", "summary": text}}
+          saved = api(prefix + "check-runs", record)
+          for row in (saved, get("check-runs/" + str(saved["id"]))):
+              require(row["app"]["id"] == 15368 and all(row[k] == v for k, v in record.items() if k != "output"),
+                      "check response mismatch")
+          print(external)
+          PY
