@@ -156,7 +156,7 @@ function formatTraceShowText(detail: Record<string, unknown>, showEvents: boolea
 }
 
 const TRACE_ALLOWED_FLAGS: Readonly<Record<string, readonly string[]>> = {
-  suggest: ['sample', 'mode'],
+  suggest: ['sample', 'mode', 'receipt'],
   runtime: ['component', 'kind', 'limit'],
   show: ['source', 'id', 'tree', 'events', 'limit'],
   list: ['source', 'tool', 'status', 'aap-version', 'operation', 'recipe', 'anomaly', 'limit'],
@@ -182,12 +182,16 @@ export async function runTraceCommand(
   assertAllowedFlags(args, allowed, `aap trace ${sub}`);
   if (sub === 'suggest') {
     const file = flagString(args, 'sample');
-    const mode = flagEnum(args, 'mode', ['rules', 'prepare', 'system-one'] as const) ?? 'rules';
-    if (!file || rest.length) throw new CliUsageError('用法：aap trace suggest --sample <file> [--mode rules|prepare|system-one] [--json]');
+    const mode = flagEnum(args, 'mode', ['rules', 'prepare', 'system-one', 'replay'] as const) ?? 'rules';
+    const receipt = flagString(args, 'receipt');
+    if (!file || rest.length || (mode === 'replay' ? !receipt : receipt !== undefined)
+      || Array.isArray(args.flags.receipt)) {
+      throw new CliUsageError('用法：aap trace suggest --sample <file> [--mode rules|prepare|system-one|replay] [--receipt <file>] [--json]（仅 replay 必须提供 --receipt）');
+    }
     const { previewFile } = await loadSharedModule<{
-      previewFile(file: string, mode: string, chooseOne?: ChooseOne): Promise<unknown>;
+      previewFile(file: string, mode: string, chooseOne?: ChooseOne, receipt?: string): Promise<unknown>;
     }>('trace-suggestion.mjs', ctx.env);
-    emitResult(ctx, await previewFile(file, mode, chooseOne));
+    emitResult(ctx, await previewFile(file, mode, chooseOne, receipt));
     return;
   }
   const engine = await getEngine(ctx.env);

@@ -396,6 +396,9 @@ test('trace suggestions keep negation, uncertainty and explicit missing evidence
     'The modal may block the button.', 'No layer blocked the click.', 'Not enough evidence.',
     'The dialog cannot block the button.', 'The banner can’t cover the button.', 'A modal can not intercept a click.',
     'The actual value does not differ from the expected value.', '未发现实际值与预期不符。',
+    '浮层挡住按钮，但两份记录互相矛盾。', '实际值不同，缺少独立期望基准。', '多个原因同时存在。',
+    'The observations conflict but a modal covers the target.', 'The count differs from yesterday without a baseline.',
+    'The overlay blocked the button. Another report says the overlay did not block the button.',
   ]) {
     const result = await diagnoseFailure({ status: 'failed', observation }, host);
     assert.equal(result.outcome, 'review', observation);

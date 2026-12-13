@@ -107,7 +107,7 @@ export const DOMAIN_HELP: Readonly<Record<string, string>> = {
   aap trace list [--source all|hub|browser|desktop] [--aap-version <ver>] [--tool <name>] [--status ok|failed|blocked] [--operation <id>] [--recipe <name>] [--anomaly <tag>] [--limit N] [--json]
   aap trace show <traceId> [--source all|hub|browser|desktop] [--tree] [--events] [--limit N] [--json]
   aap trace analyze [--source all|hub|browser|desktop] [--aap-version <ver>] [--tool <name>] [--by-version] [--days N] [--since <Nh|Nd>] [--compare <vA>..<vB>] [--include-localhost] [--json]
-  aap trace suggest --sample <file> [--mode rules|prepare|system-one] [--json]  默认离线，外发需宿主注入已授权客户端
+  aap trace suggest --sample <file> [--mode rules|prepare|system-one|replay] [--receipt <file>] [--json]  默认离线，replay 须提供本地回执，外发需宿主注入已授权客户端
   aap trace runtime [--component <name>] [--kind <name>] [--limit N] [--json]
 
 说明：
