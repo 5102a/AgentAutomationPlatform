@@ -988,11 +988,15 @@ class Publication(unittest.TestCase):
             ("model_rate_limited", "限流"), ("model_service_error", "服务暂时不可用"),
             ("model_bad_request", "请求格式"), ("model_access_denied", "访问被拒绝"),
             ("model_http", "模型服务请求失败"),
+            ("response_too_large", "响应超过字节限制"), ("model_mismatch", "模型或推理配置不符"),
+            ("invalid_choices", "响应缺少唯一有效的候选结果"),
         )):
             s = dict(report(run=77+i, status="pending"), reason=reason)
             self.publish(s)
             body = self.rows["summary"][0]["body"]
             self.assertIn(message, body)
+            self.assertIn("请核对上述原因", body)
+            self.assertLess(body.index(message), body.index("请核对上述原因"))
             self.assertNotIn(reason, body)
         self.assertFalse(self.rows["inline"])
 
@@ -1510,7 +1514,7 @@ class Publication(unittest.TestCase):
 
         path = Path(__file__).resolve().parents[1] / "workflows/pr-agent-review.yml"
         gate = path.read_text(encoding="utf-8").split("\n  gate:\n")[1]
-        script = dedent(gate.split("        run: |\n")[1])
+        script = dedent(gate.split("        run: |\n", 1)[1].split("\n      - name:", 1)[0])
         self.assertNotIn("$" + "{{", script)
         bash = r"C:\Program Files\Git\bin\bash.exe" if os.name == "nt" else "/bin/bash"
         with tempfile.TemporaryDirectory() as directory:
@@ -1542,10 +1546,49 @@ class Publication(unittest.TestCase):
         text = (Path(__file__).resolve().parents[1] / "workflows/pr-agent-review.yml").read_text(encoding="utf-8")
         readonly, publish = text.split("\n  publish:\n")
         publish, gate = publish.split("\n  gate:\n")
-        self.assertIn("name: PR Review Gate", gate)
+        gate_name = gate.split("name: ", 1)[1].splitlines()[0]
+        self.assertEqual(gate_name, "${{ github.event_name == 'pull_request_target' && 'PR Review Gate' || 'Manual review validation' }}")
+        self.assertNotEqual(gate_name.split("|| '", 1)[1].split("'")[0], "PR Review Gate")
         self.assertIn("needs: [screen, review, publish]", gate)
+        self.assertEqual(text.count("      - &unsigned-head"), 1)
+        self.assertEqual(text.count("      - *unsigned-head"), 3)
+        self.assertIn("check_name=Agent%20Review%20Complete&filter=all", readonly)
+        self.assertIn("Push a new commit", readonly)
+        self.assertIn("      - *unsigned-head\n      - *trusted-script", publish)
+        self.assertIn("      - *unsigned-head\n      - name: Require a clean", gate)
         self.assertIn("always() && github.event_name == 'pull_request_target'", gate)
-        self.assertIn("permissions: {}", gate)
+        self.assertIn("    permissions:\n      actions: read\n      checks: write\n      contents: write\n      pull-requests: write\n    steps:", gate)
+        self.assertEqual(gate.count("permissions:"), 1)
+        verdict, native = gate.split("      - name: Arm and verify native squash auto-merge")
+        self.assertNotIn("github.token", verdict)
+        self.assertIn("PR_GATE_AUTH: ${{ github.token }}", native)
+        self.assertIn("expectedHeadOid: $head", native)
+        self.assertIn('dict(__typename="Bot", login="github-actions", botId=41898282)', native)
+        self.assertIn('dict(__typename="User", login=owner, userId=49052946)', native)
+        self.assertNotIn("branchProtectionRule", native)
+        self.assertNotIn("branches/main/protection", native)
+        self.assertIn('api(f"repos/{repo}/branches/main")', native)
+        self.assertIn('api(f"repos/{repo}/rules/branches/main")', native)
+        self.assertRegex(native, r"(?m)^ +MAIN_RULESET_ID = [1-9][0-9]*$")
+        self.assertIn("ruleset_id=MAIN_RULESET_ID", native)
+        self.assertIn("ACTIONS_APP_ID = 15368", native)
+        self.assertIn('checks("app_id")', native)
+        self.assertIn('checks("integration_id")', native)
+        self.assertIn("dismiss_stale_reviews_on_push=True", native)
+        self.assertIn("do_not_enforce_on_create=False", native)
+        self.assertIn("canonical(active) == canonical(expected)", native)
+        self.assertIn("mergeMethod: SQUASH", native)
+        self.assertIn('summary = "Agent Review Complete"', native)
+        self.assertNotIn("Agent Review Complete", gate_name)
+        self.assertIn("reviewThreads(first: 100)", native)
+        self.assertIn('thread["isResolved"] is not True', native)
+        self.assertIn('row["app"]["id"] == ACTIONS_APP_ID', native)
+        self.assertIn('row["head_sha"] == head["sha"]', native)
+        self.assertIn('row["conclusion"] == "success"', native)
+        self.assertIn('row["external_id"] == receipt', native)
+        self.assertIn("""row["details_url"] in (details, f"https://github.com/{repo}/runs/{row['id']}")""", native)
+        self.assertLess(native.index("Native squash auto-merge was not confirmed"), native.index("check_id = publish_check(prior)"))
+        self.assertNotIn("mergePullRequest(", native)
         self.assertNotIn("secrets.", gate)
         for key in ("gate", "gate_head", "gate_base", "gate_run", "gate_attempt"):
             self.assertIn("steps.comment.outputs." + key, publish)

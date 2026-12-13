@@ -17,6 +17,8 @@ on:
         default: true
 
 permissions:
+  actions: read
+  checks: read
   contents: read
   pull-requests: read
 
@@ -43,6 +45,67 @@ jobs:
     outputs:
       eligible: ${{ steps.prepare.outputs.eligible }}
     steps:
+      - &unsigned-head
+        name: Stop before reviewing a head with an existing approval check
+        if: github.event_name == 'pull_request_target'
+        env:
+          PR_GUARD_AUTH: ${{ github.token }}
+        run: |
+          python3 -I -B - <<'PY'
+          import json, os, re, subprocess
+
+          env = os.environ
+          env["GH_TOKEN"] = env.pop("PR_GUARD_AUTH")
+          repo = env["GITHUB_REPOSITORY"]
+          with open(env["GITHUB_EVENT_PATH"], encoding="utf-8") as source:
+              pr = json.load(source)["pull_request"]
+          head, base = pr["head"]["sha"], pr["base"]["sha"]
+
+          def read(route):
+              reply = subprocess.run(["gh", "api", f"repos/{repo}/{route}"], timeout=12, capture_output=True)
+              if reply.returncode:
+                  raise SystemExit("Cannot verify prior review checks. Reconcile before retrying.")
+              return json.loads(reply.stdout)
+
+          def issued(check):
+              link = re.fullmatch(r"(cloud-v1|local-v1):([1-9][0-9]*):([0-9a-f]{40}):([0-9a-f]{40}):"
+                                  r"([1-9][0-9]*):([1-9][0-9]*)", check["external_id"])
+              root = f"https://github.com/{repo}"
+              if not (link and link.groups()[1:4] == (str(pr["number"]), head, base)
+                      and type(check["id"]) is int and check["id"] > 0 and check["head_sha"] == head
+                      and check["app"]["id"] == 15368 and check["app"]["slug"] == "github-actions"
+                      and check["status"] == "completed" and check["conclusion"] == "success"
+                      and check["details_url"] in (f"{root}/runs/{check['id']}",
+                          f"{root}/actions/runs/{link[5]}/attempts/{link[6]}")):
+                  return False
+              # The standalone check can appear in an unrelated workflow's jobs.
+              run = read(f"actions/runs/{link[5]}/attempts/{link[6]}")
+              if not (run["id"] == int(link[5]) and run["run_attempt"] == int(link[6])
+                      and run["repository"]["full_name"] == run["head_repository"]["full_name"] == repo
+                      and run["actor"]["login"] == run["triggering_actor"]["login"] == "5102a"):
+                  return False
+              if link[1] == "cloud-v1":
+                  return (run["event"] == "pull_request_target" and run["head_sha"] == head
+                          and run["head_branch"] == pr["head"]["ref"]
+                          and run["path"] == ".github/workflows/pr-agent-review.yml"
+                          and run["display_title"] == f"pr-review-v1-{pr['number']}-{head}")
+              # Historical bootstrap receipts also freeze a head. This never grants merge authority.
+              return (run["event"] == "workflow_dispatch" and link[6] == "1"
+                      and run["path"] == ".github/workflows/independent-review.yml"
+                      and run["display_title"] == f"local-review-v1-{pr['number']}-{head}-{base}"
+                      and ((run["head_branch"] == "main" and run["head_sha"] == base)
+                           or run["head_branch"] == "ci/independent-review"))
+
+          page = read(f"commits/{head}/check-runs?check_name=Agent%20Review%20Complete&filter=all&per_page=100")
+          rows = page["check_runs"]
+          if type(rows) is not list or type(page["total_count"]) is not int or page["total_count"] != len(rows):
+              raise SystemExit("Incomplete review check history.")
+          if rows:
+              if len(rows) == 1 and rows[0]["name"] == "Agent Review Complete" and issued(rows[0]):
+                  raise SystemExit("Agent Review Complete already succeeded. Push a new commit to request another review.")
+              raise SystemExit("Conflicting review check. Reconcile it and push a new commit before reviewing.")
+          PY
+
       - &trusted-script
         name: Load trusted main script at the event SHA
         env:
@@ -117,6 +180,7 @@ jobs:
       digest: ${{ steps.evidence.outputs.digest }}
       proofs: ${{ steps.verify.outputs.proofs }}
     steps:
+      - *unsigned-head
       - *trusted-script
       - *preflight
       - name: Run independent correctness and project reviews
@@ -195,12 +259,18 @@ jobs:
       github.event.pull_request.head.repo.full_name == github.repository &&
       !(github.repository == '5102a/personal-skills' && github.event.number == 34) &&
       !(github.repository == '5102a/AgentAutomationPlatform' && github.event.number == 16)
+    concurrency:
+      group: agent-review-complete-${{ github.event.pull_request.head.sha || github.run_id }}
+      cancel-in-progress: false
     permissions:
+      actions: read
+      checks: read
       contents: read
       pull-requests: write
     runs-on: ubuntu-24.04
     timeout-minutes: 6
     steps:
+      - *unsigned-head
       - *trusted-script
       - *publisher-script
       - name: Retrieve only this run's review
@@ -220,14 +290,22 @@ jobs:
         run: python3 -I -B pr_agent_publish.py publish
 
   gate:
-    name: PR Review Gate
+    name: ${{ github.event_name == 'pull_request_target' && 'PR Review Gate' || 'Manual review validation' }}
     needs: [screen, review, publish]
     # A skipped dependent job can satisfy branch protection. Always issue an explicit verdict.
     if: ${{ always() && github.event_name == 'pull_request_target' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 2
-    permissions: {}
+    timeout-minutes: 4
+    concurrency:
+      group: agent-review-complete-${{ github.event.pull_request.head.sha || github.run_id }}
+      cancel-in-progress: false
+    permissions:
+      actions: read
+      checks: write
+      contents: write
+      pull-requests: write
     steps:
+      - *unsigned-head
       - name: Require a clean published review for this revision
         env:
           SCREEN: ${{ needs.screen.result }}
@@ -252,3 +330,201 @@ jobs:
             exit 1
           fi
           echo "Both reviewers and all applicable fix checks passed for $HEAD_SHA." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Arm and verify native squash auto-merge
+        env:
+          PR_GATE_AUTH: ${{ github.token }}
+        run: |
+          python3 -I -B - <<'PY'
+          import json, os, subprocess
+
+          env = os.environ
+          env["GH_TOKEN"] = env.pop("PR_GATE_AUTH")
+          repo = env["GITHUB_REPOSITORY"]
+          with open(env["GITHUB_EVENT_PATH"], encoding="utf-8") as source:
+              event = json.load(source)
+          pr = event["pull_request"]
+          head, base = pr["head"], pr["base"]
+          owner = "5102a"
+          if not (env["GITHUB_EVENT_NAME"] == "pull_request_target" and env["GITHUB_REF"] == "refs/heads/main"
+                  and env["GITHUB_ACTOR"] == env["GITHUB_TRIGGERING_ACTOR"] == pr["user"]["login"] == owner
+                  and repo.startswith(owner + "/") and repo == head["repo"]["full_name"] == base["repo"]["full_name"]
+                  and head["repo"]["fork"] is False and base["ref"] == "main" and base["sha"] == env["GITHUB_SHA"]
+                  and pr["draft"] is False and pr["state"] == "open" and pr["number"] == event["number"]
+                  and event["action"] in ("opened", "reopened", "synchronize", "ready_for_review")):
+              raise SystemExit("Untrusted pull request context.")
+
+          def api(path, query=None, *, body=None, **variables):
+              args = ["gh", "api", path]
+              payload = None
+              if query:
+                  args += ["--input", "-"]
+                  payload = json.dumps(dict(query=query, variables=variables))
+              elif body is not None:
+                  args += ["--method", "POST", "--input", "-"]
+                  payload = json.dumps(body)
+              result = subprocess.run(args, input=payload, text=True, capture_output=True, timeout=12)
+              if result.returncode:
+                  raise ValueError
+              data = json.loads(result.stdout)
+              if isinstance(data, dict) and data.get("errors"):
+                  raise ValueError
+              return data
+
+          maintainer = dict(__typename="User", login=owner, userId=49052946)
+          actions = dict(__typename="Bot", login="github-actions", botId=41898282)
+          MAIN_RULESET_ID = 29399368
+          ACTIONS_APP_ID = 15368
+          summary = "Agent Review Complete"
+          run_id, attempt = env["GITHUB_RUN_ID"], env["GITHUB_RUN_ATTEMPT"]
+          receipt = f"cloud-v1:{pr['number']}:{head['sha']}:{base['sha']}:{run_id}:{attempt}"
+          details = f"https://github.com/{repo}/actions/runs/{run_id}/attempts/{attempt}"
+          required = {
+              "Build, Harness & Tests (Node 22)",
+              "Build, Harness & Tests (Node 24)",
+              "Windows process tree and update regressions",
+              "CI Complete",
+              summary,
+          }
+
+          def checks(field):
+              return [{"context": name, field: ACTIONS_APP_ID} for name in sorted(required)]
+
+          def canonical(rows):
+              for row in rows:
+                  if row["type"] == "pull_request":
+                      row["parameters"]["allowed_merge_methods"].sort()
+                  if row["type"] == "required_status_checks":
+                      row["parameters"]["required_status_checks"].sort(key=lambda item: item["context"])
+              return json.dumps(sorted(rows, key=lambda row: row["type"]), sort_keys=True)
+
+          def protected():
+              branch = api(f"repos/{repo}/branches/main")
+              protection = branch["protection"]
+              policy = protection["required_status_checks"]
+              actual = sorted(policy["checks"], key=lambda item: item["context"])
+              if not (branch["name"] == "main" and branch["commit"]["sha"] == base["sha"]
+                      and branch["protected"] is True and protection["enabled"] is True
+                      and policy["enforcement_level"] == "everyone"
+                      and json.dumps(actual, sort_keys=True) == json.dumps(checks("app_id"), sort_keys=True)):
+                  return False
+              approved = [
+                  dict(type="deletion"), dict(type="non_fast_forward"),
+                  dict(type="pull_request", parameters=dict(
+                      allowed_merge_methods=["merge", "squash", "rebase"], dismiss_stale_reviews_on_push=True,
+                      require_code_owner_review=False, require_extra_approval_for_unattributed_changes=True,
+                      require_last_push_approval=False, required_approving_review_count=0,
+                      required_review_thread_resolution=True, required_reviewers=[])),
+                  dict(type="required_status_checks", parameters=dict(
+                      do_not_enforce_on_create=False, strict_required_status_checks_policy=True,
+                      required_status_checks=checks("integration_id"))),
+              ]
+              expected = [dict(row, ruleset_id=MAIN_RULESET_ID, ruleset_source=repo,
+                               ruleset_source_type="Repository") for row in approved]
+              active = api(f"repos/{repo}/rules/branches/main")
+              return type(active) is list and len(active) == len(expected) and canonical(active) == canonical(expected)
+
+          def current():
+              page = api(f"repos/{repo}/actions/workflows/pr-agent-review.yml/runs"
+                         f"?event=pull_request_target&head_sha={head['sha']}&per_page=100")
+              runs = page["workflow_runs"]
+              run = max(runs, key=lambda row: row["run_number"])
+              if not (len(runs) == page["total_count"] and run["id"] == int(env["GITHUB_RUN_ID"])
+                      and run["run_number"] == int(env["GITHUB_RUN_NUMBER"]) and run["status"] == "in_progress"
+                      and run["run_attempt"] == int(env["GITHUB_RUN_ATTEMPT"]) and run["head_branch"] == head["ref"]
+                      and run["actor"]["login"] == run["triggering_actor"]["login"] == owner
+                      and run["repository"]["full_name"] == run["head_repository"]["full_name"] == repo
+                      and run["event"] == "pull_request_target" and run["path"] == ".github/workflows/pr-agent-review.yml"
+                      and run["head_sha"] == head["sha"] and run["display_title"] == f"pr-review-v1-{pr['number']}-{head['sha']}"):
+                  raise SystemExit("Stale review run.")
+              if not protected():
+                  raise SystemExit("Main branch protection or required rules are missing or changed.")
+              live = api("graphql", """query($id: ID!) { node(id: $id) { ... on PullRequest {
+                id number state isDraft author { ...Identity } headRepository { nameWithOwner isFork }
+                headRefName headRefOid baseRefName baseRefOid
+                baseRepository { nameWithOwner }
+                reviewDecision
+                reviewThreads(first: 100) { totalCount pageInfo { hasNextPage } nodes { isResolved } }
+                autoMergeRequest { enabledBy { ...Identity } mergeMethod }
+              } } }
+              fragment Identity on Actor {
+                __typename login ... on User { userId: databaseId } ... on Bot { botId: databaseId }
+              }""", id=pr["node_id"])["data"]["node"]
+              if not (live["id"] == pr["node_id"] and live["number"] == pr["number"] and live["author"] == maintainer
+                      and live["state"] == "OPEN" and live["isDraft"] is False and live["headRepository"]["isFork"] is False
+                      and live["headRepository"]["nameWithOwner"] == live["baseRepository"]["nameWithOwner"] == repo
+                      and live["baseRefName"] == "main" and live["baseRefOid"] == base["sha"]
+                      and live["headRefName"] == head["ref"] and live["headRefOid"] == head["sha"]):
+                  raise SystemExit("Pull request changed.")
+              threads = live["reviewThreads"]
+              if (live["reviewDecision"] not in (None, "APPROVED") or type(threads["nodes"]) is not list
+                      or threads["pageInfo"]["hasNextPage"] is not False
+                      or type(threads["totalCount"]) is not int or threads["totalCount"] != len(threads["nodes"])
+                      or any(thread["isResolved"] is not True for thread in threads["nodes"])):
+                  raise SystemExit("Review discussions are unresolved or incomplete. Resolve and rerun all jobs.")
+              request = live["autoMergeRequest"]
+              if request is not None and (request["mergeMethod"] != "SQUASH"
+                      or request["enabledBy"] not in (maintainer, actions)):
+                  raise SystemExit("Unexpected existing auto-merge request.")
+              return request
+
+          def verify(row):
+              if not (type(row["id"]) is int and row["id"] > 0 and row["name"] == summary
+                      and row["head_sha"] == head["sha"]
+                      and type(row["app"]["id"]) is int and row["app"]["id"] == ACTIONS_APP_ID
+                      and row["status"] == "completed" and row["conclusion"] == "success"
+                      and row["external_id"] == receipt
+                      and row["details_url"] in (details, f"https://github.com/{repo}/runs/{row['id']}")):
+                  raise SystemExit("Unexpected review check. Do not overwrite or reuse it.")
+              return row["id"]
+
+          def existing():
+              page = api(f"repos/{repo}/commits/{head['sha']}/check-runs"
+                         "?check_name=Agent%20Review%20Complete&filter=all&per_page=100")
+              rows = page["check_runs"]
+              if (type(rows) is not list or type(page["total_count"]) is not int
+                      or len(rows) != page["total_count"] or len(rows) > 1):
+                  raise SystemExit("Duplicate or incomplete review check history.")
+              return verify(rows[0]) if rows else None
+
+          def publish_check(prior):
+              found = existing()
+              if prior != found:
+                  raise SystemExit("Review check changed during verification.")
+              if found is not None:
+                  return found
+              body = dict(name=summary, head_sha=head["sha"], status="completed", conclusion="success",
+                          external_id=receipt, details_url=details,
+                          output=dict(title="Cloud review passed", summary="Both roles and publication verified."))
+              try:
+                  created = api(f"repos/{repo}/check-runs", body=body)
+              except errors:
+                  # A lost response can still mean a successful write. Never POST twice.
+                  found = existing()
+                  if found is None:
+                      raise SystemExit("Unconfirmed review check. Reconcile before retrying.")
+                  return found
+              check_id = verify(created)
+              if verify(api(f"repos/{repo}/check-runs/{check_id}")) != check_id:
+                  raise SystemExit("Review check readback mismatch.")
+              return check_id
+
+          errors = (OSError, ValueError, TypeError, KeyError, AttributeError, subprocess.TimeoutExpired)
+          try:
+              request = current()
+              prior = existing()
+              if request is None:
+                  try:
+                      api("graphql", """mutation($id: ID!, $head: GitObjectID!) {
+                        enablePullRequestAutoMerge(input: {pullRequestId: $id, expectedHeadOid: $head,
+                          mergeMethod: SQUASH}) { pullRequest { id } }
+                      }""", id=pr["node_id"], head=head["sha"])
+                  except errors:
+                      pass  # Never retry a write. Reconcile against the live request below.
+              if current() is None:
+                  raise SystemExit("Native squash auto-merge was not confirmed.")
+              check_id = publish_check(prior)
+          except errors:
+              raise SystemExit("Could not verify the review check or native auto-merge. Reconcile before retrying.") from None
+          print(f"Verified cloud review check {check_id}. Required business checks and discussions still apply.")
+          PY
