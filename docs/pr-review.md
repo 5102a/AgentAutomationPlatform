@@ -2,7 +2,9 @@
 
 [简体中文](#如何阅读评审结果)
 
-GitHub Actions publishes one summary. Two reviewers independently read the visible diff. Each new inline finding names the roles that reported it. Check the commit in the summary before acting.
+**Current policy.** Automated code review and independent review verification are paused. Check the required jobs on the PR and resolve all open review threads. The templates below still apply to manual reviews. The role descriptions explain the optional workflow when enabled.
+
+When enabled, GitHub Actions publishes one summary. Two reviewers independently read the visible diff. Each new inline finding names the roles that reported it. Check the commit in the summary before acting.
 
 | Role and configuration key | Scope |
 | --- | --- |
@@ -16,15 +18,18 @@ If both roles flag the same retry on the same line, check the proposed changes t
 
 ### Before merging
 
-`main` requires a current pull request, including for administrators. No human approval is required. The review workflow enables squash auto-merge for an eligible PR. GitHub waits for all required checks on the latest revision and all review threads to be resolved.
+`main` requires a current pull request, including for administrators. No human approval is required. Eligible pull requests can use squash auto-merge. GitHub waits for all required checks on the latest revision and all review threads to be resolved.
 
 Use an inline review thread to track an issue that must block merging. A general PR comment has no resolution state. A bot summary does not require a reply when there is nothing to fix.
 
-- **Agent Review Complete** is the only required review check. Business CI remains mandatory.
+- **CI Complete** verifies each business job for the current run and attempt. For a transient error, rerun the entire business workflow. Update the branch and test again when the base changes.
+
+#### Optional automated review
+
+When the review requirement is active, **Agent Review Complete** records the final review decision. While it is paused, this check is absent from branch protection.
 - The cloud job **PR Review Gate** records the two roles’ findings. After both return a verified clean result for the current base and head, publication succeeds and discussions are resolved, the job issues **Agent Review Complete**. A pending result leaves this path blocked.
 - If the cloud review cannot finish, the maintainer may submit two independent reviews of the same base, head and tree. A signed manifest binds the reports to that revision. A separate workflow verifies the changed files, merge preview, business checks and resolved threads. The original cloud result stays visible. Fix reported defects and push a new commit before requesting another review.
 - A new push needs a fresh decision. Once a revision has a verified result, use a new commit for a new review. Closing a discussion alone does not verify a fix.
-- **CI Complete** checks the actual business jobs for this run and attempt. Inspect the failing job before retrying. For a transient business CI error, rerun all jobs in the business workflow. If the base changed, update the branch and review the new revision.
 - Large text changes are split at file or line boundaries. Both roles must account for every part. The review budget is 60 files, 8,000 added and deleted lines combined and up to eight parts of 48,000 encoded bytes each. The first limit reached applies. A missing patch, excluded content or incomplete result keeps the gate closed. Split oversized changes by responsibility and verify any omitted material separately.
 - Only eligible, ready PRs from the maintainer in this repository use the credentialed review workflow. Forks never receive those credentials. Contact the maintainer for independent review when the automated workflow cannot cover a contribution. A comment, label or approval cannot turn an incomplete run into a passing check.
 
@@ -36,7 +41,9 @@ In the review environment, Correctness and edge cases uses `PR_REVIEW_MODEL` and
 
 ## 如何阅读评审结果
 
-GitHub Actions 发布一份汇总。两名评审各自阅读可见差异，每项新增行内意见会标明报告它的角色。处理前请先核对汇总对应的提交。
+**当前规则**　自动代码评审与独立评审签发已暂停。请核对 PR 上的必需业务检查，解决所有未关闭的评审讨论。下方模板仍可用于人工评审。角色和机器人流程仅在启用自动评审时适用。
+
+启用自动评审后，GitHub Actions 发布一份汇总。两名评审各自阅读可见差异，每项新增行内意见会标明报告它的角色。处理前请先核对汇总对应的提交。
 
 | 角色和配置键 | 关注点 |
 | --- | --- |
@@ -50,15 +57,18 @@ GitHub Actions 发布一份汇总。两名评审各自阅读可见差异，每�
 
 ### 合入前检查
 
-所有人向 `main` 合入都要经过 PR，管理员同样受约束。无需人工批准。评审流程为符合条件的 PR 开启自动合入。GitHub 等待最新提交的所有必需检查通过、全部评审讨论解决后，合并为一个提交。
+所有人向 `main` 合入都要经过 PR，管理员同样受约束。无需人工批准。符合条件的 PR 可以启用自动合入。启用后，GitHub 会等待最新提交的所有必需检查通过、全部评审讨论解决，再合并为一个提交。
 
 需要阻断合入的问题，请开行内评审讨论。普通 PR 留言没有解决状态。机器人汇总若无待修复项，无需专门回复。
 
-- **Agent Review Complete** 是唯一必需的评审检查。各项业务 CI 仍须通过。
+- **CI Complete** 核对当前这次运行的各项业务检查。遇到临时故障时，重跑对应业务工作流的全部作业。基线变更后先更新分支再验证。
+
+#### 可选的自动评审
+
+启用评审要求时，**Agent Review Complete** 记录最终评审结论。暂停期间，主线保护不要求这项检查。
 - 云端作业 **PR Review Gate** 记录两位评审者的结论。两路均对当前基线和提交给出可信的通过结论，机器人成功发布结果，全部讨论已解决后，该作业才签发 **Agent Review Complete**。待复核时，这条路径保持阻断。
 - 云端评审未能完成时，维护者可提交两份独立评审报告。两位评审者必须核对相同基线、提交和文件树。签名清单绑定两份报告，独立工作流核验实际文件、合并预览、完整业务检查及全部讨论。原云端结果保留。已指出的缺陷要先修复并推送新提交。
 - 每次推送都需要新的评审结论。已签发的提交需要重评时，请推送新提交。单独关闭讨论不能代替修复复验。
-- **CI Complete** 核对这次运行和尝试中实际完成的各项业务检查。先看失败作业。业务 CI 临时故障时，重跑该业务工作流的全部作业。如果基线已变，请更新分支并重新评审。
 - 大型文本差异按文件或行分片，两路都需覆盖每一片。最多 60 个文件，增删合计最多 8,000 行，最多 8 片，每片编码后不超过 48,000 字节。先触及的限制生效。补丁缺失、内容被排除或结论不完整时，门禁保持关闭。请按职责拆分超限改动，单独核实遗漏材料。
 - 只有维护者在同仓发起且已就绪的合格 PR 才进入带凭据的评审流程。Fork 不会获得这些凭据。自动评审无法覆盖时，请联系维护者安排独立复核。评论、标签和批准都不能将不完整的评审变成通过。
 
@@ -116,8 +126,8 @@ Request changes / 要求修改 — {阻断讨论链接、影响和复验条件 /
 Comment / 评论 — {疑问、缺少的证据或可选建议 / question, missing evidence or suggestion}
 ```
 
-只保留对应的一行和版本信息。维护者自己的改动也要独立复核。请核对 **Agent Review Complete** 是否对应当前基线和提交，并附上检查链接。
-Keep the revision line and one decision. Maintainers also need independent review. Link to **Agent Review Complete** and confirm that it covers the current base and head.
+只保留对应的一行和版本信息。维护者自己的改动也要独立复核。请附上当前基线、提交及适用的检查链接。
+Keep the revision line and one decision. Maintainers also need independent review. Include the current base, head and links to the applicable checks.
 
 ### Inline
 
