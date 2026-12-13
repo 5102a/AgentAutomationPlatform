@@ -44,7 +44,23 @@ jobs:
 
       - name: Test PR reviewer offline
         if: matrix.node == '22'
-        run: python3 -I -B -m unittest discover -s .github/scripts -p "test_pr_agent_*.py"
+        run: |
+          python3 -I -B - <<'PY'
+          import unittest
+
+          required = {"test_pr_agent_review", "test_pr_agent_publish"}
+
+          class ReviewerResult(unittest.TextTestResult):
+              def addSuccess(self, test):
+                  required.discard(type(test).__module__)
+                  super().addSuccess(test)
+
+          suite = unittest.defaultTestLoader.discover(".github/scripts", pattern="test_pr_agent_*.py")
+          result = unittest.TextTestRunner(resultclass=ReviewerResult).run(suite)
+          if required:
+              raise SystemExit(f"No passing tests in {sorted(required)}")
+          raise SystemExit(not result.wasSuccessful())
+          PY
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
@@ -106,3 +122,80 @@ jobs:
         run: |
           node --test --test-timeout=120000 tests/update.test.ts
           exit $LASTEXITCODE
+
+  ci-complete:
+    name: CI Complete
+    if: always() && github.event_name == 'pull_request'
+    needs: [verify, windows-update]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    permissions:
+      actions: read
+    steps:
+      - name: Verify every job in this run attempt
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          RESULTS: ${{ toJSON(needs.*.result) }}
+        run: |
+          python3 -I -B - <<'PY'
+          import json
+          import os
+          import time
+          from contextlib import closing
+          from http.client import HTTPSConnection, HTTPException
+
+          if json.loads(os.environ["RESULTS"]) != ["success"] * 2:
+              raise SystemExit("Every prerequisite must succeed. Use Re-run all jobs for a fresh attempt.")
+
+          expected = {
+              "Build, Harness & Tests (Node 22)",
+              "Build, Harness & Tests (Node 24)",
+              "Windows process tree and update regressions",
+              "CI Complete",
+          }
+          run = int(os.environ["GITHUB_RUN_ID"])
+          attempt = int(os.environ["GITHUB_RUN_ATTEMPT"])
+          repo = os.environ["GITHUB_REPOSITORY"]
+          path = f"/repos/{repo}/actions/runs/{run}/attempts/{attempt}/jobs?per_page=100"
+
+          def complete():
+              with closing(HTTPSConnection("api.github.com", timeout=10)) as api:
+                  api.request("GET", path, headers={
+                      "Authorization": "Bearer " + os.environ["GITHUB_TOKEN"],
+                      "User-Agent": "ci-complete",
+                  })
+                  with api.getresponse() as response:
+                      if response.status != 200:
+                          raise SystemExit(f"Cannot verify jobs (HTTP {response.status}).")
+                      data = json.load(response)
+
+              jobs = data["jobs"]
+              names = {job["name"] for job in jobs}
+              if (type(data["total_count"]) is not int or data["total_count"] != len(jobs)
+                      or len(names) != len(jobs)
+                      or len({j["id"] for j in jobs}) != len(jobs) or not names <= expected):
+                  raise SystemExit("Unexpected, duplicate or truncated job list.")
+              ready = names == expected
+              for job in jobs:
+                  if (type(job["id"]) is not int or job["id"] <= 0
+                          or type(job["run_id"]) is not int or job["run_id"] != run
+                          or type(job["run_attempt"]) is not int or job["run_attempt"] != attempt
+                          or job["head_sha"] != os.environ["PR_HEAD"]):
+                      raise SystemExit("Job identity does not match this PR attempt.")
+                  target = ("in_progress", None) if job["name"] == "CI Complete" else ("completed", "success")
+                  if (job["status"], job["conclusion"]) != target:
+                      if job["status"] in ("queued", "in_progress") and job["conclusion"] is None:
+                          ready = False
+                      else:
+                          raise SystemExit("Every business job must finish successfully.")
+              return ready
+
+          try:
+              if not complete():
+                  time.sleep(3)  # Allow one retry for delayed job metadata.
+                  if not complete():
+                      raise SystemExit("Incomplete job set. Use Re-run all jobs.")
+          except (OSError, HTTPException, KeyError, TypeError, ValueError):
+              raise SystemExit("Cannot read job metadata for this attempt.") from None
+          PY

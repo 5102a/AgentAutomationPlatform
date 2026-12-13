@@ -1,15 +1,16 @@
 """Produce read-only PR evidence. Only run the version from the trusted main SHA."""
 import ast
 import base64
-from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha1
 from http.client import HTTPSConnection
 import json
 import os
 from pathlib import Path
+from queue import Empty, Queue
 import re
 import signal
 import sys
+from threading import Thread
 import time
 import warnings
 from urllib.parse import urlsplit
@@ -64,7 +65,7 @@ def role_profiles(repo):
     return roles
 
 
-def request(host, path, token, data=None, *, review_call=False, model_timeout=60):
+def request(host, path, token, data=None, *, review_call=False, model_timeout=60, deadline=None):
     # Direct TLS without environment proxies or redirects. Only review POSTs may retry a 429.
     if review_call:
         require(data and path.endswith("/v1/chat/completions")
@@ -75,6 +76,10 @@ def request(host, path, token, data=None, *, review_call=False, model_timeout=60
     limit = 128_000 if data else 2_000_000
     body = json.dumps(data, ensure_ascii=False).encode() if data else None
     for attempt in range(2):
+        if review_call and deadline is not None:
+            left = deadline - time.monotonic()
+            require(left > 0, "model_timeout")
+            model_timeout = min(model_timeout, left)
         conn = HTTPSConnection(host, timeout=model_timeout if data else 15)
         try:
             conn.request("POST" if data else "GET", path, body, headers)
@@ -94,7 +99,9 @@ def request(host, path, token, data=None, *, review_call=False, model_timeout=60
             require(delay is None or re.fullmatch(r"[0-8]", delay), "model_rate_limited")
         finally:
             conn.close()
-        time.sleep(8 if delay is None else int(delay))
+        wait = 8 if delay is None else int(delay)
+        require(deadline is None or time.monotonic() + wait < deadline, "model_timeout")
+        time.sleep(wait)
 
 
 def github(receipt, suffix=""):
@@ -157,39 +164,176 @@ def right_lines(file):
     return added
 
 
-def collect(receipt, pr, blobs=None):
+# Count encoded UTF-8 bytes, including the names, JSON escaping and absolute anchors.
+SHARD_BYTES = 48_000
+MAX_SHARDS = 8
+MAX_CHANGED_LINES = 8_000
+MAX_PARALLEL = 4
+REVIEW_SECONDS = 480
+
+
+def compact(value):
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+def split_file(file, first_id):
+    """Keep the exact diff bytes, even when one hunk spans multiple requests."""
+    if len(compact([dict(file, id=first_id)]).encode()) <= SHARD_BYTES:
+        return [dict(file, id=first_id)]
+
+    rows = re.findall(r"[^\n]*\n|[^\n]+$", file["patch"])
+    anchors = set(file["right_lines"])
+    starts, lines, headers = [], [], []
+    left = right = 0
+    for i, row in enumerate(rows):
+        if row.startswith("@@"):
+            match = HUNK.fullmatch(row.removesuffix("\n"))
+            headers.append(i)
+            left = int(match[1]) + (int(match[2] or 1) == 0)
+            right = int(match[3]) + (int(match[4] or 1) == 0)
+        starts.append((left, right))
+        lines.append(right if row[0] == "+" and right in anchors else None)
+        left += row[0] in " -"
+        right += row[0] in " +"
+
+    parts = []
+    start = 0
+    while start < len(rows):
+        require(len(parts) < MAX_SHARDS, "diff_budget")
+
+        def fragment(end):
+            return dict(file, id=first_id + len(parts), patch="".join(rows[start:end]),
+                        right_lines=[n for n in lines[start:end] if n is not None],
+                        old_start=starts[start][0], new_start=starts[start][1])
+
+        # Find the largest whole-row prefix that fits. Prefer complete hunks.
+        end, high = start, len(rows)
+        while end < high:
+            mid = (end + high + 1) // 2
+            if len(compact([fragment(mid)]).encode()) <= SHARD_BYTES:
+                end = mid
+            else:
+                high = mid - 1
+        if end < len(rows):
+            end = max((h for h in headers if start < h <= end), default=end)
+        require(end > start and not (end == start + 1 and start in headers), "diff_budget")
+        parts.append(fragment(end))
+        start = end
+    return parts
+
+
+def shards(payload, anchors):
+    """Plan all requests before sending any. A piece ID is unique across the PR."""
+    files = json.loads(payload)
+    require(files and [f["path"] for f in files] == list(anchors)
+            and all(f["right_lines"] == sorted(anchors[f["path"]]) for f in files),
+            "coverage_mismatch")
+    groups, group = [], []
+    next_id = 1
+    for file in files:
+        for piece in split_file(file, next_id):
+            if group and (piece["path"] == group[-1]["path"]
+                          or len(compact(group + [piece]).encode()) > SHARD_BYTES):
+                groups.append(group)
+                group = []
+                require(len(groups) < MAX_SHARDS, "diff_budget")
+            group.append(piece)
+            next_id += 1
+    groups.append(group)
+    return [(compact(items), {f["path"]: set(f["right_lines"]) for f in items},
+             {f["id"] for f in items}) for items in groups]
+
+
+def check_plan(files, plan):
+    """Reassemble the actual outbound JSON before any model call can start."""
+    require(0 < len(plan) <= MAX_SHARDS, "coverage_mismatch")
+    next_id, rebuilt = 1, []
+    for body, local, ids in plan:
+        pieces = json.loads(body, object_pairs_hook=unique)
+        require(len(body.encode()) <= SHARD_BYTES and pieces
+                and len(pieces) == len(local) == len(ids)
+                and local == {p["path"]: set(p["right_lines"]) for p in pieces}
+                and ids == {p["id"] for p in pieces}, "coverage_mismatch")
+        for piece in pieces:
+            require(piece["id"] == next_id and piece["patch"], "coverage_mismatch")
+            next_id += 1
+            if not rebuilt or rebuilt[-1]["path"] != piece["path"]:
+                rebuilt.append(dict(id=len(rebuilt) + 1, path=piece["path"], status=piece["status"],
+                                    patch="", right_lines=[]))
+                if "previous" in piece:
+                    rebuilt[-1]["previous"] = piece["previous"]
+            current = rebuilt[-1]
+            require(current["status"] == piece["status"]
+                    and current.get("previous") == piece.get("previous"), "coverage_mismatch")
+            current["patch"] += piece["patch"]
+            current["right_lines"].extend(piece["right_lines"])
+    require(rebuilt == files, "coverage_mismatch")
+
+
+def collect(receipt, pr, blobs=None, *, exclusions=None):
+    """Only the review step may explicitly request non-authoritative subset evidence."""
     count = pr["changed_files"]
-    require(0 < count <= 60 and 0 < pr["additions"] + pr["deletions"] <= 1500, "diff_budget")
-    files, anchors = [], {}
-    additions = removed = 0
+    require(all(type(pr[k]) is int and pr[k] >= 0 for k in ("changed_files", "additions", "deletions"))
+            and 0 < count <= 60 and 0 < pr["additions"] + pr["deletions"] <= MAX_CHANGED_LINES,
+            "diff_budget")
+    files, anchors, seen = [], {}, set()
+    additions = removed = size = 0
     for page in range((count + 19) // 20):
         batch = github(receipt, f"/files?per_page=20&page={page + 1}")
-        require(len(batch) == min(20, count - page * 20), "partial_page")
+        require(isinstance(batch, list) and len(batch) == min(20, count - page * 20), "partial_page")
         for file in batch:
             name, status = file["filename"], file["status"]
-            require(name not in anchors and status in ("added", "modified", "removed", "renamed"),
+            require(name not in seen and status in ("added", "modified", "removed", "renamed")
+                    and all(type(file[k]) is int and file[k] >= 0 for k in ("additions", "deletions")),
                     "unsupported_change")
+            seen.add(name)
+            additions += file["additions"]
+            removed += file["deletions"]
             change = dict(id=len(files) + 1, path=name, status=status, patch=file.get("patch"))
             if status == "renamed":
                 change["previous"] = file["previous_filename"]
+            sensitive = masked = False
             for path in (name, change.get("previous", name)):
                 require(re.fullmatch(r"[\w./+ -]{1,300}", path) and not path.startswith("/")
-                        and ".." not in path.split("/") and not SENSITIVE_PATH.search(path)
-                        and not SENSITIVE_TEXT.search(path), "sensitive_path")
+                        and ".." not in path.split("/"), "sensitive_path")
+                if SENSITIVE_PATH.search(path):
+                    sensitive = True
+                elif SENSITIVE_TEXT.search(path):
+                    # A long concatenation of short, individually safe components
+                    # may be reviewed by opaque ID only. Never send the matched path.
+                    if (exclusions is not None and re.search(r"[a-z0-9+/_=-]{64,}", path, re.I)
+                            and all(0 < len(c) <= 48 and not SENSITIVE_TEXT.search(c)
+                                    for c in path.split("/"))):
+                        masked = True
+                    else:
+                        sensitive = True
             diff = change["patch"]
-            require(diff and len(diff) <= 48_000 and not SENSITIVE_TEXT.search(diff),
-                    "unsupported_or_sensitive_diff")
-            anchors[name] = right_lines(file)
-            change["right_lines"] = sorted(anchors[name])
+            if diff is None and not file["additions"] and not file["deletions"]:
+                require(exclusions is not None, "unsupported_or_sensitive_diff")
+                exclusions.append("no_patch")
+                continue
+            require(isinstance(diff, str) and diff, "unsupported_or_sensitive_diff")
+            size += len(diff.encode())
+            require(size <= SHARD_BYTES * MAX_SHARDS, "diff_budget")
+            lines = right_lines(file)  # Even a withheld text patch must balance.
+            if sensitive or SENSITIVE_TEXT.search(diff):
+                reason = "sensitive_path" if sensitive else "unsupported_or_sensitive_diff"
+                require(exclusions is not None, reason)
+                exclusions.append(reason)
+                continue
+            if masked:
+                exclusions.append("path_withheld")
+                name = change["path"] = f"[{change['id']}]"
+                change.pop("previous", None)
+            anchors[name] = lines
+            change["right_lines"] = sorted(lines)
             if blobs is not None:
                 blobs[name] = file.get("sha")
             files.append(change)
-            additions += file["additions"]
-            removed += file["deletions"]
-    require(additions == pr["additions"] and removed == pr["deletions"],
-            "incomplete_diff")
-    payload = json.dumps(files, ensure_ascii=False, separators=(",", ":"))
-    require(len(payload.encode()) <= 48_000, "diff_budget")
+    require(additions == pr["additions"] and removed == pr["deletions"], "incomplete_diff")
+    require(files, "partial_coverage")
+    payload = compact(files)
+    require(len(payload.encode()) <= SHARD_BYTES * MAX_SHARDS, "diff_budget")
     return payload, anchors
 
 
@@ -202,7 +346,7 @@ POLICY = """你是独立 PR 静态审查员。只分析用户消息中的文件�
 若判断本次变更必须依赖缺失的上下文，或现有证据冲突无法裁决，必须返回 pending。
 status 取 clean、findings 或 pending。confidence 取 high 或 low。reviewed 是已审文件的序号整数数组，
 请逐个使用输入文件的整数 id，禁止猜测、漏报或重复。findings 是问题数组，最多 6 项，无问题时为空。
-示例格式 {"status":"pending","confidence":"low","reviewed":[1],"findings":[]}，实际判断须根据证据作出。
+仅在审查完整且信心为 high 时按有无问题分别返回 findings 或 clean。问题超过 6 项则返回 pending，禁止截断。
 每个问题恰好含以下字段：
 path 为原路径。line 必须取自该文件的 right_lines，即新版本有正文的新增行绝对行号。
 核对原始补丁，精确指向引入问题的正文。禁止猜测或借用邻行，无法定位时返回 pending。
@@ -320,7 +464,7 @@ def finding_text(raw, protected):
     return text
 
 
-def validate(answer, anchors, expected, effort, protected):
+def validate(answer, anchors, expected, effort, protected, ids=None):
     result = model_json(answer, expected, effort, REVIEW_MAX_TOKENS)
     require(set(result) == {"status", "confidence", "reviewed", "findings"}, "invalid_schema")
     require(result["status"] != "pending", "model_pending")
@@ -328,7 +472,8 @@ def validate(answer, anchors, expected, effort, protected):
     reviewed = result["reviewed"]
     require(isinstance(reviewed, list) and len(reviewed) == len(anchors)
             and all(type(n) is int for n in reviewed)
-            and set(reviewed) == set(range(1, len(anchors) + 1)), "coverage_mismatch")
+            and set(reviewed) == (ids if ids is not None else set(range(1, len(anchors) + 1))),
+            "coverage_mismatch")
     items = result["findings"]
     require(isinstance(items, list) and len(items) <= 6
             and result["status"] == ("findings" if items else "clean"), "uncertain_result")
@@ -344,6 +489,49 @@ def validate(answer, anchors, expected, effort, protected):
     return findings
 
 
+def run_reviews(roles, count, review_role, progress):
+    """A stalled socket must not keep the CLI alive past its review budget."""
+    queue, done = Queue(), Queue()
+    for i in range(count):
+        for role, model, effort in roles:
+            queue.put((role, model, effort, i))
+    total = queue.qsize()
+    deadline = time.monotonic() + REVIEW_SECONDS
+
+    def worker():
+        while time.monotonic() < deadline:
+            try:
+                role, model, effort, i = queue.get_nowait()
+            except Empty:
+                return
+            try:
+                outcome = review_role(role, model, effort, i, deadline)
+            except Pending as exc:
+                outcome = str(exc)
+            except Exception:
+                outcome = "incomplete_evidence"
+            done.put(((role, i), outcome))
+
+    # Workers only publish to a private queue. Late responses cannot mutate the receipt.
+    for _ in range(min(MAX_PARALLEL, total)):
+        Thread(target=worker, daemon=True).start()
+    results = {}
+    while len(results) < total:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            break
+        try:
+            task, outcome = done.get(timeout=min(left, 30))
+        except Empty:
+            pass
+        else:
+            if time.monotonic() <= deadline:
+                results[task] = outcome
+        if progress:
+            print(f"Review progress: {len(results)}/{total} role and shard responses.", flush=True)
+    return results
+
+
 def inspect(repo, payload, anchors, agents, settings, findings, role_results=None):
     host, path, key, roles, aliases = settings
     protected = [key, host, ENV.get("GITHUB_TOKEN")]
@@ -352,56 +540,81 @@ def inspect(repo, payload, anchors, agents, settings, findings, role_results=Non
         require(not any(s and s in value for s in protected), "credential_match")
 
     reject_echo(payload)
+    files = json.loads(payload)
+    for file in files:
+        for field in ("path", "previous", "patch"):
+            reject_echo(file.get(field, ""))
     require(repo == ENV.get("GITHUB_REPOSITORY"), "invalid_profiles")
     profiles = role_profiles(repo)
     require([role for role, _, _ in roles] == ["correctness", "project"], "invalid_profiles")
     for role, _, _ in roles:
         reject_echo(profiles[role]["name"] + profiles[role]["focus"])
 
-    def review_role(role, model, effort):
+    plan = shards(payload, anchors)
+    check_plan(files, plan)
+    for body, _, _ in plan:
+        reject_echo(body)
+
+    def review_role(role, model, effort, index, deadline):
+        body, local, ids = plan[index]
         profile = profiles[role]
         focus = profile["name"] + "。" + profile["focus"]
+        if any(path.startswith("[") for path in local):
+            focus += "方括号中的数字是隐藏路径的文件编号。路径不明影响判断时返回 pending。"
+        if len(plan) > 1:
+            focus += (f"当前为第 {index + 1}/{len(plan)} 片，只评价本片。reviewed 必须原样覆盖本片全部整数 id。"
+                      "不同片使用不同 id。old_start 和 new_start 分别为片首对应的旧版和新版行号"
+                      "，仅分割文件才提供。片段可从差异块中间开始。只用本片 right_lines。"
+                      "如需其他片的上下文才能判断，返回 pending。")
         messages = [{"role": "system", "content": POLICY + focus},
-                    {"role": "user", "content": payload}]
+                    {"role": "user", "content": body}]
         data = dict(model=model, reasoning_effort=effort, stream=False, max_tokens=REVIEW_MAX_TOKENS,
                     response_format=review_format(), messages=messages)
         try:
-            answer = request(host, path, key, data, review_call=True)
+            answer = request(host, path, key, data, review_call=True, deadline=deadline)
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise Pending("model_transport_json") from exc
         except OSError as exc:
             raise Pending("model_timeout" if isinstance(exc, TimeoutError) else "model_connection") from exc
         try:
-            issues = validate(answer, anchors, (model, aliases.get(model, model)), effort, protected)
+            issues = validate(answer, local, (model, aliases.get(model, model)), effort, protected, ids)
         except (KeyError, AttributeError, TypeError, IndexError) as exc:
             raise Pending("invalid_schema") from exc
         for item in issues:
+            require(not item["path"].startswith("["), "partial_coverage")
             reject_echo(item["body"])
         agent = dict(role=role, requested_model=model, model=answer["model"], effort=effort)
         return agent, issues
 
-    # Workers never mutate shared receipts. Collect in role order, regardless of completion time.
+    tasks = run_reviews(roles, len(plan), review_role, role_results is not None)
     results = []
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        tasks = [(role, pool.submit(review_role, role, model, effort)) for role, model, effort in roles]
-        for role, task in tasks:
-            row = dict(role=role, status="pending", reason="incomplete_evidence", indices=[])
-            try:
-                agent, issues = task.result()
-            except Pending as exc:
-                row["reason"] = str(exc)
-            except Exception:
-                pass  # Keep the fixed public reason and still collect the other review.
-            else:
-                agents.append(agent)
-                row.update(status="findings" if issues else "clean", reason="reviewed")
-                for item in issues:
-                    if item not in findings:
-                        findings.append(item)
-                    index = findings.index(item)
-                    if index not in row["indices"]:
-                        row["indices"].append(index)
-            results.append(row)
+    for role, _, _ in roles:
+        row = dict(role=role, status="pending", reason="incomplete_evidence", indices=[])
+        issues, agent = [], None
+        try:
+            for i in range(len(plan)):
+                outcome = tasks.get((role, i), "model_timeout")
+                if isinstance(outcome, str):
+                    raise Pending(outcome)
+                current, items = outcome
+                require(agent is None or current == agent, "model_mismatch")
+                agent = current
+                for item in items:
+                    if item not in issues:
+                        issues.append(item)
+            require(len(issues) <= 6, "uncertain_result")
+        except Pending as exc:
+            row["reason"] = str(exc)
+        except Exception:
+            pass  # Keep the fixed public reason and still collect the other review.
+        else:
+            agents.append(agent)
+            row.update(status="findings" if issues else "clean", reason="reviewed")
+            for item in issues:
+                if item not in findings:
+                    findings.append(item)
+                row["indices"].append(findings.index(item))
+        results.append(row)
     if role_results is not None:
         role_results.extend(results)
     for row in results:
@@ -712,8 +925,12 @@ def main(phase):
                 print("eligible=true", file=output)
             return
         settings = config()
-        blobs = {}
-        payload, anchors = collect(receipt, live, blobs)
+        blobs, exclusions = {}, []
+        payload, anchors = collect(receipt, live, blobs, exclusions=exclusions)
+        if exclusions:
+            masked = exclusions.count("path_withheld")
+            print(f"Partial coverage: {len(anchors)} text patches, {masked} paths withheld, "
+                  f"{len(exclusions) - masked} files excluded.", flush=True)
         check_pr(github(receipt), receipt)
         results = []
         try:
@@ -722,6 +939,7 @@ def main(phase):
             if results and not manual:
                 receipt["role_results"] = results
         check_pr(github(receipt), receipt)
+        require(not exclusions, "partial_coverage")
         if manual:
             raise Pending("manual_validation")
         receipt.update(status="findings" if findings else "clean", reason="reviewed",
