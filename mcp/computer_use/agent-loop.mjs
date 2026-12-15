@@ -1155,6 +1155,7 @@ export async function runDesktopAgentTask({
       gatewayUrl: config.gatewayUrl,
       authToken,
       route: config.route,
+      thinking: config.thinking,
       system: verificationOnly ? system + "\nThe action budget is exhausted. Call finish now with completed=true only if the existing evidence verifies the entire goal. Do not request another action or observation." : system,
       messages: prunedMessages,
       tools: verificationOnly ? activeTools.filter(tool => tool.name === "finish") : activeTools,
