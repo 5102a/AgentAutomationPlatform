@@ -191,6 +191,34 @@ export function createAnthropicSseAccumulator({ onEvent } = {}) {
 }
 
 /**
+ * 解析全局思考强度配置（环境变量 AAP_THINKING_EFFORT）：
+ * - 未设置或 off/disabled/none：默认关闭思考（{ type: 'disabled' }），保持零开销行为；
+ * - low/medium/high/max：启用自适应思考（{ type: 'adaptive' } + output_config.effort），并保证充足的 max_tokens 预算。
+ */
+export function resolveThinkingRequestConfig(env = process.env, config = null) {
+  const cfgVal = typeof config === 'string'
+    ? config
+    : (config?.thinkingEffort ?? config?.thinking ?? '');
+  const raw = String(env?.AAP_THINKING_EFFORT || cfgVal || '').trim().toLowerCase();
+  if (!raw || raw === 'off' || raw === 'disabled' || raw === 'none') {
+    return {
+      effort: 'off',
+      thinking: { type: 'disabled' },
+      outputConfig: undefined,
+      minMaxTokens: 0,
+    };
+  }
+  const effort = ['low', 'medium', 'high', 'max'].includes(raw) ? raw : 'medium';
+  const minMaxTokens = effort === 'low' ? 6144 : effort === 'medium' ? 10240 : 16384;
+  return {
+    effort,
+    thinking: { type: 'adaptive' },
+    outputConfig: { effort },
+    minMaxTokens,
+  };
+}
+
+/**
  * 跨 Browser Use / Computer Use 共享的 Anthropic `/v1/messages` 流式客户端：
  * - 支持 SSE 流式与普通 JSON 双兼容；
  * - 独立 Header 超时 + 首事件超时 + 流空闲超时，避免挂死到任务死线；
@@ -206,6 +234,7 @@ export async function callAnthropicMessages({
   maxTokens = 4096,
   stream = true,
   thinking = { type: 'disabled' },
+  outputConfig,
   signal,
   headerTimeoutMs = 35_000,
   firstEventTimeoutMs = 35_000,
@@ -217,6 +246,7 @@ export async function callAnthropicMessages({
     model,
     max_tokens: maxTokens,
     ...(thinking ? { thinking } : {}),
+    ...(outputConfig ? { output_config: outputConfig } : {}),
     ...(system !== undefined ? { system } : {}),
     ...(Array.isArray(tools) && tools.length > 0 ? { tools } : {}),
     messages,
