@@ -56,6 +56,8 @@ const FORBIDDEN_EVAL_HARDCODE_PATTERNS = [
   { label: '前端专精题库单题编号特化', regex: /['"`](?:(?:F[EH]|FSP)(?:0[1-9]|[1-9]\d)|FW\d{3})['"`]/ },
   { label: '评测集文件直连耦合', regex: /\b(?:frontend-work-tasks|frontend-work-fixtures|frontend-qa-hard-tasks|frontend-qa-hard-fixtures|frontend-qa-spa-tasks|frontend-qa-spa-fixtures|frontend-qa-wave\d+-(?:tasks|fixtures)|suite-registry|real-bench-adapter|webarena-verified|trace-to-eval)\b/ },
   { label: 'Computer Use 评测靶场硬编码', regex: /\b(?:AapBenchmarkFixture|AAP-CLIP-9527|WorkflowFixture)\b/ },
+  { label: 'Browser/Computer 65 题库单题编号特化', regex: /['"`](?:F(?:0[1-9]|[1-5]\d|6[0-5])|C(?:0[1-9]|[1-5]\d|6[0-5]))['"`]/ },
+  { label: 'Browser 65 题库靶场路由或回执字面量特化', regex: /\b(?:TASK-101|IFRAME-TOKEN-7788|TAILWIND_TRAPS_OK|NESTED_STACK_OK|VISIBILITY_OK_2026|AAP-FOOTER-2026|AAP-ASYNC-OK)\b|\/(?:multi-step-form|modal-interference|modern-tailwind-traps)\b/ },
 ];
 
 // 开源防隐私泄漏与反特化静态红线：生产运行时与扩展 UI 严禁硬编码私有局域网地址、个人绝对路径或明文密钥；
