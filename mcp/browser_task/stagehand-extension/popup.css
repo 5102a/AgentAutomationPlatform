@@ -927,10 +927,26 @@ html, body {
   gap: 6px;
   margin-top: 2px;
 }
-.file-upload-btn {
+body:has(#modal-io:not(.hidden)) { min-height: 500px; }
+.io-pane { display: flex; flex-direction: column; gap: 10px; }
+.io-tabs { display: inline-flex; gap: 2px; padding: 3px; background: var(--surface); border-radius: 8px; }
+.io-tabs button {
+  padding: 5px 15px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-weight: 600;
   cursor: pointer;
-  margin-right: auto;
 }
+.io-tabs button[aria-pressed="true"] {
+  background: var(--card);
+  color: var(--primary);
+  box-shadow: 0 1px 4px #0002;
+}
+#export-text { min-height: 155px; }
+#modal-io .modal-foot button { flex: 1; }
 .curl-preview-list {
   display: flex;
   flex-direction: column;

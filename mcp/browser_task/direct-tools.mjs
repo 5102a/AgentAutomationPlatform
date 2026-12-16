@@ -42,12 +42,12 @@ import {
   exportHeaderProfilesJson,
   exportProfileAsCurl,
   normalizeHeaderProfile,
-  parseCurlHeaders,
   parseHeaderProfilesImport,
   readProviderHeaderStore,
   summarizeHeaderStoreForMcp,
   writeProviderHeaderStore,
 } from '../shared/header-profiles.mjs';
+import { formatHeaderExport, isMaskedHeader, parseCurlHeaders, parseHeaderInput } from './stagehand-extension/header-io.mjs';
 import { normalizeMockRoutes } from './mock-routes.mjs';
 import { createPairedRecordingController } from './paired-recording.mjs';
 import { compactSnapshot } from './platform.mjs';
@@ -2227,7 +2227,7 @@ export function registerDirectBrowserTools({
 
   server.registerTool('browser_headers', {
     description: [
-      'Manage per-Chrome-profile HTTP Header Profiles shared between the AAP Chrome extension panel, MCP browser tasks (lanePreset), JSON import/export, and cURL.',
+      'Manage per-Chrome-profile HTTP Header Profiles shared between the AAP Chrome extension panel, MCP browser tasks (lanePreset), JSON import/export, cURL and plain header lines.',
       'Each Chrome profile (provider) maintains its own independent set of header profiles, per-header toggles, a one-click manual injection toggle, and active profile selection (including null for empty config).',
       'Manual extension headers and toggles only apply to non-MCP tabs; MCP-controlled task tabs always ignore all manual extension settings.',
     ].join(' '),
@@ -2238,6 +2238,8 @@ export function registerDirectBrowserTools({
         'delete',
         'toggle_header',
         'set_manual_active',
+        'import',
+        'export',
         'import_json',
         'export_json',
         'import_curl',
@@ -2247,18 +2249,20 @@ export function registerDirectBrowserTools({
       name: z.string().max(120).nullable().optional().describe('Header Profile name. For set_manual_active, pass null or empty string to switch manual tabs to empty config (does not affect MCP tasks).'),
       enabled: z.boolean().optional().describe('Enable/disable flag for op="toggle_header".'),
       masterEnabled: z.boolean().optional().describe('One-click manual injection toggle for non-MCP tabs in set_manual_active.'),
-      activateForManualTabs: z.boolean().optional().describe('When true on upsert/import_curl, also set this profile active for non-MCP manual tabs (default false).'),
+      activateForManualTabs: z.boolean().optional().describe('When true on upsert or header import, also set this profile active for non-MCP manual tabs (default false).'),
       headers: z.union([
         z.array(headerItemSchema).max(64),
         z.record(z.string().max(128), z.string().max(1024)),
       ]).optional().describe('Headers for op="upsert" (array of {name, value, enabled?} or key-value map).'),
       headerName: z.string().trim().min(1).max(128).optional().describe('Target header name for op="toggle_header".'),
+      input: z.union([z.string().min(1).max(262_144), z.record(z.string(), z.unknown())]).optional().describe('For import: Key: Value lines, cURL, a JSON header map or Profile configuration. Use name to append to an existing profile or create one.'),
+      format: z.enum(['kv', 'curl', 'json']).optional().describe('For export: kv (default), curl -H fragments, or JSON with profile names and toggles.'),
       json: z.union([z.string().max(262_144), z.record(z.string(), z.unknown())]).optional().describe('JSON payload (string or object) for op="import_json".'),
-      strategy: z.enum(['merge', 'replace']).optional().describe('Import strategy for op="import_json" (default "merge").'),
-      scope: z.enum(['all', 'single']).optional().describe('Export scope for op="export_json" (default "all").'),
-      redactSensitive: z.boolean().optional().describe('Redact sensitive headers on export_json / export_curl (default true for export_json, false for export_curl).'),
-      curl: z.string().min(1).max(65_536).optional().describe('cURL command string for op="import_curl".'),
-      includeNoise: z.boolean().optional().describe('Include browser-managed headers when importing cURL (default false).'),
+      strategy: z.enum(['merge', 'replace']).optional().describe('Profile JSON import strategy (default merge).'),
+      scope: z.enum(['all', 'single']).optional().describe('Export scope: single (default for export) or all (JSON only, default for export_json).'),
+      redactSensitive: z.boolean().optional().describe('Redact sensitive headers on export (default true).'),
+      curl: z.string().min(1).max(65_536).optional().describe('cURL command or newline-separated Key: Value headers for op="import_curl".'),
+      includeNoise: z.boolean().optional().describe('Include browser-managed headers when importing cURL or K-V (default false).'),
       url: z.string().trim().min(1).max(2048).optional().describe('Optional HTTP(S) URL for op="export_curl" to output a full curl command.'),
     },
   }, async (args, extra) => {
@@ -2314,6 +2318,17 @@ export function registerDirectBrowserTools({
         });
       };
 
+      if (op === 'export') {
+        const format = args.format ?? 'kv';
+        const scope = args.scope ?? 'single';
+        if (scope === 'all' && format !== 'json') return fail('INVALID_ARGS', 'Only JSON supports scope="all".');
+        const data = exportHeaderProfilesJson(store, {
+          scope, profileName: args.name?.trim(), redactSensitive: args.redactSensitive !== false,
+        });
+        if (!data.profiles.length) return fail('HEADER_PROFILE_NOT_FOUND', 'Select a header profile or specify name.');
+        return ok({ ok: true, op, provider: targetProvider, format, scope, text: formatHeaderExport(data, format) });
+      }
+
       if (op === 'export_json') {
         const scope = args.scope === 'single' ? 'single' : 'all';
         const data = exportHeaderProfilesJson(store, {
@@ -2336,7 +2351,7 @@ export function registerDirectBrowserTools({
         }
         const curlText = exportProfileAsCurl(prof, {
           url: args.url,
-          redactSensitive: args.redactSensitive === true,
+          redactSensitive: args.redactSensitive !== false,
         });
         return ok({
           ok: true,
@@ -2428,11 +2443,16 @@ export function registerDirectBrowserTools({
         });
       }
 
-      if (op === 'import_json') {
-        if (args.json === undefined) return fail('INVALID_ARGS', 'json payload is required for op="import_json".');
-        const imported = parseHeaderProfilesImport(args.json);
+      if (op === 'import' && args.input === undefined) return fail('INVALID_ARGS', 'input is required for import.');
+      const detected = op === 'import' ? parseHeaderInput(args.input) : null;
+      const named = args.name?.trim();
+      if (detected?.profiles?.length > 1 && named) return fail('INVALID_ARGS', 'Omit name for multiple profiles.');
+      if (op === 'import_json' || (detected?.profiles && !named)) {
+        if (!detected && args.json === undefined) return fail('INVALID_ARGS', 'json payload is required for op="import_json".');
+        const imported = parseHeaderProfilesImport(detected ?? args.json);
         const applied = applyHeaderProfilesImport(store, imported, { strategy: args.strategy || 'merge' });
         return await persistAndSync(applied.store, {
+          ...(detected && { format: detected.format }),
           strategy: args.strategy || 'merge',
           added: applied.added,
           updated: applied.updated,
@@ -2440,22 +2460,22 @@ export function registerDirectBrowserTools({
         });
       }
 
-      if (op === 'import_curl') {
-        if (!args.curl) return fail('INVALID_ARGS', 'curl string is required for op="import_curl".');
-        const parsed = parseCurlHeaders(args.curl);
-        const chosen = parsed.filter(item => !item.forbidden && (args.includeNoise ? true : item.recommended));
-        if (chosen.length === 0) {
-          return fail('NO_HEADERS_EXTRACTED', 'No eligible HTTP headers were found in the supplied cURL command.');
-        }
-        const cleanName = typeof args.name === 'string' && args.name.trim()
-          ? args.name.trim()
-          : `curl-import-${store.profiles.length + 1}`;
+      if (op === 'import_curl' || detected) {
+        if (!detected && !args.curl) return fail('INVALID_ARGS', 'curl string is required for op="import_curl".');
+        if (detected && args.strategy === 'replace') return fail('INVALID_ARGS', 'Only profile JSON without name can replace all profiles.');
+        const parsed = detected ? detected.headers ?? detected.profiles[0].headers : parseCurlHeaders(args.curl);
+        const chosen = parsed.filter(item => !item.forbidden && !isMaskedHeader(item) && (args.includeNoise || !item.isNoise));
+        if (chosen.length === 0) return fail('NO_HEADERS_EXTRACTED', 'No eligible HTTP headers were found.');
+        let suffix = store.profiles.length + 1;
+        const prefix = detected ? 'headers-import-' : 'curl-import-';
+        while (!named && store.profiles.some(p => p.name.toLowerCase() === prefix + suffix)) suffix++;
+        const cleanName = named || prefix + suffix;
         const idx = store.profiles.findIndex(p => p.name.toLowerCase() === cleanName.toLowerCase());
         const existingHeaders = idx >= 0 ? store.profiles[idx].headers.map(h => ({ ...h })) : [];
         for (const h of chosen) {
           const hIdx = existingHeaders.findIndex(e => e.name.trim().toLowerCase() === h.lower);
-          if (hIdx >= 0) existingHeaders[hIdx] = { ...existingHeaders[hIdx], value: h.value, enabled: true };
-          else existingHeaders.push({ name: h.name, value: h.value, enabled: true });
+          if (hIdx >= 0) existingHeaders[hIdx] = { ...existingHeaders[hIdx], value: h.value, enabled: h.enabled !== false };
+          else existingHeaders.push({ name: h.name, value: h.value, enabled: h.enabled !== false });
         }
         const nextProf = normalizeHeaderProfile({
           id: idx >= 0 ? store.profiles[idx].id : undefined,
@@ -2468,6 +2488,7 @@ export function registerDirectBrowserTools({
         const nextActiveId = args.activateForManualTabs === true ? nextProf.id : store.activeProfileId;
         return await persistAndSync({ ...store, profiles: nextProfiles, activeProfileId: nextActiveId }, {
           profile: nextProf.name,
+          ...(detected && { format: detected.format }),
           importedHeaders: chosen.map(h => h.name),
           skippedCount: parsed.length - chosen.length,
         });

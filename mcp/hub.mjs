@@ -183,12 +183,12 @@ export const HUB_TOOLS = [
   },
   {
     name: 'browser_headers',
-    description: 'Manage per-profile extension Header Profiles (toggles, empty config, JSON/cURL import-export).',
+    description: 'Header Profiles: import params.input (KV/cURL/JSON), export params.format (kv/curl/json).',
     inputSchema: {
       type: 'object',
       required: ['op'],
       properties: {
-        op: { type: 'string', enum: ['list', 'upsert', 'delete', 'toggle_header', 'set_manual_active', 'import_json', 'export_json', 'import_curl', 'export_curl'] },
+        op: { type: 'string', enum: ['list', 'upsert', 'delete', 'toggle_header', 'set_manual_active', 'import', 'export', 'import_json', 'export_json', 'import_curl', 'export_curl'] },
         provider: { type: 'string' },
         name: { type: ['string', 'null'] },
         params: { type: 'object' },

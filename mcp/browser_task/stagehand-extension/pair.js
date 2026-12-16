@@ -1,12 +1,4 @@
-const FORBIDDEN_HEADERS = new Set([
-  'host', 'content-length', 'connection', 'keep-alive', 'transfer-encoding',
-  'upgrade', 'te', 'trailer', 'via', 'expect', 'date', '__proto__', 'constructor', 'prototype',
-]);
-const SENSITIVE_HEADER_RE = /^(?:authorization|cookie2?|set-cookie|x-api-key|api-key|x-auth-token|x-csrf-token|x-xsrf-token|proxy-authorization)$/i;
-const MCP_RESERVED_RE = /^(?:accept|authorization|connection|content-length|cookie2?|date|dnt|expect|host|keep-alive|origin|referer|te|trailer|transfer-encoding|upgrade|via|set-cookie|user-agent|x-api-key|api-key|x-auth-token|x-csrf-token|x-xsrf-token|x-http-method-override|x-http-method|x-method-override|__proto__|constructor|prototype)$|^(?:access-control-request-|proxy-|sec-)/i;
-const CURL_NOISE_RE = /^(?:host|content-length|connection|keep-alive|transfer-encoding|upgrade|te|trailer|via|expect|date|accept|accept-encoding|accept-language|user-agent|origin|referer|cookie2?|cache-control|pragma|priority|dnt|upgrade-insecure-requests|content-type)$|^(?:sec-|proxy-|access-control-request-)/i;
-const HEADER_NAME_RE = /^[!#$%&'*+.^_`|~0-9a-z-]{1,128}$/i;
-const HEADER_VALUE_RE = /^[ -~]{0,1024}$/;
+import { HEADER_VALUE_RE, SENSITIVE_HEADER_RE, formatHeaderExport, isMaskedHeader, parseHeaderInput, shouldActivateNewProfile, validateHeaderName } from './header-io.mjs';
 
 const $ = id => document.getElementById(id);
 
@@ -67,7 +59,7 @@ let headerStore = {
 };
 let activeMcpTasks = [];
 let managedTabsStatus = { activeTaskCount: 0, liveTabCount: 0, aapGroupTabCount: 0, residualTabCount: 0 };
-let parsedCurlEntries = [];
+let pendingImport = null;
 let saveDebounceTimer = null;
 let toastTimer = null;
 let dropdownOpen = false;
@@ -88,19 +80,6 @@ function showToast(msg) {
   el.classList.remove('hidden');
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => el.classList.add('hidden'), 2200);
-}
-
-function validateHeaderName(rawName) {
-  const name = String(rawName || '').trim();
-  const lower = name.toLowerCase();
-  if (!name) return { level: 'empty', lower: '' };
-  if (!HEADER_NAME_RE.test(name) || FORBIDDEN_HEADERS.has(lower)) {
-    return { level: 'err', lower, text: `禁止修改底层协议头 "${lower || name}"` };
-  }
-  if (SENSITIVE_HEADER_RE.test(lower) || MCP_RESERVED_RE.test(lower)) {
-    return { level: 'warn', lower, text: '敏感/保留头：仅本地普通 Tab 生效，MCP 与导出默认脱敏' };
-  }
-  return { level: 'ok', lower };
 }
 
 function currentProfile() {
@@ -159,10 +138,13 @@ async function persistHeadersNow() {
       if (res.provider) currentProvider = res.provider;
       if (Array.isArray(res.activeTasks)) activeMcpTasks = res.activeTasks;
       updateConnectionHeader();
+      return true;
     }
   } catch {
-    showToast('本地保存失败，请重试');
+    // The worker can disconnect during an extension reload.
   }
+  showToast('本地保存失败，请重试');
+  return false;
 }
 
 function schedulePersistHeaders(delayMs = 260) {
@@ -194,94 +176,14 @@ function buildExportJson(scope = 'all', redact = true) {
   };
 }
 
-function parseImportJson(text) {
-  const raw = JSON.parse(text);
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-    throw new Error('JSON 根节点必须是对象');
-  }
-  const incoming = [];
-  let activeName = null;
-  const pushProfile = (name, rawHeaders) => {
-    const cleanName = String(name || '').trim().slice(0, 120);
-    if (!cleanName) return;
-    let items = [];
-    if (Array.isArray(rawHeaders)) {
-      items = rawHeaders;
-    } else if (rawHeaders && typeof rawHeaders === 'object') {
-      items = Object.entries(rawHeaders).map(([k, v]) => ({ name: k, value: String(v ?? ''), enabled: true }));
-    }
-    const headers = [];
-    for (const h of items) {
-      if (!h || typeof h !== 'object') continue;
-      const hName = String(h.name || '').trim();
-      const hValue = String(h.value ?? '').trim();
-      const chk = validateHeaderName(hName);
-      if (chk.level === 'empty' || chk.level === 'err' || !HEADER_VALUE_RE.test(hValue)) continue;
-      headers.push({ id: makeId('hdr'), name: hName, value: hValue, enabled: h.enabled !== false });
-    }
-    incoming.push({ id: makeId('prof'), name: cleanName, headers });
-  };
-
-  if (Array.isArray(raw.profiles)) {
-    if (typeof raw.activeProfile === 'string' && raw.activeProfile.trim()) activeName = raw.activeProfile.trim();
-    for (const p of raw.profiles) {
-      if (p && typeof p === 'object') pushProfile(p.name, p.headers);
-    }
-  } else if (typeof raw.name === 'string' && (Array.isArray(raw.headers) || (raw.headers && typeof raw.headers === 'object'))) {
-    activeName = raw.name.trim();
-    pushProfile(raw.name, raw.headers);
-  } else {
-    const dict = raw.lanePresets && typeof raw.lanePresets === 'object' ? raw.lanePresets : raw;
-    for (const [k, v] of Object.entries(dict)) {
-      if (v && typeof v === 'object' && v.headers) pushProfile(k, v.headers);
-    }
-  }
-  if (!incoming.length) throw new Error('未找到有效的 Header Profile 配置');
-  return { profiles: incoming, activeName };
-}
-
-function parseCurlHeaders(text) {
-  const normalized = String(text || '')
-    .replace(/\\\r?\n/g, ' ')
-    .replace(/\^\r?\n/g, ' ')
-    .replace(/\^"/g, '"');
-  const map = new Map();
-  const re = /(?:^|[\s;|&])(?:-H|--header)(?:=|\s+)(?:\$'((?:\\.|[^'\\])*)'|'([^']*)'|"((?:\\.|[^"\\])*)"|([^\s'"]+))/g;
-  let m;
-  while ((m = re.exec(normalized)) !== null) {
-    let raw = '';
-    if (m[1] !== undefined) raw = m[1].replace(/\\(['"\\nrt])/g, (_, c) => (c === 'n' ? '\n' : c === 'r' ? '\r' : c === 't' ? '\t' : c));
-    else if (m[2] !== undefined) raw = m[2];
-    else if (m[3] !== undefined) raw = m[3].replace(/\\(["\\$`])/g, '$1');
-    else if (m[4] !== undefined) raw = m[4];
-    const colon = raw.indexOf(':');
-    if (colon <= 0) continue;
-    const name = raw.slice(0, colon).trim();
-    const value = raw.slice(colon + 1).trim();
-    const chk = validateHeaderName(name);
-    if (chk.level === 'empty' || !HEADER_VALUE_RE.test(value)) continue;
-    const forbidden = chk.level === 'err';
-    const isNoise = forbidden || CURL_NOISE_RE.test(chk.lower);
-    map.set(chk.lower, {
-      name,
-      lower: chk.lower,
-      value,
-      forbidden,
-      isNoise,
-      checked: !forbidden && !isNoise,
-    });
-  }
-  return [...map.values()];
-}
-
 function uniqueProfileName(base) {
   const existing = new Set((headerStore.profiles || []).map(p => p.name.toLowerCase()));
-  if (!existing.has(base.toLowerCase())) return base;
-  for (let i = 2; i < 1000; i += 1) {
-    const candidate = `${base}-${i}`;
-    if (!existing.has(candidate.toLowerCase())) return candidate;
+  let candidate = base.slice(0, 120);
+  for (let i = 2; existing.has(candidate.toLowerCase()); i++) {
+    const suffix = '-' + i;
+    candidate = base.slice(0, 120 - suffix.length) + suffix;
   }
-  return `${base}-${Date.now().toString(36).slice(-4)}`;
+  return candidate;
 }
 
 function candidateLabel(item) {
@@ -827,7 +729,7 @@ function createNewProfile() {
   const prof = {
     id: makeId('prof'),
     name,
-    headers: [{ id: makeId('hdr'), name: 'x-lane', value: '', enabled: true }],
+    headers: [{ id: makeId('hdr'), name: 'x-tt-env', value: '', enabled: true }],
   };
   headerStore.profiles.push(prof);
   headerStore.activeProfileId = prof.id;
@@ -836,93 +738,189 @@ function createNewProfile() {
   showToast(`已新建 Profile「${name}」`);
 }
 
-function refreshExportJson() {
-  const scope = document.querySelector('input[name="exp-scope"]:checked')?.value || 'all';
-  const redact = $('exp-redact').checked;
-  $('json-export-text').value = JSON.stringify(buildExportJson(scope, redact), null, 2);
+const formatNames = { kv: 'K-V', curl: 'cURL', json: 'JSON' };
+let exportFormat = 'kv';
+
+function exportScope() {
+  return exportFormat === 'json' && document.querySelector('[name="exp-scope"][value="all"]').checked ? 'all' : 'single';
 }
 
-function openJsonModal(mode = 'export') {
-  $('modal-json').classList.remove('hidden');
-  for (const btn of document.querySelectorAll('[data-json-mode]')) {
-    btn.classList.toggle('active', btn.dataset.jsonMode === mode);
+function refreshExport() {
+  for (const btn of document.querySelectorAll('[data-format]')) {
+    btn.setAttribute('aria-pressed', String(btn.dataset.format === exportFormat));
   }
-  $('json-export-pane').classList.toggle('hidden', mode !== 'export');
-  $('json-import-pane').classList.toggle('hidden', mode !== 'import');
-  if (mode === 'export') refreshExportJson();
-  else {
-    $('json-import-feedback').className = 'sub-note';
-    $('json-import-feedback').textContent = '支持单套/整组 JSON 及 local.json lanePresets 兼容格式。';
+  const json = exportFormat === 'json';
+  $('export-scope').classList.toggle('hidden', !json);
+  const scope = exportScope();
+  const data = buildExportJson(scope, $('exp-redact').checked);
+  let text = '';
+  let note = scope === 'all' ? '全部 ' + data.profiles.length + ' 个 Profile' : '当前 Profile · ' + (currentProfile()?.name || '空配置');
+  if (!data.profiles.length) {
+    note = headerStore.profiles.length ? '未选择 Profile，可选择 JSON 导出全部配置。' : '尚无可导出的配置。';
+  } else {
+    try {
+      text = formatHeaderExport(data, exportFormat);
+      note += json ? ' · 保留名称和各项开关' : text ? ' · 仅包含已启用的请求头' : ' · 没有已启用的请求头';
+    } catch (error) {
+      note = error.message;
+    }
   }
+  $('export-note').textContent = note;
+  $('export-text').value = text;
+  $('btn-copy').disabled = $('btn-download').disabled = !text;
+  $('btn-download').textContent = '下载 ' + (json ? '.json' : '.txt');
 }
 
-function renderCurlPreview() {
-  parsedCurlEntries = parseCurlHeaders($('curl-input').value);
-  const box = $('curl-preview-list');
-  box.innerHTML = '';
-  if (!parsedCurlEntries.length) {
-    const empty = document.createElement('div');
-    empty.className = 'sub-note';
-    empty.textContent = '粘贴包含 -H / --header 的 cURL 命令后将在此预览。';
-    box.appendChild(empty);
+function switchIOMode(mode) {
+  for (const btn of document.querySelectorAll('[data-io-mode]')) {
+    btn.setAttribute('aria-pressed', String(btn.dataset.ioMode === mode));
+  }
+  $('export-pane').classList.toggle('hidden', mode !== 'export');
+  $('import-pane').classList.toggle('hidden', mode !== 'import');
+  if (mode === 'export') refreshExport();
+  else $('import-text').focus();
+}
+
+function openIO() {
+  $('modal-io').classList.remove('hidden');
+  $('exp-redact').checked = true;
+  exportFormat = 'kv';
+  document.querySelector('[name="exp-scope"][value="single"]').disabled = !currentProfile();
+  document.querySelector('[name="exp-scope"][value="' + (currentProfile() ? 'single' : 'all') + '"]').checked = true;
+  $('import-text').value = '';
+  renderImport();
+  switchIOMode('import');
+}
+
+function renderImport() {
+  const text = $('import-text').value.trim();
+  const box = $('import-preview');
+  const feedback = $('import-feedback');
+  pendingImport = null;
+  box.replaceChildren();
+  box.classList.add('hidden');
+  $('import-strategy').classList.add('hidden');
+  $('import-warning').classList.add('hidden');
+  document.querySelector('[name="imp-strategy"][value="merge"]').checked = true;
+  $('btn-append').classList.toggle('hidden', !currentProfile());
+  $('btn-import').textContent = '导入为新 Profile';
+  $('btn-import').disabled = $('btn-append').disabled = true;
+  feedback.className = 'sub-note';
+  if (!text) {
+    feedback.textContent = '也可选择文本或 JSON 文件，导入前可预览。';
     return;
   }
-  for (const item of parsedCurlEntries) {
+  try {
+    pendingImport = parseHeaderInput(text);
+  } catch (error) {
+    feedback.className = 'feedback-err';
+    feedback.textContent = error.message;
+    return;
+  }
+  const { profiles, headers, format } = pendingImport;
+  const grouped = profiles && (profiles.length > 1 || !profiles[0].headers.length);
+  pendingImport.grouped = grouped;
+  const items = grouped ? profiles : headers || profiles[0].headers;
+  const allHeaders = grouped ? profiles.flatMap(p => p.headers) : items;
+  if (allHeaders.some(h => SENSITIVE_HEADER_RE.test(h.name) && !isMaskedHeader(h))) {
+    $('import-warning').classList.remove('hidden');
+  }
+  const total = allHeaders.length;
+  const source = grouped ? items.length + ' 个 Profile' : profiles?.[0].name;
+  const label = [formatNames[format], source, total + ' 条请求头'].filter(Boolean).join(' · ');
+  const updateCount = () => {
+    const count = items.filter(item => item.checked).length;
+    feedback.textContent = label + ' · 已选 ' + count + (grouped ? ' 个 Profile' : ' 条');
+    $('btn-import').disabled = $('btn-append').disabled = !count;
+  };
+  if (grouped) {
+    $('import-strategy').classList.remove('hidden');
+    $('btn-append').classList.add('hidden');
+    $('btn-import').textContent = '确认导入';
+  }
+  box.classList.remove('hidden');
+  for (const item of items) {
     const lbl = document.createElement('label');
     lbl.className = 'curl-item';
     const cb = document.createElement('input');
     cb.type = 'checkbox';
-    cb.checked = item.checked;
-    cb.disabled = item.forbidden;
-    cb.addEventListener('change', () => { item.checked = cb.checked; });
+    const masked = isMaskedHeader(item);
+    cb.disabled = Boolean(item.forbidden || masked);
+    cb.checked = item.checked = !cb.disabled && !item.isNoise;
+    cb.addEventListener('change', () => { item.checked = cb.checked; updateCount(); });
     const txt = document.createElement('span');
     txt.className = 'curl-item-text';
-    txt.textContent = `${item.name}: ${item.value}`;
+    const value = SENSITIVE_HEADER_RE.test(item.name) ? '••••••' : item.value;
+    txt.textContent = grouped ? item.name + ' · ' + item.headers.length + ' 条' : item.name + ': ' + value;
     lbl.append(cb, txt);
-    if (item.forbidden) {
+    if (masked || item.forbidden || item.isNoise || item.enabled === false) {
       const tag = document.createElement('span');
-      tag.className = 'curl-forbidden';
-      tag.textContent = '禁止';
-      lbl.appendChild(tag);
-    } else if (item.isNoise) {
-      const tag = document.createElement('span');
-      tag.className = 'curl-noise';
-      tag.textContent = '浏览器托管';
+      tag.className = item.forbidden ? 'curl-forbidden' : 'curl-noise';
+      tag.textContent = masked ? '跳过脱敏值' : item.forbidden ? '禁止' : item.isNoise ? '浏览器托管' : '已停用';
       lbl.appendChild(tag);
     }
     box.appendChild(lbl);
   }
+  updateCount();
 }
 
-function applyCurlImport(asNew) {
-  const selected = parsedCurlEntries.filter(e => e.checked && !e.forbidden);
-  if (!selected.length) {
-    showToast('请至少勾选 1 条有效 Header');
-    return;
+function closeModal(id) {
+  $(id).classList.add('hidden');
+  if (id === 'modal-io') {
+    pendingImport = null;
+    $('import-text').value = $('export-text').value = '';
+    $('import-preview').replaceChildren();
   }
-  let target = asNew ? null : currentProfile();
-  if (!target) {
-    target = {
-      id: makeId('prof'),
-      name: uniqueProfileName('curl-import'),
-      headers: [],
-    };
-    headerStore.profiles.push(target);
-    headerStore.activeProfileId = target.id;
-  }
-  for (const item of selected) {
-    const exist = target.headers.find(h => String(h.name || '').trim().toLowerCase() === item.lower);
-    if (exist) {
-      exist.value = item.value;
-      exist.enabled = true;
-    } else {
-      target.headers.push({ id: makeId('hdr'), name: item.name, value: item.value, enabled: true });
+}
+
+async function applyImport(append) {
+  if (!pendingImport) return;
+  const { profiles, headers, activeProfile, grouped } = pendingImport;
+  const next = structuredClone(headerStore);
+  const makeHeader = h => ({ id: makeId('hdr'), name: h.name, value: h.value, enabled: h.enabled !== false });
+  let count;
+  if (grouped) {
+    const replace = document.querySelector('[name="imp-strategy"][value="replace"]').checked;
+    const selected = profiles.filter(p => p.checked);
+    if (!selected.length) return;
+    if (replace) {
+      next.profiles = [];
+      next.activeProfileId = null;
     }
+    count = selected.length;
+    for (const item of selected) {
+      const existing = next.profiles.find(p => p.name.toLowerCase() === item.name.toLowerCase());
+      const profile = existing || { id: makeId('prof'), name: item.name };
+      const previous = headerStore.profiles.find(p => p.name.toLowerCase() === item.name.toLowerCase());
+      profile.headers = item.headers.flatMap(h => {
+        if (!isMaskedHeader(h)) return makeHeader(h);
+        return previous?.headers.find(old => old.name.trim().toLowerCase() === h.lower) ?? [];
+      });
+      if (!existing) next.profiles.push(profile);
+      if (replace && activeProfile?.toLowerCase() === item.name.toLowerCase()) next.activeProfileId = profile.id;
+    }
+  } else {
+    const selected = (headers || profiles[0].headers).filter(h => h.checked && !h.forbidden);
+    if (!selected.length) return;
+    count = selected.length;
+    let target = append && next.profiles.find(p => p.id === next.activeProfileId);
+    if (!target) {
+      target = { id: makeId('prof'), name: uniqueProfileName(profiles?.[0].name || 'headers-import'), headers: [] };
+      next.profiles.push(target);
+      if (shouldActivateNewProfile(pendingImport, selected)) next.activeProfileId = target.id;
+    }
+    for (const item of selected) {
+      const existing = target.headers.find(h => h.name.trim().toLowerCase() === item.lower);
+      if (existing) Object.assign(existing, { value: item.value, enabled: item.enabled });
+      else target.headers.push(makeHeader(item));
+    }
+    if (target.headers.length > 64) return showToast('每个 Profile 最多支持 64 条请求头');
   }
-  $('modal-curl').classList.add('hidden');
+  if (next.profiles.length > 64) return showToast('最多支持 64 个 Profile');
+  headerStore = next;
+  closeModal('modal-io');
   renderHeadersView();
-  void persistHeadersNow();
-  showToast(`已导入 ${selected.length} 条 Header 到「${target.name}」`);
+  if (await persistHeadersNow()) showToast('已导入 ' + count + (grouped ? ' 个 Profile' : ' 条请求头'));
 }
 
 // 事件绑定
@@ -1122,100 +1120,63 @@ addHeaderBtn.addEventListener('click', () => {
   if (inputs[0]) inputs[0].focus();
 });
 
-$('btn-json-io').addEventListener('click', () => openJsonModal('export'));
-$('btn-empty-json').addEventListener('click', () => openJsonModal('import'));
-for (const btn of document.querySelectorAll('[data-json-mode]')) {
-  btn.addEventListener('click', () => openJsonModal(btn.dataset.jsonMode));
+$('btn-header-io').addEventListener('click', openIO);
+$('btn-empty-import').addEventListener('click', openIO);
+for (const btn of document.querySelectorAll('[data-io-mode]')) {
+  btn.addEventListener('click', () => switchIOMode(btn.dataset.ioMode));
 }
-for (const r of document.querySelectorAll('input[name="exp-scope"]')) {
-  r.addEventListener('change', refreshExportJson);
+for (const btn of document.querySelectorAll('[data-format]')) {
+  btn.addEventListener('click', () => {
+    exportFormat = btn.dataset.format;
+    refreshExport();
+  });
 }
-$('exp-redact').addEventListener('change', refreshExportJson);
-
-$('btn-copy-json').addEventListener('click', async () => {
+$('export-pane').addEventListener('change', refreshExport);
+$('btn-copy').addEventListener('click', async () => {
   try {
-    await navigator.clipboard.writeText($('json-export-text').value);
-    showToast('已复制 JSON 配置');
+    await navigator.clipboard.writeText($('export-text').value);
+    showToast('已复制 ' + formatNames[exportFormat]);
   } catch {
     showToast('复制失败');
   }
 });
 
-$('btn-download-json').addEventListener('click', () => {
-  const content = $('json-export-text').value;
-  const scope = document.querySelector('input[name="exp-scope"]:checked')?.value || 'all';
-  const profSlug = scope === 'single' && currentProfile() ? currentProfile().name.replace(/[^A-Za-z0-9_-]+/g, '-') : (currentProvider || 'aap');
-  const blob = new Blob([content + '\n'], { type: 'application/json;charset=utf-8' });
-  const url = URL.createObjectURL(blob);
+$('btn-download').addEventListener('click', () => {
+  const json = exportFormat === 'json';
+  const name = exportScope() === 'single' ? currentProfile()?.name : currentProvider;
+  const slug = (name || 'aap').replace(/[^A-Za-z0-9_-]+/g, '-');
+  const blob = new Blob([$('export-text').value + '\n'], { type: (json ? 'application/json' : 'text/plain') + ';charset=utf-8' });
   const a = document.createElement('a');
-  a.href = url;
-  a.download = `${profSlug}-headers.json`;
+  a.href = URL.createObjectURL(blob);
+  a.download = slug + '-' + exportFormat + (json ? '.json' : '.txt');
   a.click();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
-  showToast(`已下载 ${a.download}`);
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
 });
 
-$('json-file-input').addEventListener('change', e => {
+$('btn-read-file').addEventListener('click', () => $('import-file').click());
+$('import-file').addEventListener('change', async e => {
   const file = e.target.files?.[0];
   if (!file) return;
-  const reader = new FileReader();
-  reader.onload = () => {
-    $('json-import-text').value = String(reader.result || '');
-    $('json-import-feedback').className = 'sub-note';
-    $('json-import-feedback').textContent = `已读取 ${file.name}，点击「确认导入」生效。`;
-  };
-  reader.readAsText(file);
   e.target.value = '';
-});
-
-$('btn-apply-json').addEventListener('click', () => {
   try {
-    const parsed = parseImportJson($('json-import-text').value);
-    const strategy = document.querySelector('input[name="imp-strategy"]:checked')?.value || 'merge';
-    if (strategy === 'replace') {
-      headerStore.profiles = parsed.profiles;
-      const matched = parsed.activeName
-        ? headerStore.profiles.find(p => p.name.toLowerCase() === parsed.activeName.toLowerCase())
-        : null;
-      headerStore.activeProfileId = matched ? matched.id : null;
-    } else {
-      for (const item of parsed.profiles) {
-        const idx = headerStore.profiles.findIndex(p => p.name.toLowerCase() === item.name.toLowerCase());
-        if (idx >= 0) headerStore.profiles[idx] = { ...item, id: headerStore.profiles[idx].id };
-        else headerStore.profiles.push(item);
-      }
-      if (!headerStore.activeProfileId && parsed.activeName) {
-        const matched = headerStore.profiles.find(p => p.name.toLowerCase() === parsed.activeName.toLowerCase());
-        if (matched) headerStore.activeProfileId = matched.id;
-      }
-    }
-    $('modal-json').classList.add('hidden');
-    renderHeadersView();
-    void persistHeadersNow();
-    showToast(`已导入 ${parsed.profiles.length} 套 Profile（${strategy === 'replace' ? '覆盖' : '合并'}）`);
-  } catch (err) {
-    $('json-import-feedback').className = 'feedback-err';
-    $('json-import-feedback').textContent = `导入失败：${err.message || err}`;
+    const text = await file.text();
+    $('import-text').value = text;
+    renderImport();
+  } catch {
+    showToast('文件读取失败');
   }
 });
-
-$('btn-import-curl').addEventListener('click', () => {
-  $('modal-curl').classList.remove('hidden');
-  renderCurlPreview();
-  $('curl-input').focus();
-});
-$('curl-input').addEventListener('input', renderCurlPreview);
-$('btn-curl-to-current').addEventListener('click', () => applyCurlImport(false));
-$('btn-curl-to-new').addEventListener('click', () => applyCurlImport(true));
+$('import-text').addEventListener('input', renderImport);
+$('btn-import').addEventListener('click', () => applyImport(false));
+$('btn-append').addEventListener('click', () => applyImport(true));
 
 for (const btn of document.querySelectorAll('[data-close]')) {
-  btn.addEventListener('click', () => $(btn.dataset.close).classList.add('hidden'));
+  btn.addEventListener('click', () => closeModal(btn.dataset.close));
 }
 document.addEventListener('keydown', e => {
   if (e.key !== 'Escape') return;
-  for (const id of ['modal-dup', 'modal-del', 'modal-json', 'modal-curl']) {
-    const el = $(id);
-    if (el && !el.classList.contains('hidden')) el.classList.add('hidden');
+  for (const id of ['modal-dup', 'modal-del', 'modal-io']) {
+    if (!$(id).classList.contains('hidden')) closeModal(id);
   }
 });
 
