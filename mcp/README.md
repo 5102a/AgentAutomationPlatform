@@ -29,7 +29,7 @@ MCP 服务标识为 `aap_browser_use`，源码在 [browser_task](browser_task/mc
 | `browser_profiles` | 无 | `< 50ms` | 查询本机 Chrome Profile，读取已登记项的默认项与实时在线状态 | 纯只读，不打开网页、不改配置 |
 | `browser_extract` | 无 | `~0.2–0.6s` | 单页只读提取标题、正文文本与 CSS 选择器结果（支持登录态、`waitFor` SPA 就绪等待、`laneHeaders`、组合条件与可编程 `mockRoutes`、`viewport`/`colorScheme` 与运行时诊断） | 严格只读，不做点击/填表交互、不截图 |
 | `browser_inspect` | 无 | `~0.3–0.7s` | UI 验收、编号 Bug 标注、无损 PNG / `fullPage` 长截图 / `clipSelector` 局部截图（支持 `waitFor` SPA 就绪等待、`laneHeaders`、组合条件与可编程 `mockRoutes`、`viewport`/`colorScheme` 与运行时诊断） | 单页视觉检查与标注，不做多步交互 |
-| `browser_batch` | 无 | `< 2s` | 按给定的 CSS 选择器顺序执行点击、填值、选择和读取（接入策略门禁与 `aap recipe`） | 配对 Chrome 单标签、同源执行，首错停止 |
+| `browser_batch` | 无 | `< 2s` | 按给定的 CSS 选择器顺序执行点击、填值、选择和读取（接入策略门禁与 `aap recipe`） | 配对 Chrome，支持跨站执行，首错停止 |
 | `browser_task` | 有（Anthropic Messages 兼容，默认 `claude-sonnet-4-5`） | `~5–20s` | 多步自治操作（填表/筛选/跳转/文件上传下载/原生弹窗/多标签页/显式等待/DevTools 调试/页面内动态录屏 `recordVideo`/自动巡检并标注 Bug） | 简单读取用 `browser_extract`，确定性标注截图用 `browser_inspect` |
 | `browser_headers` | 无 | `< 50ms` | 按 Chrome Profile 独立管理多套 Header Profile（增删改、一键启停、单条 Header 开关、切空配置、JSON 导入导出、cURL 导入导出），与插件面板实时同步 | 仅管理纯 Header 规则；手动配置与开关仅作用于非 MCP 普通标签页 |
 | `browser_guide` | 无 | 实时 | 页面元素高亮引导（零注入请人类亲手完成敏感/登录步骤） | 仅引导标注，不代点 |
@@ -51,7 +51,7 @@ Native Host 支持受控扩展模块：把单文件模块放入 `AAP_EXTENSION_M
 
 `browser_task` 会并行准备模型连接和起始页，在独立 Chrome 或 Stagehand 配对会话中将首屏快照交给模型。同页已知目标可批量执行，导航或动作批次成功后会返回新快照。跨页操作使用当前页面的 ID，独立浏览器遇到异步内容时也可按页面状态等待。`modelRequests`、`usage` 与 `timings` 可用于对比往返次数、token 和耗时。独立会话以无头模式运行。已配对会话只在已有 Chrome 窗口内创建后台任务标签，保留当前窗口层级和选中的标签。需要观看时可手动选中 AAP 任务标签，想在完成后继续查看可设 `keepOpen: true`。
 
-Stagehand 配对会话遇到较大的页面快照时，会优先返回唯一的主内容区及其元素 ID。需要操作全局菜单或查看其他区域时，内部 Agent 可以请求 `snapshot({full:true})`。可用 `run({follow: 链接 ID})` 在当前标签页直接打开已观察并核对过的站内链接，得到新页面快照。点击普通链接时也会短暂等待实际导航。
+Stagehand 配对会话遇到较大的页面快照时，会优先返回唯一的主内容区及其元素 ID。需要操作全局菜单或查看其他区域时，内部 Agent 可以请求 `snapshot({full:true})`。可用 `run({follow: 链接 ID})` 在当前标签页直接打开已观察并核对过的 HTTP(S) 链接，得到新页面快照。点击普通链接时也会短暂等待实际导航。
 
 操作默认显示虚拟光标。点击过程中不会描绘交互元素边框，UI 截图标注仍可显式请求。L2 子模型使用单独的浏览器系统提示词，按已观察状态取证、批量操作和恢复失败。
 
@@ -110,11 +110,11 @@ Stagehand MCP facade 源自 Browserbase 的固定提交 `9a5b63d18b1d2fab7e11833
 
 套件覆盖单次读取、表单交互、跨页视觉质检，同一 MCP 客户端并发调用、三路竞速、交叉验证及分歧、自动补路、并发查验后单次写入、节点复用拦截，以及回执超时和重启后的只读对账。验收断言检查页面数据、真实请求次数和顺序、停止剩余副本、工具轨迹和持久化回执。日志提供模型请求次数、测试用 token、耗时及副本状态，便于比较执行开销。具备登录态的配对 Profile 和真实模型的答案质量单独验收。
 
-### 已有 Chrome Profile 的一次配对（Windows / macOS / Linux，支持多 Profile）
+### 浏览器 Profile 自动配对（Windows / macOS / Linux）
 
-在仓库根目录运行 `node mcp/browser_task/setup-stagehand-native.mjs ai`（或 `--all` / 多个 Provider 名称以启用多 Profile 模式）。此命令在当前用户下登记 Chrome Native Messaging 主机（Windows 编译无控制台启动器并写注册表，macOS / Linux 生成 `launcher.sh` 并写入 Chrome `NativeMessagingHosts/com.aap.stagehand.json`），并在本地配置将选中 Provider 设为 `stagehand-native`。在每个目标 Profile 打开 Chrome 扩展管理页（`chrome://extensions`），开启开发者模式并加载 [stagehand-extension](browser_task/stagehand-extension/manifest.json) 所在目录，然后点 **AAP Stagehand Runtime** 图标，选择当前 Profile 对应的 Provider 并点一次「允许」。
+首次安装运行 `node mcp/browser_task/setup-stagehand-native.mjs --init --all` 注册当前用户的 Native Host。在所需 Profile 安装并启用 [AAP 扩展](browser_task/stagehand-extension/manifest.json)。通过 `aap_discover(topic="profiles")` 查看本机浏览器的 Profile。Firefox 和可读取的 Safari Profile 仅展示，标记为 `pairingSupported: false`。`discoveredProfiles` 列出尚未关联的目录，`providers` 列出配对与在线状态。首次连接多 Profile Native Host 时扩展自动注册，使用返回的 `explicitOnly` Provider 名称调用。新连接不会替代默认账号，取消授权后不会自动重绑。HTTP(S) 访问、跳转和下载不再按域名过滤，旧 `origins` 配置不参与选账号或授权。
 
-使用多 Profile 原生宿主时，也可以在目标 Chrome 窗口打开扩展并点击「配对当前窗口」。AAP 会为当前扩展实例创建专用 Provider，使用此连接时需显式指定其名称。Chrome Profile 目录仍由发现列表提供，可对照 Chrome 确认窗口归属。
+发现范围包括 Chrome、Chromium、Edge、Brave 和 Vivaldi 的标准用户目录。其他产品和自定义目录取决于 Native Messaging 支持。扩展实例独立认证。目录名称来自 Local State，宿主在 AAP 自身扩展存储的最近日志中查找随机标记以关联显示名。无法唯一识别时按实例命名。手动指定单个 Provider 的旧宿主可用 `--all` 启用多 Profile 模式。旧 `allowCrossOrigin` 参数保留兼容，浏览器 CORS、Header 作用范围与授权写入范围保持生效。
 
 Chrome 和 AAP 分别保存配对凭据。之后正常打开已配对的 Chrome Profile，MCP 读取本机绑定并通过 Native Messaging 使用 Stagehand 3.7.4 控制任务新开的标签页。返回结果中的 `browserSession.transport` 为 `stagehand-native`。
 

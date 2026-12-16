@@ -44,22 +44,28 @@ test('macOS 的 Local State 路径正确', () => {
 
 test('Linux 用 .config，且包含 chrome-for-testing', () => {
   const dirs = posixNativeMessagingDirs('linux', LINUX_HOME);
-  assert.equal(dirs.length, 3, 'Linux 有 google-chrome / chromium / google-chrome-for-testing 三个目录');
+  assert.ok(dirs.some(d => d.endsWith('microsoft-edge/NativeMessagingHosts')));
   assert.ok(dirs.every(d => d.startsWith(LINUX_HOME + '/.config/')));
   assert.ok(dirs.some(d => d.includes('google-chrome') && !d.includes('for-testing')));
   assert.ok(dirs.some(d => d.includes('chromium') && !d.includes('chrome-for-testing')));
   assert.ok(dirs.some(d => d.includes('google-chrome-for-testing')));
 });
 
+test('Linux discovery and native setup honor the same explicitly supplied XDG directory', () => {
+  const env = { XDG_CONFIG_HOME: '/tmp/isolated-config' };
+  assert.equal(chromeLocalStatePaths('linux', LINUX_HOME, env)[0], '/tmp/isolated-config/google-chrome/Local State');
+  assert.equal(posixNativeMessagingDirs('linux', LINUX_HOME, env)[0], '/tmp/isolated-config/google-chrome/NativeMessagingHosts');
+});
+
 test('Windows 的 Local State 用 win32 分隔并落在 LOCALAPPDATA', () => {
   const paths = chromeLocalStatePaths('win32', 'C:\\Users\\alice', { LOCALAPPDATA: 'C:\\Users\\alice\\AppData\\Local' });
-  assert.equal(paths.length, 1);
+  assert.ok(paths.some(p => p.includes('Microsoft\\Edge\\User Data')));
   assert.equal(paths[0], 'C:\\Users\\alice\\AppData\\Local\\Google\\Chrome\\User Data\\Local State');
 });
 
 test('Windows 缺少 LOCALAPPDATA 时回退到 home 推导，而不是返回空', () => {
   const paths = chromeLocalStatePaths('win32', 'C:\\Users\\alice', {});
-  assert.equal(paths.length, 1);
+  assert.ok(paths.some(p => p.includes('Microsoft\\Edge\\User Data')));
   assert.ok(paths[0].includes('AppData'), '应当回退到 AppData\\Local');
 });
 

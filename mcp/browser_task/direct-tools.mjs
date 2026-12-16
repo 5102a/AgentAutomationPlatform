@@ -59,7 +59,7 @@ import { normalizeAttachTab, resolveAttachTabTarget } from './attach-tab.mjs';
 import { navigateWithHealing, STANDARD_PROBE } from './stagehand-navigation-heal.mjs';
 import { capturePairedScreenshot } from './stagehand-paired-browser.mjs';
 import { buildGrantScopeSummary, computeActionFingerprint, evaluatePolicyGate, openStateKernel, sanitizeReplayUrl } from '../shared/state-kernel.mjs';
-import { listUnregisteredChromeProfiles, nativeFiles, readChromeProfileNames, readState } from './stagehand-native-state.mjs';
+import { describeNativeProviders, listUnregisteredChromeProfiles, nativeFiles, readChromeProfileNames, readState } from './stagehand-native-state.mjs';
 import {
   buildAuthorizedWriteGateRoutes,
   buildDryRunMockRoutes,
@@ -359,9 +359,9 @@ export function registerDirectBrowserTools({
         const currentPageUrl = session.page.url();
         effectiveUrl = targetUrl || currentPageUrl;
         if (targetUrl) {
-          assertAllowedPage(targetUrl, selected.origins);
+          assertAllowedPage(targetUrl);
         } else if (currentPageUrl) {
-          assertAllowedPage(currentPageUrl, selected.origins);
+          assertAllowedPage(currentPageUrl);
         }
         if (writeLeaseOrigin) {
           const routeKey = writeLeaseOrigin === 'session'
@@ -397,7 +397,7 @@ export function registerDirectBrowserTools({
             readState: () => session.page.evaluate(STANDARD_PROBE),
           });
           await (toolName === 'browser_batch' ? withBatchDeadline(signal, navigate) : navigate());
-          assertAllowedPage(session.page.url(), selected.origins);
+          assertAllowedPage(session.page.url());
           gotoMs = Math.round(performance.now() - tGoto);
         }
       } else if (normalizedAttachTab) {
@@ -425,7 +425,7 @@ export function registerDirectBrowserTools({
         selectedProviderName = selected.name;
         effectiveUrl = resolved.liveUrl;
         attachedTabInfo = resolved.tab;
-        assertAllowedPage(effectiveUrl, selected.origins);
+        assertAllowedPage(effectiveUrl);
         if (writeLeaseOrigin) {
           const routeKey = writeLeaseOrigin === 'session'
             ? (() => { try { const u = new URL(effectiveUrl); return `${u.origin}${u.pathname}`; } catch { return 'default'; } })()
@@ -474,7 +474,7 @@ export function registerDirectBrowserTools({
           ? await session.page.evaluate(() => String(location.href || '')).catch(() => '')
           : '') || session.page.url() || effectiveUrl;
         effectiveUrl = liveUrl;
-        assertAllowedPage(effectiveUrl, selected.origins);
+        assertAllowedPage(effectiveUrl);
         gotoMs = 0;
       } else {
         if (!targetUrl) {
@@ -492,14 +492,14 @@ export function registerDirectBrowserTools({
         });
         const normalizedMockRoutes = mockRoutes !== undefined ? normalizeMockRoutes(mockRoutes) : undefined;
         const choice = await selectReachableSession(
-          targetUrl, 'existing', provider || lane.provider, latestConfig.browserProviders ?? [], [],
+          targetUrl, 'existing', provider || lane.provider, latestConfig.browserProviders ?? [],
           cachedProviderProbe,
         );
         selected = choice.session;
         if (!selected || selected.transport !== 'stagehand-native') {
           throw new Error(`${toolName} requires a paired stagehand-native Chrome profile.`);
         }
-        assertAllowedPage(targetUrl, selected.origins);
+        assertAllowedPage(targetUrl);
         if (choice.fellBackFrom) {
           await trace?.record('provider_failover', { from: choice.fellBackFrom, to: selected.name }).catch(() => {});
         }
@@ -662,7 +662,7 @@ export function registerDirectBrowserTools({
             effect: 'not_dispatched',
             recovery: {
               mode: 'human',
-              action: 'Sign in to the required SSO page in the selected Chrome Profile, or add the SSO origin to provider.authOrigins.',
+              action: 'Sign in to the required SSO page in the selected Chrome Profile.',
             },
           }
         : undefined;
@@ -702,8 +702,8 @@ export function registerDirectBrowserTools({
 
   server.registerTool('browser_profiles', {
     description: [
-      'Read-only discovery of local Chrome profiles and live pairing status (no LLM, no browser tab opened).',
-      'USE FOR: checking configured provider names in providers, and finding local Chrome profiles that have no provider mapping in discoveredProfiles.',
+      'Read-only discovery of local browser profiles and live pairing status (no LLM, no browser tab opened).',
+      'USE FOR: checking configured provider names in providers, and finding local browser profiles that have no provider mapping in discoveredProfiles.',
       'DO NOT USE FOR: opening pages or mutating profile configuration.',
     ].join(' '),
     inputSchema: {},
@@ -713,7 +713,7 @@ export function registerDirectBrowserTools({
     const trace = await createBrowserTrace(recoveryRoot, { tool: 'browser_profiles', ...traceCtx }).catch(() => null);
     try {
       const latestConfig = (await readState(configFile)) ?? config;
-      const configuredProviders = latestConfig.browserProviders ?? [];
+      const configuredProviders = await describeNativeProviders(configFile, latestConfig.browserProviders ?? []);
       const providers = configuredProviders.filter(item => item.enabled !== false);
       const profileNames = await readChromeProfileNames();
       const discoveredProfiles = listUnregisteredChromeProfiles(configuredProviders, profileNames);
@@ -726,13 +726,13 @@ export function registerDirectBrowserTools({
         return {
           provider: item.name,
           displayName: item.displayName || profileNames[item.profileDirectoryName] || item.profileDirectoryName,
-          profileDirectoryName: item.profileDirectoryName,
+          profileDirectoryName: item.detectedProfile || item.profileDirectoryName,
           default: item.default === true,
           ...(item.explicitOnly === true ? { explicitOnly: true } : {}),
           transport: item.transport || 'stagehand-native',
           paired: Boolean(binding),
           online: Boolean(probed.reachable),
-          origins: item.origins ?? [],
+          origins: ['*'],
         };
       }));
       const elapsedMs = Math.round(performance.now() - started);
@@ -1002,7 +1002,7 @@ export function registerDirectBrowserTools({
         ...(colorScheme && { colorScheme }),
       },
       execute: async ({ session, selected, attachedTab, sessionReused, getSessionId, trace, traceCtx, started, nativeConnectMs, gotoMs, waitMs, closeSession }) => {
-        assertAllowedPage(session.page.url(), selected.origins);
+        assertAllowedPage(session.page.url());
         const tEval = performance.now();
         const extracted = await session.page.evaluate(({ entries: selList, limit, frameSel, pierce }) => {
           const splitDeep = s => String(s || '').split(/\s*>>>\s*/).map(x => x.trim()).filter(Boolean);
@@ -1094,7 +1094,7 @@ export function registerDirectBrowserTools({
             ...(accessGate ? { accessGate } : {}),
           };
         }, { entries: selectorEntries, limit: maxTextChars, frameSel: frame || '', pierce: pierceShadow });
-        assertAllowedPage(extracted.url, selected.origins);
+        assertAllowedPage(extracted.url);
         const extractMs = Math.round(performance.now() - tEval);
 
         let probeOut;
@@ -1124,7 +1124,7 @@ export function registerDirectBrowserTools({
         let snapshotMs = 0;
         if (includeSnapshot) {
           const tSnap = performance.now();
-          assertAllowedPage(session.page.url(), selected.origins);
+          assertAllowedPage(session.page.url());
           snapshot = compactSnapshot((await session.page.snapshot({ includeIframes: Boolean(includeIframes) })).formattedTree);
           snapshotMs = Math.round(performance.now() - tSnap);
         }
@@ -1250,7 +1250,7 @@ export function registerDirectBrowserTools({
       laneHeaders: z.record(z.string().max(128), z.string().max(1024)).optional().describe('Optional task-scoped HTTP routing headers (isolated from extension manual headers).'),
       laneUrlPrefixes: z.array(z.string()).min(1).max(16).optional().describe('Optional absolute HTTP(S) URL prefixes for scoped lane headers.'),
       steps: browserBatchSteps,
-      allowCrossOrigin: z.boolean().optional().describe('Allow cross-origin navigation/redirects within the paired profile allowed origins list (default false).'),
+      allowCrossOrigin: z.boolean().optional().describe('Deprecated. HTTP(S) navigation across sites is always available.'),
       operationId: z.string().max(120).optional().describe('Optional stable operation ID for side-effect ledger and policy approval binding.'),
       approvalId: z.string().max(120).optional().describe('Optional HITL approval ticket ID when a safety policy or dryRun intercepts a high-risk batch.'),
       dryRun: z.boolean().optional().describe('Intercept real outgoing write mutations (REST write, GraphQL mutation, file upload, sendBeacon) via smart CDP Fetch shield and return a redacted diff + semantic sideEffectHash + approval ticket.'),
@@ -1265,7 +1265,7 @@ export function registerDirectBrowserTools({
       ...(humanizeSchema ? { humanize: humanizeSchema.optional().describe('Optional human-like interaction mode for smooth demo recordings (curved mouse movement, click ripple, natural typing, eased scrolling). Defaults to false.') } : {}),
       timeoutMs: browserBatchTimeout,
     },
-  }, async ({ startUrl: targetUrl, attachTab, sessionId, keepSession, sessionTtlMs, provider, lanePreset, laneHeaders, laneUrlPrefixes, steps, allowCrossOrigin = false, operationId, approvalId, dryRun = false, allowReadOnlyQueries = true, readOnlyUrlPatterns, clearOriginStorage = false, viewport, colorScheme, foreground = false, keepOpen = false, recordVideo, humanize, timeoutMs }, extra) => {
+  }, async ({ startUrl: targetUrl, attachTab, sessionId, keepSession, sessionTtlMs, provider, lanePreset, laneHeaders, laneUrlPrefixes, steps, operationId, approvalId, dryRun = false, allowReadOnlyQueries = true, readOnlyUrlPatterns, clearOriginStorage = false, viewport, colorScheme, foreground = false, keepOpen = false, recordVideo, humanize, timeoutMs }, extra) => {
     const tool = 'browser_batch';
     const effectiveKeepSession = keepSession !== undefined ? Boolean(keepSession) : sessionTtlMs !== undefined;
     let normalizedAttachTab = null;
@@ -1446,7 +1446,6 @@ export function registerDirectBrowserTools({
       traceStartFields: {
         ops: steps.map(step => step.op),
         ...(targetUrl ? { replayUrl: sanitizeReplayUrl(targetUrl) } : {}),
-        ...(allowCrossOrigin ? { allowCrossOrigin: true } : {}),
         ...(dryRun ? { dryRun: true } : {}),
         ...(hasWriteGate ? { authorizedWriteGate: true } : {}),
         ...(resolvedHumanize ? { humanizePreset: resolvedHumanize.preset } : {}),
@@ -1454,17 +1453,11 @@ export function registerDirectBrowserTools({
       },
       execute: async ({ session, selected, effectiveUrl, attachedTab, sessionReused, getSessionId, markBatchDispatched, trace, traceCtx, started, leaseWaitedMs, nativeConnectMs, gotoMs, closeSession, signal }) => {
         const runStartUrl = effectiveUrl || session.page.url();
-        const effectiveOrigins = authorizedGrantScope?.allowExtraOrigins?.length > 0
-          ? [...new Set([...(selected.origins ?? []), ...authorizedGrantScope.allowExtraOrigins])]
-          : selected.origins;
-        assertAllowedPage(runStartUrl, effectiveOrigins);
+        assertAllowedPage(runStartUrl);
         const cleanStart = sanitizeReplayUrl(runStartUrl);
         if (cleanStart) {
           await trace?.record('page_navigated', { url: cleanStart }).catch(() => {});
         }
-        const allowedOrigins = (allowCrossOrigin || authorizedGrantScope?.allowExtraOrigins?.length > 0)
-          ? (Array.isArray(effectiveOrigins) && effectiveOrigins.length > 0 ? effectiveOrigins : ['*'])
-          : null;
         const issueBatchDryRunApproval = async ({ sideEffectSummary, resultPayload, diagnostics, pageTelemetry, runtimeContract, batchMs, batchError = null }) => {
           const interceptedRequests = sideEffectSummary.httpWrites;
           const tFinish = performance.now();
@@ -1564,8 +1557,6 @@ export function registerDirectBrowserTools({
         let result;
         try {
           result = await runBrowserBatch(session.page, steps, runStartUrl, signal, {
-            allowCrossOrigin,
-            allowedOrigins,
             session,
             humanize: humanizeCtrl,
             recording: recordingCtrl,
@@ -1653,7 +1644,7 @@ export function registerDirectBrowserTools({
           savedRecording = await recordingCtrl.finalize().catch(() => null);
         }
         if (hasMutatingSteps) markBatchDispatched();
-        assertAllowedPage(result.url, effectiveOrigins);
+        assertAllowedPage(result.url);
         const cleanEnd = sanitizeReplayUrl(result.url);
         if (cleanEnd && cleanEnd !== cleanStart) {
           await trace?.record('page_navigated', { url: cleanEnd }).catch(() => {});
@@ -1884,7 +1875,7 @@ export function registerDirectBrowserTools({
 
         for (let inspectAttempt = 0; inspectAttempt < 2; inspectAttempt += 1) {
           finalUrl = session.page.url();
-          assertAllowedPage(finalUrl, selected.origins);
+          assertAllowedPage(finalUrl);
           placed = [];
           overlayMs = 0;
           captureMs = 0;
@@ -1899,7 +1890,7 @@ export function registerDirectBrowserTools({
           if (session.page.url() !== finalUrl) {
             const nextUrl = session.page.url();
             if (inspectAttempt === 0 && isSameOrigin(finalUrl, nextUrl)) {
-              assertAllowedPage(nextUrl, selected.origins);
+              assertAllowedPage(nextUrl);
               await delay(250, undefined, { signal });
               continue;
             }
@@ -1953,7 +1944,7 @@ export function registerDirectBrowserTools({
 
           if (annotations.length > 0) {
             const tOverlay = performance.now();
-            assertAllowedPage(session.page.url(), selected.origins);
+            assertAllowedPage(session.page.url());
             placed = await session.page.evaluate(renderAnnotationsInPage, {
               containerId: ANNOTATE_CONTAINER_ID,
               items: annotations.map(item => ({
@@ -1978,7 +1969,7 @@ export function registerDirectBrowserTools({
               if (session.page.url() !== finalUrl) {
                 const nextUrl = session.page.url();
                 if (inspectAttempt === 0 && isSameOrigin(finalUrl, nextUrl)) {
-                  assertAllowedPage(nextUrl, selected.origins);
+                  assertAllowedPage(nextUrl);
                   shouldRetrySpaNav = true;
                 } else {
                   throw new Error('The page navigated before screenshot capture.');
@@ -1998,7 +1989,7 @@ export function registerDirectBrowserTools({
                 if (session.page.url() !== finalUrl) {
                   const nextUrl = session.page.url();
                   if (inspectAttempt === 0 && isSameOrigin(finalUrl, nextUrl)) {
-                    assertAllowedPage(nextUrl, selected.origins);
+                    assertAllowedPage(nextUrl);
                     shouldRetrySpaNav = true;
                   } else {
                     throw new Error('The page navigated during screenshot capture.');
@@ -2034,7 +2025,7 @@ export function registerDirectBrowserTools({
           if (session.page.url() !== finalUrl) {
             const nextUrl = session.page.url();
             if (inspectAttempt === 0 && isSameOrigin(finalUrl, nextUrl)) {
-              assertAllowedPage(nextUrl, selected.origins);
+              assertAllowedPage(nextUrl);
               await delay(250, undefined, { signal });
               continue;
             }
@@ -2157,7 +2148,7 @@ export function registerDirectBrowserTools({
       extraMeta: extra?._meta,
       execute: async ({ session, selected, trace, traceCtx, started, closeSession }) => {
         const finalGuideUrl = session.page.url() || targetUrl;
-        assertAllowedPage(finalGuideUrl, selected.origins);
+        assertAllowedPage(finalGuideUrl);
         const rendered = await session.page.evaluate(renderGuideInPage, {
           containerId: GUIDE_CONTAINER_ID,
           themes: GUIDE_STYLE_THEME,

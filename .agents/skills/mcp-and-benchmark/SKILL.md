@@ -58,6 +58,9 @@ node mcp/computer_use/benchmarks/run.mjs --pass-k 3 --check-baseline
 
 ## 实机回归注意事项
 
+- 自动配对回归使用隔离的测试配置与已启用 AAP 扩展的浏览器，检查首次连接、重启、撤销后不重绑、同名目录和并发登记。用两个本地 HTTP 站点验证跨站点击和结果回读。仍需覆盖实际高危操作审批和请求头隔离。
+
+
 - **macOS 授权引导**：用实际 MCP 客户端运行 `aap_discover({ topic: "windows" })` 或 `desktop_windows({})`，分别核验 AX 与录屏。仅在用户明确请求时传 `promptPermissions: true`，系统开关由用户决定。授权后回到同一客户端去掉该参数回验，见 [桌面权限步骤](../../../docs/computer-use-spec.md#macos-桌面权限)。
 - **禁止并行跑两套 Benchmark**：防止 Chrome 与桌面应用争抢前台焦点。
 - **Windows UIPI 检查**：跑 Computer Use 65 条前确认前台无管理员权限（`TokenElevation=1`）全屏窗口占用，否则非提权 Helper 会触发 `FOREGROUND_LOCKED_BY_ELEVATED_WINDOW`。

@@ -522,17 +522,21 @@ test('Group 4: readonly-probe blocks injection escapes, masks globals, truncates
   assert.equal(keydownEv.key, '+');
   assert.equal(svgAndRoRes.steps[3].items[0].attr, '[REDACTED]', 'extract(attr="value") must redact password input');
 
-  // 6) tab switch 切换前先检查目标 Tab URL 同源，阻断跨源切换
+  // 6) tab switch 允许跨域，仍在切换前阻止非网页协议。
   let switchedCalled = false;
+  let tabUrl = 'file:///outside';
   const tabSession = {
-    async listTabs() { return { tabs: [{ tabId: 99, url: 'https://evil.other/phish' }] }; },
-    async switchTab() { switchedCalled = true; return { tabId: 99, url: 'https://evil.other/phish' }; },
+    async listTabs() { return { tabs: [{ tabId: 99, url: tabUrl }] }; },
+    async switchTab() { switchedCalled = true; return { tabId: 99, url: tabUrl }; },
   };
   await assert.rejects(
     runBrowserBatch({ url: () => 'https://example.test/app' }, [{ op: 'tab', action: 'switch', tabId: 99 }], 'https://example.test/app', AbortSignal.timeout(2000), { session: tabSession }),
     /BATCH_ORIGIN_CHANGED/,
   );
-  assert.equal(switchedCalled, false, 'switchTab must not be called when target tab URL is cross-origin');
+  assert.equal(switchedCalled, false);
+  tabUrl = 'https://other.test/page';
+  await runBrowserBatch({ url: () => tabUrl }, [{ op: 'tab', action: 'switch', tabId: 99 }], 'https://example.test/app', AbortSignal.timeout(2000), { session: tabSession });
+  assert.equal(switchedCalled, true);
 });
 
 test('Group 5: ephemeral-tab-pool enforces TAB_POOL_FULL & transport-dead eviction; direct-tools Fail-Closed on sessionId+dryRun/probe/shield', async () => {

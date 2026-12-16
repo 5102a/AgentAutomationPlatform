@@ -160,7 +160,7 @@ function resolveAndInspectXPathInPage({ xpath, mode }) {
     if (mode === 'downloadLink') {
       const anchor = el.closest?.('a[download][href]');
       const ownerLoc = anchor?.ownerDocument?.defaultView?.location || location;
-      return Boolean(anchor && /^https?:$/.test(anchor.protocol) && anchor.origin === ownerLoc.origin
+      return Boolean(anchor && /^https?:$/.test(anchor.protocol)
         && anchor.href !== ownerLoc.href && !anchor.hash && !anchor.username && !anchor.password && !anchor.hasAttribute('onclick'));
     }
     if (mode === 'clickProbe') {
@@ -455,7 +455,7 @@ export function createStagehandPairedBrowser(config, signal) {
         const liveUrl = await currentUrl(session.page);
         let gotoMs = 0;
         if (config.explicitStartUrl && !isSameNavigationUrl(config.explicitStartUrl, liveUrl)) {
-          assertAllowedPage(config.explicitStartUrl, config.origins);
+          assertAllowedPage(config.explicitStartUrl);
           const tGoto = performance.now();
           await navigateWithHealing(session.page, config.explicitStartUrl, {
             timeoutMs: 35_000,
@@ -463,7 +463,7 @@ export function createStagehandPairedBrowser(config, signal) {
           });
           gotoMs = Math.round(performance.now() - tGoto);
         } else {
-          assertAllowedPage(liveUrl, config.origins);
+          assertAllowedPage(liveUrl);
         }
         connectTimings.nativeConnectMs = 0;
         connectTimings.gotoMs = gotoMs;
@@ -500,7 +500,7 @@ export function createStagehandPairedBrowser(config, signal) {
         if (config.attachTab) {
           const liveUrl = (await currentUrl(session.page)) || session.attachedTab?.url || session.page.url();
           assertAttachTabStartUrlCompatible(liveUrl, config.explicitStartUrl, session.attachedTab?.tabId ?? config.attachedTabMeta?.tabId);
-          assertAllowedPage(liveUrl, config.origins);
+          assertAllowedPage(liveUrl);
           visited.add(liveUrl);
           connectTimings.gotoMs = 0;
           connectTimings.totalMs = Math.round(performance.now() - tConn);
@@ -508,7 +508,7 @@ export function createStagehandPairedBrowser(config, signal) {
           activeSession = session;
           return session;
         }
-        assertAllowedPage(config.startUrl, config.origins);
+        assertAllowedPage(config.startUrl);
         const tGoto = performance.now();
         // 超时后先回读页面真实状态：真实压测里约 3% 的导航会卡在"页面早就好了、
         // 完成信号却没来"，直接判失败会让调用方白白重试一次完整连接。
@@ -600,11 +600,11 @@ export function createStagehandPairedBrowser(config, signal) {
           signal.throwIfAborted();
           const page = await ensureConnected();
           const preUrl = await currentUrl(page);
-          assertAllowedPage(preUrl, config.origins);
+          assertAllowedPage(preUrl);
           let postUrl;
           const setPostUrl = value => { if (typeof value === 'string' && value) postUrl = value; };
           const result = await operation(page, input, { preUrl, setPostUrl });
-          assertAllowedPage(postUrl ?? await currentUrl(page), config.origins);
+          assertAllowedPage(postUrl ?? await currentUrl(page));
           return result;
         } catch (error) {
           return { ...text(String(error.message || error)), isError: true };
@@ -628,7 +628,7 @@ export function createStagehandPairedBrowser(config, signal) {
 
   if (config.allowBatch) {
     server.registerTool('batch', {
-      description: 'Execute ordered same-origin steps in one call, using unique CSS selectors grounded in the current task. Supports click, fill, select and verified text reads. Stops at the first error.',
+      description: 'Execute ordered HTTP(S) steps in one call, using unique CSS selectors grounded in the current task. Supports click, fill, select and verified text reads. Stops at the first error.',
       inputSchema: { steps: browserBatchSteps },
     }, handle(async (page, { steps }, { preUrl, setPostUrl }) => {
       const started = performance.now();
@@ -1076,7 +1076,7 @@ export function createStagehandPairedBrowser(config, signal) {
   async function captureOnce(page, full, knownUrl, t0) {
     latest = undefined;
     const url = knownUrl || await currentUrl(page);
-    assertAllowedPage(url, config.origins);
+    assertAllowedPage(url);
     const marker = randomUUID();
     await page.evaluate(browserTargetIdentity, { op: 'watch', marker });
     const snapshot = await page.snapshot({ includeIframes: true });
@@ -1262,11 +1262,11 @@ export function createStagehandPairedBrowser(config, signal) {
   }
 
   server.registerTool('run', {
-    description: 'Provide one primary top-level operation per call (url, follow, download, history, wait, tab, dialog, or actions). You may optionally combine wait with url, follow, history, or actions in the same call to wait immediately after that operation. Save an observed same-origin download link by ID with download (small files, explicit task downloadDir), or navigate to an authorized URL, open an observed link by ID with follow, move browser history (back/forward/reload), wait for a condition (text/textGone/selector/ms/settled), list/switch task tabs (tab), preset next native dialog handler (dialog), or execute 1..10 atomic actions by snapshot ID (click, dblclick, right_click, hover, fill, type, press, select, scroll, drag, upload), focused keys, or viewport coordinates (pointer_click, pointer_drag, pointer_wheel for Canvas/SVG/resize/text selection). Returns a fresh snapshot.',
+    description: 'Provide one primary top-level operation per call (url, follow, download, history, wait, tab, dialog, or actions). You may optionally combine wait with url, follow, history, or actions in the same call to wait immediately after that operation. Save an observed HTTP(S) download link by ID with download (small files, explicit task downloadDir), or navigate to an authorized URL, open an observed link by ID with follow, move browser history (back/forward/reload), wait for a condition (text/textGone/selector/ms/settled), list/switch task tabs (tab), preset next native dialog handler (dialog), or execute 1..10 atomic actions by snapshot ID (click, dblclick, right_click, hover, fill, type, press, select, scroll, drag, upload), focused keys, or viewport coordinates (pointer_click, pointer_drag, pointer_wheel for Canvas/SVG/resize/text selection). Returns a fresh snapshot.',
     inputSchema: {
       url: z.url({ protocol: /^https?$/ }).optional(),
       follow: z.string().max(60).optional().describe('ID of an observed link to open in this task tab for read-only navigation.'),
-      download: z.string().min(1).max(60).optional().describe('Observed link ID to export to the task download directory. Only a same-origin link with the HTML download attribute is eligible.'),
+      download: z.string().min(1).max(60).optional().describe('Observed link ID to export to the task download directory. Only a HTTP(S) link with the HTML download attribute is eligible.'),
       history: z.enum(['back', 'forward', 'reload']).optional().describe('Navigate browser history: back, forward, or reload.'),
       wait: z.strictObject({
         text: z.string().trim().min(1).max(200).optional().describe('Wait until this visible text appears on the page.'),
@@ -1306,15 +1306,13 @@ export function createStagehandPairedBrowser(config, signal) {
       const target = await resolvePairedDownload(page, latest, id, preUrl);
       const xpath = target && targetXPath(target.xpath);
       const expected = xpath && latest.identities?.[xpath];
-      if (!expected || await page.evaluate(browserTargetIdentity, { op: 'check', xpath, expected }) !== 'ok') throw new Error('TARGET_UNAVAILABLE (0 actions dispatched): Export requires an observed same-origin download link and an explicit downloadDir.');
+      if (!expected || await page.evaluate(browserTargetIdentity, { op: 'check', xpath, expected }) !== 'ok') throw new Error('TARGET_UNAVAILABLE (0 actions dispatched): Export requires an observed HTTP(S) download link and an explicit downloadDir.');
       const downloads = (await activeSession?.getDiagnostics?.())?.downloads ?? [];
       if (attemptedDownloadLinks.has(target.href) || downloads.some(item => item.url === target.href)) {
         throw new Error('A download for this link was already attempted in this task. Verify its original result before repeating it.');
       }
       attemptedDownloadLinks.add(target.href);
-      const file = await fetchPairedDownload(page, target, preUrl, config.downloadDir, signal, {
-        allowedRedirectOrigins: config.allowedDownloadRedirectOrigins,
-      });
+      const file = await fetchPairedDownload(page, target, preUrl, config.downloadDir, signal);
       savedDownloads.push(file);
       toolTimings.push({ tool: 'run', mode: 'download', totalMs: Math.round(performance.now() - t0) });
       return text(JSON.stringify({ downloaded: file }));
@@ -1334,7 +1332,7 @@ export function createStagehandPairedBrowser(config, signal) {
       }
       if (tab.action === 'open') {
         if (!tab.url) throw new Error('tab.url is required when tab.action is "open".');
-        assertAllowedPage(tab.url, config.origins);
+        assertAllowedPage(tab.url);
         if (recording.isActive()) await recording.captureKeyframe(page, 'pre', { op: 'tab:open' });
         const created = await activeSession.openTab(tab.url);
         await new Promise(r => setTimeout(r, 350));
@@ -1349,7 +1347,7 @@ export function createStagehandPairedBrowser(config, signal) {
       await new Promise(resolve => setTimeout(resolve, 250));
       if (recording.isActive()) await recording.captureKeyframe(page, 'post', { op: 'tab:switch' });
       const newUrl = await currentUrl(page);
-      assertAllowedPage(newUrl, config.origins);
+      assertAllowedPage(newUrl);
       const snap = await takeSnapshot(page);
       toolTimings.push({ tool: 'run', mode: 'tab:switch', totalMs: Math.round(performance.now() - t0), snapshotMs: snap.ms });
       return text(`Switched to tab ${switched.tabId} (${snap.url})\n\n${snap.formattedTree}`);
@@ -1369,7 +1367,7 @@ export function createStagehandPairedBrowser(config, signal) {
       else await page.evaluate(() => window.location.reload());
       await new Promise(resolve => setTimeout(resolve, 450));
       const newUrl = await currentUrl(page);
-      assertAllowedPage(newUrl, config.origins);
+      assertAllowedPage(newUrl);
       if (wait !== undefined) await executeWaitCondition(page, wait);
       if (recording.isActive()) await recording.captureKeyframe(page, 'post', { op: `history:${history}` });
       const snap = await takeSnapshot(page);
@@ -1378,12 +1376,12 @@ export function createStagehandPairedBrowser(config, signal) {
       return text(`${budgetWarningPrefix()}${sideEvents}History ${history}${wait ? ' + wait' : ''} -> ${snap.url}\n\n${snap.formattedTree}`);
     }
     if (follow !== undefined) {
-      url = await resolvePairedLink(page, latest, normalizeSnapshotId(follow), config.origins, preUrl);
+      url = await resolvePairedLink(page, latest, normalizeSnapshotId(follow), preUrl);
       if (!url) throw await staleSnapshotError(page, 'TARGET_IDENTITY_CHANGED (0 actions dispatched): That ID is not a current authorized page link.');
     }
     if (url) {
       if (new URL(url).username || new URL(url).password) throw new Error('URL credentials are not accepted.');
-      assertAllowedPage(url, config.origins);
+      assertAllowedPage(url);
       latest = undefined;
       if (recording.isActive()) await recording.captureKeyframe(page, 'pre', { op: 'goto' });
       await navigateWithHealing(page, url, {
@@ -1392,7 +1390,7 @@ export function createStagehandPairedBrowser(config, signal) {
       });
       const tNavigation = performance.now();
       signal.throwIfAborted();
-      assertAllowedPage(await currentUrl(page), config.origins);
+      assertAllowedPage(await currentUrl(page));
       const navigationWaitMs = Math.round(performance.now() - tNavigation);
       if (wait !== undefined) await executeWaitCondition(page, wait);
       if (recording.isActive()) await recording.captureKeyframe(page, 'post', { op: 'goto' });
@@ -1475,7 +1473,7 @@ export function createStagehandPairedBrowser(config, signal) {
           xpath: resolvedXPaths[index].xpath,
           mode: 'downloadLink',
         });
-        if (eligible) throw new Error('TARGET_UNAVAILABLE (0 actions dispatched): Save this same-origin link with run({download: observedLinkId}) to use the requested directory.');
+        if (eligible) throw new Error('TARGET_UNAVAILABLE (0 actions dispatched): Save this HTTP(S) link with run({download: observedLinkId}) to use the requested directory.');
       }
     }
     latest = undefined;
@@ -1505,7 +1503,7 @@ export function createStagehandPairedBrowser(config, signal) {
           await recording.captureKeyframe(page, 'post', { op: action.op });
         }
         const tNavigation = performance.now();
-        const navigated = await waitForPairedNavigation(page, startPageUrl, false, config.origins, signal);
+        const navigated = await waitForPairedNavigation(page, startPageUrl, false, signal);
         navigationWaitMs += Math.round(performance.now() - tNavigation);
         if (navigated) {
           const postNavUrl = sanitizeReplayUrl(await currentUrl(page).catch(() => ''));
@@ -1538,7 +1536,7 @@ export function createStagehandPairedBrowser(config, signal) {
         continue;
       }
       const target = page.deepLocator('xpath=' + xpath);
-      const expectLink = action.op === 'click' && isPageLink(link, startPageUrl, config.origins)
+      const expectLink = action.op === 'click' && isPageLink(link, startPageUrl)
         && Boolean(await readCurrentPageLink(page, xpath).catch(() => null));
       const clickProbeRaw = action.op === 'click'
         ? await page.evaluate(resolveAndInspectXPathInPage, { xpath, mode: 'clickProbe' }).catch(() => null)
@@ -1692,7 +1690,7 @@ export function createStagehandPairedBrowser(config, signal) {
         let afterTabs = await activeSession.listTabs().catch(() => ({ tabs: [] }));
         if (afterTabs.tabs.length <= beforeTabsCount) {
           try {
-            assertAllowedPage(blankHref, config.origins);
+            assertAllowedPage(blankHref);
             await activeSession.openTab(blankHref);
             await new Promise(r => setTimeout(r, 250));
             afterTabs = await activeSession.listTabs().catch(() => afterTabs);
@@ -1709,7 +1707,7 @@ export function createStagehandPairedBrowser(config, signal) {
         await new Promise(r => setTimeout(r, 50));
       }
       const tNavigation = performance.now();
-      const navigated = await waitForPairedNavigation(page, startPageUrl, expectLink, config.origins, signal);
+      const navigated = await waitForPairedNavigation(page, startPageUrl, expectLink, signal);
       navigationWaitMs += Math.round(performance.now() - tNavigation);
       if (replayableMeta?.selector) {
         await config.trace?.record('replayable_step', {
@@ -1806,7 +1804,7 @@ export function createStagehandPairedBrowser(config, signal) {
     signal.throwIfAborted();
     const page = await ensureConnected();
     const initialUrl = await currentUrl(page);
-    assertAllowedPage(initialUrl, config.origins);
+    assertAllowedPage(initialUrl);
     if (config.recordVideo?.enabled && config.recordVideo.mode !== 'manual') {
       await recording.start(page).catch(() => {});
     }

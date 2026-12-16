@@ -1,5 +1,5 @@
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
-import { link, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { link, open, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { setTimeout } from 'node:timers/promises';
@@ -18,69 +18,135 @@ export function extensionIdFromManifestKey(key) {
   return createHash('sha256').update(Buffer.from(key, 'base64')).digest('hex').slice(0, 32)
     .replace(/./g, digit => String.fromCharCode(97 + parseInt(digit, 16)));
 }
-export function posixNativeMessagingDirs(platform = process.platform, home = homedir()) {
+function browserRoots(platform, home, env) {
   if (platform === 'darwin') {
-    return [
-      path.posix.join(home, 'Library/Application Support/Google/Chrome/NativeMessagingHosts'),
-      path.posix.join(home, 'Library/Application Support/Chromium/NativeMessagingHosts'),
-      // Playwright 安装的 Chrome for Testing 是独立产品线，manifest 目录和正式 Chrome 分开；
-      // 漏掉它，用 CfT 当浏览器的 Mac 上原生宿主永远注册不上。
-      path.posix.join(home, 'Library/Application Support/Google/Chrome for Testing/NativeMessagingHosts'),
-      path.posix.join(home, 'Library/Application Support/BraveSoftware/Brave-Browser/NativeMessagingHosts'),
-    ];
+    return ['Google/Chrome', 'Chromium', 'Google/Chrome for Testing', 'Google/ChromeForTesting',
+      'Google/Chrome Beta', 'Google/Chrome Dev', 'Google/Chrome Canary', 'Microsoft Edge',
+      'BraveSoftware/Brave-Browser', 'Vivaldi', 'Arc/User Data', 'com.operasoftware.Opera']
+      .map(folder => path.posix.join(home, 'Library/Application Support', folder));
   }
   if (platform === 'linux') {
-    return [
-      path.posix.join(home, '.config/google-chrome/NativeMessagingHosts'),
-      path.posix.join(home, '.config/chromium/NativeMessagingHosts'),
-      path.posix.join(home, '.config/google-chrome-for-testing/NativeMessagingHosts'),
-    ];
-  }
-  return [];
-}
-export function chromeLocalStatePaths(platform = process.platform, home = homedir(), env = process.env) {
-  if (platform === 'darwin') {
-    return [
-      path.posix.join(home, 'Library/Application Support/Google/Chrome/Local State'),
-      path.posix.join(home, 'Library/Application Support/Chromium/Local State'),
-      path.posix.join(home, 'Library/Application Support/Google/Chrome for Testing/Local State'),
-    ];
-  }
-  if (platform === 'linux') {
-    return [
-      path.posix.join(home, '.config/google-chrome/Local State'),
-      path.posix.join(home, '.config/chromium/Local State'),
-    ];
+    return ['google-chrome', 'chromium', 'google-chrome-for-testing', 'google-chrome-beta', 'google-chrome-unstable',
+      'microsoft-edge', 'BraveSoftware/Brave-Browser', 'vivaldi', 'opera']
+      .map(folder => path.posix.join(env.XDG_CONFIG_HOME || path.posix.join(home, '.config'), folder));
   }
   if (platform === 'win32') {
-    const localAppData = env.LOCALAPPDATA || path.win32.join(home, 'AppData', 'Local');
-    return [path.win32.join(localAppData, 'Google/Chrome/User Data/Local State')];
+    const base = env.LOCALAPPDATA || path.win32.join(home, 'AppData', 'Local');
+    return ['Google/Chrome', 'Chromium', 'Google/Chrome Beta', 'Google/Chrome Dev', 'Google/Chrome SxS',
+      'Microsoft/Edge', 'BraveSoftware/Brave-Browser', 'Vivaldi']
+      .map(folder => path.win32.join(base, folder, 'User Data'));
   }
   return [];
 }
-export async function readChromeProfileNames(platform = process.platform, home = homedir(), env = process.env) {
-  const names = {};
-  const directories = new Set();
-  for (const statePath of chromeLocalStatePaths(platform, home, env)) {
-    const state = await readState(statePath).catch(() => null);
-    const cache = state?.profile?.info_cache;
-    if (!cache || typeof cache !== 'object') continue;
+
+export function posixNativeMessagingDirs(platform = process.platform, home = homedir(), env = home === homedir() ? process.env : {}) {
+  if (platform === 'win32') return [];
+  return browserRoots(platform, home, env).map(root => path.posix.join(root, 'NativeMessagingHosts'));
+}
+
+export function chromeLocalStatePaths(platform = process.platform, home = homedir(), env = home === homedir() ? process.env : {}) {
+  return browserRoots(platform, home, env).map(root => path[platform === 'win32' ? 'win32' : 'posix'].join(root, 'Local State'));
+}
+
+async function readProfiles(platform, home, env, includeNew = false) {
+  const profiles = [];
+  for (const [index, root] of browserRoots(platform, home, env).entries()) {
+    const state = await readState(path.join(root, 'Local State')).catch(() => null);
+    const cache = state?.profile?.info_cache ?? {};
+    // Chrome may flush Local State only after the extension's first registration.
+    if (includeNew) {
+      for (const dir of await readdir(root, { withFileTypes: true }).catch(() => [])) {
+        if (dir.isDirectory() && REGULAR_CHROME_PROFILE.test(dir.name)) cache[dir.name] ??= {};
+      }
+    }
+    const product = path.basename(root) === 'User Data' ? path.basename(path.dirname(root)) : path.basename(root);
     for (const [dir, info] of Object.entries(cache)) {
       if (!REGULAR_CHROME_PROFILE.test(dir)) continue;
-      directories.add(dir);
       const label = typeof info?.name === 'string' ? info.name.trim() : '';
-      if (label && !names[dir]) names[dir] = label;
+      const key = index === 0 ? dir : product + '/' + dir;
+      profiles.push({ key, root, dir, displayName: (index === 0 ? '' : product + ' · ') + (label || dir) });
     }
   }
-  for (const dir of directories) names[dir] ??= dir;
+  return profiles;
+}
+
+export async function readChromeProfileNames(platform = process.platform, home = homedir(), env = home === homedir() ? process.env : {}) {
+  const names = Object.fromEntries((await readProfiles(platform, home, env)).map(p => [p.key, p.displayName]));
+  const firefox = platform === 'win32'
+    ? path.win32.join(env.APPDATA || path.win32.join(home, 'AppData', 'Roaming'), 'Mozilla/Firefox/profiles.ini')
+    : path.posix.join(home, platform === 'darwin' ? 'Library/Application Support/Firefox' : '.mozilla/firefox', 'profiles.ini');
+  const ini = await readFile(firefox, 'utf8').catch(() => '');
+  for (const section of ini.split(/^\[/m)) {
+    const id = /^(Profile\d+)\]/i.exec(section)?.[1];
+    const label = /^Name=(.+)$/mi.exec(section)?.[1].trim();
+    if (id && label) names['Firefox/' + id] = 'Firefox · ' + label;
+  }
+  if (platform === 'darwin') {
+    const profiles = await readdir(path.join(home, 'Library/Safari/Profiles'), { withFileTypes: true }).catch(() => []);
+    for (const dir of profiles) {
+      if (dir.isDirectory() && NATIVE_WINDOW_INSTANCE.test(dir.name.toLowerCase())) {
+        names['Safari/' + dir.name] = 'Safari · ' + dir.name.slice(0, 8);
+      }
+    }
+  }
   return names;
 }
+
 export function listUnregisteredChromeProfiles(configuredProviders, profileNames) {
-  const registered = new Set(configuredProviders.map(item => item.profileDirectoryName));
+  const registered = new Set(configuredProviders.map(item => item.detectedProfile || item.profileDirectoryName));
   return Object.entries(profileNames)
-    .filter(([dir]) => REGULAR_CHROME_PROFILE.test(dir) && !registered.has(dir))
+    .filter(([key]) => !registered.has(key))
     .sort(([a], [b]) => a.localeCompare(b, 'en', { numeric: true }))
-    .map(([profileDirectoryName, displayName]) => ({ profileDirectoryName, displayName }));
+    .map(([profileDirectoryName, displayName]) => ({
+      profileDirectoryName, displayName,
+      ...(/^(Firefox|Safari)\//.test(profileDirectoryName) && { pairingSupported: false }),
+    }));
+}
+
+// Native Messaging omits the profile directory. A random local marker is only a display hint, never an authentication factor.
+export async function detectNativeProfiles(markers) {
+  const valid = [...new Set(markers.filter(m => typeof m === 'string' && NATIVE_WINDOW_INSTANCE.test(m)))];
+  const matches = new Map();
+  if (!valid.length) return matches;
+  const manifest = await readState(new URL('./stagehand-extension/manifest.json', import.meta.url));
+  const id = extensionIdFromManifestKey(manifest.key);
+  for (const profile of await readProfiles(process.platform, homedir(), process.env, true)) {
+    const dir = path.join(profile.root, profile.dir, 'Local Extension Settings', id);
+    const files = await readdir(dir).catch(() => []);
+    for (const file of files.filter(name => /^\d+\.log$/.test(name))) {
+      const handle = await open(path.join(dir, file), 'r').catch(() => null);
+      if (!handle) continue;
+      try {
+        const { size } = await handle.stat();
+        const tail = Buffer.alloc(Math.min(size, 65536));
+        await handle.read(tail, 0, tail.length, size - tail.length);
+        for (const marker of valid) {
+          if (!tail.includes(marker) || matches.get(marker)?.detectedProfile === profile.key) continue;
+          matches.set(marker, matches.has(marker) ? null : { detectedProfile: profile.key, displayName: profile.displayName });
+        }
+      } finally {
+        await handle.close();
+      }
+    }
+  }
+  return matches;
+}
+
+export async function describeNativeProviders(configFile, providers) {
+  const markers = new Map();
+  for (const item of providers) {
+    if (!item.explicitOnly || item.detectedProfile || item.enabled === false) continue;
+    const binding = await readState(nativeFiles(configFile, item.name).pairing);
+    if (binding?.provider === item.name) markers.set(item.name, binding.instance);
+  }
+  const hints = await detectNativeProfiles([...markers.values()]).catch(() => new Map());
+  return providers.map(item => {
+    const instance = markers.get(item.name);
+    const hint = hints.get(instance);
+    if (!hint) return item;
+    const custom = item.displayName && item.displayName !== 'Chrome 窗口 · ' + instance.slice(0, 8);
+    return { ...item, detectedProfile: hint.detectedProfile, displayName: custom ? item.displayName : hint.displayName };
+  });
 }
 
 export function shellQuote(value) {
@@ -150,6 +216,16 @@ async function withNativeWindowLease(configFile, purpose, operation) {
   }, operation);
 }
 
+export async function updateNativeConfig(configFile, edit) {
+  return withNativeWindowLease(configFile, 'update-providers', async () => {
+    const current = await readState(configFile) ?? { browserProviders: [] };
+    current.browserProviders ??= [];
+    edit(current);
+    await writeState(configFile, current);
+    return current;
+  });
+}
+
 function matchesNativeWindowBinding(saved, record) {
   return saved?.version === record.version && saved.provider === record.provider && saved.profile === undefined &&
     saved.instance === record.instance && typeof saved.token === 'string' && NATIVE_WINDOW_TOKEN.test(saved.token) &&
@@ -160,7 +236,7 @@ function matchesNativeWindowEndpoint(endpoint, instance, port) {
   return endpoint?.instance === instance && Number.isInteger(port) && endpoint.port === port;
 }
 
-export async function pairCurrentNativeWindow(configFile, instance, token) {
+export async function pairCurrentNativeWindow(configFile, instance, token, hint = null) {
   if (typeof instance !== 'string' || !NATIVE_WINDOW_INSTANCE.test(instance) ||
       typeof token !== 'string' || !NATIVE_WINDOW_TOKEN.test(token)) {
     throw new Error('Invalid current-window pairing approval.');
@@ -195,6 +271,7 @@ export async function pairCurrentNativeWindow(configFile, instance, token) {
     const provider = existing ?? {
       name, displayName: 'Chrome 窗口 · ' + instance.slice(0, 8),
       transport: 'stagehand-native', enabled: true, default: false, origins: [], explicitOnly: true,
+      ...(hint && { detectedProfile: hint.detectedProfile, displayName: hint.displayName }),
     };
     // Publish config after its exclusive credential write so an interrupted enrollment cannot route without a pairing.
     if (!saved) await writeState(files.pairing, record, true);

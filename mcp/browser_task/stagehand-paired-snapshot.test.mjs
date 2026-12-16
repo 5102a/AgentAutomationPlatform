@@ -82,39 +82,36 @@ test('large raw trees that shrink under budget after div compaction keep full pa
   assert.doesNotMatch(out, /Main content view/);
 });
 
-test('only authorized route changes receive navigation settling', async () => {
+test('HTTP(S) route changes receive navigation settling', async () => {
   const start = 'https://example.test/start';
-  const origins = ['https://example.test'];
   const signal = new AbortController().signal;
-  assert.equal(isPageLink('#section', start, origins), false);
-  assert.equal(isPageLink('https://other.test/detail', start, origins), false);
-  assert.equal(isPageLink('/detail', start, origins), true);
+  assert.equal(isPageLink('#section', start), false);
+  assert.equal(isPageLink('https://other.test/detail', start), true);
+  assert.equal(isPageLink('/detail', start), true);
   let url = start;
   const waits = [];
   const page = { url: () => url, waitForLoadState: async (...args) => { waits.push(args); } };
-  assert.equal(await waitForPairedNavigation(page, start, false, origins, signal), false);
+  assert.equal(await waitForPairedNavigation(page, start, false, signal), false);
   setTimeout(() => { url = 'https://example.test/detail'; }, 1);
-  assert.equal(await waitForPairedNavigation(page, start, true, origins, signal), true);
+  assert.equal(await waitForPairedNavigation(page, start, true, signal), true);
   assert.deepEqual(waits, [['networkidle', 1250]]);
   url = 'https://other.test/detail';
-  await assert.rejects(waitForPairedNavigation(page, start, false, origins, signal), /registered/);
+  assert.equal(await waitForPairedNavigation(page, start, false, signal), true);
   assert.equal(waits.length, 1);
 });
 
-test('link navigation uses the current observed destination and scope', async () => {
+test('link navigation uses the current observed destination', async () => {
   const url = 'https://example.test/start';
-  const origins = ['https://example.test'];
   const snapshot = { url, ids: { '0-1': '/a' }, links: { '0-1': '/detail' } };
   let href = 'https://example.test/detail';
   const page = { url: () => url, evaluate: async () => href };
-  assert.equal(await resolvePairedLink(page, snapshot, '0-1', origins), href);
-  assert.equal(await resolvePairedLink(page, snapshot, '0-2', origins), null);
-  assert.equal(await resolvePairedLink(page, snapshot, '0-1', []), null);
+  assert.equal(await resolvePairedLink(page, snapshot, '0-1'), href);
+  assert.equal(await resolvePairedLink(page, snapshot, '0-2'), null);
   href = 'https://example.test/changed';
-  assert.equal(await resolvePairedLink(page, snapshot, '0-1', origins), null);
+  assert.equal(await resolvePairedLink(page, snapshot, '0-1'), null);
 });
 
-test('paired downloads require a current observed same-origin download anchor', async () => {
+test('paired downloads require a current observed HTTP(S) download anchor', async () => {
   const url = 'https://example.test/start';
   const snapshot = { url, ids: { '0-1': '/a' }, links: { '0-1': '/report.csv' } };
   let liveUrl = url;
@@ -138,10 +135,12 @@ test('paired downloads require a current observed same-origin download anchor', 
   const before = evaluations;
   assert.equal(await resolvePairedDownload(page, snapshot, '0-2', url), null);
   assert.equal(await resolvePairedDownload(page, { ...snapshot, url: url + '?old' }, '0-1', url), null);
-  for (const target of ['https://other.test/report.csv', 'https://user:secret@example.test/report.csv', 'data:text/plain,report']) {
+  for (const target of ['https://user:secret@example.test/report.csv', 'data:text/plain,report']) {
     assert.equal(await resolvePairedDownload(page, { ...snapshot, links: { '0-1': target } }, '0-1', url), null);
   }
   assert.equal(evaluations, before);
+  href = 'https://other.test/report.csv';
+  assert.equal((await resolvePairedDownload(page, { ...snapshot, links: { '0-1': href } }, '0-1', url)).href, href);
   attribute = null;
   assert.equal(await resolvePairedDownload(page, snapshot, '0-1', url), null);
   attribute = 'report.csv';
@@ -191,36 +190,33 @@ test('a refused redirect leaves no downloaded file or temporary output', async (
   try {
     const target = { href: 'https://example.test/report', filename: 'report.csv', xpath: '/a', downloadAttribute: 'report.csv' };
     await assert.rejects(fetchPairedDownload({
-      evaluate: async () => ({ redirectBlocked: true }),
-    }, target, 'https://example.test/start', directory, AbortSignal.timeout(5000)), /DOWNLOAD_REDIRECT_BLOCKED/);
+      evaluate: async () => { throw new Error('CORS rejected'); },
+    }, target, 'https://example.test/start', directory, AbortSignal.timeout(5000)), /CORS rejected/);
     assert.deepEqual(await readdir(directory), []);
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
 });
 
-test('fetchPairedDownload forwards authorized redirect origins and still rejects unauthorized redirect targets', async () => {
+test('fetchPairedDownload follows redirects with browser CORS enforcement', async () => {
   const directory = await mkdtemp(path.join(os.tmpdir(), 'aap-paired-redirect-grant-'));
   try {
     const target = { href: 'https://example.test/report', filename: 'report.csv', xpath: '/a', downloadAttribute: 'report.csv' };
     const bytes = Buffer.from('ok,1\n');
-    let seenAuthorized = null;
-    const okRes = await fetchPairedDownload({
-      evaluate: async (_fn, args) => {
-        seenAuthorized = args.authorizedOrigins;
-        return { base64: bytes.toString('base64'), contentType: 'text/csv' };
-      },
-    }, target, 'https://example.test/start', directory, AbortSignal.timeout(5000), {
-      allowedRedirectOrigins: ['https://cdn.example.test'],
-    });
-    assert.deepEqual(seenAuthorized, ['https://cdn.example.test']);
-    assert.equal(okRes.bytes, bytes.length);
-
-    await assert.rejects(fetchPairedDownload({
-      evaluate: async () => ({ redirectBlocked: true, targetOrigin: 'https://evil.example.test' }),
-    }, target, 'https://example.test/start', directory, AbortSignal.timeout(5000), {
-      allowedRedirectOrigins: ['https://cdn.example.test'],
-    }), /DOWNLOAD_REDIRECT_BLOCKED.*evil\.example\.test/);
+    const file = await fetchPairedDownload({
+      evaluate: async (fn, args) => runInNewContext('(' + fn.toString() + ')(args)', {
+        args, location: { href: args.url }, XPathResult: { FIRST_ORDERED_NODE_TYPE: 9 },
+        document: { evaluate: () => ({ singleNodeValue: {
+          closest: () => ({ href: target.href, getAttribute: () => target.filename, hasAttribute: () => false }),
+        } }) },
+        AbortSignal, btoa, fetch: async (_, opts) => {
+          assert.equal(opts.redirect, 'follow');
+          assert.equal(opts.mode, 'cors');
+          return new Response(bytes);
+        },
+      }),
+    }, target, 'https://example.test/start', directory, AbortSignal.timeout(5000));
+    assert.deepEqual(await readFile(file.path), bytes);
   } finally {
     await rm(directory, { recursive: true, force: true });
   }

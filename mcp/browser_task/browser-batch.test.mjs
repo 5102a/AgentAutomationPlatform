@@ -25,10 +25,9 @@ test('batch runs in order across navigation and waits for an exact read', async 
     async evaluate(_fn, args) {
       const op = (args.step ?? args).op;
       calls.push(op);
-      assert.equal(args.origin, 'https://example.test');
       if (op === 'click') {
         setTimeout(() => { url = 'https://example.test/review'; }, 10);
-        return 'ok';
+        return { status: 'ok' };
       }
       if (op === 'read') {
         assert.equal(url, 'https://example.test/review');
@@ -46,9 +45,9 @@ test('batch runs in order across navigation and waits for an exact read', async 
   assert.deepEqual(result, { url, steps: [{ op: 'fill' }, { op: 'click' }, { op: 'read', text: 'Verified' }] });
 });
 
-test('batch rejects ambiguous and cross-origin targets before dispatch', async () => {
+test('batch rejects ambiguous and non-HTTP targets before dispatch', async () => {
   for (const status of ['ambiguous', 'outside']) {
-    const page = { url: () => start, evaluate: async () => status };
+    const page = { url: () => start, evaluate: async () => ({ status }) };
     await assert.rejects(runBrowserBatch(page, [{ op: 'click', selector: 'button' }], start, signal()),
       error => /BATCH_TARGET_AMBIGUOUS|BATCH_ORIGIN_CHANGED/.test(error.message)
         && error.batch.completedSteps === 0 && error.batch.failedStep === 1 && error.batch.effect === 'not_dispatched');
@@ -184,18 +183,18 @@ test('batch supports cross-page goto, extract items, semantic drift reporting, a
     },
   };
 
-  // 允许白名单跨子域 goto + 语义退避命中 + extract
+  // 跨域 goto + 语义退避命中 + extract
   const okRes = await runBrowserBatch(page, [
     { op: 'goto', url: 'https://b.example.test/orders' },
     { op: 'click', selector: '.old-btn', target: { role: 'button', name: 'Submit' } },
     { op: 'extract', selector: '.order-row a' },
   ], 'https://a.example.test/start', signal(), {
-    allowCrossOrigin: true,
-    allowedOrigins: ['https://a.example.test', 'https://b.example.test'],
+    allowedOrigins: ['https://a.example.test'],
     onStep: ev => traceSteps.push(ev),
   });
   assert.equal(okRes.url, 'https://b.example.test/orders');
   assert.equal(okRes.steps[0].op, 'goto');
+  assert.equal(traceSteps.length, 3);
   assert.equal(okRes.steps[1].matchedBy, 'semantic');
   assert.equal(okRes.steps[1].resolvedSelector, '[data-testid="submit-v2"]');
   assert.equal(okRes.steps[2].items.length, 1);
@@ -203,9 +202,9 @@ test('batch supports cross-page goto, extract items, semantic drift reporting, a
   assert.equal(okRes.driftDetected[0].oldSelector, '.old-btn');
   assert.equal(traceSteps[1].resolvedSelector, '[data-testid="submit-v2"]');
 
-  // 越界域名 goto 被立即拦截
+  // 非网页协议被立即拦截
   await assert.rejects(
-    runBrowserBatch(page, [{ op: 'goto', url: 'https://evil.example.test/phish' }], 'https://a.example.test/start', signal(), {
+    runBrowserBatch(page, [{ op: 'goto', url: 'file:///outside' }], 'https://a.example.test/start', signal(), {
       allowCrossOrigin: true,
       allowedOrigins: ['https://a.example.test'],
     }),

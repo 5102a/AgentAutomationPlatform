@@ -27,7 +27,7 @@ import { readState } from './stagehand-native-state.mjs';
 import { listNativeBrowserTabs, probeNativeProvider } from './stagehand-native-client.mjs';
 import { normalizeAttachTab, resolveAttachTabTarget } from './attach-tab.mjs';
 import { pairedStagehandVersion } from './stagehand-profile.mjs';
-import { createCachedProviderProbe, extractGoalOrigins, selectReachableSession, selectSession } from './session-routing.mjs';
+import { createCachedProviderProbe, selectReachableSession, selectSession } from './session-routing.mjs';
 import { laneHeadersEnv, resolveLaneHeadersWithProfiles } from './lane-headers.mjs';
 import { normalizeHumanize } from './humanize.mjs';
 import { normalizeMockRoutes } from './mock-routes.mjs';
@@ -595,7 +595,7 @@ async function runBrowserTaskRequest({ parallel, lanePreset, laneHeaders, laneUr
       // lane / mock 分支同样要走探活回退：带 mockRoutes 的任务此前只要默认 Profile 关窗
       // 就直接报 AUTH_OR_PROFILE_REQUIRED，而另一个 Profile 明明可用。
       const choice = await selectReachableSession(
-        args.startUrl, lane.urlPrefixes ? 'existing' : args.session ?? 'auto', args.provider || lane.provider, latestConfig.browserProviders ?? [], extractGoalOrigins(args.goal),
+        args.startUrl, lane.urlPrefixes ? 'existing' : args.session ?? 'auto', args.provider || lane.provider, latestConfig.browserProviders ?? [],
         cachedProviderProbe,
       );
       selected = choice.session;
@@ -704,7 +704,7 @@ async function runBrowserTaskRequest({ parallel, lanePreset, laneHeaders, laneUr
 }
 
 function profileUnavailable(traceId) {
-  return failedBrowserTask(browserFailure('PROFILE_UNAVAILABLE', 'profile', 'The requested paired browser profile is unavailable for this origin.',
+  return failedBrowserTask(browserFailure('PROFILE_UNAVAILABLE', 'profile', 'The requested paired browser profile is unavailable.',
     'agent', 'Call browser_profiles; choose an authorized paired profile, or use an isolated session if login is unnecessary.'), traceId);
 }
 
@@ -795,7 +795,7 @@ async function runBrowserTask({ goal, startUrl, sessionId, keepSession, sessionT
       // 自动选择时做一次探活：默认 Profile 的窗口关着时，回退到另一个确实在线的 Profile，
       // 而不是让整条任务以 AUTH_OR_PROFILE_REQUIRED 失败。显式点名 provider 时不回退。
       const choice = await selectReachableSession(
-        startUrl, session, provider, latestConfig.browserProviders ?? [], extractGoalOrigins(goal),
+        startUrl, session, provider, latestConfig.browserProviders ?? [],
         cachedProviderProbe,
       );
       selected = choice.session;
@@ -813,7 +813,7 @@ async function runBrowserTask({ goal, startUrl, sessionId, keepSession, sessionT
         provider: provider ?? session ?? 'auto',
         url: safeTraceUrl(startUrl),
         errorCode: 'PROFILE_UNAVAILABLE',
-        errorSummary: 'The requested paired browser profile is unavailable for this origin.',
+        errorSummary: 'The requested paired browser profile is unavailable.',
       }).catch(() => {});
       trace.markIndexed?.();
     }
@@ -1069,16 +1069,13 @@ async function runBrowserTask({ goal, startUrl, sessionId, keepSession, sessionT
       }
       selected = checked.selected;
     }
-    const effectiveOrigins = selected
-      ? [...new Set([...(selected.origins ?? []), ...(grantScope?.allowExtraOrigins ?? [])])]
-      : [];
     const effectiveMockRoutes = dryRun && selected
       ? buildDryRunMockRoutes({ existingMockRoutes: mockRoutes })
       : hasWriteGate
         ? buildAuthorizedWriteGateRoutes({ grantScope, existingMockRoutes: mockRoutes })
         : mockRoutes;
     const existing = selected ? {
-      name: selected.name, profileDirectoryName: selected.profileDirectoryName, origins: effectiveOrigins, startUrl,
+      name: selected.name, profileDirectoryName: selected.profileDirectoryName, startUrl,
       configFile, keepOpen, guard, trace, allowBatch,
       ...(checkedOutSession ? { reusedSession: checkedOutSession, explicitStartUrl } : {}),
       ...(attachTab ? { attachTab, attachedTabMeta, explicitStartUrl } : {}),
@@ -1095,7 +1092,6 @@ async function runBrowserTask({ goal, startUrl, sessionId, keepSession, sessionT
       dryRun: Boolean(dryRun),
       grantScope,
       enforcePointPolicy: !readOnly && !dryRun && mode !== 'readonly' && guideMode === 'off',
-      ...(grantScope?.allowDownloadRedirectOrigins?.length > 0 && { allowedDownloadRedirectOrigins: grantScope.allowDownloadRedirectOrigins }),
       ...(resolvedRecordVideo && { recordVideo: resolvedRecordVideo }),
       ...(resolvedHumanize && { humanize: resolvedHumanize }),
       ...(effectiveForeground && { foreground: true }),
@@ -1460,58 +1456,6 @@ async function runBrowserTask({ goal, startUrl, sessionId, keepSession, sessionT
       }).catch(() => {});
       return { content: [{ type: 'text', text: JSON.stringify(pointPayload) }], structuredContent: pointPayload };
     }
-    const originBoundaryMatch = !readOnly && !isCallerCancel && !guard?.dispatched?.()
-      ? (error?.code === 'ORIGIN_OUTSIDE_SCOPE' && error?.targetOrigin
-          ? error.targetOrigin
-          : /Browser went outside the site registered for this session \(actual=(https?:\/\/[^,\s)]+)/i.exec(message)?.[1]
-            ?? (guard?.lastError?.()?.code === 'ORIGIN_OUTSIDE_SCOPE' ? guard.lastError().targetOrigin : null))
-      : null;
-    if (originBoundaryMatch) {
-      const opId = operation?.id || `op_${Date.now()}`;
-      const actionHash = computeActionFingerprint({ domain: 'browser', target: startUrl, goal });
-      const extraOriginScope = { allowExtraOrigins: [originBoundaryMatch] };
-      const kernel = openStateKernel({ env: process.env });
-      let ticket;
-      let requiresHumanChannel = false;
-      try {
-        requiresHumanChannel = kernel.getApprovalPolicyMode(process.env) === 'strict';
-        ticket = kernel.issueApproval({
-          operationId: opId,
-          kind: 'origin_boundary_guard',
-          actionSummary: `单次跨源边界放行: 允许本次任务访问 ${originBoundaryMatch}`,
-          actionHash,
-          grantScope: extraOriginScope,
-          riskLevel: 'high',
-          requireHumanChannel: requiresHumanChannel,
-        });
-      } finally {
-        kernel.close();
-      }
-      const originPayload = {
-        status: 'approval_required',
-        ...buildSessionFields(tabCleanup),
-        ...(trace && { traceId: trace.id }),
-        operationId: opId,
-        approvalId: ticket.approvalId,
-        actionHash,
-        grantScope: ticket.grantScope,
-        grantScopeSummary: ticket.grantScopeSummary,
-        requiresHumanChannel,
-        targetOrigin: originBoundaryMatch,
-        tabCleanup,
-        elapsedMs: Math.round(performance.now() - started),
-        message: `Navigation crossed registered origin boundary to ${originBoundaryMatch}. Confirm to grant a single-task origin allowance (does not modify local.json), then retry with operation.id ("${opId}") and approvalId ("${ticket.approvalId}").`,
-      };
-      await trace?.record('policy_gate', {
-        blocked: true,
-        decision: 'require_approval',
-        code: 'ORIGIN_OUTSIDE_SCOPE',
-        targetOrigin: originBoundaryMatch,
-        operationId: opId,
-        approvalId: ticket.approvalId,
-      }).catch(() => {});
-      return { content: [{ type: 'text', text: JSON.stringify(originPayload) }], structuredContent: originPayload };
-    }
     const catchScopeViolations = diagSnap ? extractScopeViolations(diagSnap) : [];
     if (catchScopeViolations.length > 0) {
       await trace?.record('scope_violation_blocked', { count: catchScopeViolations.length, violations: catchScopeViolations.slice(0, 5) }).catch(() => {});
@@ -1543,7 +1487,7 @@ async function runBrowserTask({ goal, startUrl, sessionId, keepSession, sessionT
       ? actionError : null;
     const failure = authRedirect
       ? browserFailure('USER_ACCESS_REQUIRED', 'access', message.replace(/^.*AUTH_REDIRECT_REQUIRED:\s*/i, ''),
-        'human', 'Sign in to the required SSO page in the selected Chrome Profile, or add the SSO origin to provider.authOrigins.')
+        'human', 'Sign in to the required SSO page in the selected Chrome Profile.')
       : blocked
         ? browserFailure('USER_ACCESS_REQUIRED', 'access', 'The browser agent observed an access gate.',
           'human', gateMessages[blocked] || gateMessages.login)

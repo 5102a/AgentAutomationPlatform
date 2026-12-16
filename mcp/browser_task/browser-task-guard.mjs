@@ -333,12 +333,12 @@ export function guardBrowserTools(trace, ledger, operation, signal, laneHeaders,
         : originOutside
           ? {
               ...browserFailure('ORIGIN_OUTSIDE_SCOPE', 'policy', errText.trim(),
-                'human', 'Approve a single-task origin allowance or add this origin to provider.origins.', !dispatched ? 'not_dispatched' : 'unknown'),
+                'human', 'Reconnect to an up-to-date AAP browser runtime.', !dispatched ? 'not_dispatched' : 'unknown'),
               targetOrigin: originOutside[1],
             }
         : authRedirect
           ? browserFailure('USER_ACCESS_REQUIRED', 'access', errText.slice(errText.indexOf('AUTH_REDIRECT_REQUIRED:') + 'AUTH_REDIRECT_REQUIRED:'.length).trim(),
-            'human', 'Sign in to the site in the selected Chrome Profile, or add the SSO origin to provider.authOrigins in local.json.', !dispatched ? 'not_dispatched' : 'unknown')
+            'human', 'Sign in to the site in the selected Chrome Profile.', !dispatched ? 'not_dispatched' : 'unknown')
         : infrastructure
           ? infrastructure === 'TASK_TAB_RECREATED'
             ? browserFailure('TASK_TAB_RECREATED', 'browser', 'The task tab was detached and has been rebuilt on a fresh document.',
