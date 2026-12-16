@@ -85,6 +85,8 @@ namespace AapDesktopHelper
                 capH = Math.Max(1, (int)Math.Round(Convert.ToDouble(b["height"])));
             }
 
+            int fullX = capX, fullY = capY, fullW = capW, fullH = capH;
+
             // Optional 0..1000 normalized ROI sub-region crop
             var region = p.ContainsKey("region") ? p["region"] as Dictionary<string, object> : null;
             if (region != null)
@@ -107,9 +109,26 @@ namespace AapDesktopHelper
             try
             {
                 bool isForeground = targetHwnd != IntPtr.Zero && targetHwnd == GetForegroundWindow();
-                if (mode == "window" && targetHwnd != IntPtr.Zero && region == null && !forceScreen && (!compositeWindow || !isForeground))
+                if (mode == "window" && targetHwnd != IntPtr.Zero && !forceScreen && (!compositeWindow || !isForeground))
                 {
-                    rawBmp = CaptureWindowDirect(targetHwnd, capX, capY, capW, capH);
+                    if (region == null)
+                    {
+                        rawBmp = CaptureWindowDirect(targetHwnd, fullX, fullY, fullW, fullH);
+                    }
+                    else
+                    {
+                        using (var fullBmp = CaptureWindowDirect(targetHwnd, fullX, fullY, fullW, fullH))
+                        {
+                            if (fullBmp != null)
+                            {
+                                int relX = Math.Max(0, Math.Min(fullBmp.Width - 1, capX - fullX));
+                                int relY = Math.Max(0, Math.Min(fullBmp.Height - 1, capY - fullY));
+                                int relW = Math.Max(1, Math.Min(fullBmp.Width - relX, capW));
+                                int relH = Math.Max(1, Math.Min(fullBmp.Height - relY, capH));
+                                rawBmp = fullBmp.Clone(new Rectangle(relX, relY, relW, relH), fullBmp.PixelFormat);
+                            }
+                        }
+                    }
                 }
                 if (rawBmp == null)
                 {
@@ -262,17 +281,74 @@ namespace AapDesktopHelper
                     }
                 }
                 if (!hasWinRect) return fullBmp;
-                int offX = Math.Max(0, Math.Min(fullW - 1, capX - winRect.Left));
-                int offY = Math.Max(0, Math.Min(fullH - 1, capY - winRect.Top));
-                int cropW = Math.Max(1, Math.Min(capW, fullW - offX));
-                int cropH = Math.Max(1, Math.Min(capH, fullH - offY));
-                if (offX == 0 && offY == 0 && cropW == fullW && cropH == fullH && cropW == capW && cropH == capH)
+                double dpiRatio = 1.0;
+                int srcW = fullW;
+                int srcH = fullH;
+                try
+                {
+                    uint winDpi = 0;
+                    try { winDpi = GetDpiForWindow(hwnd); } catch { winDpi = 0; }
+                    IntPtr hMon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                    uint monDpiX = 0, monDpiY = 0;
+                    if (hMon != IntPtr.Zero)
+                    {
+                        try { GetDpiForMonitor(hMon, 0, out monDpiX, out monDpiY); } catch { monDpiX = 0; }
+                    }
+                    if (winDpi > 0 && monDpiX > winDpi)
+                    {
+                        double candidateRatio = (double)winDpi / (double)monDpiX;
+                        int paintedW = Math.Max(1, Math.Min(fullW, (int)Math.Round(fullW * candidateRatio)));
+                        int paintedH = Math.Max(1, Math.Min(fullH, (int)Math.Round(fullH * candidateRatio)));
+                        if (fullW - paintedW >= 16 && fullH - paintedH >= 16)
+                        {
+                            int marginW = fullW - paintedW;
+                            int marginH = fullH - paintedH;
+                            int[] sx = new[] { paintedW + Math.Max(1, marginW / 4), paintedW + Math.Max(1, marginW / 2), fullW - 4 };
+                            int[] sy = new[] { paintedH + Math.Max(1, marginH / 4), paintedH + Math.Max(1, marginH / 2), fullH - 4 };
+                            bool outerUntouched = true;
+                            for (int ix = 0; ix < sx.Length && outerUntouched; ix++)
+                            {
+                                for (int iy = 0; iy < sy.Length; iy++)
+                                {
+                                    int pxX = Math.Max(0, Math.Min(fullW - 1, sx[ix]));
+                                    int pxY = Math.Max(0, Math.Min(fullH - 1, sy[iy]));
+                                    Color px = fullBmp.GetPixel(pxX, pxY);
+                                    if (px.A != 0 || px.R != 0 || px.G != 0 || px.B != 0)
+                                    {
+                                        outerUntouched = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (outerUntouched)
+                            {
+                                var unscaled = new Bitmap(paintedW, paintedH, PixelFormat.Format32bppArgb);
+                                using (var ug = Graphics.FromImage(unscaled))
+                                {
+                                    ug.DrawImage(fullBmp, new Rectangle(0, 0, paintedW, paintedH), new Rectangle(0, 0, paintedW, paintedH), GraphicsUnit.Pixel);
+                                }
+                                fullBmp.Dispose();
+                                fullBmp = unscaled;
+                                srcW = paintedW;
+                                srcH = paintedH;
+                                dpiRatio = candidateRatio;
+                            }
+                        }
+                    }
+                }
+                catch { }
+
+                int offX = Math.Max(0, Math.Min(srcW - 1, (int)Math.Round((capX - winRect.Left) * dpiRatio)));
+                int offY = Math.Max(0, Math.Min(srcH - 1, (int)Math.Round((capY - winRect.Top) * dpiRatio)));
+                int cropW = Math.Max(1, Math.Min(srcW - offX, (int)Math.Round(capW * dpiRatio)));
+                int cropH = Math.Max(1, Math.Min(srcH - offY, (int)Math.Round(capH * dpiRatio)));
+                if (offX == 0 && offY == 0 && cropW == srcW && cropH == srcH)
                 {
                     var ret = fullBmp;
                     fullBmp = null;
                     return ret;
                 }
-                var cropped = new Bitmap(capW, capH, PixelFormat.Format32bppArgb);
+                var cropped = new Bitmap(cropW, cropH, PixelFormat.Format32bppArgb);
                 using (var cg = Graphics.FromImage(cropped))
                 {
                     cg.DrawImage(fullBmp, new Rectangle(0, 0, cropW, cropH), new Rectangle(offX, offY, cropW, cropH), GraphicsUnit.Pixel);

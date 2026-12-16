@@ -1,8 +1,9 @@
 import { createHash } from 'node:crypto';
 import { checkProgress, progressHint, progressMode, shadowProgress } from './browser-progress.mjs';
+import { SNAPSHOT_DELTA_HEADER_RE, detectSnapshotMeta, resolveSafeSnapshotFoldCount } from './snapshot-delta.mjs';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
-import { callAnthropicMessages, resolveThinkingRequestConfig } from '../shared/messages-client.mjs';
+import { applyPromptCacheBreakpoints, callModelMessages, detectGatewayProtocol, resolveThinkingRequestConfig } from '../shared/messages-client.mjs';
 import { sanitizeTraceText } from '../shared/trace-engine.mjs';
 
 const TOOL_PREFIX = 'mcp__stagehand__';
@@ -26,9 +27,16 @@ export function computeToolResultStateHash(toolResults = []) {
         ? res.content.filter(c => c?.type === 'text' && typeof c.text === 'string').map(c => c.text).join('\n')
         : '';
     if (!raw || !/\bURL:\s*https?:\/\//.test(raw)) continue;
+    const deltaMatch = /^\[SNAPSHOT DELTA #\d+ vs Anchor #\d+\s*\|\s*hash=([a-f0-9]+)/m.exec(raw);
+    if (deltaMatch?.[1]) {
+      chunks.push(`delta:${deltaMatch[1]}`);
+      continue;
+    }
     const normalized = raw
       .replace(/^\[TIME BUDGET WARNING:[^\n]*\]\n?/gm, '')
       .replace(/\n*\[LOOP GUARD:[^\]]*\]/g, '')
+      .replace(/^\[(?:ACTION VERIFIED|ACTION CONTRADICTED)[^\n]*\]\n?/gm, '')
+      .replace(/^\[(?:TRANSIENT EVENT|BATCH STOPPED EARLY):[^\n]*\]\n?/gm, '')
       .replace(/^Executed \d+\/\d+ action\(s\)[^\n]*\n?/m, '')
       .trim();
     if (normalized) chunks.push(normalized.slice(0, 6000) + `#len=${normalized.length}`);
@@ -106,7 +114,7 @@ export function compactBrowserMessages(messages, {
     if (mIdx === 0 && typeof msg.content === 'string') {
       const markerIdx = msg.content.indexOf(INITIAL_SNAPSHOT_MARKER);
       if (markerIdx !== -1 && (msg.content.length - markerIdx) >= minSnapshotChars) {
-        snapshotRefs.push({ mIdx, bIdx: -1, kind: 'initial_prompt', markerIdx });
+        snapshotRefs.push({ mIdx, bIdx: -1, kind: 'initial_prompt', markerIdx, text: msg.content.slice(markerIdx) });
       }
       continue;
     }
@@ -116,7 +124,7 @@ export function compactBrowserMessages(messages, {
         if (block?.type === 'text' && typeof block.text === 'string') {
           const markerIdx = block.text.indexOf(INITIAL_SNAPSHOT_MARKER);
           if (markerIdx !== -1 && (block.text.length - markerIdx) >= minSnapshotChars) {
-            snapshotRefs.push({ mIdx, bIdx, kind: 'initial_prompt_block', markerIdx });
+            snapshotRefs.push({ mIdx, bIdx, kind: 'initial_prompt_block', markerIdx, text: block.text.slice(markerIdx) });
           }
         }
       }
@@ -128,15 +136,16 @@ export function compactBrowserMessages(messages, {
       const block = msg.content[bIdx];
       if (block?.type !== 'tool_result') continue;
       if (typeof block.content === 'string') {
-        if (block.content.length >= minSnapshotChars && /\bURL:\s*https?:\/\//.test(block.content)) {
-          snapshotRefs.push({ mIdx, bIdx, kind: 'string' });
+        if ((block.content.length >= minSnapshotChars || SNAPSHOT_DELTA_HEADER_RE.test(block.content)) && /\bURL:\s*https?:\/\//.test(block.content)) {
+          snapshotRefs.push({ mIdx, bIdx, kind: 'string', text: block.content });
         }
       } else if (Array.isArray(block.content)) {
         for (let cIdx = 0; cIdx < block.content.length; cIdx += 1) {
           const item = block.content[cIdx];
           if (item?.type === 'text' && typeof item.text === 'string'
-              && item.text.length >= minSnapshotChars && /\bURL:\s*https?:\/\//.test(item.text)) {
-            snapshotRefs.push({ mIdx, bIdx, cIdx, kind: 'item' });
+              && (item.text.length >= minSnapshotChars || SNAPSHOT_DELTA_HEADER_RE.test(item.text))
+              && /\bURL:\s*https?:\/\//.test(item.text)) {
+            snapshotRefs.push({ mIdx, bIdx, cIdx, kind: 'item', text: item.text });
           } else if (item?.type === 'image') {
             imageRefs.push({ mIdx, bIdx, cIdx });
           }
@@ -145,9 +154,8 @@ export function compactBrowserMessages(messages, {
     }
   }
 
-  const rawFoldSnap = Math.max(0, snapshotRefs.length - maxSnapshots);
-  const stride = Math.max(1, Math.floor(Number(foldStride) || 1));
-  const foldSnapCount = stride > 1 ? Math.floor(rawFoldSnap / stride) * stride : rawFoldSnap;
+  const snapshotMetas = snapshotRefs.map(ref => detectSnapshotMeta(ref.text));
+  const foldSnapCount = resolveSafeSnapshotFoldCount(snapshotMetas, { maxSnapshots, foldStride });
   const foldImgCount = Math.max(0, imageRefs.length - maxImages);
   if (foldSnapCount === 0 && foldImgCount === 0) return messages;
 
@@ -252,67 +260,7 @@ export function compactBrowserMessages(messages, {
  * 因轮次间来回包裹/解包 message block 破坏字节级前缀命中；仅当显式开启 `cacheMessageBreakpoint`
  * 时才为倒数第二条 user 消息附加断点。
  */
-export function applyPromptCacheBreakpoints({
-  systemPrompt,
-  anthropicTools = [],
-  messages = [],
-  enablePromptCache = true,
-  cacheMessageBreakpoint = false,
-} = {}) {
-  if (!enablePromptCache) {
-    return { system: systemPrompt, tools: anthropicTools, messages };
-  }
-  const cacheControl = { type: 'ephemeral' };
-  const system = typeof systemPrompt === 'string' && systemPrompt.length >= 256
-    ? [{ type: 'text', text: systemPrompt, cache_control: cacheControl }]
-    : systemPrompt;
-
-  const tools = Array.isArray(anthropicTools) && anthropicTools.length > 0
-    ? anthropicTools.map((tool, idx) => (idx === anthropicTools.length - 1
-        ? { ...tool, cache_control: cacheControl }
-        : tool))
-    : anthropicTools;
-
-  if (!cacheMessageBreakpoint) {
-    return { system, tools, messages };
-  }
-
-  let targetUserIdx = -1;
-  let seenUser = 0;
-  for (let i = messages.length - 1; i >= 0; i -= 1) {
-    if (messages[i]?.role === 'user') {
-      seenUser += 1;
-      if (seenUser === 2) {
-        targetUserIdx = i;
-        break;
-      }
-    }
-  }
-  if (targetUserIdx === -1) {
-    return { system, tools, messages };
-  }
-
-  const nextMessages = messages.map((msg, idx) => {
-    if (idx !== targetUserIdx) return msg;
-    if (typeof msg.content === 'string') {
-      return {
-        ...msg,
-        content: [{ type: 'text', text: msg.content, cache_control: cacheControl }],
-      };
-    }
-    if (Array.isArray(msg.content) && msg.content.length > 0) {
-      const nextBlocks = msg.content.map((block, bIdx) => (
-        bIdx === msg.content.length - 1 && block && typeof block === 'object'
-          ? { ...block, cache_control: cacheControl }
-          : block
-      ));
-      return { ...msg, content: nextBlocks };
-    }
-    return msg;
-  });
-
-  return { system, tools, messages: nextMessages };
-}
+export { applyPromptCacheBreakpoints };
 
 function hasTerminalCompletedJson(text) {
   if (typeof text !== 'string' || !text.trim()) return false;
@@ -395,12 +343,16 @@ export async function runInProcessBrowserAgent({
   gatewayUrl,
   authToken,
   model,
+  protocol = 'auto',
+  providerSort = '',
+  resolveEscalationTarget = null,
   thinking,
   maxRetainedImages = MAX_RETAINED_IMAGES,
   initialImages = [],
   systemPrompt,
   initialPrompt,
   allowedTools,
+  fallbackTools = allowedTools,
   maxTurns,
   deadlineAt,
   budgetMs,
@@ -433,20 +385,25 @@ export async function runInProcessBrowserAgent({
 
   try {
     const listed = await client.listTools();
-    const allowedSet = new Set(allowedTools);
-    const anthropicTools = [];
-    const wireToLocal = new Map();
-
-    for (const tool of listed.tools || []) {
-      const wireName = TOOL_PREFIX + tool.name;
-      if (!allowedSet.has(wireName)) continue;
-      wireToLocal.set(wireName, tool.name);
-      anthropicTools.push({
-        name: wireName,
-        description: tool.description || '',
-        input_schema: tool.inputSchema || { type: 'object', properties: {} },
-      });
-    }
+    let allowedSet = new Set(allowedTools);
+    const fullAllowedSet = new Set(Array.isArray(fallbackTools) && fallbackTools.length > 0 ? fallbackTools : allowedTools);
+    let anthropicTools = [];
+    let wireToLocal = new Map();
+    const rebuildToolRoster = () => {
+      anthropicTools = [];
+      wireToLocal = new Map();
+      for (const tool of listed.tools || []) {
+        const wireName = TOOL_PREFIX + tool.name;
+        if (!allowedSet.has(wireName)) continue;
+        wireToLocal.set(wireName, tool.name);
+        anthropicTools.push({
+          name: wireName,
+          description: tool.description || '',
+          input_schema: tool.inputSchema || { type: 'object', properties: {} },
+        });
+      }
+    };
+    rebuildToolRoster();
 
     const validInitialImages = Array.isArray(initialImages) ? initialImages.filter(img => img?.data) : [];
     const initialContent = validInitialImages.length > 0
@@ -475,9 +432,15 @@ export async function runInProcessBrowserAgent({
     let snapshotStreak = 0;
     let previousSnapshot;
     let lastLoopGuardTurn = -10;
-    let promptCacheEnabled = process.env.AAP_DISABLE_PROMPT_CACHE !== '1';
+    let activeGatewayUrl = gatewayUrl;
+    let activeAuthToken = authToken;
+    let activeModel = model;
+    let activeProtocol = detectGatewayProtocol(gatewayUrl, protocol);
+    let activeProviderSort = providerSort;
+    let promptCacheEnabled = activeProtocol === 'anthropic' && process.env.AAP_DISABLE_PROMPT_CACHE !== '1';
     let disableThinkingSupported = true;
-    const thinkingCfg = resolveThinkingRequestConfig(process.env, thinking);
+    let thinkingCfg = resolveThinkingRequestConfig(process.env, thinking);
+    let escalatedRecovery = false;
 
     for (let turn = 0; turn < maxTurns; turn += 1) {
       signal?.throwIfAborted();
@@ -491,16 +454,20 @@ export async function runInProcessBrowserAgent({
         modelRequests += 1;
         const started = performance.now();
         const invokeGateway = async (useCache, sendThinking) => {
-          const cachedReq = applyPromptCacheBreakpoints({
-            systemPrompt,
-            anthropicTools,
-            messages: compacted,
-            enablePromptCache: useCache,
-          });
-          return await callAnthropicMessages({
-            url: gatewayUrl,
-            authToken,
-            model,
+          const cachedReq = activeProtocol === 'anthropic'
+            ? applyPromptCacheBreakpoints({
+                systemPrompt,
+                anthropicTools,
+                messages: compacted,
+                enablePromptCache: useCache,
+              })
+            : { system: systemPrompt, tools: anthropicTools, messages: compacted };
+          return await callModelMessages({
+            url: activeGatewayUrl,
+            authToken: activeAuthToken,
+            model: activeModel,
+            protocol: activeProtocol,
+            providerSort: activeProviderSort,
             system: cachedReq.system,
             messages: cachedReq.messages,
             tools: cachedReq.tools,
@@ -517,12 +484,31 @@ export async function runInProcessBrowserAgent({
           res = await invokeGateway(promptCacheEnabled, disableThinkingSupported);
         } catch (err) {
           const errMsg = String(err?.message || '');
-          const cacheRejected = promptCacheEnabled && err?.status === 400 && /cache_control|ephemeral/i.test(errMsg);
-          const thinkingRejected = disableThinkingSupported && err?.status === 400 && /thinking/i.test(errMsg);
-          if (cacheRejected || thinkingRejected) {
-            if (cacheRejected) promptCacheEnabled = false;
-            if (thinkingRejected) disableThinkingSupported = false;
-            res = await invokeGateway(promptCacheEnabled, disableThinkingSupported);
+          const nonParam400 = /context.?length|max.?tokens|too.?long|content.?filter|safety/i.test(errMsg);
+          if (err?.status === 400 && !nonParam400) {
+            const cacheRejected = promptCacheEnabled && /cache_control|ephemeral/i.test(errMsg);
+            const thinkingRejected = disableThinkingSupported && /thinking/i.test(errMsg);
+            if (cacheRejected || thinkingRejected) {
+              if (cacheRejected) promptCacheEnabled = false;
+              if (thinkingRejected) disableThinkingSupported = false;
+              res = await invokeGateway(promptCacheEnabled, disableThinkingSupported);
+            } else if (disableThinkingSupported) {
+              try {
+                res = await invokeGateway(promptCacheEnabled, false);
+              } catch (err2) {
+                const errMsg2 = String(err2?.message || '');
+                const nonParam400_2 = /context.?length|max.?tokens|too.?long|content.?filter|safety/i.test(errMsg2);
+                if (promptCacheEnabled && err2?.status === 400 && !nonParam400_2) {
+                  res = await invokeGateway(false, false);
+                } else {
+                  throw err2;
+                }
+              }
+            } else if (promptCacheEnabled) {
+              res = await invokeGateway(false, false);
+            } else {
+              throw err;
+            }
           } else {
             throw err;
           }
@@ -551,7 +537,9 @@ export async function runInProcessBrowserAgent({
         );
         await onModelTurn?.({
           turn: modelRequests,
-          model: typeof body.model === 'string' && body.model.trim() ? body.model.trim() : model,
+          model: typeof body.model === 'string' && body.model.trim() ? body.model.trim() : activeModel,
+          thinkingEffort: thinkingCfg.effort,
+          ...(escalatedRecovery ? { escalated: true } : {}),
           durationMs,
           stopReason,
           inputTokens: inTok,
@@ -637,6 +625,7 @@ export async function runInProcessBrowserAgent({
       const toolResults = [];
       let turnAllErrors = toolUses.length > 0;
       const turnSigs = [];
+      let stopTurnReason = null;
       for (const call of toolUses) {
         signal?.throwIfAborted();
         const localName = resolveAllowedToolName(call.name);
@@ -650,6 +639,22 @@ export async function runInProcessBrowserAgent({
           toolResults.push({ type: 'tool_result', tool_use_id: call.id, is_error: true, content: errMsg });
           continue;
         }
+        const isMutatingCall = (localName === 'batch')
+          || (localName === 'run' && Boolean(
+            (Array.isArray(call.input?.actions) && call.input.actions.length > 0)
+            || typeof call.input?.download === 'string'
+            || typeof call.input?.history === 'string',
+          ));
+        if (stopTurnReason && isMutatingCall) {
+          await onToolResult?.(canonicalCall, true);
+          toolResults.push({
+            type: 'tool_result',
+            tool_use_id: call.id,
+            is_error: true,
+            content: `SKIPPED_AFTER_EARLY_STOP: Earlier tool call in this turn stopped execution (${stopTurnReason}). Re-read the latest snapshot before continuing.`,
+          });
+          continue;
+        }
         let callRes;
         try {
           callRes = await client.callTool({ name: localName, arguments: call.input ?? {} });
@@ -658,8 +663,28 @@ export async function runInProcessBrowserAgent({
         }
         const isError = Boolean(callRes?.isError);
         if (!isError) turnAllErrors = false;
+        const localFinish = !isError && toolUses.length === 1 ? callRes?.structuredContent?.localFinish : null;
         await onToolResult?.(canonicalCall, isError);
         onProgress?.(true);
+        if (localFinish?.completed === true) {
+          return {
+            subtype: 'success',
+            result: JSON.stringify(localFinish),
+            usage: totalUsage,
+            turns: turn + 1,
+            models: [...models],
+            requests: modelRequests,
+            timings: summarizeTimings(),
+            verifiedLocally: true,
+          };
+        }
+        const callText = Array.isArray(callRes?.content)
+          ? callRes.content.filter(c => c?.type === 'text' && typeof c.text === 'string').map(c => c.text).join('\n')
+          : '';
+        const earlyStopMatch = /\b(POST_ACTION_OBSERVATION_FAILED|RECONCILIATION_REQUIRED|POINT_APPROVAL_REQUIRED|USER_ACCESS_REQUIRED|TARGET_IDENTITY_CHANGED)\b|\[BATCH STOPPED EARLY:\s*([^\]]+)\]/.exec(callText);
+        if (!stopTurnReason && earlyStopMatch) {
+          stopTurnReason = earlyStopMatch[1] || earlyStopMatch[2] || 'early_stop';
+        }
         toolResults.push({
           type: 'tool_result',
           tool_use_id: call.id,
@@ -724,6 +749,27 @@ export async function runInProcessBrowserAgent({
         }
         if (stagnation.kind === 'state_stagnation') {
           recentStateHashes.length = 0;
+        }
+      }
+      if (!escalatedRecovery && (consecutiveErrorTurns >= 2 || stagnation)) {
+        escalatedRecovery = true;
+        if (thinkingCfg.effort === 'off' && process.env.AAP_ADAPTIVE_THINKING !== '0') {
+          thinkingCfg = resolveThinkingRequestConfig({ ...process.env, AAP_THINKING_EFFORT: 'low' }, 'low');
+        }
+        if (allowedSet.size < fullAllowedSet.size) {
+          allowedSet = new Set(fullAllowedSet);
+          rebuildToolRoster();
+        }
+        if (resolveEscalationTarget) {
+          const esc = await resolveEscalationTarget(signal).catch(() => null);
+          if (esc?.model) {
+            activeModel = esc.model;
+            activeGatewayUrl = esc.gatewayUrl || activeGatewayUrl;
+            activeAuthToken = esc.authToken || activeAuthToken;
+            activeProtocol = detectGatewayProtocol(activeGatewayUrl, esc.protocol || activeProtocol);
+            activeProviderSort = esc.providerSort ?? activeProviderSort;
+            promptCacheEnabled = activeProtocol === 'anthropic' && process.env.AAP_DISABLE_PROMPT_CACHE !== '1';
+          }
         }
       }
       // 统一在循环尾为所有工具（含 audit/devtools/screenshot/annotate/diagnostics）注入低余量时间告警，

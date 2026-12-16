@@ -19,6 +19,7 @@
 | 事实 | 权威来源 |
 | --- | --- |
 | 当前架构、无状态/有状态边界与模块入口 | [现行架构](architecture.md) 与实际源码 |
+| 浏览器及桌面执行、业务审批与人机接力 | [AAP Skill](../skills/aap/SKILL.md) 与实际 MCP 工具回执 |
 | 静态架构红线与验证门禁 | [工程 Harness 与上下文地图](harness.md) 与 [scripts/check-harness.mjs](../scripts/check-harness.mjs) |
 | 日常热更新、体检、回滚与三端验证 | [操作手册](operations.md) 与 [CLI 命令行手册](cli.md) |
 

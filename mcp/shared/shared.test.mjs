@@ -36,7 +36,7 @@ test('readTailJsonlEntries reads tail window in reverse order and skips truncate
   assert.deepEqual(missing, { total: 0, entries: [] });
 });
 
-test('resolveSharedGatewayAuthToken resolves env, config, and allowEmptyAuth cleanly', async () => {
+test('resolveSharedGatewayAuthToken resolves env, config, and allowEmptyAuth cleanly', async t => {
   assert.equal(
     await resolveSharedGatewayAuthToken({
       config: { gatewayAuthToken: 'cfg-token' },
@@ -73,6 +73,15 @@ test('resolveSharedGatewayAuthToken resolves env, config, and allowEmptyAuth cle
   await assert.rejects(
     () => resolveSharedGatewayAuthToken({ config: {}, env: {}, missingMessage: 'MISSING_CRED' }),
     /MISSING_CRED/,
+  );
+
+  const credDir = await mkdtemp(path.join(tmpdir(), 'aap-cred-'));
+  t.after(() => rm(credDir, { recursive: true, force: true }));
+  const credFile = path.join(credDir, 'gateway-credentials.json');
+  await writeFile(credFile, JSON.stringify({ api_key: 'ag_test_top_level' }), 'utf8');
+  assert.equal(
+    await resolveSharedGatewayAuthToken({ config: { credentialSettings: credFile }, env: {} }),
+    'ag_test_top_level',
   );
 });
 

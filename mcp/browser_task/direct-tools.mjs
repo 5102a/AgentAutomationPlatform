@@ -53,7 +53,7 @@ import { createPairedRecordingController } from './paired-recording.mjs';
 import { compactSnapshot } from './platform.mjs';
 import { measureClipSelectorInPage } from './safe-scroll.mjs';
 import { applyRecordingViewportDpr, normalizeRecordVideo } from './screencast-recorder.mjs';
-import { assertAllowedPage, createCachedProviderProbe, selectReachableSession } from './session-routing.mjs';
+import { assertAllowedPage, createCachedProviderProbe, selectReachableSession, selectSession } from './session-routing.mjs';
 import { connectStagehandNative, listNativeBrowserTabs, notifyNativeProviderHeaderSync, probeNativeProvider } from './stagehand-native-client.mjs';
 import { normalizeAttachTab, resolveAttachTabTarget } from './attach-tab.mjs';
 import { navigateWithHealing, STANDARD_PROBE } from './stagehand-navigation-heal.mjs';
@@ -548,6 +548,7 @@ export function registerDirectBrowserTools({
           ...(lane.lanePreset && { lanePreset: lane.lanePreset }),
           ...(lane.urlPrefixes && { laneUrlPrefixes: lane.urlPrefixes }),
           ...(normalizedMockRoutes && { mockRoutes: normalizedMockRoutes }),
+          enableStandbyTab: process.env.AAP_BROWSER_STANDBY_TAB !== '0',
         }, { signal });
         nativeConnectMs = Math.round(performance.now() - tConn);
 

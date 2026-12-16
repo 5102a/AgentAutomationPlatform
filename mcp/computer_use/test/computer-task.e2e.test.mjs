@@ -462,13 +462,19 @@ test('aap_computer_use end-to-end: windows, inspect, act, VLM task loop, focus g
     assert.equal(axOnlyInspect.structuredContent.accessibility.elements.length, 2);
     assert.equal(axOnlyInspect.content.some(c => c.type === 'image'), false);
 
-    // 3. desktop_act (focus guard rejects wrong targetApp)
+    // 3. desktop_act (strictAppScope: true enforces focus guard; default allows cross-app operation freely)
     const blockedAct = await client.callTool({
       name: 'desktop_act',
-      arguments: { action: 'click', x: 200, y: 200, targetApp: 'Finder' },
+      arguments: { action: 'click', x: 200, y: 200, targetApp: 'Finder', strictAppScope: true },
     });
     assert.equal(blockedAct.isError, true);
     assert.equal(blockedAct.structuredContent.error.code, 'TARGET_WINDOW_CHANGED');
+
+    const crossAppAct = await client.callTool({
+      name: 'desktop_act',
+      arguments: { action: 'click', x: 200, y: 200, targetApp: 'Finder' },
+    });
+    assert.equal(crossAppAct.isError, undefined, crossAppAct.content?.[0]?.text);
 
     // 4. desktop_task (background non-intrusive AX mode while Finder stays focused!)
     const stateBeforeTask = JSON.parse(await readFile(stateFile, 'utf8'));
@@ -1083,6 +1089,7 @@ test('aap_computer_use P0 security, macOS honest capabilities, stopOnError=false
       name: 'desktop_batch',
       arguments: {
         targetApp: 'Calculator',
+        strictAppScope: true,
         stopOnError: false,
         steps: [
           { action: 'ax_press', elementId: 'e1' },
@@ -1106,11 +1113,11 @@ test('aap_computer_use P0 security, macOS honest capabilities, stopOnError=false
     const stAfterClick = JSON.parse(await readFile(stateFile, 'utf8'));
     assert.equal(stAfterClick.actions.filter(a => a.action === 'click').length, 1);
 
-    // 4. Sandbox escape prevention for focus_app when targetApp is pinned
+    // 4. Sandbox escape prevention for focus_app only when strictAppScope is explicitly enabled
     mode = 'sandbox_escape';
     const escTask = await client.callTool({
       name: 'desktop_task',
-      arguments: { goal: 'Stay inside Calculator', targetApp: 'Calculator', returnImages: false },
+      arguments: { goal: 'Stay inside Calculator', targetApp: 'Calculator', strictAppScope: true, returnImages: false },
     });
     assert.equal(escTask.structuredContent.completed, false);
     assert.equal(escapeToolResult?.is_error, true);
@@ -1167,6 +1174,151 @@ test('aap_computer_use P0 security, macOS honest capabilities, stopOnError=false
   } finally {
     await client.close().catch(() => {});
     await new Promise(resolve => fakeGateway.close(resolve));
+    await rm(workDir, { recursive: true, force: true });
+  }
+});
+
+test('aap_computer_use semantic UIA (ax_expand/ax_toggle fallback) and single-action no-change model cascade', async () => {
+  const workDir = await mkdtemp(path.join(tmpdir(), 'aap-cu-cascade-'));
+  const helperScript = path.join(workDir, 'helper-cascade.mjs');
+  const dispatched = [];
+
+  await writeFile(helperScript, `
+import readline from 'node:readline';
+const state = {
+  toggleUnsupported: true,
+  expanded: false,
+  selected: false,
+  dispatched: [],
+};
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+for await (const line of rl) {
+  if (!line.trim()) continue;
+  const req = JSON.parse(line);
+  const { id, method, params } = req;
+  if (method === 'health') {
+    process.stdout.write(JSON.stringify({ id, ok: true, result: { platform: 'win32', capabilities: { windowManage: true, clipboard: true, observeFused: true } } }) + '\\n');
+    continue;
+  }
+  if (method === 'list_windows') {
+    process.stdout.write(JSON.stringify({ id, ok: true, result: {
+      platform: 'win32',
+      focusedWindowId: 700,
+      focusedPid: 700,
+      focusedApp: 'FixtureApp',
+      displays: [{ id: 1, isMain: true, bounds: { x: 0, y: 0, width: 1280, height: 720 }, scaleFactor: 1 }],
+      windows: [{ windowId: 700, pid: 700, appName: 'FixtureApp', title: 'Workspace', bounds: { x: 0, y: 0, width: 800, height: 600 }, displayId: 1, focused: true, sensitive: false }],
+      cursor: { x: 100, y: 100 },
+    } }) + '\\n');
+    continue;
+  }
+  if (method === 'observe_fused') {
+    process.stdout.write(JSON.stringify({ id, ok: true, result: {
+      capture: { mimeType: 'image/jpeg', base64: 'AAAA', width: 800, height: 600, logicalBounds: { x: 0, y: 0, width: 800, height: 600 } },
+      a11y: {
+        windowId: 700, pid: 700, generation: 1, appName: 'FixtureApp', windowTitle: 'Workspace',
+        elements: [
+          { id: 'e1', role: 'tree_item', title: 'RootBranch', normX: 120, normY: 160, center: { x: 96, y: 96 }, enabled: true, expandCollapseState: state.expanded ? 'expanded' : 'collapsed' },
+          { id: 'e2', role: 'list_item', title: 'ItemAlpha', normX: 140, normY: 220, center: { x: 112, y: 132 }, enabled: true },
+          { id: 'e3', role: 'button', title: 'StaticBtn', normX: 300, normY: 300, center: { x: 240, y: 180 }, enabled: true },
+        ],
+      },
+      timings: { wallMs: 25, a11yMs: 12, captureMs: 12 },
+    } }) + '\\n');
+    continue;
+  }
+  if (method === 'perform_action') {
+    state.dispatched.push(params.action + (params.key ? ':' + params.key : ''));
+    if (params.action === 'ax_toggle' && state.toggleUnsupported) {
+      process.stdout.write(JSON.stringify({ id, ok: false, error: { code: 'A11Y_ACTION_UNSUPPORTED', message: 'No TogglePattern' } }) + '\\n');
+      continue;
+    }
+    if (params.action === 'ax_expand') state.expanded = true;
+    if (params.action === 'clipboard_read') {
+      process.stdout.write(JSON.stringify({ id, ok: true, result: { action: 'clipboard_read', text: 'COPIED_VAL_99', cursor: { x: 100, y: 100 } } }) + '\\n');
+      continue;
+    }
+    process.stdout.write(JSON.stringify({ id, ok: true, result: { action: params.action, cursor: { x: 100, y: 100 }, note: 'ok' } }) + '\\n');
+    continue;
+  }
+  if (method === 'ocr_image') {
+    process.stdout.write(JSON.stringify({ id, ok: true, result: { elements: [] } }) + '\\n');
+    continue;
+  }
+  process.stdout.write(JSON.stringify({ id, ok: true, result: {} }) + '\\n');
+}
+`, 'utf8');
+
+  const gateway = createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    dispatched.push({ model: body.model, toolsCount: (body.tools || []).length });
+    const turn = dispatched.length;
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    const emitTool = (id, name, input) => {
+      res.write(`event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { model: body.model, usage: { input_tokens: 10 } } })}\n\n`);
+      res.write(`event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id, name, input } })}\n\n`);
+      res.write(`event: content_block_stop\ndata: ${JSON.stringify({ type: 'content_block_stop', index: 0 })}\n\n`);
+      res.write(`event: message_delta\ndata: ${JSON.stringify({ type: 'message_delta', delta: { stop_reason: 'tool_use' }, usage: { output_tokens: 10 } })}\n\n`);
+      res.end();
+    };
+    if (turn === 1) {
+      // Action causing no A11y state change #1
+      emitTool('t1', 'click', { x: 400, y: 400 });
+    } else if (turn === 2) {
+      // Action causing no A11y state change #2 -> must trigger streak >= 2 & escalate to strong model
+      emitTool('t2', 'click', { x: 450, y: 450 });
+    } else if (turn === 3) {
+      emitTool('t3', 'act_batch', {
+        actions: [
+          { type: 'ax_expand', elementId: 'e1' },
+          { type: 'ax_toggle', elementId: 'e2' },
+          { type: 'clipboard_read' },
+        ],
+      });
+    } else {
+      const lastUser = JSON.stringify(body.messages.at(-1));
+      assert.match(lastUser, /COPIED_VAL_99/);
+      emitTool('t4', 'finish', { completed: true, answer: 'cascaded_ok' });
+    }
+  });
+  await new Promise(resolve => gateway.listen(0, '127.0.0.1', resolve));
+  const gwPort = gateway.address().port;
+
+  const client = new Client({ name: 'cu-cascade-test', version: '1.0.0' });
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [path.resolve('mcp/computer_use/server.mjs')],
+    env: {
+      ...process.env,
+      AAP_DATA_DIR: workDir,
+      AAP_COMPUTER_USE_HELPER_BIN: helperScript,
+      AAP_COMPUTER_HELPER_BIN: helperScript,
+      AAP_GATEWAY_URL: `http://127.0.0.1:${gwPort}/v1/messages`,
+      AAP_GATEWAY_AUTH_TOKEN: 'test-token',
+      AAP_FAST_MODEL: 'fast-cu-v1',
+      AAP_ESCALATION_MODEL: 'strong-cu-v2',
+      AAP_SPEED_TIER: 'fast',
+    },
+  });
+  try {
+    await client.connect(transport);
+    const res = await client.callTool({
+      name: 'desktop_task',
+      arguments: { goal: 'Expand branch, toggle item, read clipboard', targetWindowId: 700, returnImages: false, maxSteps: 12 },
+    });
+    assert.equal(res.structuredContent.completed, true);
+    assert.equal(res.structuredContent.answer, 'cascaded_ok');
+    assert.equal(dispatched[0].model, 'fast-cu-v1');
+    assert.equal(dispatched[1].model, 'fast-cu-v1');
+    assert.equal(dispatched[2].model, 'strong-cu-v2', 'single-action no-change streak >= 2 must escalate to strong model');
+    assert.ok(res.structuredContent.actions.some(a => a.tool === 'ax_expand'));
+    assert.ok(res.structuredContent.actions.some(a => a.tool === 'ax_toggle'));
+    assert.ok(res.structuredContent.actions.some(a => a.tool === 'clipboard_read'));
+  } finally {
+    await client.close().catch(() => {});
+    await new Promise(resolve => gateway.close(resolve));
     await rm(workDir, { recursive: true, force: true });
   }
 });

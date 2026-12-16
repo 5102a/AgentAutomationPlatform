@@ -11,6 +11,7 @@ import {
 } from "./contract.js";
 import { actionRunner } from "./batch-sources.js";
 import { browserTargetIdentity, evaluateTargetIdentitiesChunked, targetXPath } from "./target-identity.js";
+import { createDispatchState } from "../../dispatch-state.mjs";
 
 export class StagehandFacadeCleanupError extends Error {
   name = "StagehandFacadeCleanupError";
@@ -163,37 +164,74 @@ export class StagehandFacadeTools {
   }
 
   async runActionsNow(actions) {
+    const dispatch = createDispatchState();
     const parsed = RefActionSchema.array().min(1).parse(actions);
     const page = await this.activePage();
     const snapshot = this.snapshotsByPage.get(page.pageId);
-    if (!snapshot) throw new StagehandFacadeInputError("TARGET_IDENTITY_CHANGED (0 actions dispatched): " + NO_HYDRATED_SNAPSHOT_ERROR);
+    if (!snapshot) {
+      dispatch.markRejectedBeforeDispatch("NO_HYDRATED_SNAPSHOT");
+      throw Object.assign(new StagehandFacadeInputError("TARGET_IDENTITY_CHANGED (0 actions dispatched): " + NO_HYDRATED_SNAPSHOT_ERROR), { dispatchReceipt: dispatch.receipt() });
+    }
     if (await page.url() !== snapshot.url) {
       this.snapshotsByPage.delete(page.pageId);
-      throw new StagehandFacadeInputError("TARGET_IDENTITY_CHANGED (0 actions dispatched): " + NAVIGATED_SNAPSHOT_ERROR);
+      dispatch.markRejectedBeforeDispatch("NAVIGATED_SNAPSHOT");
+      throw Object.assign(new StagehandFacadeInputError("TARGET_IDENTITY_CHANGED (0 actions dispatched): " + NAVIGATED_SNAPSHOT_ERROR), { dispatchReceipt: dispatch.receipt() });
     }
     this.snapshotsByPage.delete(page.pageId);
-    const result = await this.stagehand.experimentalBatch(actionRunner, {
-      actions: parsed,
-      xpathById: snapshot.xpathById,
-      identities: snapshot.identities,
-      marker: randomBytes(12).toString("hex"),
-      showActions: this.options.showActions === true,
-      stopOnNavigation: true,
-    }, {
-      page,
-      timeout: RUN_BATCH_TIMEOUT_MS,
-    });
+    dispatch.beginWrite("experimentalBatch");
+    let result;
+    try {
+      result = await this.stagehand.experimentalBatch(actionRunner, {
+        actions: parsed,
+        xpathById: snapshot.xpathById,
+        identities: snapshot.identities,
+        marker: randomBytes(12).toString("hex"),
+        showActions: this.options.showActions === true,
+        stopOnNavigation: true,
+      }, {
+        page,
+        timeout: RUN_BATCH_TIMEOUT_MS,
+      });
+    } catch (batchErr) {
+      dispatch.markUncertain(batchErr?.message || "experimental_batch_failed", "experimentalBatch");
+      if (batchErr && typeof batchErr === "object") {
+        batchErr.dispatchReceipt = dispatch.receipt();
+      }
+      throw batchErr;
+    }
     if (result?.blockedId !== undefined) {
-      throw new StagehandFacadeInputError(`TARGET_UNAVAILABLE (${result.completed} actions dispatched): Target "${result.blockedId}" is disabled, covered or unavailable. Take a fresh snapshot.`);
+      const completedCount = Number(result.completed ?? 0);
+      if (completedCount > 0) dispatch.confirmWrite(completedCount, "runActions");
+      else dispatch.markRejectedBeforeDispatch("TARGET_UNAVAILABLE");
+      throw Object.assign(
+        new StagehandFacadeInputError(`TARGET_UNAVAILABLE (${result.completed} actions dispatched): Target "${result.blockedId}" is disabled, covered or unavailable. Take a fresh snapshot.`),
+        { dispatchReceipt: dispatch.receipt() },
+      );
     }
     if (result?.staleId !== undefined) {
-      throw new StagehandFacadeInputError(`TARGET_IDENTITY_CHANGED (${result.completed ?? 0} actions dispatched): ${staleSnapshotIdError(result.staleId)}`);
+      const completedCount = Number(result.completed ?? 0);
+      if (completedCount > 0) dispatch.confirmWrite(completedCount, "runActions");
+      else dispatch.markRejectedBeforeDispatch("TARGET_IDENTITY_CHANGED");
+      throw Object.assign(
+        new StagehandFacadeInputError(`TARGET_IDENTITY_CHANGED (${result.completed ?? 0} actions dispatched): ${staleSnapshotIdError(result.staleId)}`),
+        { dispatchReceipt: dispatch.receipt() },
+      );
     }
-    return {
-      completed: result?.completed ?? parsed.length,
-      url: await page.url(),
-      ...(this.options.compactSnapshot && { snapshot: this.options.compactSnapshot(await this.snapshotNow({})) }),
-    };
+    const completed = result?.completed ?? parsed.length;
+    dispatch.confirmWrite(completed, "post_action_observation");
+    try {
+      return {
+        completed,
+        url: await page.url(),
+        ...(this.options.compactSnapshot && { snapshot: this.options.compactSnapshot(await this.snapshotNow({})) }),
+      };
+    } catch (postErr) {
+      dispatch.markPostDispatchFailure(postErr?.message || "post_action_snapshot_failed");
+      throw Object.assign(
+        new StagehandFacadeInputError(`POST_ACTION_OBSERVATION_FAILED (${completed} actions dispatched): ${postErr instanceof Error ? postErr.message : String(postErr)}`),
+        { dispatchReceipt: dispatch.receipt() },
+      );
+    }
   }
 
   async activePage() {

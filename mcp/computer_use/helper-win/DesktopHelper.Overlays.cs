@@ -282,6 +282,26 @@ namespace AapDesktopHelper
                     { "reason", _abortReason }
                 };
             }
+
+            public static bool TryGetScreenRect(out Rectangle rect)
+            {
+                StatusOverlayForm form;
+                lock (Sync)
+                {
+                    form = _form;
+                }
+                if (form != null && !form.IsDisposed && form.Visible)
+                {
+                    try
+                    {
+                        rect = form.Bounds;
+                        return rect.Width > 0 && rect.Height > 0;
+                    }
+                    catch { }
+                }
+                rect = Rectangle.Empty;
+                return false;
+            }
         }
 
         // =========================================================================

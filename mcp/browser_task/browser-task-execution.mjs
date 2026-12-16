@@ -362,6 +362,7 @@ export async function runCheckedBrowserTask(root, run, args, signal, status = {}
       && guard.dispatched()
       && !operation
       && !guard.uncertain()
+      && !result.structuredContent?.dispatch?.dispatchUncertain
       && !deliveryError
       && result.structuredContent?.tabCleanup?.status !== 'unverified'
       && networkProof?.observed === true
@@ -446,9 +447,14 @@ export async function runCheckedBrowserTask(root, run, args, signal, status = {}
     }
     const looksLikeStateStore = /sqlite|state.?kernel|lease|recovery state|EACCES|EPERM|EBUSY/i.test(detail);
     if (!looksLikeStateStore && detail) {
+      const mayHaveEffect = Boolean(status.mayHaveEffect?.() || guard?.dispatched?.());
       return fail(browserFailure(code ?? 'BROWSER_TASK_FAILED', 'browser',
         detail,
-        'agent', 'Inspect the trace for the failing step, then retry the same task if the action is still required.'));
+        mayHaveEffect ? 'human' : 'agent',
+        mayHaveEffect
+          ? 'Verify the target state in the site before retrying the task, because an earlier action may have taken effect.'
+          : 'Inspect the trace for the failing step, then retry the same task if the action is still required.',
+        mayHaveEffect ? 'unknown' : undefined));
     }
     return fail(browserFailure('RECOVERY_STATE_UNAVAILABLE', 'journal',
       detail

@@ -1024,6 +1024,7 @@ impl DesktopBackend for MacosBackend {
             screen_recording_granted,
             ready: accessibility_trusted && screen_recording_granted,
             hints,
+            capabilities: None,
         })
     }
 
@@ -2198,6 +2199,7 @@ mod tests {
             screen_recording_granted: false,
             ready: false,
             hints: Vec::new(),
+            capabilities: None,
         };
         assert_eq!(Permission::next_missing(&health), Some(Permission::Accessibility));
         health.screen_recording_granted = true;

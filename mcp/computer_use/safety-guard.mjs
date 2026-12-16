@@ -1,6 +1,13 @@
 import { computeActionFingerprint, evaluatePolicyGate, openStateKernel } from '../shared/state-kernel.mjs';
 
-export const HUMAN_INTERRUPT_THRESHOLD_PX = 40;
+export const HUMAN_INTERRUPT_THRESHOLD_PX = 180;
+
+export function isAppRestrictionEnabled(env = process.env) {
+  const flag = String(env?.AAP_RESTRICT_APPS ?? '').trim().toLowerCase();
+  if (flag === '1' || flag === 'true') return true;
+  const profile = String(env?.AAP_SECURITY_PROFILE ?? '').trim().toLowerCase();
+  return profile === 'strict';
+}
 
 function stripExeSuffix(name) {
   return String(name ?? '').trim().replace(/\.exe$/i, '').trim();

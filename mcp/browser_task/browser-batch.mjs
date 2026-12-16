@@ -1213,7 +1213,11 @@ function inspectOrSet({ step, probe }) {
           restoreHiddenScrollGuards(hiddenGuards);
         }
       }
-      return { status: 'ok', checked: Boolean(el.checked), ...fallbackMeta };
+      const actualChecked = Boolean(el.checked);
+      if (actualChecked !== desired) {
+        return { status: 'check_mismatch', checked: actualChecked, expected: desired, ...fallbackMeta };
+      }
+      return { status: 'ok', checked: actualChecked, ...fallbackMeta };
     }
     const role = inferRole(el);
     if (role === 'checkbox' || role === 'switch' || role === 'radio') {
@@ -1229,6 +1233,9 @@ function inspectOrSet({ step, probe }) {
         }
       }
       const next = el.getAttribute('aria-checked') === 'true';
+      if (next !== desired) {
+        return { status: 'check_mismatch', checked: next, expected: desired, ...fallbackMeta };
+      }
       return { status: 'ok', checked: next, ...fallbackMeta };
     }
     return { status: 'blocked' };
@@ -1875,7 +1882,7 @@ export async function runBrowserBatch(
             op: step.op,
             ...(step.op === 'read' && { text: result.text }),
             ...(step.op === 'extract' && { items: result.items, totalMatches: result.totalMatches }),
-            ...(step.op === 'check' && typeof result.checked === 'boolean' ? { checked: result.checked } : {}),
+            ...(step.op === 'check' && typeof result.checked === 'boolean' ? { checked: result.checked, verified: result.checked === Boolean(step.checked) } : {}),
             ...(result.matchedBy === 'semantic' ? { matchedBy: 'semantic' } : {}),
             ...(result.resolvedSelector ? { resolvedSelector: result.resolvedSelector } : {}),
           };
@@ -1908,6 +1915,10 @@ export async function runBrowserBatch(
           break;
         }
         if (result.status !== 'missing') {
+          if (result.status === 'check_mismatch') {
+            if (canDispatch) mutated = true;
+            throw new Error(`BATCH_VERIFY_FAILED: Checkbox/switch state remained ${String(result.checked)} instead of expected ${String(result.expected)}.`);
+          }
           if (result.status === 'ambiguous') {
             let matchCount = result.matchCount;
             let candidates = Array.isArray(result.candidates) ? result.candidates : null;

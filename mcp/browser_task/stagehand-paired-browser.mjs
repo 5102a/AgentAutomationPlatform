@@ -9,7 +9,16 @@ import { sanitizeReplayUrl } from '../shared/recipe-compiler.mjs';
 import { computeActionFingerprint, openStateKernel } from '../shared/state-kernel.mjs';
 import { transcodePngBufferToJpeg } from '../shared/video-encoder.mjs';
 import { assertAttachTabStartUrlCompatible } from './attach-tab.mjs';
-import { createPointActionGuard, extractElementPointLabel, isPointGuardEligibleAction } from './browser-task-guard.mjs';
+import { createPointActionGuard, extractElementPointLabel, isMutatingAction, isPointGuardEligibleAction } from './browser-task-guard.mjs';
+import { attachDispatchReceiptToResult, createDispatchState } from './dispatch-state.mjs';
+import {
+  classifyNetworkFailureSeverity,
+  formatActionVerificationBanner,
+  verifyActionControlState,
+  waitForAdaptiveSettle,
+} from './action-settle.mjs';
+import { formatTransientEventsBanner, installPagePulseInPage, readPagePulseInPage } from './page-pulse.mjs';
+import { createSnapshotDeltaTracker } from './snapshot-delta.mjs';
 import {
   ANNOTATE_CONTAINER_ID,
   SEVERITY_STYLES,
@@ -163,7 +172,7 @@ function resolveAndInspectXPathInPage({ xpath, mode }) {
       return Boolean(anchor && /^https?:$/.test(anchor.protocol)
         && anchor.href !== ownerLoc.href && !anchor.hash && !anchor.username && !anchor.password && !anchor.hasAttribute('onclick'));
     }
-    if (mode === 'clickProbe') {
+    const extractClickProbe = () => {
       const isFileInput = el.tagName === 'INPUT' && String(el.type || '').toLowerCase() === 'file';
       const blankAnchor = el.closest?.('a[target="_blank"][href]') || null;
       const anyAnchor = blankAnchor || el.closest?.('a[href]') || null;
@@ -183,8 +192,8 @@ function resolveAndInspectXPathInPage({ xpath, mode }) {
         isFileInput,
         externalProtocol,
       };
-    }
-    if (mode === 'stableCss') {
+    };
+    const extractStableCss = () => {
       const esc = value => (typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
         ? CSS.escape(value)
         : String(value).replace(/["\\]/g, '\\$&'));
@@ -236,6 +245,11 @@ function resolveAndInspectXPathInPage({ xpath, mode }) {
       }
       const selector = parts.join(' >>> ');
       return selector ? { selector, ...(fieldHint ? { fieldHint: fieldHint.slice(0, 60) } : {}) } : null;
+    };
+    if (mode === 'clickProbe') return extractClickProbe();
+    if (mode === 'stableCss') return extractStableCss();
+    if (mode === 'clickProbeAndCss') {
+      return { probe: extractClickProbe(), stableCss: extractStableCss() };
     }
     return null;
   } catch {
@@ -278,9 +292,13 @@ export function createStagehandPairedBrowser(config, signal) {
   let seenDialogCount = 0;
   let seenDownloadCount = 0;
   let seenFailedRequestCount = 0;
+  let seenFailedRequestSeq = 0;
+  let lastDialogSeq = 0;
   let seenPageErrorCount = 0;
   let seenConsoleErrorCount = 0;
   let seenLateReplyCount = 0;
+  let pulseTransientSeq = 0;
+  const snapshotDelta = createSnapshotDeltaTracker();
   let narrateStepSeq = 0;
   const recording = createPairedRecordingController({ config, getActiveSession: () => activeSession });
   let humanizeCtrl = null;
@@ -432,7 +450,9 @@ export function createStagehandPairedBrowser(config, signal) {
           if (priorDiag) {
             seenDialogCount = Array.isArray(priorDiag.dialogs) ? priorDiag.dialogs.length : 0;
             seenDownloadCount = Array.isArray(priorDiag.downloads) ? priorDiag.downloads.length : 0;
-            seenFailedRequestCount = Array.isArray(priorDiag.failedRequests) ? priorDiag.failedRequests.length : 0;
+            seenFailedRequestCount = Number(priorDiag.failedRequestTotal) || (Array.isArray(priorDiag.failedRequests) ? priorDiag.failedRequests.length : 0);
+            seenFailedRequestSeq = Number(priorDiag.eventSeq) || 0;
+            lastDialogSeq = Number(priorDiag.dialogState?.dialogSeq) || 0;
             seenPageErrorCount = Array.isArray(priorDiag.pageErrors) ? priorDiag.pageErrors.length : 0;
             seenConsoleErrorCount = Array.isArray(priorDiag.consoleErrors) ? priorDiag.consoleErrors.length : 0;
             seenLateReplyCount = Array.isArray(priorDiag.lateReplies) ? priorDiag.lateReplies.length : 0;
@@ -489,10 +509,11 @@ export function createStagehandPairedBrowser(config, signal) {
       const tConn = performance.now();
       const options = { signal: AbortSignal.any([signal, AbortSignal.timeout(30_000)]) };
       const effectiveConnectViewport = applyRecordingViewportDpr(config.viewport, config.recordVideo);
+      const baseConnectConfig = effectiveConnectViewport && effectiveConnectViewport !== config.viewport
+        ? { ...config, viewport: effectiveConnectViewport }
+        : config;
       const session = await connectStagehandNative(
-        effectiveConnectViewport && effectiveConnectViewport !== config.viewport
-          ? { ...config, viewport: effectiveConnectViewport }
-          : config,
+        { ...baseConnectConfig, enableStandbyTab: process.env.AAP_BROWSER_STANDBY_TAB !== '0' },
         options,
       );
       connectTimings.nativeConnectMs = Math.round(performance.now() - tConn);
@@ -553,12 +574,20 @@ export function createStagehandPairedBrowser(config, signal) {
       }
       seenDownloadCount = diag.downloads.length;
     }
-    if (Array.isArray(diag.failedRequests) && diag.failedRequests.length > seenFailedRequestCount) {
-      for (const req of diag.failedRequests.slice(seenFailedRequestCount).slice(0, 4)) {
+    const failedList = Array.isArray(diag.recentFailedRequests)
+      ? diag.recentFailedRequests.filter(req => (req.eventSeq ?? 0) > seenFailedRequestSeq)
+      : (Array.isArray(diag.failedRequests) ? diag.failedRequests.slice(seenFailedRequestCount) : []);
+    if (failedList.length > 0) {
+      for (const req of failedList.slice(0, 4)) {
         const statusPart = req.status ? `HTTP ${req.status}` : (req.errorText || 'network error');
         lines.push(`[NEW FAILED REQUEST: ${statusPart} ${req.url || ''}]`.trim());
       }
-      seenFailedRequestCount = diag.failedRequests.length;
+      const maxSeq = failedList.reduce((max, r) => Math.max(max, Number(r.eventSeq) || 0), seenFailedRequestSeq);
+      seenFailedRequestSeq = maxSeq;
+      seenFailedRequestCount = Number(diag.failedRequestTotal) || diag.failedRequests?.length || seenFailedRequestCount;
+    }
+    if (diag.dialogState?.dialogSeq > lastDialogSeq) {
+      lastDialogSeq = diag.dialogState.dialogSeq;
     }
     if (Array.isArray(diag.pageErrors) && diag.pageErrors.length > seenPageErrorCount) {
       for (const pe of diag.pageErrors.slice(seenPageErrorCount).slice(0, 3)) {
@@ -594,7 +623,9 @@ export function createStagehandPairedBrowser(config, signal) {
 
   function handle(operation, name) {
     return input => {
-      const run = async () => {
+      const run = async (guardCtx = {}) => {
+        const dispatch = createDispatchState({ priorDispatched: Boolean(guardCtx?.priorDispatched) });
+        const preserveBatchPayload = name === 'batch';
         try {
           if (closing) throw new Error('Browser session closed.');
           signal.throwIfAborted();
@@ -603,11 +634,18 @@ export function createStagehandPairedBrowser(config, signal) {
           assertAllowedPage(preUrl);
           let postUrl;
           const setPostUrl = value => { if (typeof value === 'string' && value) postUrl = value; };
-          const result = await operation(page, input, { preUrl, setPostUrl });
+          const result = await operation(page, input, { preUrl, setPostUrl, dispatch });
           assertAllowedPage(postUrl ?? await currentUrl(page));
-          return result;
+          if (preserveBatchPayload || (result?.structuredContent && Object.hasOwn(result.structuredContent, 'effect'))) {
+            return result;
+          }
+          return attachDispatchReceiptToResult(result, dispatch);
         } catch (error) {
-          return { ...text(String(error.message || error)), isError: true };
+          if (!dispatch.wasDispatched()) {
+            dispatch.markRejectedBeforeDispatch(String(error?.message || error || 'error').slice(0, 120));
+          }
+          const errRes = { ...text(String(error.message || error)), isError: true };
+          return preserveBatchPayload ? errRes : attachDispatchReceiptToResult(errRes, dispatch);
         }
       };
       const response = tail.then(() => config.guard ? config.guard.callTool(name, input, run, signal) : run());
@@ -1053,7 +1091,7 @@ export function createStagehandPairedBrowser(config, signal) {
       }
     }
   }, 'annotate'));
-  async function takeSnapshot(page, full = false, knownUrl = null) {
+  async function takeSnapshot(page, full = false, knownUrl = null, { allowDelta = false, forceFull = false } = {}) {
     const t0 = performance.now();
     // 启动阶段的真实竞态：任务刚创建、页面还在导航时采集快照，
     // 文档会在采集过程中被替换，于是每次都在 786ms 左右抛 SNAPSHOT_CHANGED，
@@ -1063,17 +1101,17 @@ export function createStagehandPairedBrowser(config, signal) {
     for (let attempt = 0; ; attempt += 1) {
       try {
         // 重试时必须丢弃已过期的 knownUrl，重新读取导航稳定后的当前 URL，否则必然再次触发 SNAPSHOT_CHANGED
-        return await captureOnce(page, full, attempt === 0 ? knownUrl : null, t0);
+        return await captureOnce(page, full, attempt === 0 ? knownUrl : null, t0, { allowDelta, forceFull });
       } catch (error) {
         const raced = /SNAPSHOT_CHANGED/.test(String(error?.message ?? error));
         if (!raced || attempt >= 1) throw error;
         await page.waitForLoadState?.('domcontentloaded', { timeout: 5000 }).catch(() => {});
-        await new Promise(resolve => setTimeout(resolve, 350));
+        await waitForAdaptiveSettle(page, { activeSession, signal, maxMs: 350, quietMs: 40 });
       }
     }
   }
 
-  async function captureOnce(page, full, knownUrl, t0) {
+  async function captureOnce(page, full, knownUrl, t0, { allowDelta = false, forceFull = false } = {}) {
     latest = undefined;
     const url = knownUrl || await currentUrl(page);
     assertAllowedPage(url);
@@ -1110,6 +1148,12 @@ export function createStagehandPairedBrowser(config, signal) {
       .filter(([, xpath]) => !xpath.includes('//') && !/\/iframe(?:\[|\/)/i.test(xpath))
       .map(([id, xpath]) => [id, identities?.[targetXPath(xpath)]])) : undefined;
     const rawTelemetry = await page.evaluate(capturePageStateTelemetryInPage).catch(() => null);
+    await page.evaluate(installPagePulseInPage).catch(() => {});
+    const pulseSnap = await page.evaluate(readPagePulseInPage, pulseTransientSeq).catch(() => null);
+    if (pulseSnap?.lastSeq > pulseTransientSeq) {
+      pulseTransientSeq = pulseSnap.lastSeq;
+    }
+    const transientPrefix = formatTransientEventsBanner(pulseSnap?.transients || []);
     const rawGate = rawTelemetry?.accessGate ?? null;
     observedAccessGate = (rawGate && typeof rawGate === 'object' && typeof rawGate.kind === 'string') ? rawGate : null;
     const gatePrefix = observedAccessGate
@@ -1122,7 +1166,8 @@ export function createStagehandPairedBrowser(config, signal) {
     if (activeSession?.getDiagnostics) {
       const diagNow = await activeSession.getDiagnostics().catch(() => null);
       if (diagNow) {
-        hasNewErrors = (Array.isArray(diagNow.failedRequests) && diagNow.failedRequests.length > prevFailedCount)
+        const failedTotal = Number(diagNow.failedRequestTotal) || (Array.isArray(diagNow.failedRequests) ? diagNow.failedRequests.length : 0);
+        hasNewErrors = failedTotal > prevFailedCount
           || (Array.isArray(diagNow.pageErrors) && diagNow.pageErrors.length > prevPageErrCount)
           || (Array.isArray(diagNow.consoleErrors) && diagNow.consoleErrors.length > prevConsoleErrCount);
       }
@@ -1162,11 +1207,21 @@ export function createStagehandPairedBrowser(config, signal) {
         if (extra && typeof extra === 'object') Object.assign(identities, extra);
       }
     }
+    if (full || forceFull) snapshotDelta.reset();
+    const presented = snapshotDelta.present({
+      url,
+      formattedBody,
+      full,
+      forceFull: forceFull || !allowDelta,
+    });
     return {
       url,
-      formattedTree: gatePrefix + stateDeltaPrefix + formattedBody,
+      formattedTree: gatePrefix + stateDeltaPrefix + transientPrefix + presented.text,
       ms: Math.round(performance.now() - t0),
       hasBusyIndicator: Boolean(rawTelemetry?.hasBusyIndicator),
+      observationDelta: presented.kind,
+      semanticHash: presented.semanticHash,
+      savedChars: presented.savedChars,
     };
   }
 
@@ -1182,17 +1237,19 @@ export function createStagehandPairedBrowser(config, signal) {
   }
 
   async function waitForPostActionQuiescence() {
-    // 仅当被动 CDP 明确观测到有在途 XHR/Fetch 时才短暂等待收敛（上限 350ms）；
-    // 静态页面/无在途请求时零额外 DOM 阻塞，避免每步拖慢整体响应速度。
-    if (!activeSession?.getDiagnostics) return;
-    const netDeadline = Date.now() + 350;
-    while (Date.now() < netDeadline) {
-      signal.throwIfAborted();
-      const diag = await activeSession.getDiagnostics().catch(() => null);
-      const inFlight = Number(diag?.networkObservation?.inFlightFetchCount || 0);
-      if (inFlight <= 0) break;
-      await delay(65, undefined, { signal }).catch(() => {});
-    }
+    if (!activeSession?.getDiagnostics) return { settled: true, waitedMs: 0 };
+    return await waitForAdaptiveSettle(currentPageOrNull(), {
+      activeSession,
+      signal,
+      maxMs: 250,
+      quietMs: 30,
+      pollMs: 15,
+      checkAnimations: true,
+    });
+  }
+
+  function currentPageOrNull() {
+    return activeSession?.page ?? null;
   }
 
   async function executeWaitCondition(page, wait) {
@@ -1288,8 +1345,17 @@ export function createStagehandPairedBrowser(config, signal) {
         promptText: z.string().max(1000).optional().describe('Optional text to submit when accepting a prompt() dialog.'),
       }).optional().describe('Preset how the next native browser alert/confirm/prompt/beforeunload dialog should be handled.'),
       actions: z.array(RefActionSchema).min(1).max(10).optional(),
+      verify: z.array(z.strictObject({
+        text: z.string().trim().min(1).max(200).optional(),
+        absentText: z.string().trim().min(1).max(200).optional(),
+        selector: z.string().trim().min(1).max(200).optional(),
+        urlIncludes: z.string().trim().min(1).max(200).optional(),
+      }).refine(v => v.text || v.absentText || v.selector || v.urlIncludes, {
+        message: 'Each verify item must specify at least one of text, absentText, selector, or urlIncludes.',
+      })).min(1).max(6).optional().describe('Optional final checks evaluated locally in-page after actions settle; at least one check must transition from false before actions to true after actions to finish locally.'),
+      finishAnswer: z.union([z.string(), z.record(z.string(), z.unknown()), z.array(z.unknown())]).optional().describe('Final answer returned immediately if all verify checks pass without errors (skips extra LLM turn).'),
     },
-  }, handle(async (page, { url, follow, download, history, wait, tab, dialog, actions }, { preUrl, setPostUrl }) => {
+  }, handle(async (page, { url, follow, download, history, wait, tab, dialog, actions, verify, finishAnswer }, { preUrl, setPostUrl, dispatch }) => {
     const t0 = performance.now();
     const primaryCount = [url, follow, download, history, tab, dialog, actions].filter(value => value !== undefined).length;
     const waitOnly = primaryCount === 0 && wait !== undefined;
@@ -1312,7 +1378,9 @@ export function createStagehandPairedBrowser(config, signal) {
         throw new Error('A download for this link was already attempted in this task. Verify its original result before repeating it.');
       }
       attemptedDownloadLinks.add(target.href);
+      dispatch.beginWrite('download');
       const file = await fetchPairedDownload(page, target, preUrl, config.downloadDir, signal);
+      dispatch.confirmWrite(1);
       savedDownloads.push(file);
       toolTimings.push({ tool: 'run', mode: 'download', totalMs: Math.round(performance.now() - t0) });
       return text(JSON.stringify({ downloaded: file }));
@@ -1335,16 +1403,17 @@ export function createStagehandPairedBrowser(config, signal) {
         assertAllowedPage(tab.url);
         if (recording.isActive()) await recording.captureKeyframe(page, 'pre', { op: 'tab:open' });
         const created = await activeSession.openTab(tab.url);
-        await new Promise(r => setTimeout(r, 350));
+        await waitForAdaptiveSettle(page, { activeSession, signal, maxMs: 350, quietMs: 40 });
         if (recording.isActive()) await recording.captureKeyframe(page, 'post', { op: 'tab:open' });
         toolTimings.push({ tool: 'run', mode: 'tab:open', totalMs: Math.round(performance.now() - t0) });
         return text(JSON.stringify({ opened: created }));
       }
       if (!Number.isInteger(tab.tabId)) throw new Error('tab.tabId is required when tab.action is "switch".');
       latest = undefined;
+      snapshotDelta.reset();
       if (recording.isActive()) await recording.captureKeyframe(page, 'pre', { op: 'tab:switch' });
       const switched = await activeSession.switchTab(tab.tabId);
-      await new Promise(resolve => setTimeout(resolve, 250));
+      await waitForAdaptiveSettle(page, { activeSession, signal, maxMs: 250, quietMs: 40 });
       if (recording.isActive()) await recording.captureKeyframe(page, 'post', { op: 'tab:switch' });
       const newUrl = await currentUrl(page);
       assertAllowedPage(newUrl);
@@ -1361,17 +1430,28 @@ export function createStagehandPairedBrowser(config, signal) {
     }
     if (history !== undefined) {
       latest = undefined;
+      snapshotDelta.reset();
       if (recording.isActive()) await recording.captureKeyframe(page, 'pre', { op: `history:${history}` });
+      dispatch.beginWrite(`history:${history}`);
       if (history === 'back') await page.evaluate(() => window.history.back());
       else if (history === 'forward') await page.evaluate(() => window.history.forward());
       else await page.evaluate(() => window.location.reload());
-      await new Promise(resolve => setTimeout(resolve, 450));
+      await waitForAdaptiveSettle(page, { activeSession, signal, maxMs: 450, quietMs: 40 });
       const newUrl = await currentUrl(page);
       assertAllowedPage(newUrl);
-      if (wait !== undefined) await executeWaitCondition(page, wait);
-      if (recording.isActive()) await recording.captureKeyframe(page, 'post', { op: `history:${history}` });
-      const snap = await takeSnapshot(page);
-      const sideEvents = await formatRecentSideEvents();
+      dispatch.confirmWrite(1, 'post_action_observation');
+      let snap;
+      let sideEvents;
+      try {
+        if (wait !== undefined) await executeWaitCondition(page, wait);
+        if (recording.isActive()) await recording.captureKeyframe(page, 'post', { op: `history:${history}` });
+        snap = await takeSnapshot(page);
+        sideEvents = await formatRecentSideEvents();
+      } catch (postErr) {
+        if (signal.aborted) throw postErr;
+        dispatch.markPostDispatchFailure(postErr?.message || 'post_action_observation_failed');
+        throw new Error(`POST_ACTION_OBSERVATION_FAILED (1 actions dispatched): ${postErr?.message || postErr}`);
+      }
       toolTimings.push({ tool: 'run', mode: wait ? `history:${history}+wait` : `history:${history}`, totalMs: Math.round(performance.now() - t0), snapshotMs: snap.ms, snapshotChars: snap.formattedTree.length });
       return text(`${budgetWarningPrefix()}${sideEvents}History ${history}${wait ? ' + wait' : ''} -> ${snap.url}\n\n${snap.formattedTree}`);
     }
@@ -1383,6 +1463,7 @@ export function createStagehandPairedBrowser(config, signal) {
       if (new URL(url).username || new URL(url).password) throw new Error('URL credentials are not accepted.');
       assertAllowedPage(url);
       latest = undefined;
+      snapshotDelta.reset();
       if (recording.isActive()) await recording.captureKeyframe(page, 'pre', { op: 'goto' });
       await navigateWithHealing(page, url, {
         timeoutMs: 35_000,
@@ -1407,6 +1488,7 @@ export function createStagehandPairedBrowser(config, signal) {
       throw await staleSnapshotError(page, 'TARGET_IDENTITY_CHANGED (0 actions dispatched): Snapshot is missing or stale.');
     }
     let executed = 0;
+    let mutatingExecuted = 0;
     let navigationWaitMs = 0;
     let navigatedMidBatch = false;
     const openedTabNotes = [];
@@ -1422,20 +1504,40 @@ export function createStagehandPairedBrowser(config, signal) {
         const pause = action.delayMs ?? (activeHumanize ? Math.round(110 / activeHumanize.config.speed) : 80);
         for (const key of action.keys) {
           if (activeHumanize) await activeHumanize.showKeyPress(key);
+          const mutates = isMutatingAction({ op: 'press', key });
+          if (mutates) dispatch.beginWrite('keys');
           await page.keyPress(key);
+          if (mutates) {
+            dispatch.confirmWrite(1);
+            mutatingExecuted += 1;
+          }
           if (pause > 0) await new Promise(resolve => setTimeout(resolve, pause));
           executed += 1;
         }
       }
-      if (wait !== undefined) {
-        await executeWaitCondition(page, wait);
-      } else if (hasTriggerKey) {
-        await waitForPostActionQuiescence();
+      let snap;
+      let sideEvents;
+      try {
+        if (wait !== undefined) {
+          await executeWaitCondition(page, wait);
+        } else if (hasTriggerKey) {
+          await waitForPostActionQuiescence();
+        }
+        if (recording.isActive()) await recording.captureKeyframe(page, 'post', { op: 'keys' });
+        snap = await takeSnapshot(page);
+        setPostUrl(snap.url);
+        sideEvents = await formatRecentSideEvents();
+      } catch (postErr) {
+        const msg = String(postErr?.message || postErr || '');
+        if (signal.aborted || /^AUTH_REDIRECT_REQUIRED:|Browser went outside the site registered for this session/i.test(msg)) {
+          throw postErr;
+        }
+        if (mutatingExecuted > 0) {
+          dispatch.markPostDispatchFailure(msg || 'post_action_observation_failed');
+          throw new Error(`POST_ACTION_OBSERVATION_FAILED (${executed} actions dispatched): ${msg}`);
+        }
+        throw postErr;
       }
-      if (recording.isActive()) await recording.captureKeyframe(page, 'post', { op: 'keys' });
-      const snap = await takeSnapshot(page);
-      setPostUrl(snap.url);
-      const sideEvents = await formatRecentSideEvents();
       toolTimings.push({ tool: 'run', mode: wait ? 'keys+wait' : 'keys', totalMs: Math.round(performance.now() - t0), snapshotMs: snap.ms });
       return text(`${budgetWarningPrefix()}${sideEvents}Pressed ${executed} key(s) on the focused element${wait ? ' (wait satisfied)' : ''}.\nURL: ${snap.url}\n\n${snap.formattedTree}`);
     }
@@ -1476,8 +1578,66 @@ export function createStagehandPairedBrowser(config, signal) {
         if (eligible) throw new Error('TARGET_UNAVAILABLE (0 actions dispatched): Save this HTTP(S) link with run({download: observedLinkId}) to use the requested directory.');
       }
     }
+    const shouldLocalVerify = Boolean(Array.isArray(verify) && verify.length > 0 && finishAnswer !== undefined && process.env.AAP_BROWSER_LOCAL_VERIFY !== '0');
+    const evaluateVerifyChecksInPage = checks => {
+      const bodyText = document.body?.innerText || '';
+      const href = String(location.href || '');
+      const perCheck = [];
+      const reasons = [];
+      for (const chk of checks) {
+        let checkOk = true;
+        if (chk.text && !bodyText.includes(chk.text)) {
+          checkOk = false;
+          reasons.push(`missing text ${JSON.stringify(chk.text)}`);
+        }
+        if (chk.absentText && bodyText.includes(chk.absentText)) {
+          checkOk = false;
+          reasons.push(`text still present ${JSON.stringify(chk.absentText)}`);
+        }
+        if (chk.urlIncludes && !href.includes(chk.urlIncludes)) {
+          checkOk = false;
+          reasons.push(`url missing ${JSON.stringify(chk.urlIncludes)}`);
+        }
+        if (chk.selector) {
+          let el = null;
+          try { el = document.querySelector(chk.selector); } catch { el = null; }
+          if (!el) {
+            checkOk = false;
+            reasons.push(`missing selector ${JSON.stringify(chk.selector)}`);
+          }
+        }
+        perCheck.push(checkOk);
+      }
+      return { passed: reasons.length === 0, perCheck, reasons };
+    };
+    const preVerifyOutcome = shouldLocalVerify
+      ? await page.evaluate(evaluateVerifyChecksInPage, verify).catch(() => null)
+      : null;
     latest = undefined;
+    const actionVerifications = [];
+    let batchStoppedEarlyReason = null;
+    const batchBaselineDiag = (actions.length > 1 && activeSession?.getDiagnostics)
+      ? await activeSession.getDiagnostics().catch(() => null)
+      : null;
+    const beforeDialogSeq = Number(batchBaselineDiag?.dialogState?.dialogSeq) || 0;
+    const beforeFailedSeq = Number(batchBaselineDiag?.eventSeq) || 0;
     for (let i = 0; i < actions.length; i++) {
+      if (i > 0 && activeSession?.getDiagnostics) {
+        const liveDiag = await activeSession.getDiagnostics().catch(() => null);
+        if (liveDiag?.dialogState?.dialogSeq > beforeDialogSeq) {
+          batchStoppedEarlyReason = `Unexpected native dialog (${liveDiag.dialogState.type || 'alert'}) opened mid-batch`;
+          break;
+        }
+        const newFailures = Array.isArray(liveDiag?.recentFailedRequests)
+          ? liveDiag.recentFailedRequests.filter(r => (r.eventSeq ?? 0) > beforeFailedSeq)
+          : [];
+        const severe = newFailures.find(r => classifyNetworkFailureSeverity(r) === 'business_error');
+        if (severe) {
+          const detail = severe.status ? `HTTP ${severe.status}` : (severe.errorText || 'network failure');
+          batchStoppedEarlyReason = `Business request failed mid-batch (${detail})`;
+          break;
+        }
+      }
       const action = actions[i];
       if (action.op === 'keys') {
         const activeHumanize = getHumanize(page);
@@ -1485,7 +1645,13 @@ export function createStagehandPairedBrowser(config, signal) {
         const pause = action.delayMs ?? (activeHumanize ? Math.round(110 / activeHumanize.config.speed) : 80);
         for (const key of action.keys) {
           if (activeHumanize) await activeHumanize.showKeyPress(key);
+          const mutates = isMutatingAction({ op: 'press', key });
+          if (mutates) dispatch.beginWrite('keys');
           await page.keyPress(key);
+          if (mutates) {
+            dispatch.confirmWrite(1);
+            mutatingExecuted += 1;
+          }
           if (pause > 0) await new Promise(resolve => setTimeout(resolve, pause));
           executed += 1;
         }
@@ -1496,7 +1662,18 @@ export function createStagehandPairedBrowser(config, signal) {
         if (recording.isActive()) {
           await recording.captureKeyframe(page, 'pre', { op: action.op });
         }
-        await dispatchPointerAction(page, action, { signal, humanize: getHumanize(page) });
+        const mutates = isMutatingAction(action);
+        if (mutates) dispatch.beginWrite(action.op);
+        try {
+          await dispatchPointerAction(page, action, { signal, humanize: getHumanize(page) });
+        } catch (pointerErr) {
+          if (mutates) dispatch.markUncertain(pointerErr?.message || 'pointer_dispatch_failed', action.op);
+          throw pointerErr;
+        }
+        if (mutates) {
+          dispatch.confirmWrite(1);
+          mutatingExecuted += 1;
+        }
         executed += 1;
         if (recording.isActive()) {
           await new Promise(r => setTimeout(r, 80));
@@ -1527,20 +1704,26 @@ export function createStagehandPairedBrowser(config, signal) {
         if (!objectId) throw new Error(`TARGET_UNAVAILABLE (${executed} actions dispatched): Target "${action.id}" is not a file input.`);
         try {
           if (recording.isActive()) await recording.captureKeyframe(page, 'pre', { op: 'upload' });
+          dispatch.beginWrite('upload');
           await page.sendCDP('DOM.setFileInputFiles', { files: action.files, objectId });
+          dispatch.confirmWrite(1);
           if (recording.isActive()) await recording.captureKeyframe(page, 'post', { op: 'upload' });
         } finally {
           await page.sendCDP('Runtime.releaseObject', { objectId }).catch(() => {});
         }
+        mutatingExecuted += 1;
         executed += 1;
         continue;
       }
       const target = page.deepLocator('xpath=' + xpath);
       const expectLink = action.op === 'click' && isPageLink(link, startPageUrl)
         && Boolean(await readCurrentPageLink(page, xpath).catch(() => null));
-      const clickProbeRaw = action.op === 'click'
-        ? await page.evaluate(resolveAndInspectXPathInPage, { xpath, mode: 'clickProbe' }).catch(() => null)
+      const needReplayableCss = Boolean((config.trace || pointActionGuard) && ['click', 'dblclick', 'right_click', 'fill', 'select', 'press', 'upload', 'drag'].includes(action.op));
+      const clickInspectRaw = action.op === 'click'
+        ? await page.evaluate(resolveAndInspectXPathInPage, { xpath, mode: needReplayableCss ? 'clickProbeAndCss' : 'clickProbe' }).catch(() => null)
         : null;
+      const clickProbeRaw = clickInspectRaw && Object.hasOwn(clickInspectRaw, 'probe') ? clickInspectRaw.probe : clickInspectRaw;
+      const preFetchedCss = clickInspectRaw && Object.hasOwn(clickInspectRaw, 'stableCss') ? clickInspectRaw.stableCss : undefined;
       const blankHref = typeof clickProbeRaw === 'string' ? clickProbeRaw : (clickProbeRaw?.blankHref || null);
       if (clickProbeRaw && typeof clickProbeRaw === 'object') {
         if (clickProbeRaw.isFileInput) {
@@ -1562,7 +1745,7 @@ export function createStagehandPairedBrowser(config, signal) {
       }
       const recState = recording.getState();
       const activeHumanize = getHumanize(page);
-      if (!activeHumanize) {
+      if (!activeHumanize && (recState || config.foreground || config.guideMode !== 'off')) {
         await showBrowserAction(page, target, action.op, xpath, {
           showCursor: recState ? recState.showCursor : (config.recordVideo?.showCursor !== false),
           showActionHud: recState ? recState.showActionHud : (config.recordVideo?.showActionHud !== false),
@@ -1573,9 +1756,11 @@ export function createStagehandPairedBrowser(config, signal) {
         await new Promise(r => setTimeout(r, 40));
         await recording.captureKeyframe(page, 'pre', { op: action.op });
       }
-      const replayableMeta = (config.trace || pointActionGuard) && ['click', 'dblclick', 'right_click', 'fill', 'select', 'press', 'upload', 'drag'].includes(action.op)
-        ? await page.evaluate(resolveAndInspectXPathInPage, { xpath, mode: 'stableCss' }).catch(() => null)
-        : null;
+      const replayableMeta = preFetchedCss !== undefined
+        ? preFetchedCss
+        : (needReplayableCss
+          ? await page.evaluate(resolveAndInspectXPathInPage, { xpath, mode: 'stableCss' }).catch(() => null)
+          : null);
       if (pointActionGuard && isPointGuardEligibleAction(action)) {
         const pointLabel = extractElementPointLabel(identity);
         const pointCheck = pointActionGuard.evaluate({
@@ -1662,6 +1847,7 @@ export function createStagehandPairedBrowser(config, signal) {
             ...(shotPath ? { screenshotPath: shotPath } : {}),
             riskLevel,
             requiresHumanChannel,
+            priorDispatch: Boolean(mutatingExecuted > 0 || dispatch.receipt().priorDispatched),
             matchedRule: pointCheck.matchedRule,
             interceptedPoint: pointCheck.point,
             message: requiresHumanChannel
@@ -1671,14 +1857,35 @@ export function createStagehandPairedBrowser(config, signal) {
           throw new Error(`POINT_APPROVAL_REQUIRED (${executed} actions dispatched): ${pendingPointApproval.message}`);
         }
       }
-      const outcome = await guardedSnapshotAction(page, browserTargetIdentity, { xpath, ...(targetXpath !== undefined ? { targetXpath } : {}), expected: identity }, action,
-        randomUUID(), selector => page.deepLocator(selector), activeHumanize ? { humanize: activeHumanize } : undefined);
+      const mutates = isMutatingAction(action);
+      if (mutates) dispatch.beginWrite(action.op);
+      let outcome;
+      try {
+        outcome = await guardedSnapshotAction(page, browserTargetIdentity, { xpath, ...(targetXpath !== undefined ? { targetXpath } : {}), expected: identity }, action,
+          randomUUID(), selector => page.deepLocator(selector), activeHumanize ? { humanize: activeHumanize } : undefined);
+      } catch (actionErr) {
+        if (mutates) dispatch.markUncertain(actionErr?.message || 'action_dispatch_failed', action.op);
+        throw actionErr;
+      }
       if (outcome === 'stale' || outcome === 'partial') {
-        const dispatched = executed + Number(outcome === 'partial');
-        throw await staleSnapshotError(page, `TARGET_IDENTITY_CHANGED (${dispatched} actions dispatched): Snapshot ID "${action.id}" no longer matches its business target.`);
+        const dispatchedCount = executed + Number(outcome === 'partial');
+        if (mutates) {
+          if (outcome === 'partial') {
+            dispatch.confirmWrite(1, action.op);
+            mutatingExecuted += 1;
+          } else {
+            dispatch.markRejectedBeforeDispatch('TARGET_IDENTITY_CHANGED', action.op);
+          }
+        }
+        throw await staleSnapshotError(page, `TARGET_IDENTITY_CHANGED (${dispatchedCount} actions dispatched): Snapshot ID "${action.id}" no longer matches its business target.`);
       }
       if (outcome !== 'ok') {
+        if (mutates) dispatch.markRejectedBeforeDispatch('TARGET_UNAVAILABLE', action.op);
         throw await staleSnapshotError(page, `TARGET_UNAVAILABLE (${executed} actions dispatched): Target "${action.id}" is disabled, covered or unavailable.`);
+      }
+      if (mutates) {
+        dispatch.confirmWrite(1, action.op);
+        mutatingExecuted += 1;
       }
       executed += 1;
       if (recording.isActive()) {
@@ -1686,13 +1893,13 @@ export function createStagehandPairedBrowser(config, signal) {
         await recording.captureKeyframe(page, 'post', { op: action.op });
       }
       if (blankHref && activeSession?.openTab && activeSession?.listTabs) {
-        await new Promise(r => setTimeout(r, 150));
+        await waitForAdaptiveSettle(page, { activeSession, signal, maxMs: 150, quietMs: 40 });
         let afterTabs = await activeSession.listTabs().catch(() => ({ tabs: [] }));
         if (afterTabs.tabs.length <= beforeTabsCount) {
           try {
             assertAllowedPage(blankHref);
             await activeSession.openTab(blankHref);
-            await new Promise(r => setTimeout(r, 250));
+            await waitForAdaptiveSettle(page, { activeSession, signal, maxMs: 250, quietMs: 40 });
             afterTabs = await activeSession.listTabs().catch(() => afterTabs);
           } catch {}
         }
@@ -1724,43 +1931,77 @@ export function createStagehandPairedBrowser(config, signal) {
         navigatedMidBatch = i < actions.length - 1;
         break;
       }
+      if ((i === actions.length - 1 || actions.length === 1) && ['fill', 'type', 'select', 'click', 'upload'].includes(action.op)) {
+        const checkReceipt = await verifyActionControlState(page, { xpath, action });
+        if (checkReceipt) actionVerifications.push(checkReceipt);
+      }
     }
     const hasInteractiveTrigger = executed > 0 && !navigatedMidBatch && actions.some(a =>
       ['click', 'dblclick', 'select', 'drag'].includes(a.op)
       || (a.op === 'press' && /^(?:enter|return|space| )$/i.test(String(a.key || '').trim())),
     );
-    if (wait !== undefined) {
-      await executeWaitCondition(page, wait);
-    } else if (hasInteractiveTrigger) {
-      await waitForPostActionQuiescence();
-    }
-    let snap = await takeSnapshot(page);
-    // 零延迟税的瞬态 Busy 自动收敛：仅当快照实测页面正显示可见 [aria-busy="true"] 或 [role="progressbar"]
-    // （如乐观提交/异步加载按钮）时才短暂等待其稳定（上限 500ms）并刷新快照；常规静态页面 0ms 额外开销。
-    if (wait === undefined && hasInteractiveTrigger && snap.hasBusyIndicator) {
-      const busyDeadline = Date.now() + 500;
-      while (Date.now() < busyDeadline) {
-        signal.throwIfAborted();
-        await delay(85, undefined, { signal }).catch(() => {});
-        const stillBusy = await page.evaluate(() => {
-          const nodes = document.querySelectorAll('[aria-busy="true"], [role="progressbar"]');
-          for (const el of nodes) {
-            const st = window.getComputedStyle(el);
-            if (st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) === 0) continue;
-            const r = el.getBoundingClientRect();
-            if (r.width >= 4 && r.height >= 4) return true;
-          }
-          return false;
-        }).catch(() => false);
-        const diag = activeSession?.getDiagnostics ? await activeSession.getDiagnostics().catch(() => null) : null;
-        const inFlight = Number(diag?.networkObservation?.inFlightFetchCount || 0);
-        if (!stillBusy && inFlight <= 0) break;
+    let snap;
+    let sideEvents;
+    let settleMs = 0;
+    try {
+      if (wait !== undefined) {
+        await executeWaitCondition(page, wait);
+      } else if (hasInteractiveTrigger) {
+        const settleRes = await waitForPostActionQuiescence();
+        settleMs = Number(settleRes?.waitedMs) || 0;
       }
-      snap = await takeSnapshot(page);
+      const allowDelta = config.enableSnapshotDelta !== false && !navigatedMidBatch && !batchStoppedEarlyReason;
+      snap = await takeSnapshot(page, false, null, { allowDelta });
+      // 零延迟税的瞬态 Busy 自动收敛：仅当快照实测页面正显示可见 [aria-busy="true"] 或 [role="progressbar"]
+      // （如乐观提交/异步加载按钮）时才短暂等待其稳定（上限 500ms）并刷新快照；常规静态页面 0ms 额外开销。
+      if (wait === undefined && hasInteractiveTrigger && snap.hasBusyIndicator) {
+        const busyDeadline = Date.now() + 500;
+        while (Date.now() < busyDeadline) {
+          signal.throwIfAborted();
+          await delay(85, undefined, { signal }).catch(() => {});
+          const stillBusy = await page.evaluate(() => {
+            const nodes = document.querySelectorAll('[aria-busy="true"], [role="progressbar"]');
+            for (const el of nodes) {
+              const st = window.getComputedStyle(el);
+              if (st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) === 0) continue;
+              const r = el.getBoundingClientRect();
+              if (r.width >= 4 && r.height >= 4) return true;
+            }
+            return false;
+          }).catch(() => false);
+          const diag = activeSession?.getDiagnostics ? await activeSession.getDiagnostics().catch(() => null) : null;
+          const inFlight = Number(diag?.networkObservation?.inFlightFetchCount || 0);
+          if (!stillBusy && inFlight <= 0) break;
+        }
+        snap = await takeSnapshot(page);
+      }
+      setPostUrl(snap.url);
+      sideEvents = await formatRecentSideEvents();
+    } catch (postErr) {
+      const msg = String(postErr?.message || postErr || '');
+      if (signal.aborted || /^AUTH_REDIRECT_REQUIRED:|Browser went outside the site registered for this session/i.test(msg)) {
+        throw postErr;
+      }
+      if (mutatingExecuted > 0) {
+        dispatch.markPostDispatchFailure(msg || 'post_action_observation_failed');
+        throw new Error(`POST_ACTION_OBSERVATION_FAILED (${executed} actions dispatched): ${msg}`);
+      }
+      throw postErr;
     }
-    setPostUrl(snap.url);
-    const sideEvents = await formatRecentSideEvents();
     const tabDeltaPrefix = openedTabNotes.join('');
+    const verifyPrefix = formatActionVerificationBanner(actionVerifications);
+    const earlyStopPrefix = batchStoppedEarlyReason ? `[BATCH STOPPED EARLY: ${batchStoppedEarlyReason}]\n` : '';
+    const lastVerification = actionVerifications.at(-1);
+    await config.trace?.record('pulse.step', {
+      pulse: {
+        observationDelta: snap.observationDelta || 'full',
+        verificationState: lastVerification ? lastVerification.state : (actionVerifications.length === 0 ? 'skipped' : 'pending'),
+        dispatchState: dispatch.receipt().state,
+        savedChars: snap.savedChars || 0,
+        settleMs,
+        stepDurationMs: Math.round(performance.now() - t0),
+      },
+    }).catch(() => {});
     toolTimings.push({
       tool: 'run',
       mode: wait ? 'actions+wait' : 'actions',
@@ -1770,8 +2011,38 @@ export function createStagehandPairedBrowser(config, signal) {
       snapshotChars: snap.formattedTree.length,
       navigationWaitMs,
     });
-    const note = navigatedMidBatch ? ` (stopped early after navigation to ${snap.url})` : '';
-    return text(`${budgetWarningPrefix()}${tabDeltaPrefix}${sideEvents}Executed ${executed}/${actions.length} action(s)${note}${wait ? ' + wait satisfied' : ''}.\nURL: ${snap.url}\n\n${snap.formattedTree}`);
+    const note = batchStoppedEarlyReason
+      ? ` (stopped early: ${batchStoppedEarlyReason})`
+      : navigatedMidBatch ? ` (stopped early after navigation to ${snap.url})` : '';
+    let localVerifyBanner = '';
+    if (shouldLocalVerify) {
+      const hasSevereSideEvents = /\[(?:ACCESS_GATE_DETECTED|NEW FAILED REQUEST|NEW PAGE ERROR)\b/.test(sideEvents || '');
+      if (batchStoppedEarlyReason || navigatedMidBatch || hasSevereSideEvents) {
+        localVerifyBanner = `[LOCAL VERIFY SKIPPED: ${batchStoppedEarlyReason || (navigatedMidBatch ? 'navigated mid-batch' : 'page/request error detected')}]\n`;
+      } else {
+        const verifyOutcome = await page.evaluate(evaluateVerifyChecksInPage, verify)
+          .catch(err => ({ passed: false, perCheck: [], reasons: [String(err?.message || err)] }));
+        const preFlags = Array.isArray(preVerifyOutcome?.perCheck) ? preVerifyOutcome.perCheck : null;
+        const transitionedCount = preFlags
+          ? (verifyOutcome.perCheck || []).filter((ok, idx) => ok && preFlags[idx] === false).length
+          : 0;
+        if (verifyOutcome.passed && transitionedCount >= 1) {
+          const localFinish = { completed: true, answer: finishAnswer, sources: [snap.url] };
+          return {
+            content: [{ type: 'text', text: `[LOCAL VERIFY PASSED] Executed ${executed}/${actions.length} action(s) and verified ${transitionedCount} transitioned check(s) on ${snap.url}.` }],
+            structuredContent: { localFinish },
+          };
+        }
+        if (!verifyOutcome.passed) {
+          localVerifyBanner = `[LOCAL VERIFY FAILED: ${verifyOutcome.reasons.join('; ') || 'check failed'}]\n`;
+        } else if (!preFlags) {
+          localVerifyBanner = '[LOCAL VERIFY SKIPPED: pre-action baseline unavailable]\n';
+        } else {
+          localVerifyBanner = '[LOCAL VERIFY REJECTED: all checks were already true before actions ran; at least one check must transition false -> true]\n';
+        }
+      }
+    }
+    return text(`${budgetWarningPrefix()}${localVerifyBanner}${earlyStopPrefix}${verifyPrefix}${tabDeltaPrefix}${sideEvents}Executed ${executed}/${actions.length} action(s)${note}${wait ? ' + wait satisfied' : ''}.\nURL: ${snap.url}\n\n${snap.formattedTree}`);
   }, 'run'));
 
   registerPairedGuideTool({

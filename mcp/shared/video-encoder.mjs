@@ -14,16 +14,19 @@ export const MIN_IDLE_GAP_MS = 300;
 export const MAX_IDLE_GAP_MS = 15_000;
 
 let cachedFfmpeg;
+let cachedFfmpegVersionText;
 let cachedVfrFlag;
 
 export async function resolveFfmpeg() {
   if (cachedFfmpeg !== undefined) return cachedFfmpeg;
   const candidate = process.env.AAP_FFMPEG_PATH?.trim() || 'ffmpeg';
   try {
-    await execFileAsync(candidate, ['-version'], { timeout: 5000, windowsHide: true });
+    const { stdout } = await execFileAsync(candidate, ['-version'], { timeout: 5000, windowsHide: true });
     cachedFfmpeg = candidate;
+    cachedFfmpegVersionText = stdout || '';
   } catch {
     cachedFfmpeg = null;
+    cachedFfmpegVersionText = '';
   }
   return cachedFfmpeg;
 }
@@ -91,8 +94,10 @@ export async function resolveVfrFlag(ffmpeg) {
   if (cachedVfrFlag !== undefined) return cachedVfrFlag;
   let major = null;
   try {
-    const { stdout } = await execFileAsync(ffmpeg, ['-version'], { timeout: 5000, windowsHide: true });
-    const m = /ffmpeg version\s+n?(\d+)\./.exec(stdout);
+    const versionText = (ffmpeg && ffmpeg === cachedFfmpeg && cachedFfmpegVersionText)
+      ? cachedFfmpegVersionText
+      : (await execFileAsync(ffmpeg, ['-version'], { timeout: 5000, windowsHide: true })).stdout;
+    const m = /ffmpeg version\s+n?(\d+)\./.exec(versionText || '');
     if (m) major = Number(m[1]);
   } catch {
     major = null;
@@ -463,7 +468,7 @@ export async function encodeFrameSequence({
   maxIdleGapMs = DEFAULT_MAX_IDLE_GAP_MS,
   markers = null,
   crfH264 = '23',
-  presetH264 = 'veryfast',
+  presetH264 = 'ultrafast',
   crfVp9 = '32',
   colorSpace = null,
   timeoutMs = 60_000,
@@ -540,7 +545,7 @@ export async function encodeFrameSequence({
         : [];
       const buildArgs = flag => (targetFormat === 'webm'
         ? ['-hide_banner', '-loglevel', 'error', '-y', '-f', 'concat', '-safe', '0', '-i', listPath, '-vf', effectiveVf, ...flag, '-c:v', 'libvpx-vp9', '-crf', crfVp9, '-b:v', '0', '-pix_fmt', 'yuv420p', ...colorArgs, outPath]
-        : ['-hide_banner', '-loglevel', 'error', '-y', '-f', 'concat', '-safe', '0', '-i', listPath, '-vf', effectiveVf, ...flag, '-c:v', 'libx264', '-preset', presetH264, '-crf', crfH264, '-pix_fmt', 'yuv420p', ...colorArgs, '-movflags', '+faststart', outPath]);
+        : ['-hide_banner', '-loglevel', 'error', '-y', '-threads', '0', '-f', 'concat', '-safe', '0', '-i', listPath, '-vf', effectiveVf, ...flag, '-c:v', 'libx264', '-preset', presetH264, '-crf', crfH264, '-pix_fmt', 'yuv420p', ...colorArgs, '-movflags', '+faststart', outPath]);
 
       const alternatives = vfrFlag[0] === '-fps_mode' ? [vfrFlag, ['-vsync', 'vfr']] : [vfrFlag, ['-fps_mode', 'vfr']];
       let encodeError = null;

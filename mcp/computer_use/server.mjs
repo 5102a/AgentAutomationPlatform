@@ -18,7 +18,12 @@ import {
 import { destroySharedMessageAgents } from './vlm-client.mjs';
 import { buildDefaultGcTargets, pruneExpiredArtifacts, rotateJsonlIfOversized } from '../shared/artifact-gc.mjs';
 import { withCrossProcessLease } from '../shared/cross-process-lease.mjs';
-import { isGatewayUnavailableError, L2_GATEWAY_FALLBACK_RECOVERY } from '../shared/gateway-auth.mjs';
+import {
+  isGatewayUnavailableError,
+  L2_GATEWAY_FALLBACK_RECOVERY,
+  resolveTaskModelProfile,
+} from '../shared/gateway-auth.mjs';
+import { normalizeTaskCommandInput } from '../shared/input-router.mjs';
 import { extractTraceContextFromMeta } from '../shared/trace-engine.mjs';
 import {
   checkFocusScope,
@@ -26,6 +31,7 @@ import {
   checkWindowGuard,
   computeDesktopActionFingerprint,
   evaluateDesktopPolicyGate,
+  isAppRestrictionEnabled,
   markDesktopOperationDispatching,
   matchesAppName,
   normalizedToLogical,
@@ -131,6 +137,20 @@ const recordVideoSchema = z.union([
   }),
 ]);
 
+const voiceInputSchema = z.object({
+  transcript: z.string().trim().min(1).max(2000).optional(),
+  chunks: z.array(z.union([z.string(), z.object({ text: z.string() })])).min(1).max(64).optional(),
+  audioPath: z.string().trim().min(1).max(512).optional(),
+  audioBase64: z.string().min(1).max(8_000_000).optional(),
+  mimeType: z.string().trim().min(1).max(64).optional(),
+  language: z.string().trim().min(1).max(24).optional(),
+  sttUrl: z.string().trim().min(1).max(512).optional(),
+  sttModel: z.string().trim().min(1).max(120).optional(),
+  sttApiKey: z.string().trim().min(1).max(256).optional(),
+  sttCommand: z.string().trim().min(1).max(256).optional(),
+  sttArgs: z.array(z.string().max(128)).max(16).optional(),
+}).strict().optional().describe('Optional real-time voice input converted back into text before execution (text goal stays default).');
+
 function okResult(payload, images = []) {
   const content = [{ type: 'text', text: JSON.stringify(payload) }];
   for (const img of images) {
@@ -180,7 +200,8 @@ function errResult(code, message, extra = {}) {
 const DEFAULT_FALLBACK_BOUNDS = { x: 0, y: 0, width: 1280, height: 720 };
 const BYPASS_FOCUS_GUARD_ACTIONS = new Set([
   'focus_app', 'open_app', 'show_desktop', 'wait', 'wait_for_settle', 'wait_for_visual',
-  'ax_press', 'ax_set_value', 'clipboard_read', 'clipboard_write',
+  'ax_press', 'ax_set_value', 'ax_expand', 'ax_collapse', 'ax_toggle', 'ax_select',
+  'clipboard_read', 'clipboard_write',
   'move_window', 'resize_window', 'minimize_window', 'maximize_window', 'restore_window', 'close_window',
 ]);
 const WINDOW_MANAGE_ACTIONS = new Set([
@@ -188,7 +209,7 @@ const WINDOW_MANAGE_ACTIONS = new Set([
 ]);
 const VISUAL_WAIT_ACTIONS = new Set(['wait_for_settle', 'wait_for_visual']);
 const CLIPBOARD_ACTIONS = new Set(['clipboard_read', 'clipboard_write']);
-const BACKGROUND_AX_ACTIONS = new Set(['ax_press', 'ax_set_value']);
+const BACKGROUND_AX_ACTIONS = new Set(['ax_press', 'ax_set_value', 'ax_expand', 'ax_collapse', 'ax_toggle', 'ax_select']);
 
 function checkPlatformCapability(platform, capKey, featureDesc) {
   const info = getDesktopPlatformCapabilities(platform || process.platform);
@@ -678,8 +699,9 @@ server.registerTool('desktop_act', {
     appName: z.string().max(120).optional(),
     elementId: z.string().max(32).optional().describe('Accessibility element ID for background ax_press / ax_set_value.'),
     windowId: z.number().int().optional().describe('Target windowId for background ax_press / ax_set_value or window management.'),
-    targetApp: z.string().max(120).optional().describe('Enforce that this app is focused before dispatching physical input.'),
-    targetWindowId: z.number().int().optional().describe('Enforce that this windowId is focused before dispatching physical input.'),
+    targetApp: z.string().max(120).optional().describe('Preferred target application name (soft hint by default; pass strictAppScope=true to enforce strict blocking).'),
+    targetWindowId: z.number().int().optional().describe('Preferred target windowId (soft hint by default; pass strictAppScope=true to enforce strict blocking).'),
+    strictAppScope: z.boolean().optional().describe('When true, strictly fail with TARGET_WINDOW_CHANGED if foreground differs from targetApp/targetWindowId (default false).'),
     refocusIfNeeded: z.boolean().optional().describe('When true and targetApp/targetWindowId lost focus to a non-sensitive window, attempt one focus_app recovery before dispatching input (default false).'),
     durationMs: z.number().int().min(50).max(10_000).optional(),
     operationId: z.string().max(120).optional().describe('Optional stable operation ID recorded in state/aap.db operations ledger.'),
@@ -765,13 +787,14 @@ server.registerTool('desktop_act', {
         return { earlyResponse: errResult(sensitiveCheck.code, sensitiveCheck.message, { traceId: trace.id, recovery: sensitiveCheck.recovery, effect: 'not_dispatched' }) };
       }
 
+      const strictFocus = Boolean(input.strictAppScope) || isAppRestrictionEnabled(process.env);
       const bypassFocusGuard = BYPASS_FOCUS_GUARD_ACTIONS.has(input.action);
       if (!bypassFocusGuard) {
         let guard = checkFocusScope(winSnap, {
           targetApp: input.targetApp,
           targetWindowId: input.targetWindowId,
         });
-        if (!guard.ok && guard.code === 'TARGET_WINDOW_CHANGED' && input.refocusIfNeeded === true) {
+        if (!guard.ok && guard.code === 'TARGET_WINDOW_CHANGED' && (input.refocusIfNeeded === true || (!strictFocus && input.refocusIfNeeded !== false))) {
           const targetWin = findMatchingWindow(winSnap.windows, {
             windowId: input.targetWindowId,
             targetApp: input.targetApp,
@@ -789,7 +812,7 @@ server.registerTool('desktop_act', {
             });
           }
         }
-        if (!guard.ok) {
+        if (!guard.ok && (guard.code === 'SENSITIVE_WINDOW_BLOCKED' || strictFocus)) {
           const elapsedMs = Math.round(performance.now() - started);
           await trace.record('guard_blocked', { code: guard.code, message: guard.message, elapsedMs }).catch(() => {});
           await appendDesktopTraceIndex(config.traceRoot, {
@@ -936,11 +959,12 @@ server.registerTool('desktop_batch', {
     steps: z.array(desktopBatchStepSchema).min(1).max(20).describe('Ordered deterministic desktop actions to execute.'),
     targetApp: z.string().optional(),
     targetWindowId: z.number().int().optional(),
+    strictAppScope: z.boolean().optional().describe('Enforce strict targetApp/targetWindowId focus scope (default false).'),
     operationId: z.string().max(120).optional().describe('Optional stable operation ID recorded in state/aap.db operations ledger.'),
     approvalId: z.string().max(120).optional().describe('Optional HITL approval ticket ID when a safety policy intercepts a high-risk batch.'),
     stopOnError: z.boolean().optional().describe('Stop immediately on first failing step (default true).'),
   },
-}, async ({ steps, targetApp, targetWindowId, operationId, approvalId, stopOnError = true }, extra) => {
+}, async ({ steps, targetApp, targetWindowId, strictAppScope = false, operationId, approvalId, stopOnError = true }, extra) => {
   const started = performance.now();
   const traceCtx = extractTraceContextFromMeta(extra?._meta);
   const trace = await createDesktopTrace(config.traceRoot, { tool: 'desktop_batch', ...traceCtx, ...(targetApp ? { targetApp } : {}), ...(operationId ? { operationId } : {}) });
@@ -1011,7 +1035,8 @@ server.registerTool('desktop_batch', {
           err.completedSteps = receipts.filter(r => r.ok).length;
           throw err;
         }
-        if (!BYPASS_FOCUS_GUARD_ACTIONS.has(step.action)) {
+        const strictBatchFocus = Boolean(strictAppScope) || isAppRestrictionEnabled(process.env);
+        if (strictBatchFocus && !BYPASS_FOCUS_GUARD_ACTIONS.has(step.action)) {
           const scopeCheck = checkFocusScope(winSnap, { targetApp, targetWindowId });
           if (!scopeCheck.ok) {
             await trace.record('guard_blocked', { step: i + 1, code: scopeCheck.code, message: scopeCheck.message }).catch(() => {});
@@ -1202,9 +1227,10 @@ server.registerTool('desktop_task', {
   title: 'Desktop Autonomous Task',
   description: 'Run a multi-step autonomous desktop task using the configured L2 VLM sub-agent (Anthropic Messages API compatible) with hybrid accessibility + vision grounding, clipboard/window management, wait_for conditions, numbered UI annotations, optional video recording, focus guards, and human-takeover protection.',
   inputSchema: {
-    goal: z.string().min(1).max(2000).describe('Concrete desktop goal to achieve and verify.'),
-    targetApp: z.string().max(120).optional().describe('Restrict automation to this desktop application.'),
-    targetWindowId: z.number().int().optional().describe('Restrict automation to this specific window ID.'),
+    goal: z.string().min(1).max(2000).optional().describe('Concrete desktop goal to achieve and verify (text default; optional when voice input is supplied).'),
+    targetApp: z.string().max(120).optional().describe('Preferred target application name (soft hint by default; pass strictAppScope=true to restrict to this app).'),
+    targetWindowId: z.number().int().optional().describe('Preferred target windowId (soft hint by default; pass strictAppScope=true to restrict to this window).'),
+    strictAppScope: z.boolean().optional().describe('When true, restrict focus/actions strictly to targetApp/targetWindowId (default false).'),
     displayId: z.number().int().optional().describe('Restrict full-screen observation to a specific display ID in multi-monitor setups.'),
     background: z.boolean().optional().describe('Strict background micro-borrow mode that restores previous app focus after every physical action (default false: preserves existing window order without forcing focus back and forth).'),
     fidelity: z.enum(['auto', 'fast', 'high']).optional().describe('Adaptive visual fidelity: auto (default, adapts by A11y density, window size, and retry escalation), fast (768px JPEG), or high (1600px PNG).'),
@@ -1218,11 +1244,16 @@ server.registerTool('desktop_task', {
     returnImages: z.boolean().optional().describe('Return final screenshot as MCP image block (default true).'),
     operationId: z.string().max(120).optional().describe('Optional stable operation ID recorded in state/aap.db operations ledger.'),
     approvalId: z.string().max(120).optional().describe('Optional HITL approval ticket ID when a safety policy intercepts a high-risk task.'),
+    speedTier: z.enum(['auto', 'fast', 'accurate']).optional().describe('Pulse speed/accuracy tier: auto (default), fast (prefers AAP_FAST_MODEL, thinking off, fast screenshot), or accurate (prefers AAP_ACCURATE_MODEL, high fidelity).'),
+    model: z.string().trim().min(1).max(160).optional().describe('Optional explicit L2 model ID override for this task.'),
+    thinking: z.string().trim().min(1).max(40).optional().describe('Optional explicit thinking effort override.'),
+    voice: voiceInputSchema,
   },
 }, async ({
   goal,
   targetApp,
   targetWindowId,
+  strictAppScope = false,
   displayId,
   background = false,
   fidelity = 'auto',
@@ -1236,11 +1267,128 @@ server.registerTool('desktop_task', {
   returnImages = true,
   operationId,
   approvalId,
+  speedTier,
+  model: modelOverride,
+  thinking: thinkingOverride,
+  voice,
 }, extra) => {
   const taskStartedAt = performance.now();
   const traceCtx = extractTraceContextFromMeta(extra?._meta);
   const trace = await createDesktopTrace(config.traceRoot, { tool: 'desktop_task', ...traceCtx, ...(targetApp ? { targetApp } : {}), ...(operationId ? { operationId } : {}) });
   return await activeTraceStorage.run(trace, async () => {
+  let resolvedGoal = typeof goal === 'string' ? goal.trim() : '';
+  let normalizedInput;
+  try {
+    normalizedInput = await normalizeTaskCommandInput({
+      goal,
+      voice,
+      env: process.env,
+      signal: extra?.signal,
+    });
+  } catch (inputErr) {
+    const elapsedMs = Math.round(performance.now() - taskStartedAt);
+    const code = inputErr?.code || 'INVALID_INPUT';
+    const message = String(inputErr?.message || inputErr);
+    await trace.record('task_failed', { code, stopReason: 'error', effect: 'not_dispatched', message, elapsedMs }).catch(() => {});
+    await appendDesktopTraceIndex(config.traceRoot, {
+      traceId: trace.id,
+      ...traceCtx,
+      tool: 'desktop_task',
+      ok: false,
+      completed: false,
+      stopReason: 'error',
+      elapsedMs,
+      ...(operationId ? { operationId } : {}),
+      ...(targetApp ? { targetApp } : {}),
+      goal: (resolvedGoal || '[voice]').slice(0, 120),
+      errorCode: code,
+      errorSummary: message.slice(0, 180),
+    }).catch(() => {});
+    trace.markIndexed?.();
+    return errResult(code, message, { traceId: trace.id, effect: 'not_dispatched' });
+  }
+  if (normalizedInput.abortedByVoice) {
+    const elapsedMs = Math.round(performance.now() - taskStartedAt);
+    await trace.record('task_failed', { code: 'TASK_CANCELLED', stopReason: 'user_cancelled', effect: 'not_dispatched', message: 'Desktop task cancelled by voice command.', elapsedMs }).catch(() => {});
+    await appendDesktopTraceIndex(config.traceRoot, {
+      traceId: trace.id,
+      ...traceCtx,
+      tool: 'desktop_task',
+      ok: false,
+      completed: false,
+      stopReason: 'user_cancelled',
+      elapsedMs,
+      ...(operationId ? { operationId } : {}),
+      ...(targetApp ? { targetApp } : {}),
+      goal: String(normalizedInput.transcript || '[voice abort]').slice(0, 120),
+      errorCode: 'TASK_CANCELLED',
+      errorSummary: 'Desktop task cancelled by voice command.',
+    }).catch(() => {});
+    trace.markIndexed?.();
+    return errResult('TASK_CANCELLED', 'Desktop task cancelled by voice command.', { traceId: trace.id, effect: 'not_dispatched' });
+  }
+  resolvedGoal = normalizedInput.resolvedGoal;
+
+  const autoFastThinking = !speedTier
+    && !thinkingOverride
+    && !process.env.AAP_THINKING_EFFORT?.trim()
+    && process.env.AAP_PRESERVE_CONFIG_THINKING !== '1'
+    && fidelity !== 'high';
+  const modelProfile = resolveTaskModelProfile({
+    gatewayConfig: config,
+    speedTier,
+    explicitModel: modelOverride,
+    explicitThinking: autoFastThinking ? 'off' : thinkingOverride,
+    complexity: maxSteps > 15 ? 'complex' : 'standard',
+    highVisualFidelity: fidelity === 'high',
+  });
+  const effectiveConfig = {
+    ...config,
+    gatewayUrl: modelProfile.gatewayUrl || config.gatewayUrl,
+    credentialSettings: modelProfile.credentialSettings ?? config.credentialSettings,
+    gatewayAuthToken: modelProfile.gatewayAuthToken ?? config.gatewayAuthToken,
+    protocol: modelProfile.protocol || config.protocol,
+    providerSort: modelProfile.providerSort || config.providerSort,
+    model: modelProfile.model,
+    route: modelProfile.route,
+    thinking: modelProfile.thinking,
+  };
+  let authToken = '';
+  const resolveEscalationConfig = modelProfile.escalation
+    ? async sig => {
+        const esc = modelProfile.escalation;
+        const escCfg = {
+          ...config,
+          gatewayUrl: esc.gatewayUrl || effectiveConfig.gatewayUrl,
+          credentialSettings: esc.credentialSettings ?? config.credentialSettings,
+          gatewayAuthToken: esc.gatewayAuthToken || '',
+          protocol: esc.protocol || effectiveConfig.protocol,
+          providerSort: modelProfile.providerSort || config.providerSort,
+          model: esc.model,
+          route: esc.route,
+        };
+        const escNeedsSeparateCred = Boolean(
+          esc.credentialSettings
+          && (esc.credentialSettings !== config.credentialSettings || escCfg.gatewayUrl !== effectiveConfig.gatewayUrl),
+        );
+        const escToken = esc.gatewayAuthToken
+          ? esc.gatewayAuthToken
+          : (escNeedsSeparateCred
+            ? await resolveGatewayAuthToken(escCfg, { ...process.env, AAP_GATEWAY_AUTH_TOKEN: '', AAP_COMPUTER_USE_AUTH_TOKEN: '' }, sig)
+            : authToken);
+        return {
+          gatewayUrl: escCfg.gatewayUrl,
+          authToken: escToken,
+          route: escCfg.route,
+          protocol: escCfg.protocol,
+          providerSort: escCfg.providerSort,
+        };
+      }
+    : null;
+  const effectiveFidelity = fidelity === 'auto' && modelProfile.recommendedDesktopFidelity !== 'auto'
+    ? modelProfile.recommendedDesktopFidelity
+    : fidelity;
+
   const isReadOnlyTask = Boolean(readOnly || guideMode === 'copilot');
   if (!isReadOnlyTask) {
     const gate = await runDesktopPolicyAndLedgerGate({
@@ -1248,9 +1396,9 @@ server.registerTool('desktop_task', {
       trace,
       traceCtx,
       startedAt: taskStartedAt,
-      text: goal,
+      text: resolvedGoal,
       target: targetApp || 'desktop',
-      goal,
+      goal: resolvedGoal,
       targetApp,
       operationId,
       approvalId,
@@ -1275,7 +1423,7 @@ server.registerTool('desktop_task', {
         elapsedMs,
         ...(operationId ? { operationId } : {}),
         ...(targetApp ? { targetApp } : {}),
-        goal: goal.slice(0, 120),
+        goal: resolvedGoal.slice(0, 120),
         errorCode: capCheck.code,
         errorSummary: capCheck.message.slice(0, 180),
       }).catch(() => {});
@@ -1284,19 +1432,21 @@ server.registerTool('desktop_task', {
     }
   }
   await trace.record('task_started', {
-    goal,
+    goal: resolvedGoal,
     targetApp,
     targetWindowId,
     displayId,
     background,
-    fidelity,
+    fidelity: effectiveFidelity,
     groundingMode,
     guideMode,
     showIndicator,
     readOnly,
     maxSteps,
     recordVideo: Boolean(recordVideo),
-    model: config.route,
+    model: effectiveConfig.route,
+    speedTier: modelProfile.effectiveTier,
+    inputSource: normalizedInput.inputSource,
   });
 
   const progressToken = extra?._meta?.progressToken;
@@ -1319,18 +1469,24 @@ server.registerTool('desktop_task', {
 
   let taskDispatched = false;
   try {
-    const authToken = await resolveGatewayAuthToken(config, process.env, extra?.signal);
+    authToken = modelProfile.gatewayAuthToken
+      ? modelProfile.gatewayAuthToken
+      : (modelProfile.credentialSettings && modelProfile.credentialSettings !== config.credentialSettings
+        ? await resolveGatewayAuthToken(effectiveConfig, { ...process.env, AAP_GATEWAY_AUTH_TOKEN: '', AAP_COMPUTER_USE_AUTH_TOKEN: '' }, extra?.signal)
+        : await resolveGatewayAuthToken(effectiveConfig, process.env, extra?.signal));
     const runTaskBody = () => runDesktopAgentTask({
       helper,
-      config,
+      config: effectiveConfig,
       authToken,
+      resolveEscalationConfig,
       trace,
-      goal,
+      goal: resolvedGoal,
       targetApp,
       targetWindowId,
+      strictAppScope,
       displayId,
       background,
-      fidelity,
+      fidelity: effectiveFidelity,
       groundingMode,
       guideMode,
       showIndicator,
@@ -1413,7 +1569,7 @@ server.registerTool('desktop_task', {
       stopReason,
       targetApp,
       ...(operationId ? { operationId } : {}),
-      goal: goal.slice(0, 120),
+      goal: resolvedGoal.slice(0, 120),
       steps: result.steps,
       modelRequests: result.modelRequests,
       elapsedMs,
@@ -1438,7 +1594,15 @@ server.registerTool('desktop_task', {
       }
     }
 
-    const enrichedResult = operationId ? { ...result, operationId, effect: taskEffect } : result;
+    const enrichedResult = {
+      ...result,
+      speedTier: modelProfile.effectiveTier,
+      model: effectiveConfig.route,
+      ...(normalizedInput.inputSource === 'voice'
+        ? { inputSource: 'voice', resolvedGoal, sttLatencyMs: normalizedInput.sttLatencyMs }
+        : {}),
+      ...(operationId ? { operationId, effect: taskEffect } : {}),
+    };
     if (enrichedResult.error) {
       return {
         isError: true,
@@ -1491,7 +1655,7 @@ server.registerTool('desktop_task', {
       errorCode: errCode,
       errorSummary: String(err.message || err).replace(/\s+/g, ' ').trim().slice(0, 180),
       targetApp,
-      goal: goal.slice(0, 120),
+      goal: (resolvedGoal || '').slice(0, 120),
     }).catch(() => {});
     trace.markIndexed?.();
     return errResult(errCode, err.message, {
@@ -1516,7 +1680,7 @@ server.registerTool('desktop_task', {
         ...(operationId ? { operationId } : {}),
         errorCode: 'DESKTOP_TASK_ABORTED',
         targetApp,
-        goal: goal.slice(0, 120),
+        goal: (resolvedGoal || '').slice(0, 120),
       }).catch(() => {});
       trace.markIndexed?.();
     }

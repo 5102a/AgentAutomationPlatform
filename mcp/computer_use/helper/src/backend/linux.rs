@@ -21,6 +21,7 @@ impl DesktopBackend for LinuxBackend {
             screen_recording_granted: false,
             ready: false,
             hints: vec!["Linux backend is not yet implemented in this build.".to_string()],
+            capabilities: None,
         })
     }
 

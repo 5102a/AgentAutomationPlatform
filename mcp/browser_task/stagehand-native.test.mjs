@@ -4,6 +4,7 @@ import { spawn } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { on, once } from 'node:events';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { registerHooks } from 'node:module';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -693,6 +694,212 @@ test('current-window enrollment resumes a matching orphan and protects old pairi
   assert.deepEqual(await readState(files.pairing), { ...orphan, token: nextToken });
   assert.deepEqual(await readState(staticFiles.pairing), oldPairing);
   assert.deepEqual(await readState(configFile), config);
+});
+
+test('native host maintains sliding recentFailedRequests ring buffer beyond 50 and tracks two-phase dialogState', async t => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'aap-native-diag-ring-'));
+  const configFile = path.join(dir, 'local.json');
+  const env = { ...process.env, HOME: dir, USERPROFILE: dir, LOCALAPPDATA: dir, AAP_DATA_DIR: dir, AAP_STAGEHAND_HEADLESS_PROVIDER: '' };
+  await writeState(configFile, { browserProviders: [] });
+  const host = startTestNativeHost(configFile, env);
+  const instance = randomUUID();
+  const token = randomBytes(32).toString('hex');
+  const providerName = 'chrome-' + instance.replaceAll('-', '');
+  t.after(async () => {
+    host.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  host.send({ type: 'hello', instance });
+  assert.equal((await host.next()).canApproveCurrent, true);
+  host.send({ type: 'approve_current', instance, token });
+  assert.equal((await host.next()).canUnpair, true);
+
+  const ep = await readState(nativeFiles(configFile, providerName).endpoint);
+  assert.ok(ep?.port > 0);
+  const headers = { authorization: `Bearer ${token}`, 'content-type': 'application/json' };
+  const origin = `http://127.0.0.1:${ep.port}`;
+  const createResPromise = fetch(`${origin}/tasks`, { method: 'POST', headers, body: '{}' });
+
+  let msg = await host.next();
+  while (msg.op !== 'open') msg = await host.next();
+  const taskId = msg.task;
+  host.send({ type: 'reply', id: msg.id, result: { targetInfo: { targetId: 't-diag', type: 'page', url: 'https://diag.test' } } });
+
+  const createRes = await createResPromise;
+  assert.equal(createRes.ok, true);
+  const createdTask = await createRes.json();
+  assert.equal(createdTask.id, taskId);
+
+  try {
+    for (let i = 1; i <= 55; i += 1) {
+      host.send({
+        type: 'event',
+        task: taskId,
+        method: 'Network.responseReceived',
+        params: {
+          type: 'Fetch',
+          response: { url: `https://diag.test/api/fail-${i}`, status: 500, statusText: 'Err' },
+        },
+      });
+    }
+    host.send({
+      type: 'event',
+      task: taskId,
+      method: 'AAP.dialogOpening',
+      params: { dialogSeq: 1, type: 'confirm', handledAction: 'accept' },
+    });
+    host.send({
+      type: 'event',
+      task: taskId,
+      method: 'AAP.dialogHandled',
+      params: { dialogSeq: 1, type: 'confirm', handledAction: 'accept' },
+    });
+    await new Promise(r => setTimeout(r, 50));
+
+    const diagRes = await fetch(`${origin}/tasks/${taskId}/diagnostics`, { headers });
+    const diag = await diagRes.json();
+    assert.equal(diag.failedRequests.length, 50, 'legacy failedRequests caps at first 50');
+    assert.equal(diag.recentFailedRequests.length, 50, 'recentFailedRequests keeps sliding 50');
+    assert.equal(diag.failedRequestTotal, 55);
+    assert.equal(diag.failedRequests[0].url, 'https://diag.test/api/fail-1');
+    assert.equal(diag.recentFailedRequests[0].url, 'https://diag.test/api/fail-6');
+    assert.equal(diag.recentFailedRequests[49].url, 'https://diag.test/api/fail-55');
+    assert.equal(diag.recentFailedRequests[49].eventSeq, 55);
+    assert.equal(diag.dialogState.status, 'handled');
+    assert.equal(diag.dialogState.dialogSeq, 1);
+
+    host.send({
+      type: 'event',
+      task: taskId,
+      method: 'AAP.dialogFailed',
+      params: { dialogSeq: 2, type: 'prompt', error: 'No dialog showing' },
+    });
+    await new Promise(r => setTimeout(r, 40));
+    const diag2 = await (await fetch(`${origin}/tasks/${taskId}/diagnostics`, { headers })).json();
+    assert.equal(diag2.dialogState.status, 'failed');
+    assert.equal(diag2.dialogState.dialogSeq, 2);
+  } finally {
+    const finishPromise = fetch(`${origin}/tasks/${taskId}/finish`, { method: 'POST', headers: { ...headers, 'aap-keep-open': '0' } }).catch(() => null);
+    let closeMsg = await host.next().catch(() => null);
+    while (closeMsg && closeMsg.op !== 'close') closeMsg = await host.next().catch(() => null);
+    if (closeMsg?.op === 'close') host.send({ type: 'reply', id: closeMsg.id, result: {} });
+    await finishPromise;
+  }
+});
+
+test('connectStagehandNative reuses pre-warmed about:blank standby tabs cleanly and closes them on shutdown', async t => {
+  let activeUrl = 'about:blank';
+  const mockClosed = [];
+  const hooks = registerHooks({
+    resolve(specifier, context, next) {
+      if (specifier === './stagehand-profile.mjs' && context.parentURL?.includes('stagehand-native-client.mjs')) {
+        const src = `
+          export const pairedStagehandVersion = '3.7.4';
+          export async function createStagehandRuntime(cdpUrl) {
+            return {
+              async init() {},
+              async close() { globalThis.__aapMockStageClose?.(cdpUrl); },
+              context: {
+                conn: { onTransportClosed() {} },
+                pages: () => [{
+                  url: () => globalThis.__aapMockStandbyUrl ?? 'about:blank',
+                  sendCDP: async () => ({}),
+                }],
+              },
+            };
+          }
+        `;
+        return { url: 'data:text/javascript,' + encodeURIComponent(src), shortCircuit: true };
+      }
+      return next(specifier, context);
+    },
+  });
+  globalThis.__aapMockStandbyUrl = activeUrl;
+  globalThis.__aapMockStageClose = u => mockClosed.push(u);
+  const clientMod = await import('./stagehand-native-client.mjs?standbyTest=1');
+  hooks.deregister();
+
+  clientMod.resetStandbyNativeTabsForTest();
+  t.after(async () => {
+    delete globalThis.__aapMockStandbyUrl;
+    delete globalThis.__aapMockStageClose;
+    await clientMod.closeStandbyNativeTabs({ permanent: false });
+    clientMod.resetStandbyNativeTabsForTest();
+  });
+
+  const dir = await mkdtemp(path.join(tmpdir(), 'aap-standby-tab-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const configFile = path.join(dir, 'local.json');
+  await writeFile(configFile, '{}', 'utf8');
+
+  const providerName = 'p-standby';
+  const instance = randomUUID();
+  const token = randomBytes(32).toString('hex');
+  let nextTaskSeq = 0;
+  let openCount = 0;
+  const closedTasks = [];
+
+  const server = createServer((req, res) => {
+    const auth = req.headers.authorization;
+    if (auth !== `Bearer ${token}`) {
+      res.writeHead(404).end();
+      return;
+    }
+    if (req.url === '/ready') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ instance }));
+      return;
+    }
+    if (req.method === 'POST' && req.url === '/tasks') {
+      openCount += 1;
+      nextTaskSeq += 1;
+      const id = `00000000-0000-4000-8000-${String(nextTaskSeq).padStart(12, '0')}`;
+      const key = randomBytes(32).toString('hex');
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ id, key }));
+      return;
+    }
+    const finishMatch = req.url?.match(/^\/tasks\/([a-f0-9-]+)\/finish$/);
+    if (req.method === 'POST' && finishMatch) {
+      closedTasks.push(finishMatch[1]);
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ status: 'closed' }));
+      return;
+    }
+    res.writeHead(404).end();
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => {
+    server.closeAllConnections?.();
+    return new Promise(resolve => server.close(resolve));
+  });
+
+  const files = nativeFiles(configFile, providerName);
+  await writeState(files.pairing, { version: 1, provider: providerName, profile: 'Profile 1', instance, token });
+  await writeState(files.endpoint, { instance, port: server.address().port });
+
+  const baseCfg = { configFile, name: providerName, profileDirectoryName: 'Profile 1', background: true, enableStandbyTab: true };
+
+  const s1 = await clientMod.connectStagehandNative(baseCfg);
+  assert.equal(openCount, 1);
+  for (let i = 0; i < 40 && openCount < 2; i++) await new Promise(r => setTimeout(r, 25));
+  assert.equal(openCount, 2, 'should pre-warm 1 standby blank tab asynchronously');
+
+  const countBeforeS2 = openCount;
+  const s2 = await clientMod.connectStagehandNative(baseCfg);
+  assert.equal(s2.page.url(), 'about:blank');
+  assert.equal(openCount, countBeforeS2, 'second connect must immediately consume pre-warmed tab without blocking');
+
+  const sFg = await clientMod.connectStagehandNative({ ...baseCfg, foreground: true });
+  assert.ok(sFg.page);
+
+  await s1.finish(false);
+  await s2.finish(false);
+  await sFg.finish(false);
+  for (let i = 0; i < 20; i++) await new Promise(r => setTimeout(r, 20));
+  await clientMod.closeStandbyNativeTabs({ permanent: true });
+  assert.ok(closedTasks.length >= 3, 'closeStandbyNativeTabs should close unused standby tabs cleanly');
 });
 
 test('new profile is discovered before Local State flush, with duplicate Default names isolated', async t => {

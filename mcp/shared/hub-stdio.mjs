@@ -120,6 +120,20 @@ export const ADVANCED_TOPICS = {
       ],
     },
   },
+  'pulse.speed': {
+    summary: '在 browser_task / desktop_task 的 advanced 中按任务动态切换速度/精度档位（speedTier: "auto" | "fast" | "accurate"）与模型覆写（model / thinking），支持任意 Anthropic Messages 兼容模型（如 Deepseek V4.1 Flash 1214、D1.3 Ultra），并可通过环境变量 AAP_FAST_MODEL / AAP_ACCURATE_MODEL / AAP_SPEED_TIER 配置双档模型。',
+    example: {
+      fast: { advanced: { speedTier: 'fast', model: 'Deepseek V4.1 Flash 1214' } },
+      accurate: { advanced: { speedTier: 'accurate', model: 'D1.3 Ultra', thinking: 'medium' } },
+    },
+  },
+  'input.voice': {
+    summary: '文本输入保持默认主入口；需要实时语音输入时可通过 advanced.voice（传入 transcript / chunks、audioPath / audioBase64 + AAP_STT_URL，或本机 live runner `pnpm run live -- --voice`）自动将语音转为文本目标执行，支持“停止/取消/stop”语音打断。',
+    example: {
+      voiceTranscript: { goal: '__voice__', advanced: { voice: { transcript: '打开计算器并计算 12 乘以 8' }, speedTier: 'fast' } },
+      cliLiveVoice: 'pnpm run live -- --voice --speed fast --model "Deepseek V4.1 Flash 1214"',
+    },
+  },
 };
 
 export function computeDownstreamTimeoutMs(requestedMs, { defaultMs = 130_000 } = {}) {
@@ -395,6 +409,14 @@ export async function runHubElicitationFlow({
   if (elicitRes.action === 'accept' && elicitRes.content?.confirm === true) {
     const dec = kernel.decideApproval(sc.approvalId, 'approve_once', { actor: 'human_elicitation', env });
     if (!dec.ok) return errJson(dec.code, dec.message || `Failed to confirm approval ${sc.approvalId}.`, dec);
+    if (sc.priorDispatch === true) {
+      return errJson('RECONCILIATION_REQUIRED', 'Cannot automatically replay the task from scratch after an earlier mutating step already dispatched; verify the page state before issuing a fresh targeted task.', {
+        operationId: sc.operationId,
+        approvalId: sc.approvalId,
+        priorDispatch: true,
+        effect: 'unknown',
+      });
+    }
     return await retryWithApproval({ operationId: sc.operationId, approvalId: sc.approvalId, wasDryRun: Boolean(sc.dryRun) });
   }
   kernel.decideApproval(sc.approvalId, 'reject', { actor: 'human_elicitation', env });

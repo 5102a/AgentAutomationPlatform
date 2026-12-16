@@ -54,7 +54,7 @@ export const HUB_TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {
-        topic: { type: 'string', enum: ['recipes', 'policies', 'profiles', 'tabs', 'windows', 'browser.session', 'browser.mock', 'browser.lane', 'browser.video', 'browser.visual', 'browser.dry_run', 'browser.recipe', 'desktop.advanced'] },
+        topic: { type: 'string', enum: ['recipes', 'policies', 'profiles', 'tabs', 'windows', 'browser.session', 'browser.mock', 'browser.lane', 'browser.video', 'browser.visual', 'browser.dry_run', 'browser.recipe', 'desktop.advanced', 'pulse.speed', 'input.voice'] },
         domain: { type: 'string', enum: ['browser', 'desktop'] },
         provider: { type: 'string' },
         origin: { type: 'string' },

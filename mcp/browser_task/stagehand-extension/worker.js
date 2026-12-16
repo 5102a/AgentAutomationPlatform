@@ -1794,7 +1794,7 @@ async function nudgeFrameForCapture(target, method, params, tab, targetTabId) {
     }
   };
 }
-async function respond(port, { id, op, task, method, params, sessionId, keepOpen, laneHeaders, laneUrlPrefixes, mockRoutes, extensionEvents, foreground, dialogPolicy, downloadDir, attachTab, tabId: requestedTabId, url: requestedUrl, action, promptText, quality: requestedQuality, maxWidth: requestedMaxWidth, maxHeight: requestedMaxHeight, activeTaskIds: requestedActiveTaskIds, forceGroupSweep }) {
+async function respond(port, { id, op, task, method, params, sessionId, keepOpen, laneHeaders, laneUrlPrefixes, mockRoutes, extensionEvents, foreground, dialogPolicy, downloadDir, attachTab, tabId: requestedTabId, url: requestedUrl, action, promptText, strictContext, quality: requestedQuality, maxWidth: requestedMaxWidth, maxHeight: requestedMaxHeight, activeTaskIds: requestedActiveTaskIds, forceGroupSweep }) {
   try {
     let result = {};
     if (op === 'list_browser_tabs') {
@@ -1819,6 +1819,8 @@ async function respond(port, { id, op, task, method, params, sessionId, keepOpen
         attachedTabMeta: null,
         dialogPolicy: dialogPolicy === 'dismiss' ? 'dismiss' : 'accept',
         nextDialog: null,
+        dialogSeq: 0,
+        documentEpoch: 0,
         downloadDir: typeof downloadDir === 'string' && downloadDir ? downloadDir : undefined,
         pendingDownloads: [],
         startedAt: Date.now(),
@@ -2051,9 +2053,12 @@ async function respond(port, { id, op, task, method, params, sessionId, keepOpen
     } else if (op === 'set_dialog_handler') {
       const tab = tabs.get(task);
       if (!tab || tab.closing) throw new Error('Task tab session is unavailable');
+      const targetTabId = tab.activeTabId ?? tab.id;
       tab.nextDialog = {
         accept: action !== 'dismiss',
         ...(promptText !== undefined ? { promptText: String(promptText) } : {}),
+        ...(targetTabId !== undefined ? { tabId: targetTabId } : {}),
+        documentEpoch: tab.documentEpoch || 0,
       };
       result = { ok: true, nextDialog: tab.nextDialog };
     } else if (op === 'command') {
@@ -2075,6 +2080,9 @@ async function respond(port, { id, op, task, method, params, sessionId, keepOpen
           }
         }
         if (targetTabId !== tab.id && method === 'Runtime.evaluate' && cmdParams.contextId !== undefined) {
+          if (strictContext === true) {
+            throw new Error(`STRICT_CONTEXT_MISMATCH: Cannot evaluate contextId ${cmdParams.contextId} on switched tab ${targetTabId}.`);
+          }
           delete cmdParams.contextId;
         }
         try {
@@ -2090,7 +2098,7 @@ async function respond(port, { id, op, task, method, params, sessionId, keepOpen
             if (restoreFrame) await restoreFrame();
           }
         } catch (cmdErr) {
-          if (cmdParams.contextId !== undefined && /Cannot find context with specified id/i.test(String(cmdErr?.message || cmdErr))) {
+          if (strictContext !== true && cmdParams.contextId !== undefined && /Cannot find context with specified id/i.test(String(cmdErr?.message || cmdErr))) {
             delete cmdParams.contextId;
             result = await chrome.debugger.sendCommand(sessionTarget(targetTabId, sessionId), method, cmdParams);
           } else {
@@ -2162,32 +2170,68 @@ chrome.debugger.onEvent.addListener(({ tabId, sessionId }, method, params) => {
       }
       break;
     }
+    if (method === 'Page.frameNavigated' && !params?.frame?.parentId) {
+      tab.documentEpoch = (tab.documentEpoch || 0) + 1;
+    }
     if (method === 'Page.javascriptDialogOpening') {
       const target = sessionTarget(tabId, sessionId);
+      const dialogSeq = (tab.dialogSeq = (tab.dialogSeq || 0) + 1);
+      const currentEpoch = tab.documentEpoch || 0;
       const isBeforeUnloadOnClose = params?.type === 'beforeunload' && Boolean(tab.closing);
+      const matchesPreset = Boolean(
+        tab.nextDialog
+        && (tab.nextDialog.tabId === undefined || tab.nextDialog.tabId === tabId)
+        && (tab.nextDialog.documentEpoch === undefined || tab.nextDialog.documentEpoch === currentEpoch),
+      );
       const handler = isBeforeUnloadOnClose
         ? { accept: true }
-        : (tab.nextDialog ?? { accept: tab.dialogPolicy !== 'dismiss' });
-      if (!isBeforeUnloadOnClose) tab.nextDialog = null;
+        : (matchesPreset ? tab.nextDialog : { accept: tab.dialogPolicy !== 'dismiss' });
+      if (!isBeforeUnloadOnClose && matchesPreset) tab.nextDialog = null;
       const handleParams = {
         accept: handler.accept !== false,
         ...(handler.promptText !== undefined ? { promptText: handler.promptText } : {}),
       };
-      void chrome.debugger.sendCommand(target, 'Page.handleJavaScriptDialog', handleParams).catch(() => {});
+      const dialogPayload = {
+        dialogSeq,
+        tabId,
+        documentEpoch: currentEpoch,
+        type: params?.type || 'alert',
+        message: String(params?.message || '').slice(0, 500),
+        defaultPrompt: params?.defaultPrompt || '',
+        url: String(params?.url || '').slice(0, 300),
+        handledAction: handleParams.accept ? 'accept' : 'dismiss',
+        ...(handleParams.promptText !== undefined ? { promptText: handleParams.promptText } : {}),
+      };
       send({
         type: 'event',
         task,
         sessionId,
-        method: 'AAP.dialogHandled',
-        params: {
-          type: params.type || 'alert',
-          message: String(params.message || '').slice(0, 500),
-          defaultPrompt: params.defaultPrompt || '',
-          url: String(params.url || '').slice(0, 300),
-          handledAction: handleParams.accept ? 'accept' : 'dismiss',
-          ...(handleParams.promptText !== undefined ? { promptText: handleParams.promptText } : {}),
-        },
+        method: 'AAP.dialogOpening',
+        params: dialogPayload,
       });
+      Promise.resolve(chrome.debugger.sendCommand(target, 'Page.handleJavaScriptDialog', handleParams)).then(
+        () => {
+          send({
+            type: 'event',
+            task,
+            sessionId,
+            method: 'AAP.dialogHandled',
+            params: dialogPayload,
+          });
+        },
+        err => {
+          send({
+            type: 'event',
+            task,
+            sessionId,
+            method: 'AAP.dialogFailed',
+            params: {
+              ...dialogPayload,
+              error: String(err?.message || err || 'handleJavaScriptDialog failed').slice(0, 300),
+            },
+          });
+        },
+      );
       break;
     }
     if (method === 'Fetch.requestPaused' && Array.isArray(tab.mockRoutes) && tab.mockRoutes.length > 0) {
