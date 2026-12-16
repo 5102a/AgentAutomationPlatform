@@ -124,6 +124,8 @@ const DEFAULT_POLICIES = [
   },
 ];
 
+const CONTROL_LOOKUP = /^(?:查看|查找|读取|检查|定位|显示|识别|查询|find|locate|read|inspect|show)\s*(?:the\s+)?[“"「]?(.+?)[”"」]?\s*(?:按钮|控件|文案|选项|提示|button|label)(?:是否可见|是否存在|的位置|的状态)?[？?。.]?$/i;
+
 const CORRUPT_SQLITE_ERR_RE = /SQLITE_CORRUPT|SQLITE_NOTADB|quick_check failed|file is not a database|malformed/i;
 const BUSY_SQLITE_ERR_RE = /SQLITE_BUSY|SQLITE_LOCKED|database is locked|database is busy/i;
 const MAX_POLICY_PATTERN_LEN = 500;
@@ -1229,9 +1231,14 @@ export function openStateKernel({ dbPath = resolveStateDbPath(), env } = {}) {
     if (!input.trim()) return { action: 'allow', matchedRule: null };
     for (const rule of listPolicyRules({ domain })) {
       try {
-        if (new RegExp(rule.matchPattern, 'i').test(input)) {
-          return { action: rule.action, matchedRule: rule };
-        }
+        const pattern = new RegExp(rule.matchPattern, 'i');
+        if (!pattern.test(input)) continue;
+        // Only the original built-ins distinguish passive evidence from the requested action.
+        const builtin = DEFAULT_POLICIES.some(item => item.rule_id === rule.ruleId
+          && item.match_pattern === rule.matchPattern && item.action === rule.action && item.domain === rule.domain);
+        const label = builtin && CONTROL_LOOKUP.exec(input.trim())?.[1];
+        if (label && rule.matchPattern.split('|').includes(label.toLowerCase())) continue;
+        return { action: rule.action, matchedRule: rule };
       } catch {}
     }
     return { action: 'allow', matchedRule: null };

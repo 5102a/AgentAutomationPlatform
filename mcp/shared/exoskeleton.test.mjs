@@ -2442,3 +2442,32 @@ test('state-kernel historical schema snapshot upgrade and backup/restore round-t
   assert.equal(restoredB.getRecipe('legacy-checkout')?.version, 2);
   restoredB.close();
 });
+
+test('built-in gates distinguish observations from high-risk actions and preserve custom rules', () => {
+  const kernel = openStateKernel({ dbPath: ':memory:' });
+  try {
+    for (const domain of ['browser', 'desktop']) {
+      for (const text of ['查看“确认支付”按钮', '检查永久删除按钮是否可见', 'Find the Pay Now button', 'read Delete permanently label']) {
+        assert.equal(evaluatePolicyGate({ domain, text, kernel }).allowed, true);
+      }
+      for (const text of ['点击确认支付', '查看永久删除按钮，然后点击', 'Place order', 'click Pay Now']) {
+        assert.equal(evaluatePolicyGate({ domain, text, kernel }).approvalRequired, true);
+      }
+      for (const text of ['确认支付', '永久删除']) {
+        const batches = domain === 'browser'
+          ? [
+            [{ op: 'read', selector: '#confirm', text }, { op: 'click', selector: '#confirm' }],
+            [{ op: 'wait', text }, { op: 'press', key: 'Enter' }],
+          ]
+          : [[{ action: 'wait', text }, { action: 'ax_press', elementId: 'confirm' }]];
+        for (const steps of batches) {
+          assert.equal(evaluatePolicyGate({ domain, steps, kernel }).approvalRequired, true);
+        }
+      }
+    }
+    kernel.upsertPolicyRule({ ruleId: 'custom', matchPattern: '查看永久删除', action: 'deny' });
+    assert.equal(evaluatePolicyGate({ domain: 'browser', text: '查看永久删除按钮', kernel }).code, 'POLICY_DENIED');
+  } finally {
+    kernel.close();
+  }
+});

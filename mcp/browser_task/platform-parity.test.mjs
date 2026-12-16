@@ -47,7 +47,7 @@ test('macOS：路径里不出现任何 Windows 形态', () => {
 
 test('Linux：三个目录齐全且都在 .config 下', () => {
   const dirs = posixNativeMessagingDirs('linux', '/home/tester');
-  assert.equal(dirs.length, 3);
+  assert.ok(dirs.some(d => d.includes('Brave-Browser')));
   assert.ok(dirs.every(p => p.startsWith('/home/tester/.config/')));
   assert.ok(dirs.some(p => p.endsWith('/.config/google-chrome/NativeMessagingHosts')));
   assert.ok(dirs.some(p => p.endsWith('/.config/chromium/NativeMessagingHosts')));
@@ -56,7 +56,7 @@ test('Linux：三个目录齐全且都在 .config 下', () => {
 
 test('Windows：走 LOCALAPPDATA，且不返回 POSIX 目录', () => {
   const states = chromeLocalStatePaths('win32', 'C:\\Users\\tester', { LOCALAPPDATA: 'C:\\Users\\tester\\AppData\\Local' });
-  assert.deepEqual(states, ['C:\\Users\\tester\\AppData\\Local\\Google\\Chrome\\User Data\\Local State']);
+  assert.deepEqual(states.slice(0, 1), ['C:\\Users\\tester\\AppData\\Local\\Google\\Chrome\\User Data\\Local State']);
   assert.deepEqual(posixNativeMessagingDirs('win32', 'C:\\Users\\tester'), []);
 });
 

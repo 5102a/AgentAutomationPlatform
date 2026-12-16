@@ -42,13 +42,13 @@ $env:AAP_DATA_DIR = (New-Item -ItemType Directory -Path (Join-Path ([IO.Path]::G
 $env:AAP_DATA_DIR
 ```
 
-从 [v0.1.116](https://github.com/5102a/AgentAutomationPlatform/releases/tag/v0.1.116) 下载 `release-manifest.json` 和 `components.cli.asset` 指定的压缩包，放入刚才的空目录。组件单独编号，该发行版的 CLI 为 `0.1.115`。换版时同步替换标签和压缩包名。
+从 [v0.1.117](https://github.com/5102a/AgentAutomationPlatform/releases/tag/v0.1.117) 下载 `release-manifest.json` 和 `components.cli.asset` 指定的压缩包，放入刚才的空目录。组件单独编号，该发行版的 CLI 为 `0.1.117`。换版时同步替换标签和压缩包名。
 
 先确认下载来源可信，大小和 SHA-256 校验依赖清单本身可信。逐行执行，任一步失败就停止。
 
 ```sh
-node -e "const fs=require('node:fs'), c=require('node:crypto'), m=require('./release-manifest.json'), a=m.components.cli, b=fs.readFileSync(a.asset); if(m.release===process.argv[1] && b.length===a.bytes && c.createHash('sha256').update(b).digest('hex')===a.sha256) console.log(a.asset, a.version); else throw Error('Release mismatch')" v0.1.116
-tar -xzf aap-platform-0.1.115.tar.gz
+node -e "const fs=require('node:fs'), c=require('node:crypto'), m=require('./release-manifest.json'), a=m.components.cli, b=fs.readFileSync(a.asset); if(m.release===process.argv[1] && b.length===a.bytes && c.createHash('sha256').update(b).digest('hex')===a.sha256) console.log(a.asset, a.version); else throw Error('Release mismatch')" v0.1.117
+tar -xzf aap-platform-0.1.117.tar.gz
 node dist/cli/index.js version --json
 node dist/cli/index.js recipe policies --json
 ```
@@ -143,7 +143,7 @@ export AAP_MODEL="<model-id>"
 node ~/.local/share/aap/updates/current/mcp/browser_task/setup-stagehand-native.mjs --init
 ```
 
-已有构建产物时，也可在源码根目录执行 `node scripts/setup.mjs --pair-chrome --skip-build`，这会同时运行完整安装。在 Chrome 打开 `chrome://extensions`，启用开发者模式，点击**加载已解压的扩展程序**，选择 `~/.local/share/aap/updates/extensions/stagehand/current`。点击 AAP 扩展图标，确认配对目标配置。手动请求头规则用于普通标签页，任务请求使用 `laneHeaders`。
+已有构建产物时，也可在源码根目录执行 `node scripts/setup.mjs --pair-chrome --skip-build`，这会同时运行完整安装。在 Chrome 打开 `chrome://extensions`，启用开发者模式，点击**加载已解压的扩展程序**，选择 `~/.local/share/aap/updates/extensions/stagehand/current`。每个新扩展实例在首次连接时自动配对。通过 `aap_discover(topic="profiles")` 选择对应的 Provider。取消授权后，不再自动配对该实例。AAP 不对 HTTP(S) 导航和下载设置域名名单，浏览器权限和 CORS 继续生效。手动请求头规则用于普通标签页，任务请求使用 `laneHeaders`。
 
 ## 平台支持
 

@@ -183,13 +183,14 @@ test('paired follow uses the committed document, with optional explicit readines
   assert.deepEqual(navigation.loadStates, []);
 });
 
-test('paired follow rejects a committed cross-origin redirect before reading the target', async t => {
+test('paired follow reads the target after a cross-origin redirect', async t => {
   const navigation = { loadStates: [], redirect: 'https://outside.example/landing' };
   const call = await pairedTools(t, { navigation });
   await call('snapshot', {});
   const result = await call('run', { follow: '0-1', wait: { text: 'Visible button' } });
-  assert.equal(result.isError, true);
-  assert.match(result.content[0].text, /outside the site registered/);
+  assert.equal(result.isError, undefined);
+  assert.match(result.content[0].text, /Visible button/);
+  assert.match(result.content[0].text, /https:\/\/outside\.example\/landing/);
   assert.deepEqual(navigation.loadStates, []);
 });
 

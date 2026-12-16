@@ -16,7 +16,7 @@ AAP 是面向任意 Personal Agent（Claude Code、Codex、T3 Code、Pi、OMP、
 
 - CLI 负责版本、更新和诊断。Release 标签标识整组组件，每个组件保留自己的版本。核对清单中的 `release`、标签指向的提交与 `gitSha`，再逐项检查版本和摘要。
 - MCP 通过 stdio 向宿主提供工具。适配新客户端时先用 `aap mcp config aap` 查看配置，保留命令、参数和工作目录。用测试配置完成初始化和 `tools/list`，重启后再核对。Skill 提供调用说明，安装它不会授权工具执行。
-- 浏览器任务才需要配对相应 Profile。扩展通过 Native Host 连接本机，加载目录为 `updates/extensions/stagehand/current`。已登录页面拥有账户权限。桌面输入和截图需要独立授权，macOS 需按能力授予辅助功能或屏幕录制权限。Linux 桌面需可用图形会话，Windows 后台执行需 Python 3 的 pythonw。
+- 启用 AAP 扩展的 Profile 首次连接本机多 Profile Native Host 时自动配对，加载目录为 `updates/extensions/stagehand/current`。已登录页面拥有账户权限。桌面输入和截图需要独立授权，macOS 需按能力授予辅助功能或屏幕录制权限。Linux 桌面需可用图形会话，Windows 后台执行需 Python 3 的 pythonw。
 - 数据默认位于 `~/.local/share/aap/`，可用 `AAP_DATA_DIR` 覆盖。状态库、轨迹、截图、配对文件及客户端配置可能包含敏感内容。配置模型前先确认哪些页面或桌面内容允许发往模型端点。
 
 报告故障时附操作系统、Node 版本、发行标签、组件版本、最小复现、预期与实际结果、退出码和脱敏错误。校验失败先停止激活，重新核对同一发行页的清单和包。升级失败先读 `aap version --json` 确认活动快照，再决定是否回滚。不要公开令牌、私有地址、原始轨迹或完整配置。安全问题按[安全报告渠道](../SECURITY.md)处理。

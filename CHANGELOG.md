@@ -5,6 +5,13 @@ All notable changes to **Agent Automation Platform (AAP)** will be documented in
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.117] - 2026-12-16
+
+### Changed
+- New browser extension instances register automatically on first connection to a multi-profile Native Host. Select the new provider by name. Unpairing opts that instance out.
+- Browser tasks can visit any HTTP(S) site. Existing domain lists no longer limit navigation, redirects or downloads. Review installed profiles and header scopes before updating.
+- Built-in browser and desktop approval rules distinguish requests to inspect a high-risk control from requests to use it. Custom policies continue to examine the original input.
+
 ## [0.1.115] - Initial Public Open-Source Release
 
 ### Highlights

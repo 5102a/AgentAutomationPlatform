@@ -42,13 +42,13 @@ $env:AAP_DATA_DIR = (New-Item -ItemType Directory -Path (Join-Path ([IO.Path]::G
 $env:AAP_DATA_DIR
 ```
 
-Download `release-manifest.json` and the archive named by `components.cli.asset` from [v0.1.116](https://github.com/5102a/AgentAutomationPlatform/releases/tag/v0.1.116) into the empty directory. This release contains CLI `0.1.115`. Components have their own versions. For a different release, replace both the tag and archive name.
+Download `release-manifest.json` and the archive named by `components.cli.asset` from [v0.1.117](https://github.com/5102a/AgentAutomationPlatform/releases/tag/v0.1.117) into the empty directory. This release contains CLI `0.1.117`. Components have their own versions. For a different release, replace both the tag and archive name.
 
 Check the source first. The size and SHA-256 checks rely on a trusted manifest. Run one line at a time and stop on any error.
 
 ```sh
-node -e "const fs=require('node:fs'), c=require('node:crypto'), m=require('./release-manifest.json'), a=m.components.cli, b=fs.readFileSync(a.asset); if(m.release===process.argv[1] && b.length===a.bytes && c.createHash('sha256').update(b).digest('hex')===a.sha256) console.log(a.asset, a.version); else throw Error('Release mismatch')" v0.1.116
-tar -xzf aap-platform-0.1.115.tar.gz
+node -e "const fs=require('node:fs'), c=require('node:crypto'), m=require('./release-manifest.json'), a=m.components.cli, b=fs.readFileSync(a.asset); if(m.release===process.argv[1] && b.length===a.bytes && c.createHash('sha256').update(b).digest('hex')===a.sha256) console.log(a.asset, a.version); else throw Error('Release mismatch')" v0.1.117
+tar -xzf aap-platform-0.1.117.tar.gz
 node dist/cli/index.js version --json
 node dist/cli/index.js recipe policies --json
 ```
@@ -143,7 +143,7 @@ Use a dedicated profile for testing. A headless profile can also persist logins.
 node ~/.local/share/aap/updates/current/mcp/browser_task/setup-stagehand-native.mjs --init
 ```
 
-From an already built checkout, `node scripts/setup.mjs --pair-chrome --skip-build` is an alternative that also runs full setup. In Chrome, open `chrome://extensions`, enable Developer mode, select **Load unpacked** and choose `~/.local/share/aap/updates/extensions/stagehand/current`. Click the AAP extension icon to pair the intended profile. Manual header profiles apply to ordinary tabs. Use `laneHeaders` for task requests.
+From an already built checkout, `node scripts/setup.mjs --pair-chrome --skip-build` is an alternative that also runs full setup. In Chrome, open `chrome://extensions`, enable Developer mode, select **Load unpacked** and choose `~/.local/share/aap/updates/extensions/stagehand/current`. Each new extension instance pairs automatically on first connection. Select its explicit provider from `aap_discover(topic="profiles")`. Unpairing disables automatic enrollment for that instance. HTTP(S) navigation and downloads have no AAP domain list. Browser permissions and CORS still apply. Manual header profiles apply to ordinary tabs. Use `laneHeaders` for task requests.
 
 ## Platform Support
 

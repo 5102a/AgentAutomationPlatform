@@ -698,14 +698,14 @@ function renderOverview(overview, discoveredProfiles) {
     li.append(name, right);
     overviewList.appendChild(li);
   }
-  for (const { profileDirectoryName, displayName } of discovered) {
+  for (const { profileDirectoryName, displayName, pairingSupported } of discovered) {
     const li = document.createElement('li');
     li.className = 'pair-item';
     const name = document.createElement('span');
     name.textContent = candidateLabel({ name: profileDirectoryName, displayName });
     const tag = document.createElement('span');
     tag.className = 'tag-pill';
-    tag.textContent = '未登记';
+    tag.textContent = pairingSupported === false ? '仅发现' : '等待扩展连接';
     li.append(name, tag);
     overviewList.appendChild(li);
   }

@@ -17,9 +17,13 @@ import {
   chromeLocalStatePaths,
   extensionIdFromManifestKey,
   nativeFiles,
+  listUnregisteredChromeProfiles,
+  readChromeProfileNames,
   posixNativeMessagingDirs,
   readState,
   renderPosixNativeLauncher,
+  updateNativeConfig,
+  pairCurrentNativeWindow,
   writeState,
 } from './stagehand-native-state.mjs';
 
@@ -200,7 +204,7 @@ test('POSIX native host helpers derive extension ID, manifest dirs, and safely q
     '/Users/dev/Library/Application Support/Google/Chrome/NativeMessagingHosts',
     '/Users/dev/Library/Application Support/Chromium/NativeMessagingHosts',
   ]) assert.ok(darwinDirs.includes(required), `缺少必需目录：${required}`);
-  assert.deepEqual(posixNativeMessagingDirs('linux', '/home/dev'), [
+  assert.deepEqual(posixNativeMessagingDirs('linux', '/home/dev').slice(0, 3), [
     '/home/dev/.config/google-chrome/NativeMessagingHosts',
     '/home/dev/.config/chromium/NativeMessagingHosts',
     '/home/dev/.config/google-chrome-for-testing/NativeMessagingHosts',
@@ -211,7 +215,7 @@ test('POSIX native host helpers derive extension ID, manifest dirs, and safely q
     '/Users/dev/Library/Application Support/Google/Chrome/Local State',
     '/Users/dev/Library/Application Support/Chromium/Local State',
   ]) assert.ok(darwinStates.includes(required), `缺少必需 Local State：${required}`);
-  assert.deepEqual(chromeLocalStatePaths('win32', 'C:\\Users\\dev', {}), [
+  assert.deepEqual(chromeLocalStatePaths('win32', 'C:\\Users\\dev', {}).slice(0, 1), [
     'C:\\Users\\dev\\AppData\\Local\\Google\\Chrome\\User Data\\Local State',
   ]);
   const script = renderPosixNativeLauncher('/usr/local/bin/node', "/tmp/a'b/host.mjs", '/tmp/local.json', 'ai');
@@ -272,7 +276,7 @@ test('multi-profile native host pairs multiple Chrome profiles independently and
   const hostScript = path.join(path.dirname(fileURLToPath(import.meta.url)), 'stagehand-native-host.mjs');
   const configFile = path.join(dir, 'local.json');
   await writeState(configFile, { browserProviders: [] });
-  const env = { ...process.env, HOME: dir, USERPROFILE: dir, LOCALAPPDATA: dir };
+  const env = { ...process.env, HOME: dir, USERPROFILE: dir, LOCALAPPDATA: dir, APPDATA: dir, XDG_CONFIG_HOME: path.join(dir, '.config') };
   const [chromeStateFile] = chromeLocalStatePaths(process.platform, dir, env);
   await mkdir(path.dirname(chromeStateFile), { recursive: true });
   await writeFile(chromeStateFile, JSON.stringify({ profile: { info_cache: {
@@ -512,10 +516,10 @@ test('multi-profile native host pairs multiple Chrome profiles independently and
   }
 });
 
-test('only an explicit approval enrolls the connected Chrome window, including concurrent enrollments', async t => {
+test('native enrollment requires a valid instance credential, including concurrent enrollments', async t => {
   const dir = await mkdtemp(path.join(tmpdir(), 'aap-native-current-'));
   const configFile = path.join(dir, 'local.json');
-  const env = { ...process.env, HOME: dir, USERPROFILE: dir, LOCALAPPDATA: dir, AAP_DATA_DIR: dir, AAP_STAGEHAND_HEADLESS_PROVIDER: '' };
+  const env = { ...process.env, HOME: dir, USERPROFILE: dir, LOCALAPPDATA: dir, APPDATA: dir, XDG_CONFIG_HOME: path.join(dir, '.config'), AAP_DATA_DIR: dir, AAP_STAGEHAND_HEADLESS_PROVIDER: '' };
   const initialConfig = { browserProviders: [], timeoutMs: 1000 };
   await writeState(configFile, initialConfig);
   const windows = Array.from({ length: 2 }, () => ({
@@ -589,7 +593,7 @@ test('only an explicit approval enrolls the connected Chrome window, including c
 test('current-window enrollment resumes a matching orphan and protects old pairings during retries and reconnects', async t => {
   const dir = await mkdtemp(path.join(tmpdir(), 'aap-native-current-retry-'));
   const configFile = path.join(dir, 'local.json');
-  const env = { ...process.env, HOME: dir, USERPROFILE: dir, LOCALAPPDATA: dir, AAP_DATA_DIR: dir, AAP_STAGEHAND_HEADLESS_PROVIDER: '' };
+  const env = { ...process.env, HOME: dir, USERPROFILE: dir, LOCALAPPDATA: dir, APPDATA: dir, XDG_CONFIG_HOME: path.join(dir, '.config'), AAP_DATA_DIR: dir, AAP_STAGEHAND_HEADLESS_PROVIDER: '' };
   const hosts = [];
   const startHost = () => {
     const host = startTestNativeHost(configFile, env);
@@ -689,4 +693,104 @@ test('current-window enrollment resumes a matching orphan and protects old pairi
   assert.deepEqual(await readState(files.pairing), { ...orphan, token: nextToken });
   assert.deepEqual(await readState(staticFiles.pairing), oldPairing);
   assert.deepEqual(await readState(configFile), config);
+});
+
+test('new profile is discovered before Local State flush, with duplicate Default names isolated', async t => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'aap-native-discover-'));
+  const env = { ...process.env, HOME: dir, USERPROFILE: dir, LOCALAPPDATA: dir, APPDATA: dir, XDG_CONFIG_HOME: path.join(dir, '.config'), AAP_DATA_DIR: dir, AAP_STAGEHAND_HEADLESS_PROVIDER: '' };
+  const configFile = path.join(dir, 'local.json');
+  await writeState(configFile, { browserProviders: [] });
+  const [chrome, chromium] = chromeLocalStatePaths(process.platform, dir, env);
+  const manifest = await readState(new URL('./stagehand-extension/manifest.json', import.meta.url));
+  const marker = randomUUID();
+  const storage = path.join(path.dirname(chromium), 'Default', 'Local Extension Settings', extensionIdFromManifestKey(manifest.key));
+  await mkdir(storage, { recursive: true });
+  await writeFile(path.join(storage, '000001.log'), marker);
+  await mkdir(path.dirname(chrome), { recursive: true });
+  await writeState(chrome, { profile: { info_cache: { Default: { name: 'Personal' } } } });
+  const host = startTestNativeHost(configFile, env);
+  t.after(async () => { host.close(); await rm(dir, { recursive: true, force: true }); });
+  const instance = randomUUID();
+  host.send({ type: 'hello', instance });
+  assert.equal((await host.next()).canApproveCurrent, true);
+  host.send({ type: 'approve_current', instance, token: randomBytes(32).toString('hex'), profileMarker: marker });
+  const status = await host.next();
+  assert.equal(status.canUnpair, true);
+  assert.match(status.overview[0].profile, /chromium\/Default/i);
+  assert.equal(status.discoveredProfiles[0].displayName, 'Personal');
+  const [registered] = (await readState(configFile)).browserProviders;
+  assert.equal(registered.explicitOnly, true);
+  delete registered.detectedProfile;
+  registered.displayName = 'Chrome 窗口 · ' + instance.slice(0, 8);
+  await writeState(configFile, { browserProviders: [registered] });
+  await writeFile(path.join(storage, '000001.log'), instance);
+  host.close();
+  const next = startTestNativeHost(configFile, env);
+  try {
+    next.send({ type: 'hello', instance: randomUUID() });
+    const inventory = await next.next();
+    assert.match(inventory.overview[0].profile, /chromium\/Default/i);
+    assert.equal((await readState(configFile)).browserProviders[0].detectedProfile, undefined);
+  } finally {
+    next.close();
+  }
+});
+
+test('Firefox and Safari entries are discovery-only and do not expose absolute paths', async t => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'aap-profile-list-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const firefox = path.join(dir, 'Library/Application Support/Firefox');
+  await mkdir(firefox, { recursive: true });
+  await writeFile(path.join(firefox, 'profiles.ini'), '[Profile0]\r\nName=Work\r\nPath=/private/data\r\n[Install123]\nDefault=test');
+  await mkdir(path.join(dir, 'Library/Safari/Profiles', randomUUID()), { recursive: true });
+  const list = listUnregisteredChromeProfiles([], await readChromeProfileNames('darwin', dir, {}));
+  assert.equal(list.length, 2);
+  assert.equal(list[0].displayName, 'Firefox · Work');
+  assert.ok(list.every(p => p.pairingSupported === false));
+  assert.doesNotMatch(JSON.stringify(list), /private/);
+});
+
+test('a concurrent host configuration update preserves the newly enrolled instance and other settings', async t => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'aap-enrollment-config-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const configFile = path.join(dir, 'local.json');
+  await writeState(configFile, { timeoutMs: 1200, browserProviders: [{ name: 'work', default: true }] });
+  const [registration] = await Promise.all([
+    pairCurrentNativeWindow(configFile, randomUUID(), randomBytes(32).toString('hex')),
+    updateNativeConfig(configFile, config => { config.browserProviders[0].transport = 'stagehand-native'; }),
+  ]);
+  const config = await readState(configFile);
+  assert.equal(config.timeoutMs, 1200);
+  assert.equal(config.browserProviders.length, 2);
+  assert.equal(config.browserProviders[0].transport, 'stagehand-native');
+  assert.equal(config.browserProviders[1].name, registration.provider.name);
+  assert.equal(config.browserProviders[1].default, false);
+});
+
+test('failed endpoint publication disconnects for a fresh hello with the durable credential', { timeout: 12000 }, async t => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'aap-native-publish-'));
+  const configFile = path.join(dir, 'local.json');
+  const env = { ...process.env, HOME: dir, USERPROFILE: dir, LOCALAPPDATA: dir, APPDATA: dir, XDG_CONFIG_HOME: path.join(dir, '.config'), AAP_DATA_DIR: dir, AAP_STAGEHAND_HEADLESS_PROVIDER: '' };
+  await writeState(configFile, { browserProviders: [] });
+  const instance = randomUUID(), token = randomBytes(32).toString('hex');
+  const files = nativeFiles(configFile, 'chrome-' + instance.replaceAll('-', ''));
+  await mkdir(files.endpoint);
+  const first = startTestNativeHost(configFile, env);
+  t.after(async () => { first.close(); await rm(dir, { recursive: true, force: true }); });
+  first.send({ type: 'hello', instance });
+  assert.equal((await first.next()).canApproveCurrent, true);
+  const closed = once(first.child, 'close');
+  first.send({ type: 'approve_current', instance, token });
+  await closed;
+  assert.equal((await readState(files.pairing)).instance, instance);
+  await rm(files.endpoint, { recursive: true });
+  const retry = startTestNativeHost(configFile, env);
+  try {
+    retry.send({ type: 'hello', instance, token });
+    assert.equal((await retry.next()).canUnpair, true);
+    assert.equal((await readState(configFile)).browserProviders.length, 1);
+    assert.equal((await readState(files.endpoint)).instance, instance);
+  } finally {
+    retry.close();
+  }
 });

@@ -94,7 +94,7 @@ async function boot(harness, clock) {
     chrome: harness.chrome,
     setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout,
     setInterval: () => 0, clearInterval: () => {},
-    TextEncoder, btoa, crypto: globalThis.crypto,
+    TextEncoder, btoa, crypto: globalThis.crypto, Date: harness.Date ?? Date,
   });
 }
 
@@ -205,4 +205,46 @@ test('重连出的新端口仍然能接收并处理 request', async () => {
   assert.ok(port, '应有新端口');
   // 新端口上必须重新挂了 request 监听；否则断连恢复后所有命令仍然没人应答
   assert.ok(port.listeners.message.length > 0, '新端口没有注册消息监听器');
+});
+
+test('first connection enrolls once, retries pending enrollment and respects revoked or established bindings', async () => {
+  for (const current of [{}, { pendingPair: true, token: 'a'.repeat(64) }, { autoPairDisabled: true }, { token: 'b'.repeat(64) }]) {
+    const harness = createHarness();
+    let now = 100;
+    harness.Date = { now: () => now };
+    const data = { identity: { instance: crypto.randomUUID(), ...current } };
+    harness.chrome.storage.local = {
+      get: async key => ({ [key]: data[key] }),
+      set: async patch => Object.assign(data, patch),
+    };
+    const connect = await boot(harness, createClock());
+    void connect();
+    const sent = [];
+    const port = harness.ports.at(-1);
+    port.postMessage = message => sent.push(message);
+    await new Promise(r => setImmediate(r));
+    const emit = status => port.listeners.message.forEach(fn => fn({ type: 'status', ...status }));
+    emit({ canApproveCurrent: true });
+    emit({ canApproveCurrent: true });
+    await new Promise(r => setImmediate(r));
+    const requests = sent.filter(m => m.type === 'approve_current');
+    if (current.autoPairDisabled || (current.token && !current.pendingPair)) {
+      assert.equal(requests.length, 0);
+      continue;
+    }
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0].instance, data.identity.instance);
+    assert.match(requests[0].token, /^[a-f0-9]{64}$/);
+    assert.equal(requests[0].token, current.token ?? data.identity.token);
+    assert.equal(requests[0].profileMarker, data.profileMarker);
+    emit({ message: 'Lease unavailable' });
+    now += 30_000;
+    emit({ canApproveCurrent: true });
+    await new Promise(r => setImmediate(r));
+    assert.equal(sent.filter(m => m.type === 'approve_current').length, 2);
+    assert.equal(sent.at(-1).token, requests[0].token);
+    emit({ canUnpair: true });
+    await new Promise(r => setImmediate(r));
+    assert.equal(data.identity.pendingPair, undefined);
+  }
 });

@@ -64,7 +64,7 @@ test('AAP Browser Use anonymous browser MCP end to end', { timeout: 240_000 }, a
     await rm(dir, { recursive: true, force: true, maxRetries: 4, retryDelay: 150 });
     assert.deepEqual(fixture.errors, [], fixture.errors.join('\n'));
   });
-  const profileEnv = { HOME: dir, USERPROFILE: dir, LOCALAPPDATA: dir };
+  const profileEnv = { HOME: dir, USERPROFILE: dir, LOCALAPPDATA: dir, APPDATA: dir, XDG_CONFIG_HOME: path.join(dir, '.config') };
   const [chromeState] = chromeLocalStatePaths(process.platform, dir, profileEnv);
   await mkdir(path.dirname(chromeState), { recursive: true });
   await writeFile(chromeState, JSON.stringify({ profile: { info_cache: {

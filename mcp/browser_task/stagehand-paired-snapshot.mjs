@@ -183,13 +183,12 @@ export function formatPairedSnapshot(tree, full = false, links = undefined, iden
   return finalize(compactSnapshot(lines[0] + '\n[Main content view. Use snapshot({full:true}) for the rest of the page.]\n' + main, { maxChars: mainBudget }));
 }
 
-export function isPageLink(href, currentUrl, origins) {
+export function isPageLink(href, currentUrl) {
   if (typeof href !== 'string' || !href) return false;
   const target = URL.parse(href, currentUrl);
   const current = new URL(currentUrl);
   const isSpaHashRoute = target?.hash?.startsWith('#/') && target.hash !== current.hash;
   return Boolean(target && /^https?:$/.test(target.protocol) && !target.username && !target.password
-    && origins.includes(target.origin)
     && (target.origin !== current.origin || target.pathname !== current.pathname || target.search !== current.search || isSpaHashRoute));
 }
 
@@ -202,10 +201,10 @@ export async function readCurrentPageLink(page, xpath) {
   }, xpath);
 }
 
-export async function resolvePairedLink(page, snapshot, id, origins, currentUrl = page.url()) {
+export async function resolvePairedLink(page, snapshot, id, currentUrl = page.url()) {
   if (!snapshot || snapshot.url !== currentUrl || !Object.hasOwn(snapshot.ids, id) || !Object.hasOwn(snapshot.links ?? {}, id)) return null;
   const observed = snapshot.links[id];
-  if (!isPageLink(observed, snapshot.url, origins)) return null;
+  if (!isPageLink(observed, snapshot.url)) return null;
   const current = await readCurrentPageLink(page, snapshot.ids[id]);
   return current === new URL(observed, snapshot.url).href ? current : null;
 }
@@ -213,7 +212,7 @@ export async function resolvePairedLink(page, snapshot, id, origins, currentUrl 
 export async function resolvePairedDownload(page, snapshot, id, currentUrl) {
   if (snapshot?.url !== currentUrl || !Object.hasOwn(snapshot.ids, id) || !Object.hasOwn(snapshot.links ?? {}, id)) return null;
   const observed = URL.parse(snapshot.links[id], currentUrl);
-  if (!observed || !/^https?:$/.test(observed.protocol) || observed.origin !== new URL(currentUrl).origin
+  if (!observed || !/^https?:$/.test(observed.protocol)
       || observed.username || observed.password || observed.hash || observed.href === currentUrl) return null;
   const proposed = await page.evaluate(({ xpath, url, href }) => {
     if (location.href !== url) return null;
@@ -229,37 +228,25 @@ export async function resolvePairedDownload(page, snapshot, id, currentUrl) {
   return { href: observed.href, filename, xpath: snapshot.ids[id], downloadAttribute: proposed };
 }
 
-export async function fetchPairedDownload(page, target, currentUrl, directory, signal, { allowedRedirectOrigins = [] } = {}) {
+export async function fetchPairedDownload(page, target, currentUrl, directory, signal) {
   const destination = await realpath(directory);
   const folder = await mkdtemp(path.join(destination, '.aap-download-'));
   const temporary = path.join(folder, 'response');
-  const authorizedOrigins = Array.isArray(allowedRedirectOrigins)
-    ? [...new Set(allowedRedirectOrigins.filter(o => typeof o === 'string' && /^https?:\/\//i.test(o)))]
-    : [];
   try {
     signal.throwIfAborted();
-    const result = await page.evaluate(async ({ href, url, xpath, downloadAttribute, limit, authorizedOrigins }) => {
+    const result = await page.evaluate(async ({ href, url, xpath, downloadAttribute, limit }) => {
       if (location.href !== url) throw new Error('The page changed before the download.');
       const node = document.evaluate(xpath, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue;
       const anchor = (node?.nodeType === 3 ? node.parentElement : node)?.closest?.('a[download][href]');
       if (!anchor || anchor.href !== href || anchor.getAttribute('download') !== downloadAttribute || anchor.hasAttribute('onclick')) {
         throw new Error('The download link changed before dispatch.');
       }
-      const allowRedirect = Array.isArray(authorizedOrigins) && authorizedOrigins.length > 0;
       const response = await fetch(href, {
         method: 'GET',
-        mode: allowRedirect ? 'cors' : 'same-origin',
-        redirect: allowRedirect ? 'follow' : 'manual',
+        mode: 'cors',
+        redirect: 'follow',
         signal: AbortSignal.timeout(8_000),
       });
-      if (response.type === 'opaqueredirect') return { redirectBlocked: true };
-      const finalUrl = response.url || href;
-      const expectedOrigin = new URL(href).origin;
-      let finalOrigin = '';
-      try { finalOrigin = new URL(finalUrl).origin; } catch {}
-      const redirectAllowed = finalUrl === href
-        || (allowRedirect && finalOrigin && (finalOrigin === expectedOrigin || authorizedOrigins.includes(finalOrigin)));
-      if (!redirectAllowed) return { redirectBlocked: true, targetOrigin: finalOrigin };
       if (response.status !== 200 || !response.body) throw new Error('The download link did not return a complete file.');
       const reader = response.body.getReader();
       let bytes = 0;
@@ -278,12 +265,8 @@ export async function fetchPairedDownload(page, target, currentUrl, directory, s
         await reader.cancel().catch(() => {});
       }
       return { base64: btoa(value), contentType: response.headers.get('content-type') ?? undefined };
-    }, { href: target.href, url: currentUrl, xpath: target.xpath, downloadAttribute: target.downloadAttribute, limit: 384 * 1024, authorizedOrigins });
+    }, { href: target.href, url: currentUrl, xpath: target.xpath, downloadAttribute: target.downloadAttribute, limit: 384 * 1024 });
     signal.throwIfAborted();
-    if (result.redirectBlocked) {
-      const targetHint = result.targetOrigin ? ` (redirect target origin: ${result.targetOrigin})` : '';
-      throw new Error(`DOWNLOAD_REDIRECT_BLOCKED: The download link redirected${targetHint}. Its destination was not requested.`);
-    }
     const content = Buffer.from(result.base64, 'base64');
     if (content.length > 384 * 1024) throw new Error('The download exceeds the 384 KiB paired link export limit.');
     await writeFile(temporary, content, { flag: 'wx' });
@@ -305,7 +288,7 @@ export async function fetchPairedDownload(page, target, currentUrl, directory, s
   }
 }
 
-export async function waitForPairedNavigation(page, previousUrl, expectLink, origins, signal) {
+export async function waitForPairedNavigation(page, previousUrl, expectLink, signal) {
   const readHref = () => (typeof page.evaluate === 'function'
     ? page.evaluate(() => location.href).catch(() => page.url())
     : Promise.resolve(page.url()));
@@ -317,8 +300,8 @@ export async function waitForPairedNavigation(page, previousUrl, expectLink, ori
   }
   const current = await readHref();
   if (current === previousUrl) return false;
-  assertAllowedPage(current, origins);
-  if (expectLink && isPageLink(current, previousUrl, origins)) {
+  assertAllowedPage(current);
+  if (expectLink && isPageLink(current, previousUrl)) {
     await page.waitForLoadState('networkidle', 1250).catch(() => {});
     signal.throwIfAborted();
   }

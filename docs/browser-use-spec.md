@@ -28,8 +28,11 @@
 截图调用保存 PNG 后，即使预览采集失败或超过内联上限，也会返回已保存路径和 `previewUnavailable: true`。模型只获取大小受限的内联预览。
 
 ### 3. 只读与有副作用操作明确分离
+
+浏览器和桌面共用的内置支付与删除规则会区分查看控件和执行操作。单纯查看“确认支付”按钮不会单独触发审批。实际点击高危控件、复合操作及自定义策略仍按原规则检查，批量操作保留全部步骤的风险信息。
+
 - **只读模式（`mode: "readonly"` 或只读并发副本）**：拦截写动作与非 GET/HEAD 网络请求，防止误点触发业务副作用，并天然支持多副本并行验证（`race` / `verify` / `auto`）。
-- **交互/写模式（`mode: "interactive"` / `auto`）**：派发前执行元素身份防漂移校验与 DOM 高危控件点位守卫（命中 `policy_rules` 且未获点位授权时 0 派发停机、附带高亮截图与精确 `grantScope` 签发 `point_action_guard` 票据）；`dryRun: true` 写预演签发绑定 `method + origin + pathname + 业务键 + 去噪声业务值摘要 + maxCount` 的点位能力票据，用户明确授权后重入自动挂载 CDP 点位白名单写锁（仅放行授权点位，越界/改载荷/超次重放自动 403 `SCOPE_VIOLATION_BLOCKED` 熔断）；跨源跳转支持签发仅限本次任务的 `allowExtraOrigins` 单点放行而不污染全局配置；声明 `operation: { id, statusUrl }` 的受保护业务写强制单步派发、意图落盘、权威只读对账与跨重启锁保护。
+- **交互/写模式（`mode: "interactive"` / `auto`）**：派发前执行元素身份防漂移校验与 DOM 高危控件点位守卫（命中 `policy_rules` 且未获点位授权时 0 派发停机、附带高亮截图与精确 `grantScope` 签发 `point_action_guard` 票据）；`dryRun: true` 写预演签发绑定 `method + origin + pathname + 业务键 + 去噪声业务值摘要 + maxCount` 的点位能力票据，用户明确授权后重入自动挂载 CDP 点位白名单写锁（仅放行授权点位，越界/改载荷/超次重放自动 403 `SCOPE_VIOLATION_BLOCKED` 熔断）；HTTP(S) 页面、跨域跳转和下载均不依赖域名名单，浏览器 CORS、敏感请求头范围和已审批写入范围仍有效；声明 `operation: { id, statusUrl }` 的受保护业务写强制单步派发、意图落盘、权威只读对账与跨重启锁保护。
 
 配对 Chrome 任务指定 `downloadDir` 时，扩展通过 `chrome.downloads` 追踪任务触发的原生下载并在完成后由 Native Host 原子搬运至目标 `downloadDir`（不覆盖已有文件），同时 AAP 核验该目录生成新文件；无法确认时报告 `DOWNLOAD_ARTIFACT_UNVERIFIED`。若此前的操作需要对账，下载原因随 `RECONCILIATION_REQUIRED` 的 `deliveryError` 返回。
 
