@@ -22,6 +22,8 @@ aap mcp serve <名称>
 - `aap` 对应统一精简外骨骼入口 [mcp/hub.mjs](../mcp/hub.mjs)（10 核心工具 / `<5KB` Schema，浏览器统一暴露 L2 `browser_task` + `browser_headers`，保留桌面外骨骼与 `aap_recipe`/`aap_trace`/`aap_guide`/`aap_resume`，含 progress/cancel 透传与无状态 Elicitation，按需显式安装）。
 - `--all` 安装标准双肢体 `aap_browser_use` 与 `aap_computer_use`。
 - 通过 `aap_discover(topic="profiles")` 查看本机浏览器的 Profile。Firefox 和可读取的 Safari Profile 仅展示，标记为 `pairingSupported: false`。`discoveredProfiles` 列出尚未关联的目录，`providers` 列出配对与在线状态。首次连接多 Profile Native Host 时扩展自动注册，使用返回的 `explicitOnly` Provider 名称调用。新连接不会替代默认账号，取消授权后不会自动重绑。HTTP(S) 访问、跳转和下载不再按域名过滤，旧 `origins` 配置不参与选账号或授权。
+- 扩展新建 Header Profile 时首个键默认为 `x-tt-env`。「导入 / 导出」支持粘贴或读取文本文件。导入自动识别 K-V、cURL、普通 JSON 对象、Profile JSON 和 `lanePresets`。单个配置可勾选后追加或新建，多套可合并或覆盖。导出默认 K-V，可切换 cURL 或 JSON 后复制或下载。只有 JSON 可保留名称、停用项及多套配置。
+- Hub 使用 `browser_headers(op="import", name="demo", params={input: text})`。普通请求头按名称追加或新建，未指定名称时新建。多套配置省略 `name`，默认按 Profile 名合并，显式传 `params={input: text, strategy: "replace"}` 才覆盖全部。导出用 `browser_headers(op="export", name="demo", params={format: "kv"})`，返回 `text`。支持 `kv|curl|json`，默认仅当前 Profile，全部配置使用 `params={format: "json", scope: "all"}`。独立 MCP 将 `params` 内字段直接传给工具。旧版 JSON、cURL 操作继续支持，所有导出默认脱敏，包括 `export_curl`。导入时跳过敏感头的 `<REDACTED>` 占位符，同名配置保留原有敏感值。通过单个 Profile 或包含敏感头的请求头列表新建配置时，扩展保留当前选择。
 - 所有注册默认经 [mcp/supervisor.mjs](../mcp/supervisor.mjs) 挂载，支持零断连热重载与坏版本自动回滚。
 - macOS 桌面权限从实际使用的 MCP 客户端发起引导并回验。操作步骤见 [macOS 桌面权限](computer-use-spec.md#macos-桌面权限)。
 

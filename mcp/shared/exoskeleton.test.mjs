@@ -315,6 +315,8 @@ test('aap hub exposes compact <=6KB tool surface, strips goto on browser recipe 
   assert.equal(toolNames.includes('browser_extract'), false);
   assert.equal(toolNames.includes('browser_batch'), false);
   assert.equal(toolNames.includes('browser_task'), true);
+  const headerOps = tools.find(t => t.name === 'browser_headers').inputSchema.properties.op.enum;
+  for (const op of ['import', 'export', 'import_json', 'export_json', 'import_curl', 'export_curl']) assert.ok(headerOps.includes(op));
   const schemaBytes = Buffer.byteLength(JSON.stringify(tools), 'utf8');
   assert.ok(schemaBytes < 5_000, `Expected compact Hub schema < 5KB, got ${schemaBytes}B`);
   const desktopBatchTool = tools.find(item => item.name === 'desktop_batch');
@@ -1714,6 +1716,11 @@ test('hub & hub-stdio P0/P1: fast-path guards, query-aware goto remap, desktop_i
   assert.equal(calls[0].args.provider, 'work');
   assert.equal(calls[0].args.name, 'staging-order');
   assert.equal(calls[0].args.headers[0].name, 'x-canary-env');
+
+  for (const [op, params] of [['import', { input: 'x-tt-env: ppe_demo' }], ['export', { format: 'kv' }]]) {
+    await hub.callTool('browser_headers', { op, provider: 'work', name: 'demo', params });
+    assert.deepEqual(calls.at(-1).args, { op, provider: 'work', name: 'demo', ...params });
+  }
 
   // 4f. Post-execution assertion failure on mutating recipe must NOT fall back to L2
   calls.length = 0;

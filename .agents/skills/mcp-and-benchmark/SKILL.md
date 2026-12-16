@@ -58,6 +58,7 @@ node mcp/computer_use/benchmarks/run.mjs --pass-k 3 --check-baseline
 
 ## 实机回归注意事项
 
+- Header 回归同时验证扩展「导入 / 导出」与 `browser_headers` 的 `import/export` 和旧操作。核对自动识别、开关、脱敏、同名覆盖、文件下载和错误输入不改配置。确认两个包都含 `stagehand-extension/header-io.mjs`。
 - 自动配对回归使用隔离的测试配置与已启用 AAP 扩展的浏览器，检查首次连接、重启、撤销后不重绑、同名目录和并发登记。用两个本地 HTTP 站点验证跨站点击和结果回读。仍需覆盖实际高危操作审批和请求头隔离。
 
 
