@@ -24,6 +24,7 @@ import {
   HUB_PROTOCOL_VERSION as PROTOCOL_VERSION,
   parseStructuredPayload,
   runHubElicitationFlow,
+  tryBrowserDirectFastPath,
   tryBrowserRecipeFastPath,
 } from './shared/hub-stdio.mjs';
 import {
@@ -55,7 +56,7 @@ export const HUB_TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {
-        topic: { type: 'string', enum: ['recipes', 'policies', 'profiles', 'tabs', 'windows', 'browser.session', 'browser.mock', 'browser.lane', 'browser.video', 'browser.visual', 'browser.dry_run', 'browser.recipe', 'desktop.advanced', 'pulse.speed', 'input.voice'] },
+        topic: { type: 'string', enum: ['recipes', 'policies', 'profiles', 'tabs', 'windows', 'browser.session', 'browser.mock', 'browser.lane', 'browser.video', 'browser.visual', 'browser.dry_run', 'browser.recipe', 'browser.fast_path', 'desktop.advanced', 'pulse.speed', 'input.voice'] },
         domain: { type: 'string', enum: ['browser', 'desktop'] },
         provider: { type: 'string' },
         origin: { type: 'string' },
@@ -465,7 +466,7 @@ export function createAapHub({
         ...(extraAuth?.operationId || operationId ? { operationId: extraAuth?.operationId || operationId } : {}),
         ...(extraAuth?.approvalId || approvalId ? { approvalId: extraAuth?.approvalId || approvalId } : {}),
         ...(stopOnError !== undefined ? { stopOnError } : {}),
-      }, ctx);
+      }, loadedRecipe ? { ...ctx, traceCtx: { ...(ctx.traceCtx || {}), recipeName: loadedRecipe.name } } : ctx);
 
       let res = await dispatch();
       res = await maybeConfirmViaElicitation(res, auth => dispatch(auth), ctx.hubTrace);
@@ -506,6 +507,15 @@ export function createAapHub({
       const domain = name === 'browser_task' ? 'browser' : 'desktop';
       const { goal, startUrl, attachTab, sessionId, keepSession, sessionTtlMs, provider, mode, targetApp, readOnly, operationId, approvalId, dryRun, advanced } = args;
       let recipeFallback = null;
+      if (domain === 'browser' && advanced) {
+        const directFastPath = await tryBrowserDirectFastPath({
+          args,
+          invokeDownstream,
+          maybeConfirmViaElicitation,
+          ctx,
+        });
+        if (directFastPath?.response) return directFastPath.response;
+      }
       if (domain === 'browser' && advanced && (advanced.recipe || advanced.useRecipe)) {
         const fastPath = await tryBrowserRecipeFastPath({
           args,
@@ -523,7 +533,7 @@ export function createAapHub({
       }
       const requestedTimeout = advanced?.timeoutMs;
       const cleanAdvanced = advanced
-        ? Object.fromEntries(Object.entries(advanced).filter(([k]) => !['recipe', 'recipeParams', 'useRecipe', 'fallbackToL2'].includes(k)))
+        ? Object.fromEntries(Object.entries(advanced).filter(([k]) => !['recipe', 'recipeParams', 'useRecipe', 'fallbackToL2', 'steps', 'inspect', 'screenshotOnly', 'extract'].includes(k)))
         : undefined;
       const effAttachTab = attachTab ?? cleanAdvanced?.attachTab;
       const effSessionId = sessionId ?? cleanAdvanced?.sessionId;

@@ -23,10 +23,11 @@ function readBinaryStamp(command) {
  * - 全程设置 windowsHide: true，遵守 AAP 跨平台隐藏链约束。
  */
 export class HelperClient {
-  constructor(launchSpec, { requestTimeoutMs = 20_000, forceKillDelayMs = 600 } = {}) {
+  constructor(launchSpec, { requestTimeoutMs = 20_000, forceKillDelayMs = 600, env = process.env } = {}) {
     this.launchSpec = launchSpec;
     this.requestTimeoutMs = requestTimeoutMs;
     this.forceKillDelayMs = forceKillDelayMs;
+    this.env = env;
     this.child = null;
     this.rl = null;
     this.binaryStamp = null;
@@ -52,7 +53,11 @@ export class HelperClient {
       try { listener(entry); } catch {}
     }
     if (persistRuntime) {
-      void appendRuntimeEvent({ component: 'desktop_helper', ...entry });
+      // 单测在 NODE_TEST_CONTEXT 下未显式隔离 AAP_DATA_DIR 时，绝不污染宿主机真实 runtime/events.jsonl
+      const inUnisolatedTest = Boolean(process.env.NODE_TEST_CONTEXT) && !this.env?.AAP_DATA_DIR?.trim();
+      if (!inUnisolatedTest) {
+        void appendRuntimeEvent({ component: 'desktop_helper', ...entry }, { env: this.env });
+      }
     }
   }
 

@@ -392,7 +392,7 @@ export async function callAnthropicMessages({
   thinking = { type: 'disabled' },
   outputConfig,
   signal,
-  headerTimeoutMs = 35_000,
+  headerTimeoutMs,
   firstEventTimeoutMs = 35_000,
   idleTimeoutMs = 30_000,
   maxRetries = 2,
@@ -417,11 +417,14 @@ export async function callAnthropicMessages({
   const reqFn = isHttps ? httpsRequest : httpRequest;
   const agent = getSharedAgent(isHttps);
 
+  const effectiveHeaderTimeoutMs = headerTimeoutMs ?? (thinking?.type === 'disabled' ? 20_000 : 35_000);
   const attemptOnce = ({ freshConnection = false } = {}) => new Promise((resolve, reject) => {
     if (signal?.aborted) {
       reject(signal.reason ?? new Error('Request aborted.'));
       return;
     }
+    const reqStarted = performance.now();
+    let ttfbMs = null;
     let settled = false;
     let headerTimer;
     let firstEventTimer;
@@ -528,7 +531,7 @@ export async function callAnthropicMessages({
               applyUsageFields(normalizedUsage, parsed.usage);
               parsed.usage = { ...parsed.usage, ...normalizedUsage };
             }
-            finishOk({ status, body: parsed });
+            finishOk({ status, body: parsed, ttfbMs: ttfbMs ?? Math.round(performance.now() - reqStarted) });
           } catch (err) {
             finishErr(Object.assign(new Error(`Invalid JSON from model gateway: ${err.message}`), { retryable: true }));
           }
@@ -544,6 +547,7 @@ export async function callAnthropicMessages({
 
       const acc = createAnthropicSseAccumulator({
         onEvent: () => {
+          if (ttfbMs === null) ttfbMs = Math.round(performance.now() - reqStarted);
           clearTimeout(firstEventTimer);
           onProgress?.();
         },
@@ -607,7 +611,7 @@ export async function callAnthropicMessages({
             finishErr(err);
             return;
           }
-          finishOk({ status, body });
+          finishOk({ status, body, ttfbMs: ttfbMs ?? Math.round(performance.now() - reqStarted) });
         } catch (err) {
           finishErr(err);
         }
@@ -621,11 +625,11 @@ export async function callAnthropicMessages({
     });
 
     headerTimer = setTimeout(() => {
-      req.destroy(Object.assign(new Error(`Model gateway header timeout after ${headerTimeoutMs}ms`), {
+      req.destroy(Object.assign(new Error(`Model gateway header timeout after ${effectiveHeaderTimeoutMs}ms`), {
         code: 'UPSTREAM_HEADER_TIMEOUT',
         retryable: true,
       }));
-    }, headerTimeoutMs);
+    }, effectiveHeaderTimeoutMs);
     headerTimer.unref?.();
 
     req.on('error', finishErr);
@@ -636,7 +640,8 @@ export async function callAnthropicMessages({
   let lastErr;
   for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
     try {
-      return await attemptOnce({ freshConnection: attempt > 0 });
+      const out = await attemptOnce({ freshConnection: attempt > 0 });
+      return { ...out, attempts: attempt + 1 };
     } catch (err) {
       lastErr = err;
       const errCode = typeof err?.code === 'string' ? err.code : '';

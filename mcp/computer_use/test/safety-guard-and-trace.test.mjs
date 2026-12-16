@@ -270,7 +270,10 @@ rl.on('line', line => {
 setInterval(() => {}, 10_000);
 `, 'utf8');
 
-  const client = new HelperClient({ command: process.execPath, args: [stubbornScript] }, { requestTimeoutMs: 5_000, forceKillDelayMs: 80 });
+  const client = new HelperClient(
+    { command: process.execPath, args: [stubbornScript] },
+    { requestTimeoutMs: 5_000, forceKillDelayMs: 80, env: { ...process.env, AAP_DATA_DIR: dir } },
+  );
   try {
     const p1 = await client.call('ping');
     assert.equal(p1.pong, true);
@@ -390,4 +393,57 @@ test('Wave 3 corner-case audit: background=false auto-focuses targetApp before p
   for (const winOnly of ['drag_path', 'mouse_move_relative', 'key_hold', 'show_desktop']) {
     assert.equal(seenToolNames.includes(winOnly), false, `macOS tool list must exclude Windows-only tool ${winOnly}`);
   }
+});
+
+test('Top-10 #9A/#10C: loadComputerConfig falls back to browser_task/local.json when unconfigured & HelperClient suppresses unisolated test runtime logs', async t => {
+  const { mkdir, stat } = await import('node:fs/promises');
+  const dir = await mkdtemp(path.join(tmpdir(), 'aap-cu-fallback-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const browserDir = path.join(dir, 'mcp', 'browser_task');
+  const computerDir = path.join(dir, 'mcp', 'computer_use');
+  await mkdir(browserDir, { recursive: true });
+  await writeFile(path.join(browserDir, 'local.json'), JSON.stringify({
+    schemaVersion: 1,
+    gatewayUrl: 'https://gw.fallback.test/v1/messages',
+    model: 'browser-shared-model',
+    credentialSettings: '/tmp/shared-creds.json',
+    fastModel: 'fast-shared-model',
+  }), 'utf8');
+
+  // 1) computer_use/local.json absent -> inherits shared L2 gateway/model/credential from browser_task/local.json
+  const inherited = await loadComputerConfig({ AAP_DATA_DIR: dir });
+  assert.equal(inherited.gatewayConfigSource, 'browser_fallback');
+  assert.equal(inherited.gatewayUrl, 'https://gw.fallback.test/v1/messages');
+  assert.equal(inherited.model, 'browser-shared-model');
+  assert.equal(inherited.credentialSettings, '/tmp/shared-creds.json');
+  assert.equal(inherited.fastModel, 'fast-shared-model');
+
+  // 2) computer_use/local.json overrides model while inheriting missing credentialSettings
+  await mkdir(computerDir, { recursive: true });
+  await writeFile(path.join(computerDir, 'local.json'), JSON.stringify({
+    schemaVersion: 1,
+    model: 'desktop-custom-model',
+  }), 'utf8');
+  const merged = await loadComputerConfig({ AAP_DATA_DIR: dir });
+  assert.equal(merged.gatewayConfigSource, 'computer_local+browser_fallback');
+  assert.equal(merged.model, 'desktop-custom-model');
+  assert.equal(merged.credentialSettings, '/tmp/shared-creds.json');
+
+  // 3) Explicit AAP_COMPUTER_USE_CONFIG stays strictly isolated (does not inherit browser_task/local.json)
+  const isolatedPath = path.join(dir, 'isolated.json');
+  await writeFile(isolatedPath, JSON.stringify({ schemaVersion: 1 }), 'utf8');
+  const isolated = await loadComputerConfig({ AAP_DATA_DIR: dir, AAP_COMPUTER_USE_CONFIG: isolatedPath });
+  assert.equal(isolated.gatewayConfigSource, 'computer_local');
+  assert.equal(isolated.credentialSettings, undefined);
+
+  // 4) #10C HelperClient under NODE_TEST_CONTEXT without AAP_DATA_DIR must NOT write to real runtime/events.jsonl
+  const { resolveRuntimeEventsPath } = await import('../../shared/aap-paths.mjs');
+  const realEventsPath = resolveRuntimeEventsPath(process.env);
+  const beforeSize = await stat(realEventsPath).then(s => s.size).catch(() => -1);
+  const isolatedClient = new HelperClient({ command: process.execPath, args: ['-e', 'process.exit(0)'] }, { env: {} });
+  isolatedClient.emitDiagnostic({ kind: 'helper_restarted', reason: 'TEST_NO_POLLUTE' }, { persistRuntime: true });
+  await new Promise(r => setTimeout(r, 60));
+  const afterSize = await stat(realEventsPath).then(s => s.size).catch(() => -1);
+  assert.equal(afterSize, beforeSize, 'unisolated test HelperClient must not pollute host runtime/events.jsonl');
 });

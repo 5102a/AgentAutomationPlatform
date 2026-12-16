@@ -838,9 +838,10 @@ test('connectStagehandNative reuses pre-warmed about:blank standby tabs cleanly 
   const token = randomBytes(32).toString('hex');
   let nextTaskSeq = 0;
   let openCount = 0;
+  let shieldOpenCount = 0;
   const closedTasks = [];
 
-  const server = createServer((req, res) => {
+  const server = createServer(async (req, res) => {
     const auth = req.headers.authorization;
     if (auth !== `Bearer ${token}`) {
       res.writeHead(404).end();
@@ -848,11 +849,14 @@ test('connectStagehandNative reuses pre-warmed about:blank standby tabs cleanly 
     }
     if (req.url === '/ready') {
       res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ instance }));
+      res.end(JSON.stringify({ instance, mockRoutes: true }));
       return;
     }
     if (req.method === 'POST' && req.url === '/tasks') {
+      const rawBody = await new Response(req).text().catch(() => '');
+      const parsedBody = rawBody ? JSON.parse(rawBody) : {};
       openCount += 1;
+      if (Array.isArray(parsedBody?.mockRoutes) && parsedBody.mockRoutes.length > 0) shieldOpenCount += 1;
       nextTaskSeq += 1;
       const id = `00000000-0000-4000-8000-${String(nextTaskSeq).padStart(12, '0')}`;
       const key = randomBytes(32).toString('hex');
@@ -894,9 +898,25 @@ test('connectStagehandNative reuses pre-warmed about:blank standby tabs cleanly 
   const sFg = await clientMod.connectStagehandNative({ ...baseCfg, foreground: true });
   assert.ok(sFg.page);
 
+  // #7 standbyProfile='readonly-shield' warms & hits an isolated standby pool with shield mockRoutes
+  const shieldCfg = {
+    ...baseCfg,
+    standbyProfile: 'readonly-shield',
+    mockRoutes: [{ urlPattern: '*', method: 'POST', status: 403, stage: 'request' }],
+  };
+  const sh1 = await clientMod.connectStagehandNative(shieldCfg);
+  assert.equal(shieldOpenCount, 1);
+  for (let i = 0; i < 40 && shieldOpenCount < 2; i++) await new Promise(r => setTimeout(r, 25));
+  assert.equal(shieldOpenCount, 2, 'readonly-shield profile must pre-warm its own standby tab with mockRoutes');
+  const sh2 = await clientMod.connectStagehandNative(shieldCfg);
+  assert.equal(sh2.page.url(), 'about:blank');
+  assert.equal(shieldOpenCount, 2, 'second readonly-shield connect must immediately consume its isolated standby tab');
+
   await s1.finish(false);
   await s2.finish(false);
   await sFg.finish(false);
+  await sh1.finish(false);
+  await sh2.finish(false);
   for (let i = 0; i < 20; i++) await new Promise(r => setTimeout(r, 20));
   await clientMod.closeStandbyNativeTabs({ permanent: true });
   assert.ok(closedTasks.length >= 3, 'closeStandbyNativeTabs should close unused standby tabs cleanly');

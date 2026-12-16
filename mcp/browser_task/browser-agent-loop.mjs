@@ -95,6 +95,34 @@ export function detectLoopStagnation({ recentCallSigs = [], recentStateHashes = 
   return null;
 }
 
+const CONCISE_ACK_RE = /^(?:ok|okay|done|completed|captured|saved|verified|success|已完成|已截图|截图已完成|已保存|确认|好的|没问题)[.。!！]*$/i;
+
+/**
+ * 在纯只读/单步截图观测完成后，若模型输出简短纯文本确认（如 "OK"）而漏包终态 JSON，
+ * 直接在本地合成合法终态 JSON，省去一整轮无意义的 Turn-3 JSON 修复大模型往返（实测占 29.8% 任务）。
+ * 含写动作或草稿/否定措辞时严格返回 null，保留原 JSON 补推逻辑。
+ */
+export function tryCoerceConcisePlainFinalText({ finalText, executedTools, lastObservedUrl, hasMutated = false } = {}) {
+  if (hasMutated || !executedTools || executedTools.size === 0) return null;
+  const trimmed = typeof finalText === 'string' ? finalText.trim() : '';
+  if (!trimmed || trimmed.length > 80 || trimmed.includes('\n')) return null;
+  if (!CONCISE_ACK_RE.test(trimmed)) return null;
+  return JSON.stringify({
+    completed: true,
+    answer: trimmed,
+    sources: lastObservedUrl ? [lastObservedUrl] : [],
+  });
+}
+
+function extractUrlFromToolResultText(text) {
+  if (typeof text !== 'string' || !text) return '';
+  const urlLine = /\bURL:\s*(https?:\/\/[^\s"'<>]+)/.exec(text);
+  if (urlLine?.[1]) return urlLine[1];
+  const jsonUrl = /"url"\s*:\s*"(https?:\/\/[^"]+)"/.exec(text);
+  if (jsonUrl?.[1]) return jsonUrl[1];
+  return '';
+}
+
 /**
  * 折叠较早轮次的大体积 DOM 快照（含首轮注入的初始快照）与历史截图，
  * 只保留最近 N 份完整上下文，显著降低长程浏览器任务中后期的输入 Token 与模型 TTFT。
@@ -425,6 +453,9 @@ export async function runInProcessBrowserAgent({
     const messages = [{ role: 'user', content: initialContent }];
     const recentCallSigs = [];
     const recentStateHashes = [];
+    const executedTools = new Set();
+    let hasMutated = false;
+    let lastObservedUrl = extractUrlFromToolResultText(initialPrompt);
     let consecutiveErrorTurns = 0;
     const mode = progressMode(progressCheck);
     const progressTurn = mode ? progressCheck.turn : undefined;
@@ -546,6 +577,8 @@ export async function runInProcessBrowserAgent({
           thinkingEffort: thinkingCfg.effort,
           ...(escalatedRecovery ? { escalated: true } : {}),
           durationMs,
+          ...(typeof res.ttfbMs === 'number' ? { ttfbMs: res.ttfbMs } : {}),
+          ...(typeof res.attempts === 'number' && res.attempts > 1 ? { attempts: res.attempts } : {}),
           stopReason,
           inputTokens: inTok,
           outputTokens: outTok,
@@ -590,17 +623,38 @@ export async function runInProcessBrowserAgent({
           .map(block => block.text)
           .join('\n')
           .trim();
-        // 模型未调用工具但输出了纯推理/验算草稿（漏掉 {"completed":...} 终态 JSON 包装）时，
-        // 保留草稿上下文并轻推一轮仅输出终态 JSON，避免白白丢失已算出的正确结果。
-        if (finalText && !hasTerminalCompletedJson(finalText) && !jsonFinalizedOnce && turn + 1 < maxTurns) {
-          jsonFinalizedOnce = true;
-          snapshotStreak = 0;
-          previousSnapshot = undefined;
-          messages.push({
-            role: 'user',
-            content: 'Emit ONLY the final compact JSON object {"completed": boolean, "answer": ..., "sources": [...]} matching the task requirements, with no extra prose.',
+        // 模型未调用工具但输出了纯推理/验算草稿（漏掉 {"completed":...} 终态 JSON 包装）时：
+        // 若为纯只读/截图任务后的极简确认（如 "OK"），直接在本地封包省去整轮模型修复往返；
+        // 其余场景保留草稿上下文并轻推一轮仅输出终态 JSON，避免白白丢失已算出的正确结果。
+        if (finalText && !hasTerminalCompletedJson(finalText)) {
+          const coerced = tryCoerceConcisePlainFinalText({
+            finalText,
+            executedTools,
+            lastObservedUrl,
+            hasMutated,
           });
-          continue;
+          if (coerced) {
+            return {
+              subtype: 'success',
+              result: coerced,
+              usage: totalUsage,
+              turns: turn + 1,
+              models: [...models],
+              requests: modelRequests,
+              timings: summarizeTimings(),
+              localCoercedFinal: true,
+            };
+          }
+          if (!jsonFinalizedOnce && turn + 1 < maxTurns) {
+            jsonFinalizedOnce = true;
+            snapshotStreak = 0;
+            previousSnapshot = undefined;
+            messages.push({
+              role: 'user',
+              content: 'Emit ONLY the final compact JSON object {"completed": boolean, "answer": ..., "sources": [...]} matching the task requirements, with no extra prose.',
+            });
+            continue;
+          }
         }
         return {
           subtype: 'success',
@@ -667,7 +721,11 @@ export async function runInProcessBrowserAgent({
           callRes = { isError: true, content: [{ type: 'text', text: String(error?.message || error) }] };
         }
         const isError = Boolean(callRes?.isError);
-        if (!isError) turnAllErrors = false;
+        if (!isError) {
+          turnAllErrors = false;
+          executedTools.add(localName);
+          if (isMutatingCall) hasMutated = true;
+        }
         const localFinish = !isError && toolUses.length === 1 ? callRes?.structuredContent?.localFinish : null;
         await onToolResult?.(canonicalCall, isError);
         onProgress?.(true);
@@ -686,6 +744,8 @@ export async function runInProcessBrowserAgent({
         const callText = Array.isArray(callRes?.content)
           ? callRes.content.filter(c => c?.type === 'text' && typeof c.text === 'string').map(c => c.text).join('\n')
           : '';
+        const observedUrl = extractUrlFromToolResultText(callText);
+        if (observedUrl) lastObservedUrl = observedUrl;
         const earlyStopMatch = /\b(POST_ACTION_OBSERVATION_FAILED|RECONCILIATION_REQUIRED|POINT_APPROVAL_REQUIRED|USER_ACCESS_REQUIRED|TARGET_IDENTITY_CHANGED)\b|\[BATCH STOPPED EARLY:\s*([^\]]+)\]/.exec(callText);
         if (!stopTurnReason && earlyStopMatch) {
           stopTurnReason = earlyStopMatch[1] || earlyStopMatch[2] || 'early_stop';

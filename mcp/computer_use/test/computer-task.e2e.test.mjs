@@ -1409,3 +1409,105 @@ for await (const line of rl) {
     await rm(workDir, { recursive: true, force: true });
   }
 });
+
+test('Top-10 #9B: desktop_inspect & desktop_batch auto-resolve targetWindowId from targetApp and rebind on stale windowId', async () => {
+  const workDir = await mkdtemp(path.join(tmpdir(), 'aap-cu-rebind-'));
+  const helperScript = path.join(workDir, 'rebind-helper.mjs');
+  await writeFile(helperScript, `
+import readline from 'node:readline';
+let activeWinId = 501;
+let axCalls = 0;
+const rl = readline.createInterface({ input: process.stdin });
+for await (const line of rl) {
+  if (!line.trim()) continue;
+  const { id, method, params } = JSON.parse(line);
+  if (method === 'list_windows') {
+    process.stdout.write(JSON.stringify({ id, ok: true, result: {
+      platform: 'darwin',
+      displays: [{ id: 1, isMain: true, bounds: { x: 0, y: 0, width: 1280, height: 800 } }],
+      focusedApp: 'Calculator',
+      focusedWindowId: activeWinId,
+      windows: [{ windowId: activeWinId, pid: 101, appName: 'Calculator', title: 'Calculator', bounds: { x: 10, y: 10, width: 320, height: 420 }, focused: true, sensitive: false }],
+    } }) + '\\n');
+    continue;
+  }
+  if (method === 'accessibility_tree') {
+    if (params.windowId !== activeWinId) {
+      process.stdout.write(JSON.stringify({ id, ok: false, error: { code: 'WINDOW_NOT_FOUND', message: 'Stale window' } }) + '\\n');
+      continue;
+    }
+    process.stdout.write(JSON.stringify({ id, ok: true, result: {
+      pid: 101,
+      windowBounds: { x: 10, y: 10, width: 320, height: 420 },
+      elements: [{ id: 'e1', role: 'AXButton', title: '1', bounds: { x: 20, y: 20, width: 40, height: 40 } }],
+    } }) + '\\n');
+    continue;
+  }
+  if (method === 'perform_action') {
+    if (params.action === 'ax_press') {
+      axCalls += 1;
+      if (params.windowId === undefined) {
+        process.stdout.write(JSON.stringify({ id, ok: false, error: { code: 'NO_TARGET_WINDOW', message: 'Missing windowId' } }) + '\\n');
+        continue;
+      }
+      if (axCalls === 2 && params.windowId === 501) {
+        // Simulate window recreated with new ID 502 right before step 2 executes
+        activeWinId = 502;
+        process.stdout.write(JSON.stringify({ id, ok: false, error: { code: 'WINDOW_NOT_FOUND', message: 'Window handle 501 replaced by 502' } }) + '\\n');
+        continue;
+      }
+      if (params.windowId !== activeWinId) {
+        process.stdout.write(JSON.stringify({ id, ok: false, error: { code: 'WINDOW_NOT_FOUND', message: 'Wrong windowId' } }) + '\\n');
+        continue;
+      }
+      process.stdout.write(JSON.stringify({ id, ok: true, result: { ok: true, usedWindowId: params.windowId } }) + '\\n');
+      continue;
+    }
+    process.stdout.write(JSON.stringify({ id, ok: true, result: { ok: true } }) + '\\n');
+    continue;
+  }
+  process.stdout.write(JSON.stringify({ id, ok: true, result: {} }) + '\\n');
+}
+`, 'utf8');
+
+  const client = new Client({ name: 'cu-rebind-test', version: '1.0.0' });
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [path.resolve('mcp/computer_use/server.mjs')],
+    env: {
+      ...process.env,
+      AAP_DATA_DIR: workDir,
+      AAP_COMPUTER_USE_CONFIG: path.join(workDir, 'local.json'),
+      AAP_COMPUTER_HELPER_BIN: helperScript,
+    },
+  });
+  try {
+    await client.connect(transport);
+    // 1. desktop_inspect with stale windowId=999 + targetApp='Calculator' rebounds to 501
+    const insp = await client.callTool({
+      name: 'desktop_inspect',
+      arguments: { windowId: 999, targetApp: 'Calculator', includeAccessibility: true, includeScreenshot: false },
+    });
+    assert.equal(insp.isError, undefined);
+    assert.equal(insp.structuredContent.accessibility.elements[0].id, 'e1');
+
+    // 2. desktop_batch with targetApp='Calculator' (no targetWindowId) resolves 501 for step 1, then rebounds 501->502 mid-batch on step 2
+    const batch = await client.callTool({
+      name: 'desktop_batch',
+      arguments: {
+        targetApp: 'Calculator',
+        steps: [
+          { action: 'ax_press', elementId: 'e1' },
+          { action: 'ax_press', elementId: 'e1' },
+        ],
+      },
+    });
+    assert.equal(batch.isError, undefined);
+    assert.equal(batch.structuredContent.ok, true);
+    assert.equal(batch.structuredContent.receipts.length, 2);
+    assert.equal(batch.structuredContent.receipts[1].windowRebound, true);
+  } finally {
+    await client.close().catch(() => {});
+    await rm(workDir, { recursive: true, force: true });
+  }
+});

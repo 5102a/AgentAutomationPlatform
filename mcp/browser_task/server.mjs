@@ -1014,6 +1014,14 @@ async function runBrowserTask({ goal, startUrl, sessionId, keepSession, sessionT
     complexity: budget.complexity,
     highVisualFidelity: effectiveVisualFidelity === 'high',
   });
+  if (trace) {
+    trace.executionMetrics = {
+      ...(trace.executionMetrics || {}),
+      provider: selected?.name ?? 'isolated',
+      url: safeTraceUrl(startUrl),
+      model: modelProfile.model,
+    };
+  }
   const taskRoute = classifyTaskRoute({
     domain: 'browser',
     goal,
@@ -1128,19 +1136,35 @@ async function runBrowserTask({ goal, startUrl, sessionId, keepSession, sessionT
       elapsedMs: Math.round(performance.now() - started),
       message: 'Web Dry-Run intercepted real backend mutation(s) before they reached the server. Review interceptedRequests and grantScope with the user, confirm, then retry without dryRun passing operation.id and approvalId (execution will enforce an Authorized Write-Gate locked strictly to grantScope).',
     };
+    await trace?.record('policy_gate', {
+      blocked: true,
+      decision: 'require_approval',
+      code: 'APPROVAL_REQUIRED',
+      kind: 'dry_run_guard',
+      operationId: opId,
+      approvalId: ticket.approvalId,
+      interceptedCount: interceptedRequests.length,
+    }).catch(() => {});
     await trace?.record('task_completed', { browserActions: actions, dryRun: true, interceptedCount: interceptedRequests.length, elapsedMs: dryRunPayload.elapsedMs, tabCleanup: tabCleanup?.status }).catch(() => {});
     if (trace) {
+      const summary = trace.summarize?.(dryRunPayload.elapsedMs);
       await appendBrowserTraceIndex(recoveryRoot, {
         traceId: trace.id,
         ...traceMeta,
         tool: 'browser_task',
         workflowGoal: goal,
-        ok: true,
+        ok: false,
+        status: 'blocked',
+        stopReason: 'approval_required',
+        errorCode: 'APPROVAL_REQUIRED',
+        errorSummary: String(errorNote || dryRunPayload.message).slice(0, 180),
         elapsedMs: dryRunPayload.elapsedMs,
         provider: selected?.name ?? 'isolated',
+        model: modelProfile.model,
         url: safeTraceUrl(preflight?.url ?? startUrl),
-        ...(operation?.id ? { operationId: operation.id } : {}),
+        ...(operation?.id || opId ? { operationId: operation?.id || opId } : {}),
         browserActions: actions,
+        ...(summary ? { breakdownMs: summary.breakdownMs, tokens: summary.usage, anomalyTags: summary.anomalyTags } : {}),
       }).catch(() => {});
       trace.markIndexed?.();
     }
@@ -1455,15 +1479,20 @@ async function runBrowserTask({ goal, startUrl, sessionId, keepSession, sessionT
     for (const src of parsedOutput.sources) browserSources.add(src);
     blocked = parsedOutput.blocked;
     if (!blocked) {
-      const liveGate = browser.observedAccessGate?.();
+      const liveGate = (await browser.refreshAccessGate?.().catch(() => null)) ?? browser.observedAccessGate?.();
       if (liveGate && typeof liveGate.kind === 'string') {
         const answerText = typeof parsedOutput.answer === 'string'
           ? parsedOutput.answer
           : (parsedOutput.answer != null ? JSON.stringify(parsedOutput.answer) : '');
-        const handoffMentioned = parsedOutput.completed === false
-          || (parsedOutput.completed !== true
-            && /人工|接管|无法继续|中止|停止|验证身份|需要登录|需要.*(?:验证|密码|口令|MFA|OTP|SSO)|human|manual|cannot proceed|aborted|stopped|authentication required|verification required/i.test(answerText));
-        if (handoffMentioned) {
+        const explicitlyDeniesGate = /(?:未观察到|没有|无|并未|未发现|未见).{0,10}(?:登录|认证|验证|授权|口令|captcha|login|auth|sign[- ]?in)|no\s+(?:login|auth|sign[- ]?in|verification)\s+(?:prompt|page|gate|wall)/i.test(answerText);
+        const authCueInAnswer = /人工|接管|验证身份|需要登录|请登录|重新登录|重新授权|需要.*(?:验证|密码|口令|MFA|OTP|SSO)|human|manual|authentication required|verification required|sign[- ]?in required|login required|captcha/i.test(answerText);
+        const gateUrl = String(liveGate.url || [...browserSources].at(-1) || '');
+        const onAuthRoute = /\/(?:login|signin|sign-in|auth|sso|oauth|passport|verify|captcha)\b/i.test(gateUrl);
+        const gateConfirmed = !explicitlyDeniesGate && (
+          authCueInAnswer
+          || (parsedOutput.completed === false && (liveGate.inModal === true || onAuthRoute || liveGate.hasOtp === true || liveGate.hasCaptcha === true))
+        );
+        if (gateConfirmed) {
           blocked = liveGate.kind;
         }
       }

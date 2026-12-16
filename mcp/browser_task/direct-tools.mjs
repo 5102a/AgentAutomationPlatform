@@ -56,7 +56,7 @@ import { applyRecordingViewportDpr, normalizeRecordVideo } from './screencast-re
 import { assertAllowedPage, createCachedProviderProbe, selectReachableSession, selectSession } from './session-routing.mjs';
 import { connectStagehandNative, listNativeBrowserTabs, notifyNativeProviderHeaderSync, probeNativeProvider } from './stagehand-native-client.mjs';
 import { normalizeAttachTab, resolveAttachTabTarget } from './attach-tab.mjs';
-import { navigateWithHealing, STANDARD_PROBE } from './stagehand-navigation-heal.mjs';
+import { evaluateWithContextHeal, navigateWithHealing, STANDARD_PROBE } from './stagehand-navigation-heal.mjs';
 import { capturePairedScreenshot } from './stagehand-paired-browser.mjs';
 import { buildGrantScopeSummary, computeActionFingerprint, evaluatePolicyGate, openStateKernel, sanitizeReplayUrl } from '../shared/state-kernel.mjs';
 import { describeNativeProviders, listUnregisteredChromeProfiles, nativeFiles, readChromeProfileNames, readState } from './stagehand-native-state.mjs';
@@ -287,6 +287,7 @@ export function registerDirectBrowserTools({
     timeoutMs = 25_000,
     writeLeaseOrigin = null,
     shieldMode = null,
+    standbyProfile = undefined,
     requiresUnshieldedWrites = false,
     readOnly = false,
     traceStartFields = {},
@@ -563,6 +564,7 @@ export function registerDirectBrowserTools({
           ...(lane.lanePreset && { lanePreset: lane.lanePreset }),
           ...(lane.urlPrefixes && { laneUrlPrefixes: lane.urlPrefixes }),
           ...(normalizedMockRoutes && { mockRoutes: normalizedMockRoutes }),
+          ...(standbyProfile ? { standbyProfile } : {}),
           enableStandbyTab: process.env.AAP_BROWSER_STANDBY_TAB !== '0',
         }, { signal });
         nativeConnectMs = Math.round(performance.now() - tConn);
@@ -999,6 +1001,7 @@ export function registerDirectBrowserTools({
       mockRoutes: effectiveMockRoutes,
       readOnly: true,
       shieldMode: shieldEnabled ? 'readonly' : (Array.isArray(mockRoutes) && mockRoutes.length > 0 ? 'mock' : null),
+      standbyProfile: shieldEnabled && !(Array.isArray(mockRoutes) && mockRoutes.length > 0) ? 'readonly-shield' : undefined,
       viewport,
       colorScheme,
       foreground,
@@ -1020,10 +1023,10 @@ export function registerDirectBrowserTools({
         ...(viewport && { viewport }),
         ...(colorScheme && { colorScheme }),
       },
-      execute: async ({ session, selected, attachedTab, sessionReused, sessionRecovery, getSessionId, trace, traceCtx, started, nativeConnectMs, gotoMs, waitMs, closeSession }) => {
+      execute: async ({ session, selected, attachedTab, sessionReused, sessionRecovery, getSessionId, trace, traceCtx, started, nativeConnectMs, gotoMs, waitMs, closeSession, signal }) => {
         assertAllowedPage(session.page.url());
         const tEval = performance.now();
-        const extracted = await session.page.evaluate(({ entries: selList, limit, frameSel, pierce }) => {
+        const extracted = await evaluateWithContextHeal(session.page, ({ entries: selList, limit, frameSel, pierce }) => {
           const splitDeep = s => String(s || '').split(/\s*>>>\s*/).map(x => x.trim()).filter(Boolean);
           const queryAllDeep = (root, sel) => {
             const parts = splitDeep(sel);
@@ -1112,7 +1115,7 @@ export function registerDirectBrowserTools({
             matches,
             ...(accessGate ? { accessGate } : {}),
           };
-        }, { entries: selectorEntries, limit: maxTextChars, frameSel: frame || '', pierce: pierceShadow });
+        }, { entries: selectorEntries, limit: maxTextChars, frameSel: frame || '', pierce: pierceShadow }, { signal });
         assertAllowedPage(extracted.url);
         const extractMs = Math.round(performance.now() - tEval);
 
@@ -1123,6 +1126,7 @@ export function registerDirectBrowserTools({
           probeOut = await executeReadOnlyProbe(session.page, probe, {
             frame: frame || '',
             timeoutMs: probeTimeoutMs,
+            signal,
           });
           probeMs = Math.round(performance.now() - tProbe);
         }
@@ -1131,11 +1135,11 @@ export function registerDirectBrowserTools({
         let interactiveMs = 0;
         if (includeInteractive) {
           const tInt = performance.now();
-          interactiveMap = await session.page.evaluate(extractInteractiveMapInPage, {
+          interactiveMap = await evaluateWithContextHeal(session.page, extractInteractiveMapInPage, {
             maxElements: maxInteractive,
             pierceShadow,
             includeIframes,
-          });
+          }, { signal });
           interactiveMs = Math.round(performance.now() - tInt);
         }
 
@@ -1205,6 +1209,16 @@ export function registerDirectBrowserTools({
             elapsedMs,
             provider: selected.name,
             url: safeTraceUrl(extracted.url),
+            breakdownMs: {
+              modelMs: 0,
+              observeMs: Math.round(extractMs + probeMs + interactiveMs + snapshotMs),
+              a11yMs: Math.round(interactiveMs + snapshotMs),
+              captureMs: 0,
+              actionMs: Math.round(gotoMs),
+              settleMs: 0,
+              waitMs: Math.round(waitMs),
+              ipcMs: Math.round(nativeConnectMs + tabCleanupMs),
+            },
             ...(diagnosticsCounts && { diagnosticsCounts }),
           }).catch(() => {});
         }
@@ -1524,8 +1538,30 @@ export function registerDirectBrowserTools({
           } finally {
             kernel.close();
           }
-          await trace?.record('task_completed', { ...entry, dryRun: true, interceptedCount: interceptedRequests.length, wsMutationsCount: sideEffectSummary.wsMutations.length, sideEffectHash: sideEffectSummary.sideEffectHash, timings, tabCleanup: tabCleanup?.status }).catch(() => {});
-          if (trace) await appendBrowserTraceIndex(recoveryRoot, { ...entry, ...traceCtx, traceId: trace.id, ok: true }).catch(() => {});
+          await trace?.record('policy_gate', {
+            blocked: true,
+            decision: 'require_approval',
+            code: 'APPROVAL_REQUIRED',
+            operationId: opId,
+            approvalId: ticket.approvalId,
+            interceptedCount: interceptedRequests.length,
+            wsMutationsCount: sideEffectSummary.wsMutations.length,
+            ...(batchError ? { postInterceptBatchError: batchError } : {}),
+          }).catch(() => {});
+          await trace?.record('task_completed', { ...entry, status: 'blocked', dryRun: true, interceptedCount: interceptedRequests.length, wsMutationsCount: sideEffectSummary.wsMutations.length, sideEffectHash: sideEffectSummary.sideEffectHash, timings, tabCleanup: tabCleanup?.status, ...(batchError ? { postInterceptBatchError: batchError } : {}) }).catch(() => {});
+          if (trace) await appendBrowserTraceIndex(recoveryRoot, {
+            ...entry,
+            ...traceCtx,
+            traceId: trace.id,
+            ok: false,
+            status: 'blocked',
+            stopReason: 'approval_required',
+            errorCode: 'APPROVAL_REQUIRED',
+            errorSummary: batchError
+              ? `Web Dry-Run intercepted ${interceptedRequests.length} mutation(s); post-intercept step error: ${batchError}`.slice(0, 180)
+              : `Web Dry-Run intercepted ${interceptedRequests.length} mutation(s) awaiting human approval.`,
+            operationId: opId,
+          }).catch(() => {});
           const payload = {
             status: 'approval_required',
             dryRun: true,
@@ -1583,7 +1619,7 @@ export function registerDirectBrowserTools({
             session,
             humanize: humanizeCtrl,
             recording: recordingCtrl,
-            onStep: async ({ stepIndex, step, ok, text: readText, itemsCount, url: stepUrl, matchedBy, resolvedSelector, error }) => {
+            onStep: async ({ stepIndex, step, ok, durationMs, targeting, text: readText, itemsCount, url: stepUrl, matchedBy, resolvedSelector, error }) => {
               if (ok && isMutatingBrowserBatchSteps([step])) {
                 markBatchDispatched();
               }
@@ -1602,6 +1638,7 @@ export function registerDirectBrowserTools({
                 ...(step.op === 'check' ? { checked: step.checked } : {}),
                 ...(step.op === 'press' ? { key: step.key } : {}),
                 ...(step.op === 'extract' && step.attr ? { attr: step.attr } : {}),
+                ...(step.op === 'extract' && step.optional ? { optional: true } : {}),
                 ...(step.op === 'wait' && step.text ? { text: step.text } : {}),
                 ...(step.op === 'wait' && typeof step.ms === 'number' ? { ms: step.ms } : {}),
                 ...(step.op === 'scroll' && typeof step.deltaY === 'number' ? { deltaY: step.deltaY } : {}),
@@ -1612,7 +1649,10 @@ export function registerDirectBrowserTools({
               };
               await trace?.record('batch_step', {
                 step: stepIndex,
+                op: step.op,
                 ok,
+                ...(typeof durationMs === 'number' ? { durationMs } : {}),
+                ...(targeting ? { targeting } : {}),
                 stepSpec: sanitizedSpec,
                 ...(step.op === 'fill' || step.op === 'select' ? { hasValue: true } : {}),
                 ...(typeof readText === 'string' ? { readText: readText.slice(0, 120) } : {}),
@@ -1717,7 +1757,22 @@ export function registerDirectBrowserTools({
           tool, provider: selected.name, url: safeTraceUrl(result.url), elapsedMs,
         };
         await trace?.record('task_completed', { ...entry, timings, tabCleanup: tabCleanup?.status }).catch(() => {});
-        if (trace) await appendBrowserTraceIndex(recoveryRoot, { ...entry, ...traceCtx, traceId: trace.id, ok: true }).catch(() => {});
+        const batchSum = trace?.summarize?.(elapsedMs);
+        if (trace) await appendBrowserTraceIndex(recoveryRoot, {
+          ...entry,
+          ...traceCtx,
+          traceId: trace.id,
+          ok: true,
+          steps: result.steps?.length ?? steps.length,
+          ...(batchSum ? {
+            breakdownMs: {
+              ...batchSum.breakdownMs,
+              ipcMs: Math.round((batchSum.breakdownMs?.ipcMs || 0) + nativeConnectMs + tabCleanupMs + leaseWaitedMs),
+            },
+            targeting: batchSum.counts?.targeting,
+            anomalyTags: batchSum.anomalyTags,
+          } : {}),
+        }).catch(() => {});
         const retainedId = tabCleanup?.status === 'kept_alive' ? getSessionId() : null;
         const output = {
           ...(trace && { traceId: trace.id }),
@@ -2098,6 +2153,16 @@ export function registerDirectBrowserTools({
             provider: selected.name,
             url: safeTraceUrl(finalUrl),
             annotationsPlaced: placed.length,
+            breakdownMs: {
+              modelMs: 0,
+              observeMs: Math.round(snapshotMs + captureMs + overlayMs + writeMs + cleanupMs),
+              a11yMs: Math.round(snapshotMs),
+              captureMs: Math.round(captureMs),
+              actionMs: Math.round(gotoMs),
+              settleMs: 0,
+              waitMs: Math.round(waitMs),
+              ipcMs: Math.round(nativeConnectMs + tabCleanupMs),
+            },
             ...(diagnosticsCounts && { diagnosticsCounts }),
           }).catch(() => {});
         }

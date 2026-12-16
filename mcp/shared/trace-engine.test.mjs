@@ -9,10 +9,12 @@ import { openStateKernel } from './state-kernel.mjs';
 import {
   analyzeUnifiedTraces,
   appendRuntimeEvent,
+  buildDownstreamTraceMeta,
   createUnifiedTrace,
   diagnoseSingleTrace,
   executeHubTraceQuery,
   extractHubToolOutcome,
+  extractTraceContextFromMeta,
   listUnifiedTraces,
   readRuntimeEvents,
   readTraceDetail,
@@ -658,4 +660,39 @@ test('separate repeated implicit runs, count model requests, and do not promote 
   assert.equal(totals.taskMetrics.p95ModelRequests, 4);
   assert.equal(totals.suggestedCommands.length, 0);
   assert.equal(analyzeUnifiedTraces([{ ...row, modelRequests: undefined }]).taskMetrics.modelRequestsPerSuccess, null);
+});
+
+test('Top-10 #3/#8/#10: USER_ACCESS_REQUIRED maps to blocked, recipeName propagates in meta, and trace summary preserves stepSpec.op/cacheRead/timings', async t => {
+  // #3 USER_ACCESS_REQUIRED & POINT_APPROVAL_REQUIRED align as status='blocked' in both browser index and Hub outcome
+  const dir = await mkdtemp(path.join(tmpdir(), 'aap-top10-trace-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const traceDir = path.join(dir, 'mcp', 'browser_task', 'browser-recovery', 'traces');
+  await mkdir(traceDir, { recursive: true });
+  await writeFile(path.join(traceDir, 'index.jsonl'), [
+    JSON.stringify({ ts: new Date().toISOString(), domain: 'browser', tool: 'browser_task', ok: false, errorCode: 'USER_ACCESS_REQUIRED', traceId: 'b1', elapsedMs: 4000 }),
+    JSON.stringify({ ts: new Date().toISOString(), domain: 'browser', tool: 'browser_task', ok: false, errorCode: 'POINT_APPROVAL_REQUIRED', traceId: 'b2', elapsedMs: 3000 }),
+  ].join('\n') + '\n', 'utf8');
+  const listed = await listUnifiedTraces({ AAP_DATA_DIR: dir }, { source: 'browser' });
+  const blockedAnalysis = analyzeUnifiedTraces(listed);
+  assert.equal(blockedAnalysis.blocked, 2);
+  assert.equal(blockedAnalysis.failed, 0);
+  assert.equal(extractHubToolOutcome({ isError: true }, { error: { code: 'USER_ACCESS_REQUIRED', message: 'Login needed' } }).status, 'blocked');
+
+  // #8 recipeName round-trips through buildDownstreamTraceMeta / extractTraceContextFromMeta
+  const meta = buildDownstreamTraceMeta('hub_00000001', { sessionId: 'sess-1', recipeName: 'order-export' });
+  const extracted = extractTraceContextFromMeta(meta);
+  assert.equal(extracted.recipeName, 'order-export');
+
+  // #10 stepSpec.op fallback, cacheReadInputTokens, and direct tool task_completed.timings
+  const summary = summarizeTraceEvents([
+    { event: 'batch_step', stepIndex: 1, ok: true, durationMs: 120, stepSpec: { op: 'extract', selector: '.row' } },
+    { event: 'model_turn', durationMs: 1500, inputTokens: 1000, outputTokens: 80, cacheReadInputTokens: 700, cacheCreationInputTokens: 100 },
+    { event: 'task_completed', timings: { nativeConnectMs: 450, gotoMs: 600, extractMs: 90, tabCleanupMs: 30 } },
+  ], { domain: 'browser' });
+  assert.equal(summary.counts.actionsByType.extract, 1);
+  assert.equal(summary.usage.cacheReadInputTokens, 700);
+  assert.equal(summary.usage.cacheCreationInputTokens, 100);
+  assert.equal(summary.breakdownMs.observeMs, 90);
+  assert.equal(summary.breakdownMs.ipcMs, 480);
+  assert.equal(summary.breakdownMs.actionMs, 120);
 });

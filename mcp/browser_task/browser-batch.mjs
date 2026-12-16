@@ -12,9 +12,11 @@ import {
 } from './browser-readonly-probe.mjs';
 import { dispatchPointerAction, isCoordinatePointerOp } from './pointer-actions.mjs';
 import { isAllowedPageUrl } from './session-routing.mjs';
+import { isContextNotReadyError } from './stagehand-navigation-heal.mjs';
 
 const selector = z.string().trim().min(1).max(300);
 const frameSelector = z.string().trim().min(1).max(300).optional();
+const stepTimeoutMs = z.number().int().min(100).max(30_000).optional();
 const timeoutMs = z.number().int().min(100).max(120_000);
 const httpUrlSchema = z.string().trim().min(1).max(2048).refine(raw => {
   try {
@@ -46,6 +48,7 @@ const clickStep = z.strictObject({
   target: semanticTargetSchema.optional(),
   frame: frameSelector,
   waitForNavigation: z.boolean().optional(),
+  timeoutMs: stepTimeoutMs,
 }).refine(requireLocator, locatorRefineMsg);
 
 const fillStep = z.strictObject({
@@ -54,6 +57,7 @@ const fillStep = z.strictObject({
   target: semanticTargetSchema.optional(),
   frame: frameSelector,
   value: z.string().max(4000),
+  timeoutMs: stepTimeoutMs,
 }).refine(requireLocator, locatorRefineMsg);
 
 const selectStep = z.strictObject({
@@ -62,6 +66,7 @@ const selectStep = z.strictObject({
   target: semanticTargetSchema.optional(),
   frame: frameSelector,
   value: z.string().max(300),
+  timeoutMs: stepTimeoutMs,
 }).refine(requireLocator, locatorRefineMsg);
 
 const readStep = z.strictObject({
@@ -71,6 +76,7 @@ const readStep = z.strictObject({
   frame: frameSelector,
   text: z.string().max(1000).optional(),
   contains: z.string().min(1).max(1000).optional(),
+  timeoutMs: stepTimeoutMs,
 }).refine(requireLocator, locatorRefineMsg);
 
 const checkStep = z.strictObject({
@@ -79,6 +85,7 @@ const checkStep = z.strictObject({
   target: semanticTargetSchema.optional(),
   frame: frameSelector,
   checked: z.boolean(),
+  timeoutMs: stepTimeoutMs,
 }).refine(requireLocator, locatorRefineMsg);
 
 const pressStep = z.strictObject({
@@ -116,6 +123,8 @@ const extractStep = z.strictObject({
   attr: z.string().trim().min(1).max(80).optional(),
   limit: z.number().int().min(1).max(100).optional(),
   all: z.boolean().optional(),
+  optional: z.boolean().optional(),
+  timeoutMs: stepTimeoutMs,
 });
 
 const waitStep = z.strictObject({
@@ -1426,6 +1435,21 @@ export async function runBrowserBatch(
   let mutated = false;
   let dispatchUncertain = false;
   let index = 0;
+  let stepStartedAt = performance.now();
+  const inferStepTargeting = (step, matchedBy) => {
+    if (!step || typeof step !== 'object') return 'none';
+    if (isCoordinatePointerOp(step.op)) return 'raw_coord';
+    if (matchedBy === 'semantic' || step.target || step.selector) return 'a11y_id';
+    return 'none';
+  };
+  const emitStep = async payload => {
+    if (!onStep) return;
+    await onStep({
+      ...payload,
+      durationMs: Math.max(0, Math.round(performance.now() - stepStartedAt)),
+      targeting: inferStepTargeting(payload?.step, payload?.matchedBy),
+    });
+  };
   const readLivePageUrl = async () => {
     if (typeof page.evaluate !== 'function') return page.url();
     try {
@@ -1439,6 +1463,7 @@ export async function runBrowserBatch(
 
   try {
     for (const step of steps) {
+      stepStartedAt = performance.now();
       // --- goto: 跨页/受控导航原语 ---
       if (step.op === 'goto') {
         if (!isAllowedPageUrl(step.url)) {
@@ -1458,7 +1483,7 @@ export async function runBrowserBatch(
         }
         const stepOut = { op: 'goto', url: landedUrl };
         output.push(stepOut);
-        await onStep?.({ stepIndex: index + 1, step, ok: true, url: landedUrl });
+        await emitStep({ stepIndex: index + 1, step, ok: true, url: landedUrl });
         index += 1;
         continue;
       }
@@ -1474,7 +1499,7 @@ export async function runBrowserBatch(
         }));
         const stepOut = { op: 'dialog', action: step.action, nextDialog: res?.nextDialog ?? { action: step.action } };
         output.push(stepOut);
-        await onStep?.({ stepIndex: index + 1, step, ok: true });
+        await emitStep({ stepIndex: index + 1, step, ok: true });
         index += 1;
         continue;
       }
@@ -1490,7 +1515,7 @@ export async function runBrowserBatch(
             }
           }
           output.push({ op: 'tab', action: 'list', tabs: res?.tabs ?? [] });
-          await onStep?.({ stepIndex: index + 1, step, ok: true });
+          await emitStep({ stepIndex: index + 1, step, ok: true });
           index += 1;
           continue;
         }
@@ -1505,7 +1530,7 @@ export async function runBrowserBatch(
           }
           mutated = true;
           output.push({ op: 'tab', action: 'open', tabId: created?.tabId, url: created?.url || step.url });
-          await onStep?.({ stepIndex: index + 1, step, ok: true, url: created?.url || step.url });
+          await emitStep({ stepIndex: index + 1, step, ok: true, url: created?.url || step.url });
           index += 1;
           continue;
         }
@@ -1530,7 +1555,7 @@ export async function runBrowserBatch(
         }
         mutated = true;
         output.push({ op: 'tab', action: 'switch', tabId: switched?.tabId ?? step.tabId, url: switchedUrl });
-        await onStep?.({ stepIndex: index + 1, step, ok: true, url: switchedUrl });
+        await emitStep({ stepIndex: index + 1, step, ok: true, url: switchedUrl });
         index += 1;
         continue;
       }
@@ -1563,7 +1588,7 @@ export async function runBrowserBatch(
           await page.sendCDP('Runtime.releaseObject', { objectId }).catch(() => {});
         }
         output.push({ op: 'upload', fileCount: step.files.length });
-        await onStep?.({ stepIndex: index + 1, step, ok: true });
+        await emitStep({ stepIndex: index + 1, step, ok: true });
         index += 1;
         continue;
       }
@@ -1599,7 +1624,7 @@ export async function runBrowserBatch(
           ...(sanitized.value !== undefined ? { result: sanitized.value } : {}),
           ...(sanitized.truncated ? { truncated: true } : {}),
         });
-        await onStep?.({ stepIndex: index + 1, step, ok: true, url: landedUrl });
+        await emitStep({ stepIndex: index + 1, step, ok: true, url: landedUrl });
         index += 1;
         continue;
       }
@@ -1616,7 +1641,7 @@ export async function runBrowserBatch(
           await recording.captureKeyframe(page, 'post', { op: step.op }).catch(() => {});
         }
         output.push(receipt);
-        await onStep?.({ stepIndex: index + 1, step, ok: true });
+        await emitStep({ stepIndex: index + 1, step, ok: true });
         index += 1;
         continue;
       }
@@ -1645,7 +1670,7 @@ export async function runBrowserBatch(
               await activeHumanize.postActionPause(0.7);
               if (recording?.isActive?.()) await recording.captureKeyframe(page, 'post', { op: 'scroll' }).catch(() => {});
               output.push({ op: 'scroll' });
-              await onStep?.({ stepIndex: index + 1, step, ok: true });
+              await emitStep({ stepIndex: index + 1, step, ok: true });
               index += 1;
               continue;
             }
@@ -1658,7 +1683,7 @@ export async function runBrowserBatch(
             await activeHumanize.postActionPause(0.7);
             if (recording?.isActive?.()) await recording.captureKeyframe(page, 'post', { op: 'scroll' }).catch(() => {});
             output.push({ op: 'scroll' });
-            await onStep?.({ stepIndex: index + 1, step, ok: true });
+            await emitStep({ stepIndex: index + 1, step, ok: true });
             index += 1;
             continue;
           }
@@ -1702,7 +1727,7 @@ export async function runBrowserBatch(
             }
             await activeHumanize.postActionPause();
             output.push({ op: 'drag' });
-            await onStep?.({ stepIndex: index + 1, step, ok: true });
+            await emitStep({ stepIndex: index + 1, step, ok: true });
             index += 1;
             continue;
           }
@@ -1765,7 +1790,7 @@ export async function runBrowserBatch(
                 });
               }
               output.push(stepOut);
-              await onStep?.({
+              await emitStep({
                 stepIndex: index + 1,
                 step,
                 ok: true,
@@ -1805,7 +1830,7 @@ export async function runBrowserBatch(
                 ...(syncRes?.resolvedSelector ? { resolvedSelector: syncRes.resolvedSelector } : {}),
               };
               output.push(stepOut);
-              await onStep?.({
+              await emitStep({
                 stepIndex: index + 1,
                 step,
                 ok: true,
@@ -1830,36 +1855,74 @@ export async function runBrowserBatch(
       if (step.op === 'wait' && step.ms && !step.selector && !step.target && !step.text && !step.settled) {
         await delay(step.ms, undefined, { signal });
         output.push({ op: 'wait' });
-        await onStep?.({ stepIndex: index + 1, step, ok: true });
+        await emitStep({ stepIndex: index + 1, step, ok: true });
         index += 1;
         continue;
       }
 
       const beforeUrl = step.waitForNavigation ? await readLivePageUrl() : page.url();
-      const stepTimeout = step.op === 'wait' && step.timeoutMs ? createTimeoutAbort(step.timeoutMs) : null;
+      const stepTimeout = step.timeoutMs ? createTimeoutAbort(step.timeoutMs) : null;
       const stepSignal = stepTimeout ? AbortSignal.any([signal, stepTimeout.signal]) : signal;
       let probe = false;
       const isReadOnlyStep = READ_ONLY_OPS.has(step.op);
-      // 尚未触发任何动作/导航的首步（含无等待条件的首步 read/extract/check）若持续找不到目标，快速止损返回明确错误，
-      // 避免无谓死等满 5s 才报误导性的 BATCH_TIMEOUT_OR_CANCELLED（带 text/contains 异步等待断言的 read 与 wait 保持原等待语义）。
+      // 缺目标快速止损：首步 1.2s、extract 默认 3.5s（optional=true 时 1.5s 返回空列表）、其余非等待步 8s，
+      // 彻底避免非首步找不到元素时死等满 15s 整批超时并报误导性的 BATCH_TIMEOUT_OR_CANCELLED。
       const expectsAsyncRead = step.op === 'read' && Boolean(step.text || step.contains);
-      const fastMissingMs = (index === 0 && !mutated && step.op !== 'wait' && !expectsAsyncRead) ? 1_200 : 0;
+      const fastMissingMs = step.op === 'wait' || expectsAsyncRead
+        ? 0
+        : (step.timeoutMs
+            ? step.timeoutMs
+            : (step.op === 'extract'
+                ? (step.optional ? 1_500 : (index === 0 && !mutated ? 1_200 : 3_500))
+                : (index === 0 && !mutated ? 1_200 : 8_000)));
       let firstMissingAt = 0;
+      let ctxRetryCount = 0;
 
       try {
       while (true) {
+        if (stepTimeout?.signal.aborted && !signal.aborted) {
+          if (firstMissingAt > 0) {
+            if (step.op === 'extract' && step.optional === true) {
+              output.push({ op: 'extract', items: [], totalMatches: 0 });
+              await emitStep({ stepIndex: index + 1, step, ok: true, itemsCount: 0 });
+              index += 1;
+              break;
+            }
+            throw new BatchTargetError('BATCH_TARGET_MISSING', 'No visible element matches the target locator on the current page. Re-inspect the page or update the selector/target before retrying.');
+          }
+          throw new Error(`BATCH_STEP_TIMEOUT: Step ${index + 1} (${step.op}) timed out after ${step.timeoutMs}ms.`);
+        }
         stepSignal.throwIfAborted();
         const canDispatch = !isReadOnlyStep && !probe;
         let result;
         try {
           result = await withBatchDeadline(stepSignal, () => page.evaluate(inspectOrSet, { step, probe }));
         } catch (evalErr) {
+          if (stepTimeout?.signal.aborted && !signal.aborted) {
+            if (firstMissingAt > 0) {
+              if (step.op === 'extract' && step.optional === true) {
+                output.push({ op: 'extract', items: [], totalMatches: 0 });
+                await emitStep({ stepIndex: index + 1, step, ok: true, itemsCount: 0 });
+                index += 1;
+                break;
+              }
+              throw new BatchTargetError('BATCH_TARGET_MISSING', 'No visible element matches the target locator on the current page. Re-inspect the page or update the selector/target before retrying.');
+            }
+            if (canDispatch && !probe) mutated = dispatchUncertain = true;
+            throw new Error(`BATCH_STEP_TIMEOUT: Step ${index + 1} (${step.op}) timed out after ${step.timeoutMs}ms.`);
+          }
           if (stepSignal.aborted || signal.aborted || evalErr?.name === 'TimeoutError' || evalErr?.name === 'AbortError') {
             if (canDispatch && !probe) mutated = dispatchUncertain = true;
             throw evalErr;
           }
+          if ((!canDispatch || isReadOnlyStep) && isContextNotReadyError(evalErr) && ctxRetryCount < 3) {
+            ctxRetryCount += 1;
+            await delay(100 * ctxRetryCount, undefined, { signal: stepSignal });
+            continue;
+          }
           if (canDispatch) mutated = dispatchUncertain = true;
-          throw new Error('BATCH_PAGE_CONTEXT: Browser command ended without a confirmed result.');
+          const rawErr = String(evalErr?.message || '').replace(/\s+/g, ' ').trim().slice(0, 140);
+          throw new Error(`BATCH_PAGE_CONTEXT: Browser command ended without a confirmed result${rawErr ? ` (${rawErr})` : ''}.`);
         }
         if (!result?.status) {
           if (canDispatch) mutated = dispatchUncertain = true;
@@ -1903,7 +1966,7 @@ export async function runBrowserBatch(
             });
           }
           output.push(stepOut);
-          await onStep?.({
+          await emitStep({
             stepIndex: index + 1,
             step,
             ok: true,
@@ -1966,11 +2029,22 @@ export async function runBrowserBatch(
         if (fastMissingMs > 0) {
           if (!firstMissingAt) firstMissingAt = performance.now();
           else if (performance.now() - firstMissingAt >= fastMissingMs) {
+            if (step.op === 'extract' && step.optional === true) {
+              output.push({ op: 'extract', items: [], totalMatches: 0 });
+              await emitStep({ stepIndex: index + 1, step, ok: true, itemsCount: 0 });
+              index += 1;
+              break;
+            }
             throw new BatchTargetError('BATCH_TARGET_MISSING', 'No visible element matches the target locator on the current page. Re-inspect the page or update the selector/target before retrying.');
           }
         }
         probe = !isReadOnlyStep;
-        await delay(20, undefined, { signal: stepSignal });
+        try {
+          await delay(20, undefined, { signal: stepSignal });
+        } catch (delayErr) {
+          if (stepTimeout?.signal.aborted && !signal.aborted) continue;
+          throw delayErr;
+        }
       }
       } finally {
         stepTimeout?.clear();
@@ -1988,7 +2062,7 @@ export async function runBrowserBatch(
     const detail = signal.aborted ? 'BATCH_TIMEOUT_OR_CANCELLED: Batch stopped before verification.' : error.message;
     const failureContext = !dispatchUncertain ? await captureFailureContext(page, signal) : undefined;
     if (index < steps.length) {
-      await onStep?.({
+      await emitStep({
         stepIndex: index + 1,
         step: steps[index],
         ok: false,

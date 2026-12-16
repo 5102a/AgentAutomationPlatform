@@ -11,10 +11,12 @@ let standbyPoolClosed = false;
 
 function standbyKeyFor(config) {
   if (!config?.configFile || !config?.name) return '';
-  return `${config.configFile}::${config.name}`;
+  const profile = config?.standbyProfile ? `::${config.standbyProfile}` : '';
+  return `${config.configFile}::${config.name}${profile}`;
 }
 
 function isStandbyEligible(config) {
+  const allowShieldMock = config?.standbyProfile === 'readonly-shield';
   return Boolean(config?.enableStandbyTab)
     && process.env.AAP_BROWSER_STANDBY_TAB !== '0'
     && !config.foreground
@@ -22,7 +24,7 @@ function isStandbyEligible(config) {
     && !config.laneHeaders
     && !config.laneUrlPrefixes
     && !config.lanePreset
-    && !config.mockRoutes
+    && (!config.mockRoutes || allowShieldMock)
     && !config.dialogPolicy
     && !config.downloadDir
     && !config.viewport
@@ -38,6 +40,7 @@ async function warmStandbyBlankTab(key, config) {
       profileDirectoryName: config.profileDirectoryName,
       configFile: config.configFile,
       background: true,
+      ...(config.standbyProfile === 'readonly-shield' && config.mockRoutes ? { mockRoutes: config.mockRoutes } : {}),
     }, { signal: AbortSignal.timeout(12_000) });
     if (standbyPoolClosed || standbyTabs.has(key)) {
       await session.finish(false).catch(() => {});
@@ -120,7 +123,8 @@ async function createTaskWithRetry(origin, headers, payload, hasPayload, signal)
   for (let attempt = 0; attempt < 2; attempt++) {
     signal.throwIfAborted();
     try {
-      const timeout = AbortSignal.timeout(14_000);
+      // MV3 扩展 Service Worker 休眠丢首包时，首试 6s 快速超时重试，避免死等 14s 才重发导致 15s+ 建连尖刺
+      const timeout = AbortSignal.timeout(attempt === 0 ? 6_000 : 12_000);
       const response = await fetch(origin + '/tasks', {
         method: 'POST',
         headers: {
@@ -248,6 +252,7 @@ async function openFreshNativeSession(config, { signal = AbortSignal.timeout(30_
   const files = nativeFiles(config.configFile, config.name);
   const binding = await readNativeBinding(config);
   const headers = { authorization: 'Bearer ' + binding.token };
+  const READY_POLL_DELAYS_MS = [60, 120, 200, 300, 450, 500];
   let origin;
   for (let attempt = 0; attempt < 20; attempt++) {
     signal.throwIfAborted();
@@ -288,7 +293,8 @@ async function openFreshNativeSession(config, { signal = AbortSignal.timeout(30_
         }
       }
     }
-    await setTimeout(500, undefined, { signal });
+    const pollDelay = READY_POLL_DELAYS_MS[Math.min(attempt, READY_POLL_DELAYS_MS.length - 1)];
+    await setTimeout(pollDelay, undefined, { signal });
   }
   if (!origin) throw new Error('AAP Stagehand is offline. Open the paired Chrome Profile.');
   const hasPayload = Boolean(config.laneHeaders || config.laneUrlPrefixes || config.lanePreset || config.mockRoutes || config.foreground || config.dialogPolicy || config.downloadDir || config.attachTab);

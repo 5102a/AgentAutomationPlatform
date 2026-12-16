@@ -17,6 +17,42 @@ const SENSITIVE_FIELD_RE = /(?:pass(?:word|wd)?|pwd|secret|token|cookie|auth|api
 const JWT_RE = /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{8,}\b/g;
 
 /**
+ * 通用低风险背景遥测/心跳/会话保活/CSRF 刷新路径特征（非 multipart、非 sendBeacon Ping）：
+ * 避免 SPA 常驻监控上报、心跳保活与令牌刷新在 Web Dry-Run / Read-Only Shield 下触发审批风暴或阻断水合。
+ */
+export const TELEMETRY_OR_KEEPALIVE_PATH_RE = /(?:^|\/)(?:monitor(?:_browser)?\/collect(?:\/batch)?|telemetry|analytics|metrics\/collect|rum\/collect|log(?:s|ging)?\/(?:collect|batch|report)|report\/(?:perf|error|web|vital)|accounts\/(?:status\/heartbeat|session\/refresh|csrf)|status\/heartbeat|heartbeat|keep-?alive|session\/refresh|csrf(?:_?token)?|xsrf(?:_?token)?|web\/r\/token)(?:\/|$)/i;
+export const READONLY_RPC_LIST_PATH_RE = /(?:^|\/)(?:list|mget|batch_get)(?:\/|$)/i;
+const READONLY_QUERY_KEY_RE = /^(?:page|page_?no|page_?num|page_?size|pagesize|limit|offset|cursor|cursor_?token|next_?token|filter|filters|query|q|keyword|keywords|search|sort|sort_?by|order|order_?by|tab|status|statuses|type|types|category|fields|ids|id_?list|start_?time|end_?time|from|to|locale|lang|tenant_?id|workspace_?id|app_?id|include_?total|need_?total|count_?only)$/i;
+
+function isSafeTelemetryOrReadOnlyRpcPost(urlStr, rawPostData, parsedJson = undefined) {
+  let pathname = '';
+  try {
+    pathname = new URL(String(urlStr || '')).pathname || '';
+  } catch {
+    pathname = String(urlStr || '').split(/[?#]/, 1)[0];
+  }
+  if (!pathname) return null;
+  if (TELEMETRY_OR_KEEPALIVE_PATH_RE.test(pathname)) {
+    return 'telemetry_noise';
+  }
+  if (READONLY_RPC_LIST_PATH_RE.test(pathname)) {
+    const raw = typeof rawPostData === 'string' ? rawPostData.trim() : '';
+    if (!raw || raw === '{}') return 'readonly_query_post';
+    let obj = parsedJson;
+    if (obj === undefined && raw.startsWith('{')) {
+      try { obj = JSON.parse(raw); } catch { obj = null; }
+    }
+    if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
+      const keys = Object.keys(obj);
+      if (keys.length === 0 || keys.every(k => READONLY_QUERY_KEY_RE.test(k))) {
+        return 'readonly_query_post';
+      }
+    }
+  }
+  return null;
+}
+
+/**
  * 零外部依赖纯 JS SHA-256（与 node:crypto 结果逐比特一致），供宿主与 Native Host node:vm 沙箱共享单一事实源。
  */
 export function sha256HexPure(input) {
@@ -316,6 +352,7 @@ export function classifyNetworkSideEffect({
   headers = {},
   resourceType = '',
   allowReadOnlyQueries = true,
+  allowTelemetryNoise = true,
   readOnlyUrlPatterns = [],
 } = {}) {
   const upperMethod = String(method || 'GET').toUpperCase();
@@ -350,18 +387,32 @@ export function classifyNetworkSideEffect({
       return { mutating: false, classification: 'readonly_allowlisted' };
     }
   }
+  if (allowTelemetryNoise || allowReadOnlyQueries) {
+    const safeKind = isSafeTelemetryOrReadOnlyRpcPost(url, postData);
+    if (safeKind === 'telemetry_noise' && allowTelemetryNoise) {
+      return { mutating: false, classification: 'telemetry_noise' };
+    }
+    if (safeKind === 'readonly_query_post' && allowReadOnlyQueries) {
+      return { mutating: false, classification: 'readonly_query_post' };
+    }
+  }
   return { mutating: true, classification: 'http_write' };
 }
 
-function buildSmartPostGuardHandler({ status, headerKey, message, allowReadOnlyQueries, readOnlyUrlPatterns }) {
+function buildSmartPostGuardHandler({ status, headerKey, message, allowReadOnlyQueries, allowTelemetryNoise = true, readOnlyUrlPatterns }) {
   const patternsJson = JSON.stringify(
     Array.isArray(readOnlyUrlPatterns) ? readOnlyUrlPatterns.filter(p => typeof p === 'string' && p.trim()).slice(0, 16) : [],
   );
   // 运行于 Native Host 隔离 node:vm 沙箱（零浏览器 CSP 影响），复用 inspectGraphqlPayload 单一事实源避免漂移。
   return `({ request }) => {
     const allowReadOnly = ${Boolean(allowReadOnlyQueries)};
+    const allowTelemetry = ${Boolean(allowTelemetryNoise)};
     const readOnlyPatterns = ${patternsJson};
     const inspectGraphqlPayload = ${inspectGraphqlPayload.toString()};
+    const TELEMETRY_OR_KEEPALIVE_PATH_RE = ${TELEMETRY_OR_KEEPALIVE_PATH_RE.toString()};
+    const READONLY_RPC_LIST_PATH_RE = ${READONLY_RPC_LIST_PATH_RE.toString()};
+    const READONLY_QUERY_KEY_RE = ${READONLY_QUERY_KEY_RE.toString()};
+    const isSafeTelemetryOrReadOnlyRpcPost = ${isSafeTelemetryOrReadOnlyRpcPost.toString()};
     const ct = String(request.headers?.['content-type'] || '').toLowerCase();
     const resType = String(request.resourceType || '').toLowerCase();
     let classification = 'http_write';
@@ -384,6 +435,11 @@ function buildSmartPostGuardHandler({ status, headerKey, message, allowReadOnlyQ
         const re = new RegExp('^' + pat.replace(/[.+?^\${}()|[\\]\\\\]/g, '\\\\$&').replace(/\\*/g, '.*') + '$', 'i');
         if (re.test(urlStr)) return { action: 'continue' };
       }
+    }
+    if (classification === 'http_write' && (allowTelemetry || allowReadOnly)) {
+      const safeKind = isSafeTelemetryOrReadOnlyRpcPost(request.url, request.postData || '', request.json);
+      if (safeKind === 'telemetry_noise' && allowTelemetry) return { action: 'continue' };
+      if (safeKind === 'readonly_query_post' && allowReadOnly) return { action: 'continue' };
     }
     return {
       action: 'fulfill',
@@ -607,7 +663,9 @@ function extractRequestsByStatus(diagnostics, targetStatus, targetHeader) {
       headers: item?.headers || {},
       resourceType: item?.resourceType || '',
       allowReadOnlyQueries: false,
+      allowTelemetryNoise: true,
     });
+    if (!classified.mutating && classified.classification === 'telemetry_noise') continue;
     const { bodyKeys, preview } = redactDryRunBody(item?.postData || '');
     const lowerItemHeaders = toLowerHeaders(item?.headers);
     const payloadProfile = extractBusinessPayloadProfile(item?.postData || '', lowerItemHeaders['content-type'] || '');

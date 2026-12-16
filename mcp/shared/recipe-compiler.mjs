@@ -89,6 +89,9 @@ export function computeRecipeSkeleton(domain, steps, { origin: explicitOrigin } 
         ...(step.targetSelector ? { targetSelector: String(step.targetSelector) } : {}),
         ...(step.action ? { action: String(step.action) } : {}),
         ...(step.key ? { key: String(step.key) } : {}),
+        ...(op === 'eval_action' && typeof step.code === 'string'
+          ? { codeHash: createHash('sha256').update(step.code.replace(/\s+/g, ' ').trim(), 'utf8').digest('hex').slice(0, 12) }
+          : {}),
       };
     }
     return {

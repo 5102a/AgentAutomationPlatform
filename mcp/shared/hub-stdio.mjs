@@ -110,6 +110,14 @@ export const ADVANCED_TOPICS = {
       advanced: { recipe: 'query-order-status', recipeParams: { orderId: 'ORD-1001' }, fallbackToL2: true },
     },
   },
+  'browser.fast_path': {
+    summary: '在 Hub browser_task 的 advanced 中直接触发零 LLM 轻量快路径（无需先建临时 recipe 再删，也无需走 L2 模型做单次截图/只读提取）：① advanced.steps 匿名直通 browser_batch；② advanced.inspect / advanced.screenshotOnly=true 直通 L0 browser_inspect；③ advanced.extract 直通 L0 browser_extract。',
+    example: {
+      batchSteps: { startUrl: 'https://app.example.com', goal: '零模型执行步骤', advanced: { steps: [{ op: 'click', selector: '#refresh' }, { op: 'extract', selector: '.row', optional: true }] } },
+      screenshotOnly: { attachTab: 'active', goal: '整页截图', advanced: { screenshotOnly: true, inspect: { fullPage: true, returnImage: true } } },
+      extractOnly: { startUrl: 'https://app.example.com', goal: '只读提取正文', advanced: { extract: { selectors: { title: 'h1' }, includeInteractive: true } } },
+    },
+  },
   'desktop.advanced': {
     summary: 'desktop_batch 支持 click/double_click/right_click/drag/scroll/type_text/hotkey/key_hold(useScanCode)/ax_press/ax_set_value/focus_app/clipboard_read/clipboard_write/wait',
     macosPermissions: '用 aap_discover({ topic: "windows" }) 只读回验两项权限。用户明确要开始授权引导时传 promptPermissions: true，每次请求一项缺失权限。由用户操作系统设置。',
@@ -708,6 +716,100 @@ function remapAssertionsForStrippedLeadingGoto(assertions) {
 }
 
 /**
+ * 透明零-LLM 浏览器快路径（内嵌于 Hub browser_task，不增加顶层工具数）：
+ * - advanced.steps（非空数组）：直通下游 L1 browser_batch，彻底消除“建临时 recipe → 跑一次 → 删除”3 次往返；
+ * - advanced.inspect / advanced.screenshotOnly=true：直通下游 L0 browser_inspect（<1s 零模型截图/审查）；
+ * - advanced.extract：直通下游 L0 browser_extract（<1s 零模型正文/探针提取）。
+ */
+export async function tryBrowserDirectFastPath({
+  args,
+  invokeDownstream,
+  maybeConfirmViaElicitation,
+  ctx,
+}) {
+  const adv = args?.advanced && typeof args.advanced === 'object' ? args.advanced : null;
+  if (!adv) return null;
+  const hasSteps = Array.isArray(adv.steps) && adv.steps.length > 0;
+  const hasInspect = adv.screenshotOnly === true || adv.inspect === true || (adv.inspect && typeof adv.inspect === 'object');
+  const hasExtract = adv.extract === true || (adv.extract && typeof adv.extract === 'object');
+  if (!hasSteps && !hasInspect && !hasExtract) return null;
+
+  const effAttachTab = args.attachTab ?? adv.attachTab;
+  const effSessionId = args.sessionId ?? adv.sessionId;
+  const effKeepSession = args.keepSession ?? adv.keepSession;
+  const effSessionTtlMs = args.sessionTtlMs ?? adv.sessionTtlMs;
+  const sharedConn = {
+    ...(args.startUrl ? { startUrl: args.startUrl } : {}),
+    ...(effAttachTab !== undefined ? { attachTab: effAttachTab } : {}),
+    ...(effSessionId !== undefined ? { sessionId: effSessionId } : {}),
+    ...(effKeepSession !== undefined ? { keepSession: effKeepSession } : {}),
+    ...(effSessionTtlMs !== undefined ? { sessionTtlMs: effSessionTtlMs } : {}),
+    ...(args.provider ? { provider: args.provider } : {}),
+    ...(adv.lanePreset !== undefined ? { lanePreset: adv.lanePreset } : {}),
+    ...(adv.laneHeaders !== undefined ? { laneHeaders: adv.laneHeaders } : {}),
+    ...(adv.laneUrlPrefixes !== undefined ? { laneUrlPrefixes: adv.laneUrlPrefixes } : {}),
+    ...(adv.viewport !== undefined ? { viewport: adv.viewport } : {}),
+    ...(adv.colorScheme !== undefined ? { colorScheme: adv.colorScheme } : {}),
+    ...(adv.foreground !== undefined ? { foreground: adv.foreground } : {}),
+    ...(adv.timeoutMs ? { timeoutMs: Math.min(120_000, Number(adv.timeoutMs) || 60_000) } : {}),
+  };
+
+  const annotateFastPath = (res, executionPath) => {
+    if (!res || res.isError) return res;
+    const sc = parseStructuredPayload(res);
+    if (!sc || typeof sc !== 'object' || sc.status === 'approval_required') return res;
+    const annotated = { ...sc, executionPath };
+    return {
+      ...res,
+      structuredContent: annotated,
+      content: [{ type: 'text', text: JSON.stringify(annotated) }, ...(res.content?.slice(1) ?? [])],
+    };
+  };
+
+  if (hasSteps) {
+    const buildBatchArgs = extraAuth => ({
+      ...sharedConn,
+      steps: adv.steps,
+      ...(extraAuth?.operationId || args.operationId || adv.operation?.id ? { operationId: extraAuth?.operationId || args.operationId || adv.operation.id } : {}),
+      ...(extraAuth?.approvalId || args.approvalId ? { approvalId: extraAuth?.approvalId || args.approvalId } : {}),
+      ...(extraAuth?.wasDryRun ? { dryRun: false } : (args.dryRun ?? adv.dryRun) !== undefined ? { dryRun: args.dryRun ?? adv.dryRun } : {}),
+      ...(adv.humanize !== undefined ? { humanize: adv.humanize } : {}),
+      ...(adv.recordVideo !== undefined ? { recordVideo: adv.recordVideo } : {}),
+      ...(adv.keepOpen !== undefined ? { keepOpen: adv.keepOpen } : {}),
+    });
+    const dispatch = extraAuth => invokeDownstream('browser', 'browser_batch', buildBatchArgs(extraAuth), { ...ctx, timeoutMs: adv.timeoutMs });
+    let res = await dispatch();
+    res = await maybeConfirmViaElicitation(res, auth => dispatch(auth), ctx.hubTrace);
+    await ctx.hubTrace?.record('direct_fast_path_hit', { path: 'batch', steps: adv.steps.length, ok: !res?.isError }).catch(() => {});
+    return { response: annotateFastPath(res, 'batch_fast_path') };
+  }
+
+  if (hasInspect) {
+    const opts = adv.inspect && typeof adv.inspect === 'object' ? adv.inspect : {};
+    const inspectArgs = {
+      ...sharedConn,
+      ...(adv.mockRoutes !== undefined ? { mockRoutes: adv.mockRoutes } : {}),
+      ...(adv.fullPage !== undefined ? { fullPage: adv.fullPage } : {}),
+      ...(adv.returnImage !== undefined ? { returnImage: adv.returnImage } : {}),
+      ...opts,
+    };
+    const res = await invokeDownstream('browser', 'browser_inspect', inspectArgs, { ...ctx, timeoutMs: adv.timeoutMs });
+    await ctx.hubTrace?.record('direct_fast_path_hit', { path: 'inspect', ok: !res?.isError }).catch(() => {});
+    return { response: annotateFastPath(res, 'inspect_fast_path') };
+  }
+
+  const extractOpts = adv.extract && typeof adv.extract === 'object' ? adv.extract : {};
+  const extractArgs = {
+    ...sharedConn,
+    ...(adv.mockRoutes !== undefined ? { mockRoutes: adv.mockRoutes } : {}),
+    ...extractOpts,
+  };
+  const res = await invokeDownstream('browser', 'browser_extract', extractArgs, { ...ctx, timeoutMs: adv.timeoutMs });
+  await ctx.hubTrace?.record('direct_fast_path_hit', { path: 'extract', ok: !res?.isError }).catch(() => {});
+  return { response: annotateFastPath(res, 'extract_fast_path') };
+}
+
+/**
  * 透明 Browser Recipe Fast-Path（内嵌于 Hub browser_task，不增加顶层工具数）：
  * - 显式传 advanced.recipe 或 advanced.useRecipe=true 时，优先走零 LLM browser_batch 确定性回放 + 断言校验；
  * - 命中成功直接返回（~1-3s / 0 Token）；
@@ -834,7 +936,11 @@ export async function tryBrowserRecipeFastPath({
     ...(adv?.timeoutMs ? { timeoutMs: Math.min(120_000, Number(adv.timeoutMs) || 60_000) } : {}),
   });
 
-  const dispatchBatch = extraAuth => invokeDownstream('browser', 'browser_batch', buildBatchArgs(extraAuth), { ...ctx, timeoutMs: adv?.timeoutMs });
+  const dispatchBatch = extraAuth => invokeDownstream('browser', 'browser_batch', buildBatchArgs(extraAuth), {
+    ...ctx,
+    traceCtx: { ...(ctx.traceCtx || {}), recipeName: rec.name },
+    timeoutMs: adv?.timeoutMs,
+  });
   let res = await dispatchBatch();
   res = await maybeConfirmViaElicitation(res, auth => dispatchBatch(auth), ctx.hubTrace);
   const sc = parseStructuredPayload(res);

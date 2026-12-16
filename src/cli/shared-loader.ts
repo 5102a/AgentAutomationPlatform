@@ -79,6 +79,7 @@ export interface StateKernelModule {
     upsertPolicyRule(input: { ruleId: string; domain?: string; matchPattern: string; action?: string; riskLevel?: string; description?: string; enabled?: boolean }): void;
     deletePolicyRule(ruleId: string): boolean;
     transitionOperation(operationId: string, update: { state?: string; effect?: string; traceId?: string }): Record<string, unknown>;
+    sweepStaleLedger?(opts?: { dryRun?: boolean; staleDispatchMs?: number; nowMs?: number }): { dryRun: boolean; expiredApprovals: string[]; cleanedImplicitDispatching: string[]; pendingApprovalsRemaining: number; unresolvedExplicitOperations: number };
     close(): void;
   };
   compileRecipeFromTraceEvents(events: unknown[], opts?: { domain?: string }): unknown[];

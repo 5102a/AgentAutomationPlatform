@@ -512,6 +512,7 @@ export async function runCheckedBrowserTask(root, run, args, signal, status = {}
         elapsedMs,
         provider: args.provider ?? args.session ?? 'auto',
         url: safeTraceUrl(startUrl),
+        ...(args.model && !trace.executionMetrics?.model ? { model: args.model } : {}),
         ...trace.executionMetrics,
         ...(status.operationId || sc?.operationId ? { operationId: status.operationId || sc?.operationId } : {}),
         ...(errObj?.reason && { reason: errObj.reason }),
