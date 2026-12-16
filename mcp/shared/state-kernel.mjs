@@ -109,15 +109,15 @@ const DEFAULT_POLICIES = [
   {
     rule_id: 'builtin:payment-guard',
     domain: 'all',
-    match_pattern: '确认支付|立即支付|确认付款|confirm payment|pay now',
+    match_pattern: '确认支付|立即支付|确认付款|pay now|place order|confirm payment|checkout.*pay',
     action: 'require_approval',
     risk_level: 'high',
-    description: '高危扣款确认事前拦截',
+    description: '高危扣款与下单确认事前拦截',
   },
   {
     rule_id: 'builtin:destructive-delete-guard',
     domain: 'all',
-    match_pattern: '永久删除|彻底删除|delete permanently|drop database|destroy all',
+    match_pattern: '永久删除|彻底删除|清空全部|delete permanently|drop database|destroy all',
     action: 'require_approval',
     risk_level: 'high',
     description: '不可逆删除操作事前拦截',

@@ -648,9 +648,8 @@ test('browserTargetIdentity anchors keyed records on data-* key attributes while
 
 test('waitForPairedNavigation returns immediately without networkidle stall on SPA hash-only transitions', async () => {
   const start = 'https://example.test/app#/step1';
-  const origins = ['https://example.test'];
   const signal = new AbortController().signal;
-  assert.equal(isPageLink('https://example.test/app#/step2', start, origins), true);
+  assert.equal(isPageLink('https://example.test/app#/step2', start), true);
 
   let url = start;
   const waits = [];
@@ -661,7 +660,7 @@ test('waitForPairedNavigation returns immediately without networkidle stall on S
   };
   setTimeout(() => { url = 'https://example.test/app#/step2'; }, 5);
   const t0 = performance.now();
-  const navigated = await waitForPairedNavigation(page, start, true, origins, signal);
+  const navigated = await waitForPairedNavigation(page, start, true, signal);
   const elapsedMs = performance.now() - t0;
   assert.equal(navigated, true);
   assert.deepEqual(waits, []);
