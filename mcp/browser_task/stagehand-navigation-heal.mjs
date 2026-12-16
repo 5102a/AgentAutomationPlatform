@@ -72,10 +72,11 @@ export function isContextNotReadyError(error) {
  * @param delayMs   每次重试前的等待；上下文通常几十毫秒内就好
  * @param timeoutMs 单次调用的上限；0 表示不额外限制
  */
-export async function evaluateWhenReady(evaluate, { retries = 4, delayMs = 120, timeoutMs = 3000 } = {}) {
+export async function evaluateWhenReady(evaluate, { retries = 4, delayMs = 120, timeoutMs = 3000, signal } = {}) {
   let lastError = null;
   let timeouts = 0;
   for (let attempt = 0; attempt <= retries; attempt += 1) {
+    signal?.throwIfAborted();
     try {
       if (!timeoutMs) return await evaluate();
       let timer;
@@ -91,6 +92,7 @@ export async function evaluateWhenReady(evaluate, { retries = 4, delayMs = 120, 
       }
     } catch (error) {
       lastError = error;
+      if (signal?.aborted) throw error;
       if (error?.probeTimeout) {
         // 超时只再试一次：页面真的卡死时，反复等 3 秒只会让调用方白等更久。
         timeouts += 1;
@@ -103,6 +105,17 @@ export async function evaluateWhenReady(evaluate, { retries = 4, delayMs = 120, 
     }
   }
   throw lastError;
+}
+
+/**
+ * 统一包装 page.evaluate，对导航瞬间的暂时性上下文未就绪错误（如 main world not ready for frame）
+ * 执行短退避自愈，避免 browser_extract / browser_batch / browser_task 启动即失败。
+ */
+export async function evaluateWithContextHeal(page, fnOrExpr, arg, { retries = 4, delayMs = 120, timeoutMs = 0, signal } = {}) {
+  return await evaluateWhenReady(
+    () => (arg !== undefined ? page.evaluate(fnOrExpr, arg) : page.evaluate(fnOrExpr)),
+    { retries, delayMs, timeoutMs, signal },
+  );
 }
 
 /** 页面是否真的已经可用：地址对得上，且文档不再是 loading。 */

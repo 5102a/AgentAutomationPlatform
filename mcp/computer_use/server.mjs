@@ -211,6 +211,7 @@ const WINDOW_MANAGE_ACTIONS = new Set([
 const VISUAL_WAIT_ACTIONS = new Set(['wait_for_settle', 'wait_for_visual']);
 const CLIPBOARD_ACTIONS = new Set(['clipboard_read', 'clipboard_write']);
 const BACKGROUND_AX_ACTIONS = new Set(['ax_press', 'ax_set_value', 'ax_expand', 'ax_collapse', 'ax_toggle', 'ax_select']);
+const REBINDABLE_WINDOW_ERR_CODES = new Set(['WINDOW_NOT_FOUND', 'NO_TARGET_WINDOW', 'A11Y_WINDOW_NOT_FOUND']);
 
 function checkPlatformCapability(platform, capKey, featureDesc) {
   const info = getDesktopPlatformCapabilities(platform || process.platform);
@@ -517,9 +518,25 @@ server.registerTool('desktop_inspect', {
         return errResult(capCheck.code, capCheck.message, { traceId: trace.id });
       }
     }
+    let currentList = list;
     let resolvedWindowId = windowId;
+    let windowReboundFrom;
+    if (resolvedWindowId !== undefined && targetApp && !currentList.windows?.some(w => w.windowId === resolvedWindowId)) {
+      const rebound = findMatchingWindow(currentList.windows, { targetApp });
+      if (rebound && rebound.windowId !== resolvedWindowId) {
+        windowReboundFrom = resolvedWindowId;
+        resolvedWindowId = rebound.windowId;
+        await trace.record('window_rebound', {
+          tool: 'desktop_inspect',
+          fromWindowId: windowReboundFrom,
+          toWindowId: resolvedWindowId,
+          targetApp,
+          phase: 'preflight',
+        }).catch(() => {});
+      }
+    }
     if (resolvedWindowId === undefined && targetApp) {
-      const match = findMatchingWindow(list.windows, { targetApp });
+      const match = findMatchingWindow(currentList.windows, { targetApp });
       if (!match) {
         const elapsedMs = Math.round(performance.now() - started);
         await trace.record('desktop_inspect_error', { code: 'WINDOW_NOT_FOUND', targetApp, elapsedMs }).catch(() => {});
@@ -537,26 +554,57 @@ server.registerTool('desktop_inspect', {
       resolvedWindowId = match.windowId;
     }
 
+    const tryRebindInspectWindow = async (err, phase) => {
+      if (!targetApp || !REBINDABLE_WINDOW_ERR_CODES.has(err?.code)) return false;
+      const freshList = await helper.call('list_windows').catch(() => null);
+      if (!freshList?.windows) return false;
+      const rebound = findMatchingWindow(freshList.windows, { targetApp });
+      if (!rebound || rebound.windowId === resolvedWindowId) return false;
+      const prevId = resolvedWindowId;
+      currentList = freshList;
+      resolvedWindowId = rebound.windowId;
+      windowReboundFrom = windowReboundFrom ?? prevId;
+      await trace.record('window_rebound', {
+        tool: 'desktop_inspect',
+        fromWindowId: prevId,
+        toWindowId: resolvedWindowId,
+        targetApp,
+        phase,
+        errorCode: err.code,
+      }).catch(() => {});
+      return true;
+    };
+
     const effectiveMode = mode ?? (resolvedWindowId !== undefined ? 'window' : 'full');
     const needA11yBeforeCap = includeAccessibility || Boolean(annotations?.some(a => a.elementId));
     let accessibility = null;
     if (needA11yBeforeCap) {
+      const callA11y = () => helper.call('accessibility_tree', {
+        ...(resolvedWindowId !== undefined ? { windowId: resolvedWindowId } : {}),
+        maxDepth: platform === 'darwin' ? MACOS_AX_DEPTH : 8,
+        maxNodes: 150,
+      });
       try {
-        accessibility = await helper.call('accessibility_tree', {
-          ...(resolvedWindowId !== undefined ? { windowId: resolvedWindowId } : {}),
-          maxDepth: platform === 'darwin' ? MACOS_AX_DEPTH : 8,
-          maxNodes: 150,
-        });
+        accessibility = await callA11y();
       } catch (axErr) {
-        if (platform === 'darwin' && axErr.code === 'WINDOW_NOT_FOUND') throw axErr;
-        accessibility = { error: axErr.message };
+        if (await tryRebindInspectWindow(axErr, 'accessibility_tree')) {
+          try {
+            accessibility = await callA11y();
+          } catch (retryErr) {
+            if (platform === 'darwin' && REBINDABLE_WINDOW_ERR_CODES.has(retryErr.code)) throw retryErr;
+            accessibility = { error: retryErr.message };
+          }
+        } else {
+          if (platform === 'darwin' && axErr.code === 'WINDOW_NOT_FOUND') throw axErr;
+          accessibility = { error: axErr.message };
+        }
       }
     }
 
     let resolvedAnnotations;
     if (Array.isArray(annotations) && annotations.length > 0) {
       const baseRefBounds = accessibility?.windowBounds
-        ?? resolveNormalizedBounds(list, { windowId: resolvedWindowId, targetApp, displayId });
+        ?? resolveNormalizedBounds(currentList, { windowId: resolvedWindowId, targetApp, displayId });
       const refBounds = region
         ? {
             x: baseRefBounds.x + (region.x / 1000) * baseRefBounds.width,
@@ -581,7 +629,7 @@ server.registerTool('desktop_inspect', {
     let cap = null;
     if (needsCapture) {
       const outPath = path.join(config.screenshotRoot, `${trace.id}-inspect.${format}`);
-      cap = await helper.call('capture', {
+      const callCapture = () => helper.call('capture', {
         mode: effectiveMode,
         ...(displayId !== undefined ? { displayId } : {}),
         ...(effectiveMode === 'window' ? { windowId: resolvedWindowId } : {}),
@@ -593,12 +641,22 @@ server.registerTool('desktop_inspect', {
         ...(region ? { region } : {}),
         ...(resolvedAnnotations ? { annotations: resolvedAnnotations } : {}),
       });
+      try {
+        cap = await callCapture();
+      } catch (capErr) {
+        if (effectiveMode === 'window' && await tryRebindInspectWindow(capErr, 'capture')) {
+          cap = await callCapture();
+        } else {
+          throw capErr;
+        }
+      }
     }
 
     const elapsedMs = Math.round(performance.now() - started);
     await trace.record('inspect', {
       mode: cap ? effectiveMode : 'ax_only',
       windowId: resolvedWindowId,
+      ...(windowReboundFrom !== undefined ? { windowReboundFrom } : {}),
       ...(cap?.path ? { screenshotPath: cap.path } : {}),
       includeScreenshot: needsCapture,
       elementCount: accessibility?.elements?.length ?? 0,
@@ -607,8 +665,8 @@ server.registerTool('desktop_inspect', {
       elapsedMs,
     });
     const resolvedAppName = (resolvedWindowId !== undefined
-      ? list.windows.find(w => w.windowId === resolvedWindowId)?.appName
-      : undefined) || targetApp || list.focusedApp;
+      ? currentList.windows.find(w => w.windowId === resolvedWindowId)?.appName
+      : undefined) || targetApp || currentList.focusedApp;
     await appendDesktopTraceIndex(config.traceRoot, {
       traceId: trace.id,
       ...traceCtx,
@@ -1009,8 +1067,27 @@ server.registerTool('desktop_batch', {
           }
         }
       }
+      let activeTargetWindowId = targetWindowId;
+      if (targetApp) {
+        if (activeTargetWindowId === undefined) {
+          const matched = findMatchingWindow(winSnap?.windows, { targetApp });
+          if (matched) activeTargetWindowId = matched.windowId;
+        } else if (!winSnap?.windows?.some(w => w.windowId === activeTargetWindowId)) {
+          const rebound = findMatchingWindow(winSnap?.windows, { targetApp });
+          if (rebound && rebound.windowId !== activeTargetWindowId) {
+            await trace.record('window_rebound', {
+              tool: 'desktop_batch',
+              fromWindowId: activeTargetWindowId,
+              toWindowId: rebound.windowId,
+              targetApp,
+              phase: 'preflight',
+            }).catch(() => {});
+            activeTargetWindowId = rebound.windowId;
+          }
+        }
+      }
       // 无论是否 onlyClipboard / onlyBackgroundAx，先做初始敏感窗口检查
-      const initSens = checkSensitiveWindow(winSnap, { targetWindowId });
+      const initSens = checkSensitiveWindow(winSnap, { targetWindowId: activeTargetWindowId });
       if (!initSens.ok) {
         const err = new Error(initSens.message);
         err.code = initSens.code;
@@ -1024,9 +1101,25 @@ server.registerTool('desktop_batch', {
         if (i > 0) {
           winSnap = await helper.call('list_windows', {}, { signal: extra?.signal });
           lastFocusedApp = winSnap?.focusedApp || lastFocusedApp;
+          if (targetApp && (activeTargetWindowId === undefined || !winSnap?.windows?.some(w => w.windowId === activeTargetWindowId))) {
+            const refreshed = findMatchingWindow(winSnap?.windows, { targetApp });
+            if (refreshed && refreshed.windowId !== activeTargetWindowId) {
+              if (activeTargetWindowId !== undefined) {
+                await trace.record('window_rebound', {
+                  tool: 'desktop_batch',
+                  step: i + 1,
+                  fromWindowId: activeTargetWindowId,
+                  toWindowId: refreshed.windowId,
+                  targetApp,
+                  phase: 'between_steps',
+                }).catch(() => {});
+              }
+              activeTargetWindowId = refreshed.windowId;
+            }
+          }
         }
         // 每步执行前重检敏感窗口（永不 bypass，即便 stopOnError=false 也立即熔断）
-        const stepSens = checkSensitiveWindow(winSnap, { targetWindowId: step.windowId ?? targetWindowId });
+        const stepSens = checkSensitiveWindow(winSnap, { targetWindowId: step.windowId ?? activeTargetWindowId });
         if (!stepSens.ok) {
           await trace.record('guard_blocked', { step: i + 1, code: stepSens.code, message: stepSens.message }).catch(() => {});
           const err = new Error(stepSens.message);
@@ -1038,7 +1131,7 @@ server.registerTool('desktop_batch', {
         }
         const strictBatchFocus = Boolean(strictAppScope) || isAppRestrictionEnabled(process.env);
         if (strictBatchFocus && !BYPASS_FOCUS_GUARD_ACTIONS.has(step.action)) {
-          const scopeCheck = checkFocusScope(winSnap, { targetApp, targetWindowId });
+          const scopeCheck = checkFocusScope(winSnap, { targetApp, targetWindowId: activeTargetWindowId });
           if (!scopeCheck.ok) {
             await trace.record('guard_blocked', { step: i + 1, code: scopeCheck.code, message: scopeCheck.message }).catch(() => {});
             if (stopOnError) {
@@ -1056,28 +1149,33 @@ server.registerTool('desktop_batch', {
 
         const params = { ...step };
         delete params.coordinateSpace;
-        if (BACKGROUND_AX_ACTIONS.has(step.action) && params.windowId === undefined) params.windowId = targetWindowId;
-        const refBounds = resolveNormalizedBounds(winSnap, {
-          windowId: step.windowId,
-          targetWindowId,
+        if (BACKGROUND_AX_ACTIONS.has(step.action) && params.windowId === undefined && activeTargetWindowId !== undefined) {
+          params.windowId = activeTargetWindowId;
+        }
+        let refBounds = resolveNormalizedBounds(winSnap, {
+          windowId: params.windowId ?? step.windowId,
+          targetWindowId: activeTargetWindowId,
           targetApp,
         });
-        if (step.coordinateSpace === 'normalized') {
+        const applyNormalizedCoords = bounds => {
+          if (step.coordinateSpace !== 'normalized') return;
           if (typeof step.x === 'number' && typeof step.y === 'number') {
-            const pt = normalizedToLogical(step.x, step.y, refBounds);
+            const pt = normalizedToLogical(step.x, step.y, bounds);
             params.x = pt.x;
             params.y = pt.y;
           }
           if (typeof step.endX === 'number' && typeof step.endY === 'number') {
-            const end = normalizedToLogical(step.endX, step.endY, refBounds);
+            const end = normalizedToLogical(step.endX, step.endY, bounds);
             params.endX = end.x;
             params.endY = end.y;
           }
-        }
-        const traceBounds = refBounds
+        };
+        applyNormalizedCoords(refBounds);
+        let traceBounds = refBounds
           ? { x: refBounds.x, y: refBounds.y, width: refBounds.width, height: refBounds.height }
           : undefined;
         const stepStart = performance.now();
+        let stepRebound = false;
         try {
           if (!dispatched && hasMutating && !['wait', 'wait_for_settle', 'clipboard_read'].includes(step.action)) {
             if (operationId) markDesktopOperationDispatching({ operationId, traceId: trace.id });
@@ -1087,15 +1185,63 @@ server.registerTool('desktop_batch', {
             signal: extra?.signal,
             ...(step.action === 'wait_for_settle' ? { timeoutMs: Math.max(20_000, (step.durationMs ?? 8_000) + 8_000) } : {}),
           };
-          const res = await helper.call('perform_action', params, stepRpcOpts);
+          let res;
+          try {
+            res = await helper.call('perform_action', params, stepRpcOpts);
+          } catch (firstErr) {
+            if (targetApp && REBINDABLE_WINDOW_ERR_CODES.has(firstErr?.code)) {
+              const freshSnap = await helper.call('list_windows', {}, { signal: extra?.signal }).catch(() => null);
+              const rebound = freshSnap ? findMatchingWindow(freshSnap.windows, { targetApp }) : null;
+              if (rebound && (params.windowId === undefined || rebound.windowId !== params.windowId)) {
+                const reboundSens = checkSensitiveWindow(freshSnap, { targetWindowId: rebound.windowId });
+                if (!reboundSens.ok) {
+                  const sensErr = new Error(reboundSens.message);
+                  sensErr.code = reboundSens.code;
+                  sensErr.effect = dispatched ? 'unknown' : 'not_dispatched';
+                  throw sensErr;
+                }
+                const prevId = params.windowId;
+                winSnap = freshSnap;
+                lastFocusedApp = winSnap?.focusedApp || lastFocusedApp;
+                activeTargetWindowId = rebound.windowId;
+                params.windowId = rebound.windowId;
+                refBounds = resolveNormalizedBounds(winSnap, {
+                  windowId: rebound.windowId,
+                  targetWindowId: activeTargetWindowId,
+                  targetApp,
+                });
+                applyNormalizedCoords(refBounds);
+                traceBounds = refBounds
+                  ? { x: refBounds.x, y: refBounds.y, width: refBounds.width, height: refBounds.height }
+                  : undefined;
+                stepRebound = true;
+                await trace.record('window_rebound', {
+                  tool: 'desktop_batch',
+                  step: i + 1,
+                  action: step.action,
+                  fromWindowId: prevId,
+                  toWindowId: rebound.windowId,
+                  targetApp,
+                  phase: 'perform_action_retry',
+                  errorCode: firstErr.code,
+                }).catch(() => {});
+                res = await helper.call('perform_action', params, stepRpcOpts);
+              } else {
+                throw firstErr;
+              }
+            } else {
+              throw firstErr;
+            }
+          }
           const stepMs = Math.round(performance.now() - stepStart);
-          receipts.push({ step: i + 1, action: step.action, ok: true, durationMs: stepMs, ...(res?.text !== undefined ? { text: res.text } : {}) });
+          receipts.push({ step: i + 1, action: step.action, ok: true, durationMs: stepMs, ...(stepRebound ? { windowRebound: true } : {}), ...(res?.text !== undefined ? { text: res.text } : {}) });
           await trace.record('batch_step', {
             step: i + 1,
             ...sanitizeActionForTrace(params),
             ...(step.coordinateSpace === 'normalized' ? { coordinateSpace: 'normalized', x: step.x, y: step.y } : {}),
             ...(traceBounds ? { windowBounds: traceBounds } : {}),
             ...(targetApp && !params.appName ? { appName: targetApp } : {}),
+            ...(stepRebound ? { windowRebound: true } : {}),
             ok: true,
             durationMs: stepMs,
           });

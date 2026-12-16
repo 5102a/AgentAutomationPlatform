@@ -140,6 +140,9 @@ export function extractTraceContextFromMeta(meta) {
   if (typeof ctx.sessionId === 'string' && /^[a-zA-Z0-9_.:-]{4,80}$/.test(ctx.sessionId)) {
     out.sessionId = ctx.sessionId;
   }
+  if (typeof ctx.recipeName === 'string' && ctx.recipeName.trim()) {
+    out.recipeName = ctx.recipeName.trim().slice(0, 120);
+  }
   return out;
 }
 
@@ -149,6 +152,7 @@ export function buildDownstreamTraceMeta(parentTraceId, inherited = {}, upstream
     parentTraceId,
     rootTraceId,
     ...(inherited.sessionId ? { sessionId: inherited.sessionId } : {}),
+    ...(inherited.recipeName ? { recipeName: inherited.recipeName } : {}),
   };
   return {
     ...(upstreamMeta && typeof upstreamMeta === 'object' ? upstreamMeta : {}),
@@ -315,6 +319,8 @@ export function summarizeTraceEvents(events, { domain } = {}) {
   let helperIssueCount = 0;
   let inputTokens = 0;
   let outputTokens = 0;
+  let cacheReadInputTokens = 0;
+  let cacheCreationInputTokens = 0;
 
   let modelMs = 0;
   let observeMs = 0;
@@ -374,6 +380,8 @@ export function summarizeTraceEvents(events, { domain } = {}) {
       modelMs += dur;
       inputTokens += ev.inputTokens ?? 0;
       outputTokens += ev.outputTokens ?? 0;
+      cacheReadInputTokens += ev.cacheReadInputTokens ?? ev.cache_read_input_tokens ?? 0;
+      cacheCreationInputTokens += ev.cacheCreationInputTokens ?? ev.cache_creation_input_tokens ?? 0;
       timedEntries.push({ event: 'model_turn', turn: ev.turn, durationMs: dur, plannedTools: ev.plannedTools });
     } else if (evName === 'observe' || evName === 'inspect') {
       observeCount += 1;
@@ -385,7 +393,7 @@ export function summarizeTraceEvents(events, { domain } = {}) {
       timedEntries.push({ event: evName, tag: ev.tag, durationMs: dur, fidelityTier: ev.fidelityTier });
     } else if (evName === 'action' || evName === 'batch_step' || evName === 'atomic_action') {
       actionCount += 1;
-      const actName = ev.action || ev.op || 'unknown';
+      const actName = ev.action || ev.op || ev.stepSpec?.op || 'unknown';
       actionsByType[actName] = (actionsByType[actName] ?? 0) + 1;
       if (actName === 'wait') waitMs += dur;
       else actionMs += dur;
@@ -436,11 +444,25 @@ export function summarizeTraceEvents(events, { domain } = {}) {
       }
       if (evName === 'guard_blocked') errorCount += 1;
     } else if (evName === 'task_completed') {
-      // 兼容旧版未逐轮记录 model_turn 的 browser_task
+      // 兼容旧版未逐轮记录 model_turn 的 browser_task，同时汇总 direct-tools 的 timings 拆解
       if (modelRequests === 0 && typeof ev.modelRequests === 'number') modelRequests = ev.modelRequests;
       if (modelMs === 0 && typeof ev.timings?.model?.totalMs === 'number') modelMs = ev.timings.model.totalMs;
       if (inputTokens === 0 && ev.usage?.input_tokens) inputTokens = ev.usage.input_tokens;
       if (outputTokens === 0 && ev.usage?.output_tokens) outputTokens = ev.usage.output_tokens;
+      if (cacheReadInputTokens === 0 && ev.usage?.cache_read_input_tokens) cacheReadInputTokens = ev.usage.cache_read_input_tokens;
+      if (cacheCreationInputTokens === 0 && ev.usage?.cache_creation_input_tokens) cacheCreationInputTokens = ev.usage.cache_creation_input_tokens;
+      if (observeMs === 0 && typeof ev.timings === 'object' && ev.timings) {
+        const directObs = (ev.timings.extractMs || 0) + (ev.timings.probeMs || 0) + (ev.timings.snapshotMs || 0) + (ev.timings.captureMs || 0);
+        if (directObs > 0) observeMs += directObs;
+        if (captureMs === 0 && ev.timings.captureMs > 0) captureMs += ev.timings.captureMs;
+        if (waitMs === 0 && ev.timings.waitMs > 0) waitMs += ev.timings.waitMs;
+        if (ipcMs === 0 && ((ev.timings.nativeConnectMs || 0) + (ev.timings.tabCleanupMs || 0)) > 0) {
+          ipcMs += (ev.timings.nativeConnectMs || 0) + (ev.timings.tabCleanupMs || 0);
+        }
+        if (actionMs === 0 && ((ev.timings.gotoMs || 0) + (ev.timings.batchMs || 0)) > 0) {
+          actionMs += (ev.timings.gotoMs || 0) + (ev.timings.batchMs || 0);
+        }
+      }
     } else if (evName === 'action_error' || evName === 'task_failed' || evName === 'atomic_action_error' || evName === 'tool_rejected' || evName === 'tool_interrupted') {
       errorCount += 1;
     }
@@ -515,7 +537,12 @@ export function summarizeTraceEvents(events, { domain } = {}) {
       emptyA11yCount,
       helperIssueCount,
     },
-    usage: { inputTokens, outputTokens },
+    usage: {
+      inputTokens,
+      outputTokens,
+      ...(cacheReadInputTokens > 0 ? { cacheReadInputTokens } : {}),
+      ...(cacheCreationInputTokens > 0 ? { cacheCreationInputTokens } : {}),
+    },
     slowestSteps,
     screenshots,
     childTraceIds,
@@ -794,7 +821,10 @@ export function normalizeIndexEntry(item, indexPath, fallbackDomain) {
     || item.blocked === 'sensitive'
     || item.errorCode === 'SENSITIVE_WINDOW_BLOCKED'
     || item.errorCode === 'APPROVAL_REQUIRED'
-    || item.errorCode === 'HUMAN_CHANNEL_REQUIRED';
+    || item.errorCode === 'POINT_APPROVAL_REQUIRED'
+    || item.errorCode === 'HUMAN_CHANNEL_REQUIRED'
+    || item.errorCode === 'USER_ACCESS_REQUIRED'
+    || item.errorCode === 'APPROVAL_REJECTED';
   const status = isBlocked ? 'blocked' : (item.ok === true && (!item.status || item.status === 'ok') ? 'ok' : 'failed');
 
   const tool = typeof item.tool === 'string' && item.tool.trim()
@@ -817,6 +847,8 @@ export function normalizeIndexEntry(item, indexPath, fallbackDomain) {
   const tokensObj = item.tokens || item.usage;
   const inputTokens = Number(tokensObj?.inputTokens ?? tokensObj?.input_tokens ?? 0) || 0;
   const outputTokens = Number(tokensObj?.outputTokens ?? tokensObj?.output_tokens ?? 0) || 0;
+  const cacheReadInputTokens = Number(tokensObj?.cacheReadInputTokens ?? tokensObj?.cache_read_input_tokens ?? 0) || 0;
+  const cacheCreationInputTokens = Number(tokensObj?.cacheCreationInputTokens ?? tokensObj?.cache_creation_input_tokens ?? 0) || 0;
 
   return {
     file: indexPath,
@@ -851,7 +883,14 @@ export function normalizeIndexEntry(item, indexPath, fallbackDomain) {
     ...(item.targeting && typeof item.targeting === 'object' ? { targeting: item.targeting } : {}),
     ...(typeof item.steps === 'number' ? { steps: item.steps } : {}),
     ...(typeof item.modelRequests === 'number' ? { modelRequests: item.modelRequests } : {}),
-    ...(tokensObj && (inputTokens > 0 || outputTokens > 0 || item.modelRequests === 0) ? { tokens: { inputTokens, outputTokens } } : {}),
+    ...(tokensObj && (inputTokens > 0 || outputTokens > 0 || cacheReadInputTokens > 0 || item.modelRequests === 0) ? {
+      tokens: {
+        inputTokens,
+        outputTokens,
+        ...(cacheReadInputTokens > 0 ? { cacheReadInputTokens } : {}),
+        ...(cacheCreationInputTokens > 0 ? { cacheCreationInputTokens } : {}),
+      },
+    } : {}),
   };
 }
 

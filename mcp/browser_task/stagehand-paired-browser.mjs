@@ -45,7 +45,7 @@ import { applyRecordingViewportDpr } from './screencast-recorder.mjs';
 import { collectSnapshotVisibleIds, fetchPairedDownload, formatPairedSnapshot, isPageLink, readCurrentPageLink, resolvePairedDownload, resolvePairedLink, waitForPairedNavigation } from './stagehand-paired-snapshot.mjs';
 import { assertAllowedPage } from './session-routing.mjs';
 import { connectStagehandNative } from './stagehand-native-client.mjs';
-import { navigateWithHealing, STANDARD_PROBE } from './stagehand-navigation-heal.mjs';
+import { isContextNotReadyError, navigateWithHealing, STANDARD_PROBE } from './stagehand-navigation-heal.mjs';
 import { showBrowserAction } from './stagehand/facade/action-visual.js';
 import { normalizeSnapshotId, RefActionSchema } from './stagehand/facade/contract.js';
 import { browserTargetIdentity, evaluateTargetIdentitiesChunked, guardedSnapshotAction, targetXPath } from './stagehand/facade/target-identity.js';
@@ -678,10 +678,13 @@ export function createStagehandPairedBrowser(config, signal) {
           session: activeSession,
           humanize: getHumanize(page),
           recording,
-          onStep: async ({ stepIndex, step, ok, text: readText, error }) => {
+          onStep: async ({ stepIndex, step, ok, durationMs, targeting, text: readText, error }) => {
             await config.trace?.record('batch_step', {
               step: stepIndex,
+              op: step.op,
               ok,
+              ...(typeof durationMs === 'number' ? { durationMs } : {}),
+              ...(targeting ? { targeting } : {}),
               stepSpec: {
                 op: step.op,
                 selector: step.selector,
@@ -844,6 +847,15 @@ export function createStagehandPairedBrowser(config, signal) {
     }, { sel: selector, max: limit, pierce: includeShadow, withStyles: includeStyles });
     setPostUrl(href);
     toolTimings.push({ tool: 'query', totalMs: Math.round(performance.now() - t0), count: matches.length });
+    if (matches.length > 0 && selector && !includeShadow) {
+      await config.trace?.record('replayable_step', {
+        op: 'extract',
+        selector,
+        limit,
+        itemsCount: matches.length,
+        ok: true,
+      }).catch(() => {});
+    }
     return text(JSON.stringify({ url: href || page.url(), count: matches.length, matches }));
   }, 'query'));
 
@@ -938,8 +950,9 @@ export function createStagehandPairedBrowser(config, signal) {
       fidelity: z.enum(['standard', 'high']).optional().describe('Inline visual preview clarity: standard (fast compact JPEG) or high (crisp PNG / high-quality JPEG for UI & aesthetic QA). Defaults to task visualFidelity.'),
       grid: z.boolean().optional().describe('Overlay a temporary pixel coordinate ruler grid before capturing (automatically cleared after capture) to assist pointer_click/pointer_drag on Canvas/SVG.'),
       gridStep: z.number().int().min(40).max(400).optional().describe('Grid spacing in CSS pixels when grid=true (default 100).'),
+      finishAnswer: z.string().trim().min(1).max(2000).optional().describe('Optional final answer when saving a screenshot directly satisfies the entire goal; skips extra model round-trips via localFinish.'),
     },
-  }, handle(async (page, { save = false, fullPage = false, clipSelector, clip, fidelity, grid = false, gridStep = 100 } = {}, { setPostUrl }) => {
+  }, handle(async (page, { save = false, fullPage = false, clipSelector, clip, fidelity, grid = false, gridStep = 100, finishAnswer } = {}, { setPostUrl }) => {
     const t0 = performance.now();
     const effectiveFidelity = fidelity || config.visualFidelity || 'standard';
     const maxPreviewBytes = effectiveFidelity === 'high' ? HIGH_FIDELITY_INLINE_PREVIEW_BYTES : MAX_INLINE_PNG_PREVIEW_BYTES;
@@ -965,6 +978,9 @@ export function createStagehandPairedBrowser(config, signal) {
           tool: 'screenshot', save: true, fullPage, fidelity: effectiveFidelity, ...(grid ? { grid: true } : {}), ...(clipSelector ? { clipSelector } : {}), ...(clip ? { clip } : {}),
           totalMs: Math.round(performance.now() - t0), captureMs, writeMs, previewMs,
         });
+        const localFinish = finishAnswer && !config.hasWriteGate && !config.operation
+          ? { completed: true, answer: finishAnswer, sources: [savedUrl] }
+          : null;
         return {
           content: [
             { type: 'text', text: JSON.stringify({
@@ -976,6 +992,7 @@ export function createStagehandPairedBrowser(config, signal) {
             }) },
             ...(previewBytes ? [{ type: 'image', mimeType: previewMime, data: previewBytes.toString('base64') }] : []),
           ],
+          ...(localFinish ? { structuredContent: { localFinish } } : {}),
         };
       }
       const image = await captureInlinePreview(page, captureOpts, { fidelity: effectiveFidelity });
@@ -1103,7 +1120,12 @@ export function createStagehandPairedBrowser(config, signal) {
         // 重试时必须丢弃已过期的 knownUrl，重新读取导航稳定后的当前 URL，否则必然再次触发 SNAPSHOT_CHANGED
         return await captureOnce(page, full, attempt === 0 ? knownUrl : null, t0, { allowDelta, forceFull });
       } catch (error) {
-        const raced = /SNAPSHOT_CHANGED/.test(String(error?.message ?? error));
+        const msg = String(error?.message ?? error);
+        if (isContextNotReadyError(error) && attempt < 3) {
+          await delay(120 * (attempt + 1), undefined, { signal });
+          continue;
+        }
+        const raced = /SNAPSHOT_CHANGED/.test(msg);
         if (!raced || attempt >= 1) throw error;
         await page.waitForLoadState?.('domcontentloaded', { timeout: 5000 }).catch(() => {});
         await waitForAdaptiveSettle(page, { activeSession, signal, maxMs: 350, quietMs: 40 });
@@ -1916,11 +1938,20 @@ export function createStagehandPairedBrowser(config, signal) {
       const tNavigation = performance.now();
       const navigated = await waitForPairedNavigation(page, startPageUrl, expectLink, signal);
       navigationWaitMs += Math.round(performance.now() - tNavigation);
-      if (replayableMeta?.selector) {
+      const semanticTargetFromIdentity = identity && typeof identity === 'object'
+        ? {
+            ...(typeof identity.role === 'string' && identity.role.trim() ? { role: identity.role.trim().slice(0, 60) } : {}),
+            ...(typeof identity.name === 'string' && identity.name.trim() ? { name: identity.name.trim().slice(0, 160) } : {}),
+          }
+        : null;
+      const hasSemanticTarget = Boolean(semanticTargetFromIdentity && (semanticTargetFromIdentity.role || semanticTargetFromIdentity.name));
+      if (replayableMeta?.selector || hasSemanticTarget) {
         await config.trace?.record('replayable_step', {
           op: action.op,
-          selector: replayableMeta.selector,
-          ...(replayableMeta.fieldHint ? { fieldHint: replayableMeta.fieldHint } : {}),
+          ...(replayableMeta?.selector ? { selector: replayableMeta.selector } : {}),
+          ...(hasSemanticTarget ? { target: semanticTargetFromIdentity } : {}),
+          ...(replayableMeta?.fieldHint ? { fieldHint: replayableMeta.fieldHint } : {}),
+          ...(action.op === 'press' && action.key ? { key: action.key } : {}),
           ...(navigated ? { waitForNavigation: true } : {}),
           ok: true,
         }).catch(() => {});
@@ -2083,8 +2114,8 @@ export function createStagehandPairedBrowser(config, signal) {
     try {
       snap = await takeSnapshot(page, false, initialUrl);
     } catch (err) {
-      // 初始只读预检快照尚未派发任何页面动作；扩展刚重载或并发冷启动时偶发瞬时超时，短退避重试一次
-      if (!signal.aborted && /The Stagehand extension did not respond/i.test(String(err?.message || err))) {
+      // 初始只读预检快照尚未派发任何页面动作；扩展刚重载或主世界刚切换时短退避重试一次
+      if (!signal.aborted && (/The Stagehand extension did not respond/i.test(String(err?.message || err)) || isContextNotReadyError(err))) {
         await delay(350, undefined, { signal });
         snap = await takeSnapshot(page, false, initialUrl);
       } else {
@@ -2097,6 +2128,25 @@ export function createStagehandPairedBrowser(config, signal) {
     return { url: snap.url, formattedTree: snap.formattedTree };
   }
 
+  async function refreshAccessGate() {
+    if (closing || !activeSession?.page) return observedAccessGate;
+    try {
+      const page = activeSession.page;
+      const liveUrl = await currentUrl(page).catch(() => '');
+      const rawTelemetry = await Promise.race([
+        page.evaluate(capturePageStateTelemetryInPage),
+        delay(1_500).then(() => null),
+      ]).catch(() => null);
+      if (rawTelemetry && typeof rawTelemetry === 'object') {
+        const rawGate = rawTelemetry.accessGate ?? null;
+        observedAccessGate = (rawGate && typeof rawGate === 'object' && typeof rawGate.kind === 'string')
+          ? { ...rawGate, ...(liveUrl ? { url: liveUrl } : {}) }
+          : null;
+      }
+    } catch {}
+    return observedAccessGate;
+  }
+
   return {
     server,
     bootstrap,
@@ -2104,6 +2154,7 @@ export function createStagehandPairedBrowser(config, signal) {
     visited: () => visited,
     attachedTab: () => activeSession?.attachedTab ?? config.attachedTabMeta ?? null,
     observedAccessGate: () => observedAccessGate,
+    refreshAccessGate,
     pendingPointApproval: () => pendingPointApproval,
     diagnostics: async () => (activeSession?.getDiagnostics ? await activeSession.getDiagnostics().catch(() => null) : null),
     screenshots: () => [...savedScreenshots],

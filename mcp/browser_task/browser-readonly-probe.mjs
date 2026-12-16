@@ -1,4 +1,5 @@
 import vm from 'node:vm';
+import { evaluateWhenReady } from './stagehand-navigation-heal.mjs';
 
 /**
  * 受控只读浏览器探查引擎（Read-Only Programmable Probe）：
@@ -788,17 +789,18 @@ export async function executeReadOnlyProbe(page, code, {
   frame = '',
   timeoutMs = DEFAULT_PROBE_TIMEOUT_MS,
   maxBytes = MAX_PROBE_RESULT_BYTES,
+  signal,
 } = {}) {
   const expression = buildReadOnlyProbeExpression(code, { frameSelector: frame });
   const cappedTimeout = Math.max(200, Math.min(10_000, Number(timeoutMs) || DEFAULT_PROBE_TIMEOUT_MS));
   let rawValue;
   if (typeof page.sendCDP === 'function') {
-    const res = await page.sendCDP('Runtime.evaluate', {
+    const res = await evaluateWhenReady(() => page.sendCDP('Runtime.evaluate', {
       expression,
       returnByValue: true,
       awaitPromise: true,
       timeout: cappedTimeout,
-    });
+    }), { retries: 4, delayMs: 120, timeoutMs: 0, signal });
     if (res?.exceptionDetails) {
       const desc = res.exceptionDetails.exception?.description
         || res.exceptionDetails.text
@@ -807,7 +809,10 @@ export async function executeReadOnlyProbe(page, code, {
     }
     rawValue = res?.result?.value;
   } else {
-    rawValue = await evaluateExpressionWithTimeout(page, expression, cappedTimeout, 'PROBE_TIMEOUT');
+    rawValue = await evaluateWhenReady(
+      () => evaluateExpressionWithTimeout(page, expression, cappedTimeout, 'PROBE_TIMEOUT'),
+      { retries: 4, delayMs: 120, timeoutMs: 0, signal },
+    );
   }
   return sanitizeProbeOutput(rawValue, { maxBytes });
 }

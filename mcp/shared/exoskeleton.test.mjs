@@ -2589,3 +2589,125 @@ test('Hub cancels a silent MCP after bounded grace without confusing a concurren
   assert.equal(early.error.code, 'TASK_CANCELLED');
   assert.equal(early.effect, 'not_dispatched');
 });
+
+test('Top-10 #1/#5/#8/#10: Hub direct fast-paths, shield telemetry noise filter, eval_action skeleton hash & stale ledger sweep', async t => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'aap-top10-shared-'));
+  const env = { ...process.env, AAP_DATA_DIR: dir };
+  const kernel = openStateKernel({ env });
+  const calls = [];
+  const hub = createAapHub({
+    kernel,
+    env,
+    probeGateway: async () => ({ available: false, gatewayUrl: 'http://127.0.0.1:19999/v1/messages' }),
+    callDownstream: async (domain, toolName, args, opts) => {
+      calls.push({ domain, toolName, args, meta: opts?.meta });
+      return {
+        structuredContent: { ok: true, tool: toolName, args, steps: [{ op: 'read', text: 'ok' }] },
+        content: [{ type: 'text', text: JSON.stringify({ ok: true, tool: toolName }) }],
+      };
+    },
+  });
+  t.after(async () => {
+    await hub.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  // #1 Hub direct zero-LLM fast-paths: advanced.steps / screenshotOnly / inspect / extract + aap_discover(browser.fast_path)
+  const fastDisc = (await hub.callTool('aap_discover', { topic: 'browser.fast_path' })).structuredContent;
+  assert.equal(fastDisc.topic, 'browser.fast_path');
+  assert.ok(fastDisc.example?.batchSteps && fastDisc.example?.screenshotOnly && fastDisc.example?.extractOnly);
+
+  const batchFast = (await hub.callTool('browser_task', {
+    goal: 'Run deterministic steps',
+    startUrl: 'https://portal.test/orders',
+    advanced: { steps: [{ op: 'read', selector: '#status' }] },
+  })).structuredContent;
+  assert.equal(batchFast.executionPath, 'batch_fast_path');
+  assert.equal(calls.at(-1).toolName, 'browser_batch');
+
+  const inspectFast = (await hub.callTool('browser_task', {
+    goal: 'Capture full page screenshot',
+    startUrl: 'https://portal.test/orders',
+    advanced: { screenshotOnly: true, inspect: { fullPage: true, includeAudit: true } },
+  })).structuredContent;
+  assert.equal(inspectFast.executionPath, 'inspect_fast_path');
+  assert.equal(calls.at(-1).toolName, 'browser_inspect');
+  assert.equal(calls.at(-1).args.fullPage, true);
+  assert.equal(calls.at(-1).args.includeAudit, true);
+
+  const extractFast = (await hub.callTool('browser_task', {
+    goal: 'Extract page headings',
+    startUrl: 'https://portal.test/orders',
+    advanced: { extract: { selectors: ['h1'], includeInteractive: true } },
+  })).structuredContent;
+  assert.equal(extractFast.executionPath, 'extract_fast_path');
+  assert.equal(calls.at(-1).toolName, 'browser_extract');
+  assert.deepEqual(calls.at(-1).args.selectors, ['h1']);
+  assert.equal(calls.at(-1).args.includeInteractive, true);
+
+  // #8 Recipe fast-path propagates recipeName into downstream meta & hub trace index
+  kernel.saveRecipe({
+    name: 'fast-order-read',
+    domain: 'browser',
+    steps: [{ op: 'read', selector: '#status' }],
+  });
+  await hub.callTool('browser_task', {
+    goal: 'Read order via recipe',
+    startUrl: 'https://portal.test/orders',
+    advanced: { recipe: 'fast-order-read' },
+  });
+  assert.equal(calls.at(-1).meta?.aapTrace?.recipeName, 'fast-order-read');
+
+  // #8 Distinct eval_action code snippets produce distinct skeletonHash (no collision), whitespace-only changes still merge
+  const skA = computeRecipeSkeleton('browser', [{ op: 'eval_action', code: 'return document.title;' }]);
+  const skAWhitespace = computeRecipeSkeleton('browser', [{ op: 'eval_action', code: 'return   document.title;' }]);
+  const skB = computeRecipeSkeleton('browser', [{ op: 'eval_action', code: 'return document.querySelectorAll("tr").length;' }]);
+  assert.equal(skA.skeletonHash, skAWhitespace.skeletonHash);
+  assert.notEqual(skA.skeletonHash, skB.skeletonHash);
+
+  // #5 Telemetry/heartbeat/paginated read-only POST list pass-through while real mutations stay blocked
+  assert.equal(classifyNetworkSideEffect({ method: 'POST', url: 'https://app.test/api/v1/telemetry/collect', postData: '{"e":1}' }).mutating, false);
+  assert.equal(classifyNetworkSideEffect({ method: 'POST', url: 'https://app.test/api/heartbeat', postData: '{}' }).mutating, false);
+  assert.equal(classifyNetworkSideEffect({ method: 'POST', url: 'https://app.test/api/orders/list', postData: JSON.stringify({ page: 1, pageSize: 20, filters: { status: 'open' } }) }).mutating, false);
+  assert.equal(classifyNetworkSideEffect({ method: 'POST', url: 'https://app.test/api/orders/create', postData: JSON.stringify({ title: 'New' }) }).mutating, true);
+  assert.equal(classifyNetworkSideEffect({ method: 'POST', url: 'https://app.test/api/orders/list', postData: JSON.stringify({ page: 1, delete: true }) }).mutating, true);
+  const shieldEval = createMockRouteEvaluator(buildReadOnlyNetworkShieldRoutes());
+  assert.equal(shieldEval.evaluate({
+    phase: 'request',
+    request: { url: 'https://app.test/api/telemetry/batch', method: 'POST', headers: { 'content-type': 'application/json' }, postData: '{"events":[]}' },
+  }).action, 'continue');
+  assert.equal(shieldEval.evaluate({
+    phase: 'request',
+    request: { url: 'https://app.test/api/orders/list', method: 'POST', headers: { 'content-type': 'application/json' }, postData: '{"page":1,"limit":50}' },
+  }).action, 'continue');
+  assert.equal(shieldEval.evaluate({
+    phase: 'request',
+    request: { url: 'https://app.test/api/orders/delete', method: 'POST', headers: { 'content-type': 'application/json' }, postData: '{"id":1}' },
+  }).status, 403);
+
+  // #10 sweepStaleLedger expires overdue pending approvals & cleans >24h browser_implicit:* dispatching without touching explicit ops
+  const baseNow = Date.now();
+  const expiredTicket = kernel.issueApproval({ operationId: 'op-exp-1', kind: 'dry_run_guard', actionSummary: 'old', ttlMs: 1_000 });
+  const freshTicket = kernel.issueApproval({ operationId: 'op-fresh-1', kind: 'dry_run_guard', actionSummary: 'fresh', ttlMs: 3_600_000 });
+  kernel.upsertOperation({ operationId: 'browser_implicit:stale001', domain: 'browser', state: 'dispatching', effect: 'unknown', traceId: 't-stale' });
+  kernel.upsertOperation({ operationId: 'explicit-op-1', domain: 'browser', state: 'dispatching', effect: 'unknown', traceId: 't-exp' });
+
+  const futureNow = baseNow + 25 * 3600 * 1000;
+  const drySweep = kernel.sweepStaleLedger({ dryRun: true, nowMs: futureNow });
+  assert.ok(drySweep.expiredApprovals.includes(expiredTicket.approvalId));
+  assert.ok(drySweep.cleanedImplicitDispatching.includes('browser_implicit:stale001'));
+  assert.equal(drySweep.unresolvedExplicitOperations, 1);
+  assert.equal(kernel.getApproval(expiredTicket.approvalId).status, 'pending');
+
+  const realSweep = kernel.sweepStaleLedger({ dryRun: false, nowMs: expiredTicket.expiresAt + 1_000 });
+  assert.deepEqual(realSweep.expiredApprovals, [expiredTicket.approvalId]);
+  assert.equal(kernel.getApproval(expiredTicket.approvalId).status, 'expired');
+  assert.equal(kernel.getApproval(freshTicket.approvalId).status, 'pending');
+  assert.ok(kernel.getOperation('browser_implicit:stale001'), 'fresh implicit op must not be deleted yet');
+
+  const after25h = kernel.sweepStaleLedger({ dryRun: false, nowMs: futureNow });
+  assert.deepEqual(after25h.cleanedImplicitDispatching, ['browser_implicit:stale001']);
+  assert.equal(kernel.getOperation('browser_implicit:stale001'), null);
+  assert.ok(kernel.getOperation('explicit-op-1'), 'explicit user operationId must remain for human reconciliation');
+  assert.equal(after25h.unresolvedExplicitOperations, 1);
+});

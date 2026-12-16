@@ -38,7 +38,7 @@ aap doctor [--fix] [--gc] [--dry-run] [--json]
 2. `updates/current/mcp` 固定热重载指针与 `.generation`；
 3. Chrome Native Host 固定路径与在线扩展 `/ready` 探活；
 4. Windows `aap-desktop-helper.exe` 可用性与 GitHub Releases 凭据链；
-5. 状态内核 `~/.local/share/aap/state/aap.db` 健康、表数红线（≤5 表）与 Recipe JIT 生命周期新陈代谢（`--gc` / `--fix` 自动归档沉睡配方并清理超期僵尸配方）；
+5. 状态内核 `~/.local/share/aap/state/aap.db` 健康、表数红线（≤5 表）、Recipe JIT 生命周期新陈代谢与陈旧账本清理（`--gc` / `--fix` 自动归档沉睡配方、清理超期僵尸配方、将超时 `pending` 审批标为 `expired` 并回收 >24h 的隐式 `browser_implicit:*` dispatching 残留，保留显式业务 `operationId` 供人工对账）；
 6. 跨进程僵死锁扫描与自动回收（`--fix`）；
 7. 托管截图、成品录屏、MCP Trace 与 `index.jsonl` 配额滚动清理（`--gc` 或 `--fix`，支持 `--dry-run`）；
 8. L2 本机小模型网关可达性（非阻断；无网关时 L0/L1 确定性链路仍完整可用）。

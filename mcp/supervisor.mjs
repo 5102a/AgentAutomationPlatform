@@ -46,7 +46,7 @@ const BAD_FINGERPRINT_TTL_MS = (() => {
 })();
 const WORKER_IDLE_SHUTDOWN_MS = (() => {
   const raw = process.env.AAP_MCP_IDLE_SHUTDOWN_MS;
-  if (raw === undefined || raw === '') return 300_000;
+  if (raw === undefined || raw === '') return 600_000;
   const parsed = Number(raw);
   return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
 })();

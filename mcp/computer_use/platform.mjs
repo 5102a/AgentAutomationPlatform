@@ -2,7 +2,7 @@ import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { resolveComputerConfigPath } from '../shared/aap-paths.mjs';
+import { resolveBrowserConfigPath, resolveComputerConfigPath } from '../shared/aap-paths.mjs';
 import { readVersionedJson } from '../shared/atomic-fs.mjs';
 import {
   DEFAULT_ANTHROPIC_GATEWAY_URL,
@@ -21,9 +21,45 @@ function asTrimmedString(value) {
   return typeof value === 'string' && value.trim() ? value.trim() : null;
 }
 
+const SHARED_GATEWAY_FALLBACK_KEYS = [
+  'gatewayUrl',
+  'model',
+  'modelRoute',
+  'thinkingEffort',
+  'thinking',
+  'fastModel',
+  'accurateModel',
+  'speedTier',
+  'protocol',
+  'providerSort',
+  'fastGatewayUrl',
+  'fastCredentialSettings',
+  'fastAuthToken',
+  'fastProtocol',
+  'accurateGatewayUrl',
+  'accurateCredentialSettings',
+  'accurateAuthToken',
+  'accurateProtocol',
+  'escalationModel',
+  'escalationGatewayUrl',
+  'escalationCredentialSettings',
+  'escalationAuthToken',
+  'escalationProtocol',
+  'credentialSettings',
+  'gatewayAuthToken',
+  'allowEmptyAuth',
+];
+
+function hasConfiguredValue(value) {
+  if (typeof value === 'string') return value.trim().length > 0;
+  return value !== undefined && value !== null;
+}
+
 /**
  * 加载 computer_use 本地配置：
  * - 读取 AAP_COMPUTER_USE_CONFIG 或 <AAP_DATA_DIR>/mcp/computer_use/local.json（经 atomic-fs 版本化容错读）；
+ * - 未显式指定 AAP_COMPUTER_USE_CONFIG 时，对缺失的 L2 网关/模型/凭据字段自动回落读取同数据目录下的 browser_task/local.json，
+ *   避免仅配置浏览器端网关时 desktop_task 因缺少 computer_use/local.json 报 L2_GATEWAY_UNAVAILABLE；
  * - 支持标准环境变量（AAP_GATEWAY_URL / ANTHROPIC_BASE_URL、AAP_MODEL / ANTHROPIC_MODEL）与 local.json 覆写。
  */
 export async function loadComputerConfig(env = process.env) {
@@ -32,7 +68,28 @@ export async function loadComputerConfig(env = process.env) {
   if (!res.ok) {
     throw new Error(`Invalid computer_use local.json (${res.code}): ${res.error}`);
   }
-  const merged = res.data ?? {};
+  const merged = { ...(res.data ?? {}) };
+  let gatewayConfigSource = res.missing ? 'default' : 'computer_local';
+  const explicitComputerConfig = Boolean(asTrimmedString(env?.AAP_COMPUTER_USE_CONFIG));
+  if (!explicitComputerConfig) {
+    const needsFallback = SHARED_GATEWAY_FALLBACK_KEYS.some(key => !hasConfiguredValue(merged[key]));
+    if (needsFallback) {
+      const browserConfigFile = resolveBrowserConfigPath(env);
+      const browserRes = await readVersionedJson(browserConfigFile, { maxSupportedVersion: 1, fallbackLastGood: true }).catch(() => null);
+      if (browserRes?.ok && browserRes.data && typeof browserRes.data === 'object') {
+        let inheritedAny = false;
+        for (const key of SHARED_GATEWAY_FALLBACK_KEYS) {
+          if (!hasConfiguredValue(merged[key]) && hasConfiguredValue(browserRes.data[key])) {
+            merged[key] = browserRes.data[key];
+            inheritedAny = true;
+          }
+        }
+        if (inheritedAny) {
+          gatewayConfigSource = res.missing ? 'browser_fallback' : 'computer_local+browser_fallback';
+        }
+      }
+    }
+  }
   const shared = resolveSharedGatewayConfig({
     config: merged,
     env,
@@ -45,6 +102,7 @@ export async function loadComputerConfig(env = process.env) {
   return {
     configFile,
     stateDir,
+    gatewayConfigSource,
     traceRoot: path.join(stateDir, 'traces'),
     screenshotRoot: path.join(stateDir, 'screenshots'),
     ...shared,

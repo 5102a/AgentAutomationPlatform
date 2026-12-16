@@ -776,3 +776,89 @@ test('M4 Browser x Desktop light boundary handoff blocks blind click on native f
   assert.match(protoErr.content[0].text, /vscode:/);
   assert.match(protoErr.content[0].text, /desktop_inspect\/desktop_act/);
 });
+
+test('Top-10 #2/#3/#4/#8: refreshAccessGate clears stale gate, evaluateWithContextHeal recovers, screenshot finishAnswer localFinish & query replayable_step', async t => {
+  const { evaluateWithContextHeal } = await import('./stagehand-navigation-heal.mjs');
+  const { createStagehandPairedBrowser } = await import('./stagehand-paired-browser.mjs');
+
+  // #4 evaluateWithContextHeal recovers from transient "main world not ready for frame"
+  let healAttempts = 0;
+  const healedVal = await evaluateWithContextHeal({
+    evaluate: async () => {
+      healAttempts += 1;
+      if (healAttempts <= 2) throw new Error('main world not ready for frame 7');
+      return { ok: true, attempt: healAttempts };
+    },
+  }, () => ({ ok: true }), undefined, { maxAttempts: 4, retryDelayMs: 10 });
+  assert.deepEqual(healedVal, { ok: true, attempt: 3 });
+
+  // #2 screenshot({ save: true, finishAnswer }) localFinish + #3 refreshAccessGate + #8 query replayable_step
+  const shotDir = await mkdtemp(path.join(tmpdir(), 'aap-top10-paired-'));
+  t.after(() => rm(shotDir, { recursive: true, force: true }));
+  const origin = 'http://127.0.0.1:19890';
+  let gateVisible = true;
+  const traceEvents = [];
+  const page = {
+    url: () => origin + '/dashboard',
+    goto: async () => {},
+    waitForLoadState: async () => {},
+    screenshot: async () => Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex'),
+    evaluate: async (fn, arg) => {
+      if (typeof fn === 'string') return { currentUrl: origin + '/dashboard', readyState: 'complete', hasMainContent: true };
+      if (fn.name === 'capturePageStateTelemetryInPage') {
+        return {
+          accessGate: gateVisible ? { kind: 'login', inModal: true, hasPassword: true, heading: 'Sign In' } : null,
+          alerts: [],
+          dialogs: [],
+          formErrors: [],
+          scrollables: [],
+          layoutShift: { cls: 0, shiftCount: 0 },
+          hasBusyIndicator: false,
+        };
+      }
+      if (fn.name === 'browserTargetIdentity') return {};
+      if (arg && typeof arg === 'object' && typeof arg.sel === 'string') {
+        return { href: origin + '/dashboard', matches: [{ tag: 'h1', text: 'Dashboard', selector: arg.sel }] };
+      }
+      return origin + '/dashboard';
+    },
+    snapshot: async () => ({ xpathMap: {}, urlMap: {}, formattedTree: '[0-1] heading Dashboard' }),
+    sendCDP: async method => (method === 'Page.captureScreenshot'
+      ? { data: Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex').toString('base64') }
+      : {}),
+  };
+
+  const task = createStagehandPairedBrowser({
+    origins: [origin],
+    startUrl: origin + '/dashboard',
+    screenshotDir: shotDir,
+    trace: { record: async (event, fields) => { traceEvents.push({ event, ...fields }); } },
+    testSession: { page, finish: async () => ({ status: 'closed' }) },
+  }, AbortSignal.timeout(5_000));
+  const client = new Client({ name: 'top10-paired-test', version: '1.0.0' });
+  const [cPort, sPort] = InMemoryTransport.createLinkedPair();
+  t.after(async () => { await task.finish(true); await client.close(); await task.server.close(); });
+  await task.server.connect(sPort);
+  await client.connect(cPort);
+
+  await task.bootstrap();
+  assert.equal(task.observedAccessGate()?.kind, 'login');
+  gateVisible = false;
+  const refreshed = await task.refreshAccessGate();
+  assert.equal(refreshed, null);
+  assert.equal(task.observedAccessGate(), null, 'refreshAccessGate must clear stale login gate once modal disappears');
+
+  // #8 query emits replayable_step with op='extract'
+  const qRes = await client.callTool({ name: 'query', arguments: { selector: 'h1' } });
+  assert.equal(qRes.isError, undefined);
+  assert.ok(traceEvents.some(e => e.event === 'replayable_step' && e.op === 'extract' && e.selector === 'h1'));
+
+  // #2 screenshot({ save: true, finishAnswer }) triggers localFinish
+  const sRes = await client.callTool({ name: 'screenshot', arguments: { save: true, finishAnswer: 'Captured dashboard screenshot.' } });
+  assert.equal(sRes.isError, undefined);
+  assert.deepEqual(sRes.structuredContent?.localFinish, {
+    completed: true,
+    answer: 'Captured dashboard screenshot.',
+    sources: [origin + '/dashboard'],
+  });
+});

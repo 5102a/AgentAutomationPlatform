@@ -402,3 +402,66 @@ test('page exceptions cannot forge target error codes for fallback', async () =>
   await assert.rejects(runBrowserBatch(page, [{ op: 'click', selector: 'button' }], start, signal()),
     error => !error.code && error.batch.effect === 'unknown' && error.dispatchUncertain);
 });
+
+test('Top-10 #4/#6/#10: context-not-ready heals on read-only step, optional extract & step timeoutMs fail fast, and onStep reports durationMs + targeting', async () => {
+  // #4 Context-not-ready auto-heal on read-only step + root error message preserved on fatal BATCH_PAGE_CONTEXT
+  let evalTries = 0;
+  const healingPage = {
+    url: () => start,
+    evaluate: async (fn, arg) => {
+      if (!arg?.step) return start;
+      evalTries += 1;
+      if (evalTries <= 2) throw new Error('main world not ready for frame 123');
+      return { status: 'ok', text: 'Recovered', matchedBy: 'selector' };
+    },
+  };
+  const stepEvents = [];
+  const healed = await runBrowserBatch(
+    healingPage,
+    [{ op: 'wait', ms: 5 }, { op: 'read', selector: '#ready' }],
+    start,
+    signal(),
+    { onStep: ev => stepEvents.push(ev) },
+  );
+  assert.equal(healed.steps[1].text, 'Recovered');
+  assert.equal(evalTries, 3);
+  // #10 onStep receives durationMs & targeting for every step
+  assert.equal(stepEvents.length, 2);
+  assert.equal(typeof stepEvents[0].durationMs, 'number');
+  assert.equal(stepEvents[0].targeting, 'none');
+  assert.equal(typeof stepEvents[1].durationMs, 'number');
+  assert.equal(stepEvents[1].targeting, 'a11y_id');
+
+  const fatalPage = {
+    url: () => start,
+    evaluate: async () => { throw new Error('Execution context was destroyed during navigation'); },
+  };
+  await assert.rejects(
+    runBrowserBatch(fatalPage, [{ op: 'click', selector: '#submit' }], start, signal()),
+    err => /BATCH_PAGE_CONTEXT/.test(err.message) && /Execution context was destroyed/.test(err.message),
+  );
+
+  // #6 Non-first optional extract returns empty items fast; non-first missing step with timeoutMs fails fast with BATCH_TARGET_MISSING
+  const missingPage = { url: () => start, evaluate: async () => ({ status: 'missing' }) };
+  const tOpt = performance.now();
+  const optRes = await runBrowserBatch(
+    missingPage,
+    [{ op: 'wait', ms: 10 }, { op: 'extract', selector: '.optional-banner', optional: true, timeoutMs: 250 }],
+    start,
+    AbortSignal.timeout(5_000),
+  );
+  assert.deepEqual(optRes.steps[1], { op: 'extract', items: [], totalMatches: 0 });
+  assert.ok(performance.now() - tOpt < 2_000);
+
+  const tMissing = performance.now();
+  await assert.rejects(
+    runBrowserBatch(
+      missingPage,
+      [{ op: 'wait', ms: 10 }, { op: 'click', selector: '.absent-btn', timeoutMs: 300 }],
+      start,
+      AbortSignal.timeout(5_000),
+    ),
+    err => err.code === 'BATCH_TARGET_MISSING' && err.batch.failedStep === 2,
+  );
+  assert.ok(performance.now() - tMissing < 2_000, 'non-first step must fail fast with BATCH_TARGET_MISSING instead of stalling full 5s');
+});

@@ -1250,6 +1250,39 @@ export function openStateKernel({ dbPath = resolveStateDbPath(), env } = {}) {
     return { action: 'allow', matchedRule: null };
   }
 
+  function sweepStaleLedger({ dryRun = false, staleDispatchMs = 24 * 3600 * 1000, nowMs = Date.now() } = {}) {
+    const cutoff = nowMs - Math.max(60_000, Number(staleDispatchMs) || 24 * 3600 * 1000);
+    const expiredApprovalRows = db.prepare(
+      "SELECT approval_id FROM approvals WHERE status = 'pending' AND expires_at <= ?",
+    ).all(nowMs);
+    const staleImplicitRows = db.prepare(
+      "SELECT operation_id FROM operations WHERE operation_id LIKE 'browser_implicit:%' AND state = 'dispatching' AND updated_at < ?",
+    ).all(cutoff);
+    if (!dryRun) {
+      if (expiredApprovalRows.length > 0) {
+        db.prepare(
+          "UPDATE approvals SET status = 'expired', decision = CASE WHEN decision = '' THEN 'expired' ELSE decision END, decided_at = COALESCE(decided_at, ?) WHERE status = 'pending' AND expires_at <= ?",
+        ).run(nowMs, nowMs);
+      }
+      if (staleImplicitRows.length > 0) {
+        db.prepare(
+          "DELETE FROM operations WHERE operation_id LIKE 'browser_implicit:%' AND state = 'dispatching' AND updated_at < ?",
+        ).run(cutoff);
+      }
+    }
+    const remainingPendingRow = db.prepare("SELECT COUNT(*) AS cnt FROM approvals WHERE status = 'pending'").get();
+    const unresolvedExplicitRow = db.prepare(
+      "SELECT COUNT(*) AS cnt FROM operations WHERE operation_id NOT LIKE 'browser_implicit:%' AND state IN ('dispatching', 'unknown', 'cleanup_unverified')",
+    ).get();
+    return {
+      dryRun: Boolean(dryRun),
+      expiredApprovals: expiredApprovalRows.map(r => r.approval_id),
+      cleanedImplicitDispatching: staleImplicitRows.map(r => r.operation_id),
+      pendingApprovalsRemaining: Number(remainingPendingRow?.cnt || 0),
+      unresolvedExplicitOperations: Number(unresolvedExplicitRow?.cnt || 0),
+    };
+  }
+
   function inspectHealth() {
     const tables = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all().map(r => r.name);
     const check = db.prepare('PRAGMA quick_check(1)').get();
@@ -1290,6 +1323,7 @@ export function openStateKernel({ dbPath = resolveStateDbPath(), env } = {}) {
     upsertPolicyRule,
     deletePolicyRule,
     evaluatePolicy,
+    sweepStaleLedger,
     inspectHealth,
     close: () => { try { db.close(); } catch {} },
   };

@@ -226,23 +226,25 @@ export async function runDoctorChecks(
     try {
       const k = kernelMod.openStateKernel({ env });
       const h = k.inspectHealth();
-      const prune = k.pruneRecipes({ dryRun: !runGc || dryRun });
+      const applyGc = runGc && !dryRun;
+      const prune = k.pruneRecipes({ dryRun: !applyGc });
+      const sweep = k.sweepStaleLedger?.({ dryRun: !applyGc }) ?? null;
       k.close();
       const pendingJit = prune.archived.length + prune.deleted.length;
-      if (runGc && !dryRun && pendingJit > 0) {
-        fixed.push(`Recipe JIT 维护：归档 ${prune.archived.length} 条沉睡配方，清理 ${prune.deleted.length} 条过期僵尸配方`);
-      }
-      const jitSummary = prune.totalCount === 0
-        ? ''
-        : `；配方池 活跃 ${prune.activeCount}/归档 ${prune.archivedCount}/熔断 ${prune.disabledCount}${pendingJit > 0 ? (runGc && !dryRun ? `（本次归档 ${prune.archived.length}、清理 ${prune.deleted.length}）` : `（待归档 ${prune.archived.length}、待清理 ${prune.deleted.length}）`) : ''}`;
+      const expApr = sweep?.expiredApprovals.length ?? 0;
+      const impOps = sweep?.cleanedImplicitDispatching.length ?? 0;
+      const unresOps = sweep?.unresolvedExplicitOperations ?? 0;
+      const pendingLedger = expApr + impOps;
+      if (applyGc && pendingJit > 0) fixed.push(`Recipe JIT 维护：归档 ${prune.archived.length} 条沉睡配方，清理 ${prune.deleted.length} 条过期僵尸配方`);
+      if (applyGc && pendingLedger > 0) fixed.push(`状态账本清理：过期审批 ${expApr} 条，回收过期隐式 dispatching 操作 ${impOps} 条`);
+      const jitSummary = prune.totalCount === 0 ? '' : `；配方池 活跃 ${prune.activeCount}/归档 ${prune.archivedCount}/熔断 ${prune.disabledCount}${pendingJit > 0 ? (applyGc ? `（本次归档 ${prune.archived.length}、清理 ${prune.deleted.length}）` : `（待归档 ${prune.archived.length}、待清理 ${prune.deleted.length}）`) : ''}`;
+      const ledgerSummary = pendingLedger === 0 && unresOps === 0 ? '' : `；账本${pendingLedger > 0 ? `${applyGc ? '已清理' : '待清理'}过期审批 ${expApr}/隐式残留 ${impOps}` : ''}${unresOps > 0 ? `${pendingLedger > 0 ? '，' : ''}待对账显式操作 ${unresOps} 条` : ''}`;
       checks.push({
         id: 'state-kernel',
-        status: h.ok ? 'ok' : 'warn',
-        summary: h.ok
-          ? `aap.db 健康（${h.tableCount}/${h.maxTables} 张表${h.recoveredFromCorruption ? '，已自动隔离损坏库重建' : ''}${jitSummary}）`
-          : `aap.db 校验异常（${h.tableCount}/${h.maxTables} 张表）`,
+        status: h.ok && (runGc || pendingLedger === 0) ? 'ok' : 'warn',
+        summary: h.ok ? `aap.db 健康（${h.tableCount}/${h.maxTables} 张表${h.recoveredFromCorruption ? '，已自动隔离损坏库重建' : ''}${jitSummary}${ledgerSummary}）` : `aap.db 校验异常（${h.tableCount}/${h.maxTables} 张表）`,
         detail: h.dbPath,
-        ...(!runGc && pendingJit > 0 ? { fixHint: '运行 aap doctor --gc 或 aap recipe prune 执行 Recipe JIT 新陈代谢' } : {}),
+        ...(!runGc && (pendingJit > 0 || pendingLedger > 0) ? { fixHint: '运行 aap doctor --gc 清理过期审批、隐式残留并执行 Recipe JIT 新陈代谢' } : {}),
       });
     } catch (err) {
       checks.push({

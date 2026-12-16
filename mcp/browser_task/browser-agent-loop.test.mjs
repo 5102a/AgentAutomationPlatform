@@ -11,6 +11,7 @@ import {
   computeToolResultStateHash,
   detectLoopStagnation,
   runInProcessBrowserAgent,
+  tryCoerceConcisePlainFinalText,
 } from './browser-agent-loop.mjs';
 
 test('compactBrowserMessages folds initial snapshot and older tool snapshots while preserving the latest two', () => {
@@ -950,4 +951,57 @@ test('browser keeps the proven compatible parameter set within a task after opaq
   assert.equal(result.requests, attempts.length);
   assert.equal(result.timings.durationsMs.length, attempts.length);
   assert.equal(JSON.parse(result.result).answer, 'ok');
+});
+
+test('Top-10 #2: concise plain acknowledgement after read-only tool coerces locally without Turn-3 JSON repair and records ttfbMs', async t => {
+  assert.ok(tryCoerceConcisePlainFinalText({ finalText: 'OK', executedTools: new Set(['screenshot']), lastObservedUrl: 'https://example.test/', hasMutated: false }));
+  assert.equal(tryCoerceConcisePlainFinalText({ finalText: 'Draft notes: partial', executedTools: new Set(['run']), hasMutated: true }), null);
+  assert.equal(tryCoerceConcisePlainFinalText({ finalText: 'OK', executedTools: new Set(), hasMutated: false }), null);
+
+  const mcpServer = new McpServer({ name: 'test-coerce-ok', version: '1.0.0' });
+  mcpServer.registerTool('screenshot', { description: 'shot', inputSchema: {} }, async () => ({
+    content: [{ type: 'text', text: JSON.stringify({ path: '/tmp/shot.png', url: 'https://example.test/page' }) }],
+  }));
+
+  let reqs = 0;
+  const gateway = createServer(async (req, res) => {
+    reqs += 1;
+    await new Response(req).text();
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    if (reqs === 1) {
+      res.write(`event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { model: 'm', usage: { input_tokens: 12 } } })}\n\n`);
+      res.write(`event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'tu_shot', name: 'mcp__stagehand__screenshot', input: {} } })}\n\n`);
+      res.write(`event: content_block_stop\ndata: ${JSON.stringify({ type: 'content_block_stop', index: 0 })}\n\n`);
+      res.write(`event: message_delta\ndata: ${JSON.stringify({ type: 'message_delta', delta: { stop_reason: 'tool_use' }, usage: { output_tokens: 10 } })}\n\n`);
+      res.end();
+      return;
+    }
+    res.write(`event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { model: 'm', usage: { input_tokens: 15 } } })}\n\n`);
+    res.write(`event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: 'OK' } })}\n\n`);
+    res.write(`event: message_delta\ndata: ${JSON.stringify({ type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 2 } })}\n\n`);
+    res.end();
+  });
+  gateway.listen(0, '127.0.0.1');
+  await once(gateway, 'listening');
+  t.after(() => gateway.close());
+
+  const modelTurns = [];
+  const out = await runInProcessBrowserAgent({
+    mcpServer,
+    gatewayUrl: `http://127.0.0.1:${gateway.address().port}/v1/messages`,
+    authToken: 'tok',
+    model: 'm',
+    systemPrompt: 'sys',
+    initialPrompt: 'capture screenshot',
+    allowedTools: ['mcp__stagehand__screenshot'],
+    maxTurns: 4,
+    onModelTurn: entry => { modelTurns.push(entry); },
+    signal: AbortSignal.timeout(5_000),
+  });
+  assert.equal(reqs, 2, 'concise "OK" after screenshot must coerce locally without Turn-3 JSON repair');
+  assert.equal(out.subtype, 'success');
+  assert.equal(out.localCoercedFinal, true);
+  assert.equal(JSON.parse(out.result).completed, true);
+  assert.equal(modelTurns.length, 2);
+  assert.equal(typeof modelTurns[0].ttfbMs, 'number');
 });
