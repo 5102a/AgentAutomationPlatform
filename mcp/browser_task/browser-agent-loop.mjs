@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { checkProgress, progressHint, progressMode, shadowProgress } from './browser-progress.mjs';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
-import { callAnthropicMessages } from '../shared/messages-client.mjs';
+import { callAnthropicMessages, resolveThinkingRequestConfig } from '../shared/messages-client.mjs';
 import { sanitizeTraceText } from '../shared/trace-engine.mjs';
 
 const TOOL_PREFIX = 'mcp__stagehand__';
@@ -395,6 +395,7 @@ export async function runInProcessBrowserAgent({
   gatewayUrl,
   authToken,
   model,
+  thinking,
   maxRetainedImages = MAX_RETAINED_IMAGES,
   initialImages = [],
   systemPrompt,
@@ -476,6 +477,7 @@ export async function runInProcessBrowserAgent({
     let lastLoopGuardTurn = -10;
     let promptCacheEnabled = process.env.AAP_DISABLE_PROMPT_CACHE !== '1';
     let disableThinkingSupported = true;
+    const thinkingCfg = resolveThinkingRequestConfig(process.env, thinking);
 
     for (let turn = 0; turn < maxTurns; turn += 1) {
       signal?.throwIfAborted();
@@ -502,8 +504,9 @@ export async function runInProcessBrowserAgent({
             system: cachedReq.system,
             messages: cachedReq.messages,
             tools: cachedReq.tools,
-            maxTokens: turnMaxTokens,
-            ...(sendThinking ? { thinking: { type: 'disabled' } } : {}),
+            maxTokens: Math.max(turnMaxTokens, thinkingCfg.minMaxTokens),
+            ...(sendThinking ? { thinking: thinkingCfg.thinking } : {}),
+            ...(sendThinking && thinkingCfg.outputConfig ? { outputConfig: thinkingCfg.outputConfig } : {}),
             stream: true,
             signal,
             onProgress: () => onProgress?.(false),

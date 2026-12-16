@@ -33,7 +33,7 @@ export async function loadComputerConfig(env = process.env) {
     throw new Error(`Invalid computer_use local.json (${res.code}): ${res.error}`);
   }
   const merged = res.data ?? {};
-  const { model, route, gatewayUrl } = resolveSharedGatewayConfig({
+  const { model, route, gatewayUrl, thinking } = resolveSharedGatewayConfig({
     config: merged,
     env,
     defaultUrl: DEFAULT_GATEWAY_URL,
@@ -50,6 +50,7 @@ export async function loadComputerConfig(env = process.env) {
     model,
     route,
     gatewayUrl,
+    thinking,
     credentialSettings: merged.credentialSettings,
     gatewayAuthToken: asTrimmedString(merged.gatewayAuthToken) ?? undefined,
     allowEmptyAuth: merged.allowEmptyAuth === true,

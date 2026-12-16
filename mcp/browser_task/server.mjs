@@ -1172,6 +1172,7 @@ async function runBrowserTask({ goal, startUrl, sessionId, keepSession, sessionT
       gatewayUrl: activeGateway.gatewayUrl || gateway,
       authToken,
       model: activeGateway.route || route,
+      thinking: activeGateway.thinking,
       maxRetainedImages,
       initialImages: loadedRefImages,
       systemPrompt: resolvedSystemPrompt,

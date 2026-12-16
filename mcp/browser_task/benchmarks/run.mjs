@@ -832,7 +832,10 @@ if (isCli) {
         const order = new Map(selected.map((t, idx) => [t.id, idx]));
         results.sort((a, b) => (order.get(a.id) ?? 0) - (order.get(b.id) ?? 0));
       } finally {
-        await executor.client.close();
+        await Promise.race([
+          executor.client.close().catch(() => {}),
+          new Promise(resolve => setTimeout(resolve, 5000).unref?.()),
+        ]);
       }
 
       const wallElapsedMs = Date.now() - suiteStart;
@@ -895,7 +898,7 @@ if (isCli) {
         driver: candidate.driver,
         ...(candidate.model ? { model: candidate.model } : {}),
         experimentConfig: {
-          thinking: 'disabled',
+          thinking: process.env.AAP_THINKING_EFFORT?.trim() || gatewayCfg.thinking || 'disabled',
           visualFidelity: candidate.visualFidelity ?? opts.visualFidelity ?? 'standard',
           session: opts.session,
           concurrency: effectiveConcurrency,
@@ -1006,7 +1009,10 @@ if (isCli) {
       }
     }
   } finally {
-    await fixtureServer?.close();
+    await Promise.race([
+      Promise.resolve(fixtureServer?.close()).catch(() => {}),
+      new Promise(resolve => setTimeout(resolve, 5000).unref?.()),
+    ]);
     if (uploadTmpDir) await rm(uploadTmpDir, { recursive: true, force: true }).catch(() => {});
   }
 

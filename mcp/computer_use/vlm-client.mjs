@@ -1,4 +1,4 @@
-import { callAnthropicMessages, destroySharedMessageAgents } from '../shared/messages-client.mjs';
+import { callAnthropicMessages, destroySharedMessageAgents, resolveThinkingRequestConfig } from '../shared/messages-client.mjs';
 
 export const MAX_RETAINED_IMAGES = 2;
 export { destroySharedMessageAgents };
@@ -97,7 +97,8 @@ export function formatElementsSummary(a11y, ocrElements) {
   return parts.length ? `Observed desktop elements:\n${parts.join('\n\n')}\nEnd of desktop elements.` : 'No accessibility or OCR elements available.';
 }
 
-export async function callMessagesApi({ gatewayUrl, authToken, route, system, messages, tools, maxTokens = 1024, signal, onProgress }) {
+export async function callMessagesApi({ gatewayUrl, authToken, route, thinking, system, messages, tools, maxTokens = 1024, signal, onProgress }) {
+  const thinkingCfg = resolveThinkingRequestConfig(process.env, thinking);
   return await callAnthropicMessages({
     url: gatewayUrl,
     authToken,
@@ -105,7 +106,9 @@ export async function callMessagesApi({ gatewayUrl, authToken, route, system, me
     system,
     messages,
     tools,
-    maxTokens,
+    maxTokens: Math.max(maxTokens, thinkingCfg.minMaxTokens),
+    thinking: thinkingCfg.thinking,
+    ...(thinkingCfg.outputConfig ? { outputConfig: thinkingCfg.outputConfig } : {}),
     stream: true,
     signal,
     headerTimeoutMs: 20_000,

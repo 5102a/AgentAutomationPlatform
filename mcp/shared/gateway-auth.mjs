@@ -64,7 +64,7 @@ export function resolveSharedGatewayConfig({
   const cfgModel = typeof config?.model === 'string' ? config.model.trim() : '';
   const anthropicModel = env?.ANTHROPIC_MODEL?.trim() || '';
   const model = envModel || cfgModel || anthropicModel || defaultModel;
-  const route = (typeof config?.modelRoute === 'string' ? config.modelRoute.trim() : '') || model;
+  const route = envModel || (typeof config?.modelRoute === 'string' ? config.modelRoute.trim() : '') || model;
 
   const hasCredential = Boolean(
     env?.AAP_GATEWAY_AUTH_TOKEN?.trim()
@@ -77,7 +77,13 @@ export function resolveSharedGatewayConfig({
   );
   const configured = Boolean(envUrl || cfgUrl || anthropicBase || hasCredential);
 
-  return { gatewayUrl, model, route, configured, hasCredential };
+  const envThinking = env?.AAP_THINKING_EFFORT?.trim() || '';
+  const cfgThinking = typeof config?.thinkingEffort === 'string' && config.thinkingEffort.trim()
+    ? config.thinkingEffort.trim()
+    : (typeof config?.thinking === 'string' ? config.thinking.trim() : '');
+  const thinking = envThinking || cfgThinking || 'off';
+
+  return { gatewayUrl, model, route, thinking, configured, hasCredential };
 }
 
 function isLoopbackHostname(hostname) {
