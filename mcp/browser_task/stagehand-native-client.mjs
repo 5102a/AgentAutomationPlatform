@@ -3,6 +3,100 @@ import { hasAdvancedMockRoutes } from './mock-routes.mjs';
 import { createStagehandRuntime } from './stagehand-profile.mjs';
 import { nativeFiles, readState } from './stagehand-native-state.mjs';
 
+const STANDBY_TTL_MS = 15_000;
+const standbyTabs = new Map();
+const standbyWarming = new Set();
+const standbyScheduleTimers = new Map();
+let standbyPoolClosed = false;
+
+function standbyKeyFor(config) {
+  if (!config?.configFile || !config?.name) return '';
+  return `${config.configFile}::${config.name}`;
+}
+
+function isStandbyEligible(config) {
+  return Boolean(config?.enableStandbyTab)
+    && process.env.AAP_BROWSER_STANDBY_TAB !== '0'
+    && !config.foreground
+    && !config.attachTab
+    && !config.laneHeaders
+    && !config.laneUrlPrefixes
+    && !config.lanePreset
+    && !config.mockRoutes
+    && !config.dialogPolicy
+    && !config.downloadDir
+    && !config.viewport
+    && !config.colorScheme;
+}
+
+async function warmStandbyBlankTab(key, config) {
+  if (!key || standbyPoolClosed || standbyTabs.has(key) || standbyWarming.has(key)) return;
+  standbyWarming.add(key);
+  try {
+    const session = await openFreshNativeSession({
+      name: config.name,
+      profileDirectoryName: config.profileDirectoryName,
+      configFile: config.configFile,
+      background: true,
+    }, { signal: AbortSignal.timeout(12_000) });
+    if (standbyPoolClosed || standbyTabs.has(key)) {
+      await session.finish(false).catch(() => {});
+      return;
+    }
+    const timer = globalThis.setTimeout(() => {
+      const cur = standbyTabs.get(key);
+      if (!cur || cur.session !== session) return;
+      standbyTabs.delete(key);
+      void session.finish(false).catch(() => {});
+    }, STANDBY_TTL_MS);
+    timer.unref?.();
+    standbyTabs.set(key, { session, timer });
+  } catch {
+    // 预热失败静默降级，不阻塞正常开页
+  } finally {
+    standbyWarming.delete(key);
+  }
+}
+
+function scheduleStandbyReplenish(key, config) {
+  if (!key || standbyPoolClosed || standbyTabs.has(key) || standbyWarming.has(key) || standbyScheduleTimers.has(key)) {
+    return;
+  }
+  const t = globalThis.setTimeout(() => {
+    standbyScheduleTimers.delete(key);
+    void warmStandbyBlankTab(key, config);
+  }, 25);
+  t.unref?.();
+  standbyScheduleTimers.set(key, t);
+}
+
+/**
+ * 清理并关闭所有尚未使用的预热空白标签页，确保 MCP 退出或 Idle 回收时零驻留标签页。
+ */
+export async function closeStandbyNativeTabs({ permanent = false } = {}) {
+  if (permanent) standbyPoolClosed = true;
+  for (const timer of standbyScheduleTimers.values()) clearTimeout(timer);
+  standbyScheduleTimers.clear();
+  const entries = [...standbyTabs.values()];
+  standbyTabs.clear();
+  await Promise.allSettled(entries.map(e => {
+    clearTimeout(e.timer);
+    return e.session.finish(false).catch(() => {});
+  }));
+}
+
+export function resetStandbyNativeTabsForTest() {
+  standbyPoolClosed = false;
+  for (const timer of standbyScheduleTimers.values()) clearTimeout(timer);
+  standbyScheduleTimers.clear();
+  for (const e of standbyTabs.values()) {
+    clearTimeout(e.timer);
+    void e.session?.finish?.(false).catch(() => {});
+  }
+  standbyTabs.clear();
+  standbyWarming.clear();
+}
+
 export async function readNativeBinding(config) {
   const files = nativeFiles(config.configFile, config.name);
   const binding = await readState(files.pairing);
@@ -150,7 +244,7 @@ export async function listNativeBrowserTabs(config, { signal = AbortSignal.timeo
   return body;
 }
 
-export async function connectStagehandNative(config, { signal = AbortSignal.timeout(30_000) } = {}) {
+async function openFreshNativeSession(config, { signal = AbortSignal.timeout(30_000) } = {}) {
   const files = nativeFiles(config.configFile, config.name);
   const binding = await readNativeBinding(config);
   const headers = { authorization: 'Bearer ' + binding.token };
@@ -349,4 +443,30 @@ export async function connectStagehandNative(config, { signal = AbortSignal.time
   } finally {
     if (abort) signal.removeEventListener('abort', abort);
   }
+}
+
+export async function connectStagehandNative(config, opts = {}) {
+  const key = isStandbyEligible(config) ? standbyKeyFor(config) : '';
+  if (key && !standbyPoolClosed) {
+    const entry = standbyTabs.get(key);
+    if (entry) {
+      standbyTabs.delete(key);
+      clearTimeout(entry.timer);
+      let reusable = false;
+      try {
+        reusable = !entry.session?.isTransportClosed?.() && entry.session?.page?.url?.() === 'about:blank';
+      } catch {
+        reusable = false;
+      }
+      if (reusable) {
+        scheduleStandbyReplenish(key, config);
+        return entry.session;
+      }
+      void entry.session?.finish?.(false).catch(() => {});
+    }
+    const session = await openFreshNativeSession(config, opts);
+    scheduleStandbyReplenish(key, config);
+    return session;
+  }
+  return await openFreshNativeSession(config, opts);
 }

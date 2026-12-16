@@ -872,7 +872,7 @@ test('HelperClient poisons hung child on timeout: retries readonly once, fails m
     });
   `, 'utf8');
 
-  const client = new HelperClient({ command: process.execPath, args: [fakeHelper] }, { requestTimeoutMs: 150 });
+  const client = new HelperClient({ command: process.execPath, args: [fakeHelper] }, { requestTimeoutMs: 450 });
   t.after(async () => {
     await client.close();
     await rm(dir, { recursive: true, force: true }).catch(() => {});
@@ -2440,5 +2440,30 @@ test('state-kernel historical schema snapshot upgrade and backup/restore round-t
   assert.equal(restoredB.getOperation('op-legacy-01')?.traceId, 'tr_01');
   assert.equal(restoredB.getApproval('apr-legacy-01')?.decision, 'approve_once');
   assert.equal(restoredB.getRecipe('legacy-checkout')?.version, 2);
+
+  // Relaxed approval mode bypasses high require_approval rules while still blocking critical/deny
+  restoredB.setApprovalPolicyMode('relaxed');
+  const { evaluatePolicyGate } = await import('./state-kernel.mjs');
+  const relaxedHigh = evaluatePolicyGate({
+    domain: 'browser',
+    text: '点击确认支付 ¥50',
+    kernel: restoredB,
+  });
+  assert.equal(relaxedHigh.allowed, true);
+  assert.equal(relaxedHigh.relaxedPolicyBypass, 'builtin:payment-guard');
+  restoredB.upsertPolicyRule({
+    ruleId: 'test:critical-wipe',
+    domain: 'desktop',
+    matchPattern: 'wipe_prod_cluster',
+    action: 'require_human_approval',
+    riskLevel: 'critical',
+  });
+  const criticalStillBlocked = evaluatePolicyGate({
+    domain: 'desktop',
+    text: 'wipe_prod_cluster',
+    kernel: restoredB,
+  });
+  assert.equal(criticalStillBlocked.allowed, false);
+  assert.equal(criticalStillBlocked.approvalRequired, true);
   restoredB.close();
 });

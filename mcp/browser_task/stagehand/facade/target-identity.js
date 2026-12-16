@@ -1,5 +1,5 @@
 // Serialized into the page by both Stagehand runtimes.
-export function browserTargetIdentity({ paths, xpath, targetXpath, expected, op, marker, selector, origin, deltaX = 0, deltaY = 600, includeStates = false, nativePointer = false, fallbackClickIfUndelivered = false, chunkPhase = 'single' }) {
+export function browserTargetIdentity({ paths, xpath, targetXpath, expected, op, marker, selector, origin, deltaX = 0, deltaY = 600, includeStates = false, nativePointer = false, fallbackClickIfUndelivered = false, pointerDispatched = false, chunkPhase = 'single' }) {
   const normalize = text => (text ?? '').replace(/\s+/g, ' ').trim().slice(0, 360);
   const evalStep = (root, seg) => {
     if (!root || !seg) return null;
@@ -411,7 +411,7 @@ export function browserTargetIdentity({ paths, xpath, targetXpath, expected, op,
   const guardKey = Symbol.for('aap.action.guard');
   if (op === 'finish') {
     const guard = globalThis[guardKey];
-    return guard?.marker === marker ? guard.finish(fallbackClickIfUndelivered) : undefined;
+    return guard?.marker === marker ? guard.finish(fallbackClickIfUndelivered, pointerDispatched) : undefined;
   }
   const resolveTarget = () => {
     if (selector === undefined) return find(xpath);
@@ -774,7 +774,7 @@ export function browserTargetIdentity({ paths, xpath, targetXpath, expected, op,
       if (delivered) return;
       if (!invalidated && !valid()) invalidate();
     });
-    const finish = runFallback => {
+    const finish = (runFallback, wasPointerDispatched = false) => {
       observer.disconnect();
       for (const ev of clickEvents) {
         ownerWin.removeEventListener(ev, onPointerClick, true);
@@ -790,7 +790,7 @@ export function browserTargetIdentity({ paths, xpath, targetXpath, expected, op,
         return 'ok';
       }
       restoreHiddenScrollGuards(clickHiddenGuards);
-      return blocked || (!delivered && (invalidated || !valid())) ? (delivered ? 'partial' : 'stale') : 'ok';
+      return blocked || (!delivered && (invalidated || !valid())) ? ((delivered || wasPointerDispatched) ? 'partial' : 'stale') : 'ok';
     };
     for (const ev of clickEvents) {
       ownerWin.addEventListener(ev, onPointerClick, true);
@@ -991,6 +991,7 @@ export async function guardedSnapshotAction(page, identity, target, action, mark
   });
   if (result && typeof result === 'object' && result.status === 'dispatch_pointer') {
     let failure;
+    let pointerSent = false;
     try {
       const button = action.op === 'right_click' ? 'right' : 'left';
       const buttons = action.op === 'right_click' ? 2 : 1;
@@ -1005,9 +1006,11 @@ export async function guardedSnapshotAction(page, identity, target, action, mark
             pauseBeforeClick: false,
           });
         }
+        pointerSent = true;
         await humanize.pressAndReleaseAt(result.x, result.y, { op: action.op, button, clickCount: clicks });
       } else {
         for (let c = 1; c <= clicks; c += 1) {
+          pointerSent = true;
           await page.sendCDP('Input.dispatchMouseEvent', { type: 'mousePressed', x: result.x, y: result.y, button, buttons, clickCount: c });
           await new Promise(r => setTimeout(r, 15));
           await page.sendCDP('Input.dispatchMouseEvent', { type: 'mouseReleased', x: result.x, y: result.y, button, buttons: 0, clickCount: c });
@@ -1017,9 +1020,17 @@ export async function guardedSnapshotAction(page, identity, target, action, mark
     } catch (error) {
       failure = error;
     }
-    const outcome = await page.evaluate(identity, { op: 'finish', marker, fallbackClickIfUndelivered: !failure }).catch(() => undefined);
+    const outcome = await page.evaluate(identity, {
+      op: 'finish',
+      marker,
+      fallbackClickIfUndelivered: !failure,
+      pointerDispatched: pointerSent,
+    }).catch(() => undefined);
     if (outcome === 'stale' || outcome === 'partial') return outcome;
-    if (failure) throw failure;
+    if (failure) {
+      if (pointerSent) return 'partial';
+      throw failure;
+    }
     if (humanize) await humanize.postActionPause();
     return 'ok';
   }

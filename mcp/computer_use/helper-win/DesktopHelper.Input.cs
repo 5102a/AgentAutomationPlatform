@@ -21,13 +21,27 @@ namespace AapDesktopHelper
         // 5. Actions (SendInput + UIAutomation Background Patterns)
         // =========================================================================
 
+        private static volatile bool CurrentActionIsRestore = false;
+
         private static Dictionary<string, object> HandlePerformAction(Dictionary<string, object> p)
         {
             string action = GetString(p, "action") ?? "";
+            bool isRestore = GetBool(p, "isRestore", false);
+            if (TaskRevokedByHuman)
+            {
+                throw new HelperException("TASK_REVOKED", "Task was revoked by human takeover (" + (TaskRevokedReason ?? "human") + "); refusing action: " + action);
+            }
+            if (TaskRevoked && !isRestore)
+            {
+                throw new HelperException("TASK_REVOKED", "Task has been revoked (" + (TaskRevokedReason ?? "aborted") + "); refusing action: " + action);
+            }
             bool restoreCursor = GetBool(p, "restoreCursor", false);
             POINT prevCursor;
             GetCursorPos(out prevCursor);
             string note = null;
+            CurrentActionIsRestore = isRestore;
+            try
+            {
 
             switch (action)
             {
@@ -54,6 +68,7 @@ namespace AapDesktopHelper
                         MoveMouseAbsolute(x, y);
                         SendMouseClick(button, action == "double_click" ? 2 : 1);
                         if (restoreCursor) MoveMouseAbsolute(prevCursor.X, prevCursor.Y);
+                        ClearExpectedCursor();
                         break;
                     }
                 case "drag":
@@ -82,6 +97,7 @@ namespace AapDesktopHelper
                             try { SendMouseButton(MOUSEEVENTF_LEFTUP); } catch { }
                         }
                         if (restoreCursor) MoveMouseAbsolute(prevCursor.X, prevCursor.Y);
+                        ClearExpectedCursor();
                         break;
                     }
                 case "scroll":
@@ -97,6 +113,7 @@ namespace AapDesktopHelper
                         if (dy != 0) SendMouseWheel(MOUSEEVENTF_WHEEL, NormalizeWheelDelta(dy, true));
                         if (dx != 0) SendMouseWheel(MOUSEEVENTF_HWHEEL, NormalizeWheelDelta(dx, false));
                         if (restoreCursor) MoveMouseAbsolute(prevCursor.X, prevCursor.Y);
+                        ClearExpectedCursor();
                         break;
                     }
                 case "type_text":
@@ -167,10 +184,12 @@ namespace AapDesktopHelper
                 case "ax_press":
                     {
                         string eid = GetString(p, "elementId");
-                        var targetEl = ResolveCachedA11yElement(GetNullableLong(p, "windowId"), eid);
+                        string rejectCode;
+                        string rejectReason;
+                        var targetEl = ResolveCachedA11yElement(GetNullableLong(p, "windowId"), eid, GetNullableLong(p, "generation"), out rejectCode, out rejectReason);
                         if (targetEl == null)
                         {
-                            throw new HelperException("A11Y_ELEMENT_NOT_FOUND", "Cached accessibility element not found: " + eid);
+                            throw new HelperException(rejectCode ?? "A11Y_ELEMENT_NOT_FOUND", rejectReason ?? ("Cached accessibility element not found: " + eid));
                         }
                         note = PerformAxPress(targetEl);
                         break;
@@ -179,12 +198,55 @@ namespace AapDesktopHelper
                     {
                         string eid = GetString(p, "elementId");
                         string text = GetString(p, "text") ?? "";
-                        var targetEl = ResolveCachedA11yElement(GetNullableLong(p, "windowId"), eid);
+                        string rejectCode;
+                        string rejectReason;
+                        var targetEl = ResolveCachedA11yElement(GetNullableLong(p, "windowId"), eid, GetNullableLong(p, "generation"), out rejectCode, out rejectReason);
                         if (targetEl == null)
                         {
-                            throw new HelperException("A11Y_ELEMENT_NOT_FOUND", "Cached accessibility element not found: " + eid);
+                            throw new HelperException(rejectCode ?? "A11Y_ELEMENT_NOT_FOUND", rejectReason ?? ("Cached accessibility element not found: " + eid));
                         }
                         note = PerformAxSetValue(targetEl, text);
+                        break;
+                    }
+                case "ax_expand":
+                case "ax_collapse":
+                    {
+                        string eid = GetString(p, "elementId");
+                        string rejectCode;
+                        string rejectReason;
+                        var targetEl = ResolveCachedA11yElement(GetNullableLong(p, "windowId"), eid, GetNullableLong(p, "generation"), out rejectCode, out rejectReason);
+                        if (targetEl == null)
+                        {
+                            throw new HelperException(rejectCode ?? "A11Y_ELEMENT_NOT_FOUND", rejectReason ?? ("Cached accessibility element not found: " + eid));
+                        }
+                        note = PerformAxExpandCollapse(targetEl, action == "ax_expand");
+                        break;
+                    }
+                case "ax_toggle":
+                    {
+                        string eid = GetString(p, "elementId");
+                        string targetState = GetString(p, "targetState");
+                        string rejectCode;
+                        string rejectReason;
+                        var targetEl = ResolveCachedA11yElement(GetNullableLong(p, "windowId"), eid, GetNullableLong(p, "generation"), out rejectCode, out rejectReason);
+                        if (targetEl == null)
+                        {
+                            throw new HelperException(rejectCode ?? "A11Y_ELEMENT_NOT_FOUND", rejectReason ?? ("Cached accessibility element not found: " + eid));
+                        }
+                        note = PerformAxToggle(targetEl, targetState);
+                        break;
+                    }
+                case "ax_select":
+                    {
+                        string eid = GetString(p, "elementId");
+                        string rejectCode;
+                        string rejectReason;
+                        var targetEl = ResolveCachedA11yElement(GetNullableLong(p, "windowId"), eid, GetNullableLong(p, "generation"), out rejectCode, out rejectReason);
+                        if (targetEl == null)
+                        {
+                            throw new HelperException(rejectCode ?? "A11Y_ELEMENT_NOT_FOUND", rejectReason ?? ("Cached accessibility element not found: " + eid));
+                        }
+                        note = PerformAxSelect(targetEl);
                         break;
                     }
                 case "clipboard_read":
@@ -349,6 +411,7 @@ namespace AapDesktopHelper
                             try { SendMouseButton(upFlag); } catch { }
                         }
                         if (restoreCursor) MoveMouseAbsolute(prevCursor.X, prevCursor.Y);
+                        ClearExpectedCursor();
                         note = "points:" + pts.Count;
                         break;
                     }
@@ -412,6 +475,15 @@ namespace AapDesktopHelper
                 default:
                     throw new HelperException("UNKNOWN_ACTION", "Unsupported action: " + action);
             }
+            }
+            finally
+            {
+                CurrentActionIsRestore = false;
+            }
+            if (TaskRevokedByHuman)
+            {
+                throw new HelperException("TASK_REVOKED", "Task was revoked by human takeover; refusing post-action response.");
+            }
 
             var result = new Dictionary<string, object>
             {
@@ -432,8 +504,7 @@ namespace AapDesktopHelper
             }
             if (el.TryGetCurrentPattern(TogglePattern.Pattern, out pat))
             {
-                ((TogglePattern)pat).Toggle();
-                return "uia:TogglePattern";
+                return PerformAxToggle(el, null);
             }
             if (el.TryGetCurrentPattern(SelectionItemPattern.Pattern, out pat))
             {
@@ -470,6 +541,170 @@ namespace AapDesktopHelper
                 }
             }
             throw new HelperException("A11Y_ACTION_UNSUPPORTED", "Element does not support ValuePattern or RangeValuePattern.");
+        }
+
+        private static string PerformAxExpandCollapse(AutomationElement el, bool expand)
+        {
+            object pat;
+            if (!el.TryGetCurrentPattern(ExpandCollapsePattern.Pattern, out pat))
+            {
+                throw new HelperException("A11Y_ACTION_UNSUPPORTED", "Element does not support ExpandCollapsePattern.");
+            }
+            var ec = (ExpandCollapsePattern)pat;
+            var cur = ec.Current.ExpandCollapseState;
+            if (cur == ExpandCollapseState.LeafNode)
+            {
+                throw new HelperException("A11Y_ACTION_UNSUPPORTED", "Element is a leaf node and cannot be expanded or collapsed.");
+            }
+            if (expand)
+            {
+                if (cur == ExpandCollapseState.Expanded) return "uia:ExpandCollapsePattern:already_expanded";
+                ec.Expand();
+                return "uia:ExpandCollapsePattern:expanded";
+            }
+            if (cur == ExpandCollapseState.Collapsed) return "uia:ExpandCollapsePattern:already_collapsed";
+            ec.Collapse();
+            return "uia:ExpandCollapsePattern:collapsed";
+        }
+
+        private static string PerformAxToggle(AutomationElement el, string targetState)
+        {
+            object pat = null;
+            AutomationElement toggleEl = el;
+            if (!toggleEl.TryGetCurrentPattern(TogglePattern.Pattern, out pat))
+            {
+                try
+                {
+                    var childCheck = toggleEl.FindFirst(TreeScope.Children, new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.CheckBox));
+                    if (childCheck != null && childCheck.TryGetCurrentPattern(TogglePattern.Pattern, out pat))
+                    {
+                        toggleEl = childCheck;
+                    }
+                }
+                catch { pat = null; }
+            }
+            if (pat == null)
+            {
+                throw new HelperException("A11Y_ACTION_UNSUPPORTED", "Element does not support TogglePattern.");
+            }
+            var tp = (TogglePattern)pat;
+            var beforeState = tp.Current.ToggleState;
+            string desired = string.IsNullOrEmpty(targetState) ? null : targetState.Trim().ToLowerInvariant();
+            if (desired == "on" || desired == "off")
+            {
+                bool isOn = beforeState == ToggleState.On;
+                if ((desired == "on" && isOn) || (desired == "off" && beforeState == ToggleState.Off))
+                {
+                    return "uia:TogglePattern:already_" + desired;
+                }
+            }
+            bool preSelected = false;
+            try
+            {
+                var preCt = el.Current.ControlType;
+                if (preCt == ControlType.ListItem || preCt == ControlType.TreeItem)
+                {
+                    object preSelPat;
+                    if (el.TryGetCurrentPattern(SelectionItemPattern.Pattern, out preSelPat))
+                    {
+                        ((SelectionItemPattern)preSelPat).Select();
+                        Thread.Sleep(15);
+                        preSelected = true;
+                    }
+                }
+            }
+            catch { }
+            tp.Toggle();
+            var afterState = tp.Current.ToggleState;
+            if (afterState == beforeState)
+            {
+                Thread.Sleep(15);
+                afterState = tp.Current.ToggleState;
+            }
+            if (afterState == beforeState && !preSelected)
+            {
+                try
+                {
+                    object selPat;
+                    if (el.TryGetCurrentPattern(SelectionItemPattern.Pattern, out selPat))
+                    {
+                        ((SelectionItemPattern)selPat).Select();
+                        Thread.Sleep(15);
+                        tp.Toggle();
+                        Thread.Sleep(15);
+                        afterState = tp.Current.ToggleState;
+                    }
+                }
+                catch { }
+            }
+            if (afterState == beforeState)
+            {
+                try
+                {
+                    object invPat;
+                    if (toggleEl.TryGetCurrentPattern(InvokePattern.Pattern, out invPat))
+                    {
+                        ((InvokePattern)invPat).Invoke();
+                        Thread.Sleep(15);
+                        afterState = tp.Current.ToggleState;
+                    }
+                }
+                catch { }
+            }
+            if (afterState == beforeState)
+            {
+                try
+                {
+                    object selPat;
+                    bool hasSel = el.TryGetCurrentPattern(SelectionItemPattern.Pattern, out selPat);
+                    var ct = el.Current.ControlType;
+                    if (hasSel || ct == ControlType.ListItem || ct == ControlType.TreeItem)
+                    {
+                        if (hasSel) ((SelectionItemPattern)selPat).Select();
+                        IntPtr hostHwnd = IntPtr.Zero;
+                        AutomationElement cur = el;
+                        for (int hop = 0; hop < 6 && cur != null; hop++)
+                        {
+                            int h = 0;
+                            try { h = cur.Current.NativeWindowHandle; } catch { h = 0; }
+                            if (h != 0)
+                            {
+                                hostHwnd = new IntPtr(h);
+                                break;
+                            }
+                            cur = TreeWalker.RawViewWalker.GetParent(cur);
+                        }
+                        if (hostHwnd != IntPtr.Zero)
+                        {
+                            PostMessage(hostHwnd, WM_KEYDOWN, (IntPtr)VK_SPACE, IntPtr.Zero);
+                            PostMessage(hostHwnd, WM_KEYUP, (IntPtr)VK_SPACE, IntPtr.Zero);
+                            Thread.Sleep(25);
+                            afterState = tp.Current.ToggleState;
+                        }
+                    }
+                }
+                catch { }
+            }
+            if (afterState == beforeState)
+            {
+                throw new HelperException("A11Y_ACTION_UNSUPPORTED", "TogglePattern.Toggle() did not change ToggleState.");
+            }
+            string beforeStr = beforeState == ToggleState.On ? "on" : (beforeState == ToggleState.Off ? "off" : "indeterminate");
+            string afterStr = afterState == ToggleState.On ? "on" : (afterState == ToggleState.Off ? "off" : "indeterminate");
+            return "uia:TogglePattern:toggled:" + beforeStr + "->" + afterStr;
+        }
+
+        private static string PerformAxSelect(AutomationElement el)
+        {
+            object pat;
+            if (!el.TryGetCurrentPattern(SelectionItemPattern.Pattern, out pat))
+            {
+                throw new HelperException("A11Y_ACTION_UNSUPPORTED", "Element does not support SelectionItemPattern.");
+            }
+            var sp = (SelectionItemPattern)pat;
+            if (sp.Current.IsSelected) return "uia:SelectionItemPattern:already_selected";
+            sp.Select();
+            return "uia:SelectionItemPattern:selected";
         }
 
         private static IntPtr ResolveWindowHandleRequired(Dictionary<string, object> p)
@@ -742,6 +977,7 @@ namespace AapDesktopHelper
 
         private static void MoveMouseAbsolute(double x, double y)
         {
+            RecordExpectedCursor(x, y, CurrentActionIsRestore);
             int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
             int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
             int vw = Math.Max(1, GetSystemMetrics(SM_CXVIRTUALSCREEN));

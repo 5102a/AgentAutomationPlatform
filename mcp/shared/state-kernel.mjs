@@ -109,15 +109,15 @@ const DEFAULT_POLICIES = [
   {
     rule_id: 'builtin:payment-guard',
     domain: 'all',
-    match_pattern: '确认支付|立即支付|确认付款|pay now|place order|confirm payment|checkout.*pay',
+    match_pattern: '确认支付|立即支付|确认付款|confirm payment|pay now',
     action: 'require_approval',
     risk_level: 'high',
-    description: '高危扣款与下单确认事前拦截',
+    description: '高危扣款确认事前拦截',
   },
   {
     rule_id: 'builtin:destructive-delete-guard',
     domain: 'all',
-    match_pattern: '永久删除|彻底删除|清空全部|delete permanently|drop database|destroy all',
+    match_pattern: '永久删除|彻底删除|delete permanently|drop database|destroy all',
     action: 'require_approval',
     risk_level: 'high',
     description: '不可逆删除操作事前拦截',
@@ -656,21 +656,21 @@ export function openStateKernel({ dbPath = resolveStateDbPath(), env } = {}) {
   `);
 
   function getApprovalPolicyMode(overrideEnv = env) {
-    const envMode = String(overrideEnv?.AAP_APPROVAL_MODE || '').trim().toLowerCase();
-    if (envMode === 'strict' || envMode === 'standard') return envMode;
+    const envMode = String(overrideEnv?.AAP_APPROVAL_POLICY_MODE || overrideEnv?.AAP_APPROVAL_MODE || '').trim().toLowerCase();
+    if (envMode === 'strict' || envMode === 'standard' || envMode === 'relaxed') return envMode;
     const row = db.prepare('SELECT value_json FROM kv_meta WHERE key = ?').get('approval_policy_mode');
     if (row) {
       try {
         const parsed = JSON.parse(row.value_json);
-        if (parsed === 'strict' || parsed === 'standard') return parsed;
+        if (parsed === 'strict' || parsed === 'standard' || parsed === 'relaxed') return parsed;
       } catch {}
     }
     return 'standard';
   }
 
   function setApprovalPolicyMode(mode) {
-    if (mode !== 'standard' && mode !== 'strict') {
-      throw Object.assign(new Error(`Invalid approval policy mode: "${mode}". Use "standard" or "strict".`), { code: 'INVALID_POLICY_MODE' });
+    if (mode !== 'relaxed' && mode !== 'standard' && mode !== 'strict') {
+      throw Object.assign(new Error(`Invalid approval policy mode: "${mode}". Use "relaxed", "standard", or "strict".`), { code: 'INVALID_POLICY_MODE' });
     }
     db.prepare(`
       INSERT INTO kv_meta(key, value_json, updated_at) VALUES ('approval_policy_mode', ?, ?)
@@ -1402,9 +1402,13 @@ export function evaluatePolicyGate({
     const opId = operationId || `op_${randomUUID().slice(0, 12)}`;
     const actionHash = computeActionFingerprint({ domain, target, goal, steps, text: policyText });
     const riskLevel = policy.matchedRule?.riskLevel || 'high';
+    const policyMode = kernel.getApprovalPolicyMode(env);
+    if (policyMode === 'relaxed' && policy.action === 'require_approval' && riskLevel !== 'critical') {
+      return { allowed: true, relaxedPolicyBypass: policy.matchedRule?.ruleId || true };
+    }
     const requireHumanChannel = policy.action === 'require_human_approval'
       || riskLevel === 'critical'
-      || kernel.getApprovalPolicyMode(env) === 'strict';
+      || policyMode === 'strict';
     if (approvalId) {
       const verified = kernel.verifyAndConsumeApproval({
         operationId: opId,

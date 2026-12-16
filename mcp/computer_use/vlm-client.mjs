@@ -1,4 +1,10 @@
-import { callAnthropicMessages, destroySharedMessageAgents, resolveThinkingRequestConfig } from '../shared/messages-client.mjs';
+import {
+  applyPromptCacheBreakpoints,
+  callModelMessages,
+  destroySharedMessageAgents,
+  detectGatewayProtocol,
+  resolveThinkingRequestConfig,
+} from '../shared/messages-client.mjs';
 
 export const MAX_RETAINED_IMAGES = 2;
 export { destroySharedMessageAgents };
@@ -8,7 +14,7 @@ export { destroySharedMessageAgents };
  * 1) 只保留最近 maxImages 个 image 块，更早图片折叠为占位文本；
  * 2) 同步裁剪 2 步之前的冗长 OCR / A11y 元素清单文本。
  */
-export function pruneMessageImages(messages, maxImages = MAX_RETAINED_IMAGES, { compactText = true } = {}) {
+export function pruneMessageImages(messages, maxImages = MAX_RETAINED_IMAGES, { compactText = true, foldStride = 1 } = {}) {
   const imageLocations = [];
   for (let m = 0; m < messages.length; m++) {
     const msg = messages[m];
@@ -27,7 +33,10 @@ export function pruneMessageImages(messages, maxImages = MAX_RETAINED_IMAGES, { 
     }
   }
 
-  const dropCount = Math.max(0, imageLocations.length - maxImages);
+  const excess = imageLocations.length - maxImages;
+  const dropCount = foldStride > 1
+    ? (excess >= foldStride ? Math.floor(excess / foldStride) * foldStride : 0)
+    : Math.max(0, excess);
   if (dropCount === 0) return messages;
 
   const toDrop = new Set(imageLocations.slice(0, dropCount).map(loc => `${loc.m}:${loc.b}:${loc.c ?? -1}`));
@@ -75,7 +84,7 @@ export function pruneMessageImages(messages, maxImages = MAX_RETAINED_IMAGES, { 
 export function formatElementsSummary(a11y, ocrElements) {
   const parts = [];
   if (a11y?.elements?.length) {
-    const lines = a11y.elements.slice(0, 80).map(el => {
+    const lines = a11y.elements.slice(0, 110).map(el => {
       const label = [el.title, el.description, el.value].filter(Boolean).join(' | ');
       const flags = [
         !el.enabled ? 'disabled' : null,
@@ -97,24 +106,74 @@ export function formatElementsSummary(a11y, ocrElements) {
   return parts.length ? `Observed desktop elements:\n${parts.join('\n\n')}\nEnd of desktop elements.` : 'No accessibility or OCR elements available.';
 }
 
-export async function callMessagesApi({ gatewayUrl, authToken, route, thinking, system, messages, tools, maxTokens = 1024, signal, onProgress }) {
+let cachedPromptCacheEnabled = true;
+let cachedThinkingControlSupported = true;
+
+export async function callMessagesApi({ gatewayUrl, authToken, route, protocol, providerSort, thinking, system, messages, tools, maxTokens = 1024, signal, onProgress }) {
+  const resolvedProtocol = detectGatewayProtocol(gatewayUrl, protocol);
   const thinkingCfg = resolveThinkingRequestConfig(process.env, thinking);
-  return await callAnthropicMessages({
-    url: gatewayUrl,
-    authToken,
-    model: route,
-    system,
-    messages,
-    tools,
-    maxTokens: Math.max(maxTokens, thinkingCfg.minMaxTokens),
-    thinking: thinkingCfg.thinking,
-    ...(thinkingCfg.outputConfig ? { outputConfig: thinkingCfg.outputConfig } : {}),
-    stream: true,
-    signal,
-    headerTimeoutMs: 20_000,
-    firstEventTimeoutMs: 35_000,
-    idleTimeoutMs: 30_000,
-    maxRetries: 2,
-    onProgress,
-  });
+  const usePromptCache = resolvedProtocol === 'anthropic'
+    && cachedPromptCacheEnabled
+    && process.env.AAP_DISABLE_PROMPT_CACHE !== '1';
+  const invoke = async (enableCache, sendThinking) => {
+    const cached = resolvedProtocol === 'anthropic'
+      ? applyPromptCacheBreakpoints({
+          systemPrompt: system,
+          anthropicTools: tools,
+          messages,
+          enablePromptCache: enableCache,
+        })
+      : { system, tools, messages };
+    return await callModelMessages({
+      url: gatewayUrl,
+      authToken,
+      model: route,
+      protocol: resolvedProtocol,
+      providerSort,
+      system: cached.system,
+      messages: cached.messages,
+      tools: cached.tools,
+      maxTokens: Math.max(maxTokens, thinkingCfg.minMaxTokens),
+      ...(sendThinking ? { thinking: thinkingCfg.thinking } : {}),
+      ...(sendThinking && thinkingCfg.outputConfig ? { outputConfig: thinkingCfg.outputConfig } : {}),
+      stream: true,
+      signal,
+      headerTimeoutMs: thinking && thinking !== 'off' ? 45_000 : 35_000,
+      firstEventTimeoutMs: 35_000,
+      idleTimeoutMs: 30_000,
+      maxRetries: 2,
+      onProgress,
+    });
+  };
+  try {
+    return await invoke(usePromptCache, cachedThinkingControlSupported);
+  } catch (err) {
+    const msg = String(err?.message || '');
+    const nonParam400 = /context.?length|max.?tokens|too.?long|content.?filter|safety/i.test(msg);
+    if (err?.status === 400 && !nonParam400) {
+      const explicitCacheErr = usePromptCache && /cache_control|ephemeral/i.test(msg);
+      const explicitThinkingErr = cachedThinkingControlSupported && /thinking/i.test(msg);
+      if (explicitCacheErr || explicitThinkingErr) {
+        if (explicitCacheErr) cachedPromptCacheEnabled = false;
+        if (explicitThinkingErr) cachedThinkingControlSupported = false;
+        return await invoke(cachedPromptCacheEnabled && process.env.AAP_DISABLE_PROMPT_CACHE !== '1', cachedThinkingControlSupported);
+      }
+      if (cachedThinkingControlSupported) {
+        try {
+          return await invoke(usePromptCache, false);
+        } catch (err2) {
+          const msg2 = String(err2?.message || '');
+          const nonParam400_2 = /context.?length|max.?tokens|too.?long|content.?filter|safety/i.test(msg2);
+          if (usePromptCache && err2?.status === 400 && !nonParam400_2) {
+            return await invoke(false, false);
+          }
+          throw err2;
+        }
+      }
+      if (usePromptCache) {
+        return await invoke(false, false);
+      }
+    }
+    throw err;
+  }
 }

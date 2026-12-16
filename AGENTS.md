@@ -1,12 +1,11 @@
 # Agent 开发指南
 
-始终用中文沟通。先读 [项目知识库](docs/README.md) 和要修改的模块入口，定位所有调用方后再改。
+从 [项目知识库](docs/README.md) 按任务查阅权威文档和模块入口。修复共享逻辑前核对调用方。
 
 ## 接手顺序
 
-1. 从 [现行架构](docs/architecture.md) 与 [当前路线](docs/roadmap.md) 确认目标、无状态/有状态边界和验收红线。
-2. 用 [工程 Harness 与上下文地图](docs/harness.md) 按任务类型确定读取顺序、模块边界和验证命令。
-3. 按 [操作手册](docs/operations.md) 与 [工作方法](docs/agent-workflow.md) 留下可复现回执。更新受影响文档后，运行 `pnpm run build && pnpm run check && pnpm run check:docs && pnpm run check:harness`。
+1. 用 [工程 Harness 与上下文地图](docs/harness.md) 按任务类型查模块边界、验收红线和验证命令。
+2. 涉及架构或路线时查 [现行架构](docs/architecture.md) 与 [当前路线](docs/roadmap.md)。涉及运维和交接时查 [操作手册](docs/operations.md) 与 [工作方法](docs/agent-workflow.md)。
 
 ## 工程入口
 

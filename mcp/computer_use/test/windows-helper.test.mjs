@@ -111,3 +111,107 @@ test('Windows DesktopHelper.Input.cs 滚轮方向与倍率规范换算（正 del
   assert.match(src, /NormalizeWheelDelta\(dx,\s*false\)/);
   assert.doesNotMatch(src, /SendMouseWheel\(MOUSEEVENTF_WHEEL,\s*dy\s*\*\s*120\)/);
 });
+
+test('Windows 原生桌面 Helper：capabilities 对齐、A11y 代次锁与单向 TaskRevoked 撤销锁', { skip }, async () => {
+  const built = await buildWindowsHelper();
+  const client = new HelperClient({ command: built.exePath, args: [] }, { requestTimeoutMs: 10_000 });
+  try {
+    const health = await client.call('health');
+    assert.equal(health.capabilities?.generationLock, true);
+    assert.equal(health.capabilities?.taskRevocation, true);
+    assert.equal(health.capabilities?.uipiGuard, true);
+    assert.equal(health.capabilities?.observeFused, true);
+    assert.equal(health.capabilities?.safetyMonitor, true);
+    assert.equal(health.capabilities?.actionBurst, true);
+    assert.equal(health.capabilities?.mtaA11y, true);
+    assert.equal(health.capabilities?.backgroundRoiDirect, true);
+
+    const begun = await client.call('task_begin', { taskId: 'win-p0-lock-test', safetyMonitor: true });
+    assert.equal(begun.active, true);
+    assert.equal(begun.revoked, false);
+
+    const okWait = await client.call('perform_action', { action: 'wait', durationMs: 5 });
+    assert.equal(okWait.action, 'wait');
+
+    const revoked = await client.call('task_revoke', { taskId: 'win-p0-lock-test', reason: 'unit_test_abort' });
+    assert.equal(revoked.revoked, true);
+
+    await assert.rejects(
+      () => client.call('perform_action', { action: 'wait', durationMs: 5 }),
+      err => err.code === 'TASK_REVOKED',
+    );
+
+    const cur = await client.call('cursor_position');
+    const restored = await client.call('perform_action', { action: 'move', x: cur.x, y: cur.y, isRestore: true });
+    assert.equal(restored.action, 'move');
+
+    // Human takeover revocation blocks EVEN isRestore:true cursor/focus steals!
+    const begunHuman = await client.call('task_begin', { taskId: 'win-p1b-human-lock', safetyMonitor: true });
+    assert.equal(begunHuman.revoked, false);
+    const humanRevoked = await client.call('task_revoke', {
+      taskId: 'win-p1b-human-lock',
+      reason: 'human_cursor_takeover',
+      humanTakeover: true,
+    });
+    assert.equal(humanRevoked.revoked, true);
+    await assert.rejects(
+      () => client.call('perform_action', { action: 'move', x: cur.x, y: cur.y, isRestore: true }),
+      err => err.code === 'TASK_REVOKED',
+    );
+
+    const rebound = await client.call('task_begin', { taskId: 'win-p0-lock-test-2' });
+    assert.equal(rebound.revoked, false);
+    const waitAfterReset = await client.call('perform_action', { action: 'wait', durationMs: 5 });
+    assert.equal(waitAfterReset.action, 'wait');
+
+    if (health.ready) {
+      const a11y = await client.call('accessibility_tree', { maxDepth: 4, maxNodes: 30 });
+      assert.equal(typeof a11y.windowId, 'number');
+      assert.ok(typeof a11y.generation === 'number' && a11y.generation >= 1);
+      if (a11y.elements.length > 0) {
+        const firstId = a11y.elements[0].id;
+        await assert.rejects(
+          () => client.call('perform_action', {
+            action: 'ax_press',
+            windowId: a11y.windowId,
+            elementId: firstId,
+            generation: a11y.generation - 1,
+          }),
+          err => err.code === 'A11Y_TARGET_STALE',
+        );
+        await assert.rejects(
+          () => client.call('perform_action', {
+            action: 'ax_press',
+            windowId: 999999999999,
+            elementId: firstId,
+          }),
+          err => err.code === 'A11Y_ELEMENT_NOT_FOUND',
+        );
+      }
+
+      const fused = await client.call('observe_fused', {
+        mode: 'full',
+        maxDepth: 3,
+        maxNodes: 20,
+        maxDimension: 640,
+        format: 'jpeg',
+        includeBase64: false,
+      });
+      assert.ok(fused.capture && fused.capture.imageWidth > 0);
+      assert.ok(fused.a11y && typeof fused.a11y.generation === 'number');
+      assert.equal(typeof fused.timings?.wallMs, 'number');
+      assert.equal(typeof fused.timings?.overlapMs, 'number');
+
+      const base = await client.call('pulse_baseline', {});
+      assert.equal(base.ok, true);
+      assert.ok(base.frameSeq >= 1);
+      const burst = await client.call('pulse_burst', { maxMs: 70 });
+      assert.ok(burst.frameSeq > base.frameSeq);
+      assert.ok(Array.isArray(burst.dirtyRegions));
+      assert.equal(typeof burst.dirtyCoverage, 'number');
+    }
+    await client.call('task_end', { taskId: 'win-p0-lock-test-2' });
+  } finally {
+    await client.close();
+  }
+});

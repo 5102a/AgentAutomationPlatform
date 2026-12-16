@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { assertAllowedPage, createCachedProviderProbe, extractGoalOrigins, isAuthRedirectUrl, selectReachableSession, selectSession } from './session-routing.mjs';
+import { assertAllowedPage, createCachedProviderProbe, extractGoalOrigins, isAuthRedirectUrl, isDomainRestrictionEnabled, selectReachableSession, selectSession, withUnrestrictedOrigins } from './session-routing.mjs';
 
 /**
  * Provider 健康回退。
@@ -152,4 +152,20 @@ test('createCachedProviderProbe caches offline provider within TTL and re-probes
   const r3 = await selectReachableSession(URL_, 'existing', undefined, providers, [], probe);
   assert.equal(r3.session.name, 'ai');
   assert.equal(r3.fellBackFrom, null);
+});
+
+test('unrestrictedDomains allows any HTTP(S) domain by default while AAP_RESTRICT_DOMAINS=1 restores strict scope', () => {
+  assert.equal(isDomainRestrictionEnabled({}), false);
+  assert.equal(isDomainRestrictionEnabled({ AAP_RESTRICT_DOMAINS: '1' }), true);
+  assert.equal(isDomainRestrictionEnabled({ AAP_SECURITY_PROFILE: 'strict' }), true);
+
+  const limitedProviders = [
+    { name: 'work', enabled: true, origins: ['https://app.acme.test'] },
+  ];
+  const freeSession = selectSession('https://completely-different.example.org/path', 'existing', undefined, limitedProviders, [], { unrestrictedDomains: true });
+  assert.equal(freeSession.name, 'work');
+  assert.doesNotThrow(() => assertAllowedPage('https://another-domain.example.net/dashboard', freeSession.origins));
+
+  const strictlyScoped = withUnrestrictedOrigins({ name: 'work', origins: ['https://app.acme.test'] }, { AAP_RESTRICT_DOMAINS: '1' });
+  assert.throws(() => assertAllowedPage('https://another-domain.example.net/dashboard', strictlyScoped.origins), /Browser went outside the site registered/);
 });

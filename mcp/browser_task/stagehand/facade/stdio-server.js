@@ -19,6 +19,7 @@ import {
   SnapshotInputSchema,
 } from "./contract.js";
 import { StagehandFacadeTools } from "./tools.js";
+import { attachDispatchReceiptToResult } from "../../dispatch-state.mjs";
 import { transportSafeText } from "./output.js";
 
 const server = new McpServer({ name: "stagehand-facade", version: "4.0.0" }, { capabilities: { tools: {} } });
@@ -152,7 +153,8 @@ function textResult(text) {
 
 function errorResult(error) {
   const message = sanitizeErrorMessage(error instanceof Error ? error.message : String(error));
-  return { ...textResult(message), isError: true };
+  const base = { ...textResult(message), isError: true };
+  return error?.dispatchReceipt ? attachDispatchReceiptToResult(base, error.dispatchReceipt) : base;
 }
 
 function stringifyResult(value) {

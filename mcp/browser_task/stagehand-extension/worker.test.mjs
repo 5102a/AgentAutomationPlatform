@@ -960,3 +960,73 @@ test('attachTab operates in-place on an existing user tab without creating, grou
   assert.equal(removedTabs.includes(55), false, 'reconciler must NEVER close user popup tab');
   assert.equal(removedTabs.includes(99), false, 'reconciler must NEVER close child tab from user-owned task');
 });
+
+test('worker binds preset dialog handlers to tabId+documentEpoch, emits two-phase dialog events, and enforces strictContext', async () => {
+  const messages = [];
+  let onDebugEvent;
+  let failDialogCommand = false;
+  const sentCdp = [];
+  const event = { addListener() {} };
+  const port = { postMessage: msg => messages.push(msg) };
+  let nextTabId = 300;
+  const chrome = {
+    tabs: {
+      onCreated: event,
+      onRemoved: event,
+      create: async () => ({ id: ++nextTabId, windowId: 1 }),
+      get: async id => ({ id, windowId: 1, url: 'https://example.test', active: false }),
+      remove: async () => {},
+    },
+    debugger: {
+      onEvent: { addListener(fn) { onDebugEvent = fn; } },
+      onDetach: event,
+      attach: async () => {},
+      detach: async () => {},
+      sendCommand: async (target, method, params) => {
+        sentCdp.push({ target, method, params });
+        if (method === 'Target.getTargetInfo') return { targetInfo: { targetId: 'page-301', type: 'page' } };
+        if (method === 'Page.handleJavaScriptDialog' && failDialogCommand) {
+          throw new Error('No dialog is showing');
+        }
+        return {};
+      },
+    },
+    windows: { getLastFocused: async () => ({ id: 1 }) },
+    runtime: { onMessage: event, onInstalled: event, onStartup: event },
+    alarms: { onAlarm: event, create() {} },
+  };
+  const source = await readFile(new URL('./worker.js', import.meta.url), 'utf8');
+  const respond = runInNewContext(source + '\nnative = port; respond;', { chrome, port, setTimeout, clearTimeout });
+
+  await respond(port, { id: 1, task: 'dlg', op: 'open', dialogPolicy: 'dismiss' });
+  await respond(port, { id: 2, task: 'dlg', op: 'set_dialog_handler', action: 'accept', promptText: 'ok-1' });
+  assert.equal(messages.at(-1).result?.nextDialog?.documentEpoch, 0);
+
+  // Navigate top frame -> documentEpoch increments to 1, stale epoch 0 nextDialog must NOT apply.
+  onDebugEvent({ tabId: 301 }, 'Page.frameNavigated', { frame: { id: 'main', url: 'https://example.test/next' } });
+  onDebugEvent({ tabId: 301 }, 'Page.javascriptDialogOpening', { type: 'confirm', message: 'Leave?' });
+  await new Promise(r => setImmediate(r));
+  const openingEv = messages.find(m => m.method === 'AAP.dialogOpening');
+  const handledEv = messages.find(m => m.method === 'AAP.dialogHandled');
+  assert.equal(openingEv?.params?.dialogSeq, 1);
+  assert.equal(openingEv?.params?.documentEpoch, 1);
+  assert.equal(openingEv?.params?.handledAction, 'dismiss', 'stale epoch-0 nextDialog must not apply after navigation');
+  assert.equal(handledEv?.params?.dialogSeq, 1);
+
+  // When handleJavaScriptDialog rejects, worker must emit AAP.dialogFailed.
+  failDialogCommand = true;
+  await respond(port, { id: 3, task: 'dlg', op: 'set_dialog_handler', action: 'accept', promptText: 'retry' });
+  onDebugEvent({ tabId: 301 }, 'Page.javascriptDialogOpening', { type: 'prompt', message: 'Enter' });
+  await new Promise(r => setImmediate(r));
+  const failedEv = messages.find(m => m.method === 'AAP.dialogFailed');
+  assert.equal(failedEv?.params?.dialogSeq, 2);
+  assert.match(failedEv?.params?.error || '', /No dialog is showing/);
+
+  // strictContext rejects silent contextId deletion after switching to another tab.
+  messages.length = 0;
+  chrome.tabs.update = async () => ({ id: 302, windowId: 1 });
+  await respond(port, { id: 4, task: 'dlg', op: 'open_tab', url: 'https://example.test/child' });
+  await respond(port, { id: 5, task: 'dlg', op: 'switch_tab', tabId: messages.at(-1).result.tabId });
+  await respond(port, { id: 6, task: 'dlg', op: 'command', method: 'Runtime.evaluate', params: { expression: '1+1', contextId: 9 }, strictContext: true });
+  assert.match(messages.at(-1).error || '', /STRICT_CONTEXT_MISMATCH/);
+});

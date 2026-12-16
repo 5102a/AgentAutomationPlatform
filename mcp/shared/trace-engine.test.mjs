@@ -556,3 +556,29 @@ test('trace suggestion evaluation without probabilities survives JSON round trip
   assert.deepEqual(rows, stored);
   assert.deepEqual(await replay(cases, rows, seal), await replay(cases, stored, seal));
 });
+
+test('summarizeTraceEvents aggregates pulseSummary and overlapMs without mutating non-pulse trace shape', () => {
+  const legacy = summarizeTraceEvents([
+    { event: 'model_request', durationMs: 100 },
+    { event: 'observe', durationMs: 50, a11yMs: 20, captureMs: 30 },
+  ]);
+  assert.equal(legacy.pulseSummary, undefined);
+  assert.equal(legacy.overlapMs, undefined);
+
+  const pulsed = summarizeTraceEvents([
+    { event: 'model_request', durationMs: 100 },
+    {
+      type: 'pulse.step',
+      pulse: {
+        stepIndex: 1,
+        overlapMs: 75,
+        latencyMs: 35,
+        speculative: 'hit',
+        dispatchState: 'dispatched',
+      },
+    },
+  ]);
+  assert.equal(pulsed.overlapMs, 75);
+  assert.equal(pulsed.pulseSummary.totalPulseEvents, 1);
+  assert.equal(pulsed.pulseSummary.speculativeHitCount, 1);
+});

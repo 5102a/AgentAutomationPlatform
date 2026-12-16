@@ -757,3 +757,167 @@ test('runInProcessBrowserAgent injects universal TIME BUDGET WARNING on non-snap
   const secondTurnToolResult = seenUserMessages[1].at(-1)?.content?.[0]?.content;
   assert.match(String(secondTurnToolResult), /\[TIME BUDGET WARNING: ~\d+s remaining/);
 });
+
+test('computeToolResultStateHash tracks semanticHash across Snapshot Deltas and multi-tool turns skip trailing mutations after early stop', async t => {
+  const h1 = computeToolResultStateHash([{
+    is_error: false,
+    content: 'Executed 1/1 action(s).\nURL: https://app.test/\n\n[SNAPSHOT DELTA #1 vs Anchor #1 | hash=abcdef1234567890 | +1/-0 lines]\n  + [0-9] text "ok"',
+  }]);
+  const h2 = computeToolResultStateHash([{
+    is_error: false,
+    content: 'Executed 1/1 action(s).\nURL: https://app.test/\n\n[SNAPSHOT DELTA #2 vs Anchor #1 | hash=abcdef1234567890 | +2/-0 lines]\n  + [0-9] text "ok"',
+  }]);
+  assert.equal(h1, h2, 'same semanticHash in Snapshot Delta must produce identical stagnation hash');
+
+  const mcpServer = new McpServer({ name: 'test-multi-stop', version: '1.0.0' });
+  const dispatched = [];
+  mcpServer.registerTool('run', { description: 'run', inputSchema: {} }, async input => {
+    dispatched.push(input);
+    return {
+      isError: true,
+      content: [{ type: 'text', text: 'POINT_APPROVAL_REQUIRED (0 actions dispatched): Confirm action' }],
+    };
+  });
+
+  const seenToolResults = [];
+  let reqs = 0;
+  const gateway = createServer(async (req, res) => {
+    reqs += 1;
+    const body = JSON.parse(await new Response(req).text());
+    if (reqs === 2) seenToolResults.push(...body.messages.at(-1).content);
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    if (reqs === 1) {
+      res.write(`event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { model: 'm', usage: { input_tokens: 10 } } })}\n\n`);
+      res.write(`event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'tu_1', name: 'mcp__stagehand__run', input: { actions: [{ op: 'click', id: '0-1' }] } } })}\n\n`);
+      res.write(`event: content_block_stop\ndata: ${JSON.stringify({ type: 'content_block_stop', index: 0 })}\n\n`);
+      res.write(`event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: 1, content_block: { type: 'tool_use', id: 'tu_2', name: 'mcp__stagehand__run', input: { actions: [{ op: 'click', id: '0-2' }] } } })}\n\n`);
+      res.write(`event: content_block_stop\ndata: ${JSON.stringify({ type: 'content_block_stop', index: 1 })}\n\n`);
+      res.write(`event: message_delta\ndata: ${JSON.stringify({ type: 'message_delta', delta: { stop_reason: 'tool_use' }, usage: { output_tokens: 20 } })}\n\n`);
+      res.end();
+      return;
+    }
+    const done = JSON.stringify({ completed: false, answer: 'paused', sources: [] });
+    res.write(`event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { model: 'm', usage: { input_tokens: 10 } } })}\n\n`);
+    res.write(`event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: done } })}\n\n`);
+    res.write(`event: message_delta\ndata: ${JSON.stringify({ type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 10 } })}\n\n`);
+    res.end();
+  });
+  gateway.listen(0, '127.0.0.1');
+  await once(gateway, 'listening');
+  t.after(() => gateway.close());
+
+  const out = await runInProcessBrowserAgent({
+    mcpServer,
+    gatewayUrl: `http://127.0.0.1:${gateway.address().port}/v1/messages`,
+    authToken: 'tok',
+    model: 'm',
+    systemPrompt: 'sys',
+    initialPrompt: 'test',
+    allowedTools: ['mcp__stagehand__run'],
+    maxTurns: 3,
+    signal: AbortSignal.timeout(5_000),
+  });
+  assert.equal(out.subtype, 'success');
+  assert.equal(dispatched.length, 1, 'second mutating tool_use in same turn must not dispatch after POINT_APPROVAL_REQUIRED');
+  assert.equal(seenToolResults.length, 2);
+  assert.equal(seenToolResults[1].tool_use_id, 'tu_2');
+  assert.equal(seenToolResults[1].is_error, true);
+  assert.match(String(seenToolResults[1].content), /SKIPPED_AFTER_EARLY_STOP/);
+});
+
+test('runInProcessBrowserAgent exits in 1 LLM turn when tool returns localFinish verified receipt', async t => {
+  const mcpServer = new McpServer({ name: 'test-local-finish', version: '1.0.0' });
+  mcpServer.registerTool('run', { description: 'run', inputSchema: {} }, async () => ({
+    content: [{ type: 'text', text: '[LOCAL VERIFY PASSED] Executed 2/2 action(s).' }],
+    structuredContent: { localFinish: { completed: true, answer: { status: 'Submitted' }, sources: ['https://app.test/done'] } },
+  }));
+
+  let reqs = 0;
+  const gateway = createServer(async (req, res) => {
+    reqs += 1;
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.write(`event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { model: 'm', usage: { input_tokens: 15 } } })}\n\n`);
+    res.write(`event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'tu_lf', name: 'mcp__stagehand__run', input: { actions: [{ op: 'click', id: '0-1' }], verify: [{ text: 'Submitted' }], finishAnswer: { status: 'Submitted' } } } })}\n\n`);
+    res.write(`event: content_block_stop\ndata: ${JSON.stringify({ type: 'content_block_stop', index: 0 })}\n\n`);
+    res.write(`event: message_delta\ndata: ${JSON.stringify({ type: 'message_delta', delta: { stop_reason: 'tool_use' }, usage: { output_tokens: 12 } })}\n\n`);
+    res.end();
+  });
+  gateway.listen(0, '127.0.0.1');
+  await once(gateway, 'listening');
+  t.after(() => gateway.close());
+
+  const out = await runInProcessBrowserAgent({
+    mcpServer,
+    gatewayUrl: `http://127.0.0.1:${gateway.address().port}/v1/messages`,
+    authToken: 'tok',
+    model: 'm',
+    systemPrompt: 'sys',
+    initialPrompt: 'test',
+    allowedTools: ['mcp__stagehand__run'],
+    maxTurns: 4,
+    signal: AbortSignal.timeout(5_000),
+  });
+  assert.equal(out.subtype, 'success');
+  assert.equal(out.requests, 1, 'localFinish must eliminate the extra LLM confirmation turn');
+  assert.equal(out.verifiedLocally, true);
+  assert.deepEqual(JSON.parse(out.result), { completed: true, answer: { status: 'Submitted' }, sources: ['https://app.test/done'] });
+});
+
+test('runInProcessBrowserAgent switches to resolveEscalationTarget after consecutive error turns', async t => {
+  const mcpServer = new McpServer({ name: 'test-esc', version: '1.0.0' });
+  mcpServer.registerTool('snapshot', { description: 'snap', inputSchema: {} }, async () => ({
+    isError: true,
+    content: [{ type: 'text', text: 'STALE_TARGET' }],
+  }));
+  mcpServer.registerTool('query', { description: 'query', inputSchema: {} }, async () => ({
+    content: [{ type: 'text', text: 'OK' }],
+  }));
+
+  const seenCalls = [];
+  const gateway = createServer(async (req, res) => {
+    const body = JSON.parse(await new Response(req).text());
+    seenCalls.push({ url: req.url, model: body.model, toolsCount: (body.tools || []).length });
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    if (seenCalls.length <= 2) {
+      res.write(`event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { model: body.model, usage: { input_tokens: 10 } } })}\n\n`);
+      res.write(`event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: `tu_${seenCalls.length}`, name: 'mcp__stagehand__snapshot', input: {} } })}\n\n`);
+      res.write(`event: content_block_stop\ndata: ${JSON.stringify({ type: 'content_block_stop', index: 0 })}\n\n`);
+      res.write(`event: message_delta\ndata: ${JSON.stringify({ type: 'message_delta', delta: { stop_reason: 'tool_use' }, usage: { output_tokens: 8 } })}\n\n`);
+      res.end();
+      return;
+    }
+    const done = JSON.stringify({ completed: true, answer: 'escalated ok', sources: [] });
+    res.write(`event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { model: body.model, usage: { input_tokens: 10 } } })}\n\n`);
+    res.write(`event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: done } })}\n\n`);
+    res.write(`event: message_delta\ndata: ${JSON.stringify({ type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 8 } })}\n\n`);
+    res.end();
+  });
+  gateway.listen(0, '127.0.0.1');
+  await once(gateway, 'listening');
+  t.after(() => gateway.close());
+  const port = gateway.address().port;
+
+  const out = await runInProcessBrowserAgent({
+    mcpServer,
+    gatewayUrl: `http://127.0.0.1:${port}/fast/v1/messages`,
+    authToken: 'tok-fast',
+    model: 'fast-model',
+    resolveEscalationTarget: async () => ({
+      gatewayUrl: `http://127.0.0.1:${port}/strong/v1/messages`,
+      authToken: 'tok-strong',
+      model: 'strong-model',
+    }),
+    systemPrompt: 'sys',
+    initialPrompt: 'test',
+    allowedTools: ['mcp__stagehand__snapshot'],
+    fallbackTools: ['mcp__stagehand__snapshot', 'mcp__stagehand__query'],
+    maxTurns: 5,
+    signal: AbortSignal.timeout(5_000),
+  });
+  assert.equal(out.subtype, 'success');
+  assert.equal(seenCalls.length, 3);
+  assert.equal(seenCalls[0].model, 'fast-model');
+  assert.equal(seenCalls[2].model, 'strong-model');
+  assert.equal(seenCalls[2].url, '/strong/v1/messages');
+  assert.equal(seenCalls[2].toolsCount, 2);
+});

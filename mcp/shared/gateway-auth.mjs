@@ -8,6 +8,12 @@ const execFileAsync = promisify(execFile);
 
 export const DEFAULT_ANTHROPIC_GATEWAY_URL = 'https://api.anthropic.com/v1/messages';
 export const DEFAULT_L2_MODEL = 'claude-sonnet-4-5';
+export const SPEED_TIERS = Object.freeze(['auto', 'fast', 'accurate']);
+
+export function normalizeSpeedTier(raw, fallback = 'auto') {
+  const value = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+  return SPEED_TIERS.includes(value) ? value : fallback;
+}
 
 export const L2_GATEWAY_FALLBACK_RECOVERY = {
   mode: 'agent',
@@ -33,12 +39,19 @@ export function normalizeMessagesEndpoint(rawUrl, label = 'gatewayUrl') {
   const cleanPath = parsed.pathname.replace(/\/+$/, '');
   if (!cleanPath) {
     parsed.pathname = '/v1/messages';
+  } else if (/\/chat\/completions$/i.test(cleanPath)) {
+    parsed.pathname = cleanPath;
   } else if (cleanPath.endsWith('/v1')) {
     parsed.pathname = `${cleanPath}/messages`;
   } else if (!cleanPath.endsWith('/messages')) {
     parsed.pathname = `${cleanPath}/v1/messages`;
   }
   return parsed.toString();
+}
+
+function normalizeOptionalGatewayUrl(rawUrl, label) {
+  const trimmed = String(rawUrl ?? '').trim();
+  return trimmed ? normalizeMessagesEndpoint(trimmed, label) : '';
 }
 
 /**
@@ -83,7 +96,157 @@ export function resolveSharedGatewayConfig({
     : (typeof config?.thinking === 'string' ? config.thinking.trim() : '');
   const thinking = envThinking || cfgThinking || 'off';
 
-  return { gatewayUrl, model, route, thinking, configured, hasCredential };
+  const fastModel = env?.AAP_FAST_MODEL?.trim()
+    || (typeof config?.fastModel === 'string' ? config.fastModel.trim() : '')
+    || '';
+  const accurateModel = env?.AAP_ACCURATE_MODEL?.trim()
+    || (typeof config?.accurateModel === 'string' ? config.accurateModel.trim() : '')
+    || '';
+  const speedTier = normalizeSpeedTier(env?.AAP_SPEED_TIER ?? config?.speedTier, 'auto');
+
+  const protocol = String(env?.AAP_GATEWAY_PROTOCOL ?? config?.protocol ?? 'auto').trim().toLowerCase() || 'auto';
+  const providerSort = String(env?.AAP_OPENROUTER_PROVIDER_SORT ?? config?.providerSort ?? '').trim().toLowerCase();
+
+  const fastGatewayUrl = normalizeOptionalGatewayUrl(
+    env?.AAP_FAST_GATEWAY_URL ?? config?.fastGatewayUrl ?? '',
+    `${label} (fast)`,
+  );
+  const fastCredentialSettings = String(env?.AAP_FAST_CREDENTIAL_SETTINGS ?? config?.fastCredentialSettings ?? '').trim();
+  const fastAuthToken = String(env?.AAP_FAST_AUTH_TOKEN ?? config?.fastAuthToken ?? '').trim();
+  const fastProtocol = String(env?.AAP_FAST_PROTOCOL ?? config?.fastProtocol ?? '').trim().toLowerCase();
+
+  const accurateGatewayUrl = normalizeOptionalGatewayUrl(
+    env?.AAP_ACCURATE_GATEWAY_URL ?? config?.accurateGatewayUrl ?? '',
+    `${label} (accurate)`,
+  );
+  const accurateCredentialSettings = String(env?.AAP_ACCURATE_CREDENTIAL_SETTINGS ?? config?.accurateCredentialSettings ?? '').trim();
+  const accurateAuthToken = String(env?.AAP_ACCURATE_AUTH_TOKEN ?? config?.accurateAuthToken ?? '').trim();
+  const accurateProtocol = String(env?.AAP_ACCURATE_PROTOCOL ?? config?.accurateProtocol ?? '').trim().toLowerCase();
+
+  const escalationModel = String(env?.AAP_ESCALATION_MODEL ?? config?.escalationModel ?? accurateModel ?? '').trim();
+  const escalationGatewayUrl = normalizeOptionalGatewayUrl(
+    env?.AAP_ESCALATION_GATEWAY_URL ?? config?.escalationGatewayUrl ?? accurateGatewayUrl ?? '',
+    `${label} (escalation)`,
+  );
+  const escalationCredentialSettings = String(
+    env?.AAP_ESCALATION_CREDENTIAL_SETTINGS ?? config?.escalationCredentialSettings ?? accurateCredentialSettings ?? '',
+  ).trim();
+  const escalationAuthToken = String(env?.AAP_ESCALATION_AUTH_TOKEN ?? config?.escalationAuthToken ?? accurateAuthToken ?? '').trim();
+  const escalationProtocol = String(env?.AAP_ESCALATION_PROTOCOL ?? config?.escalationProtocol ?? accurateProtocol ?? protocol ?? 'auto').trim().toLowerCase() || 'auto';
+
+  return {
+    gatewayUrl,
+    model,
+    route,
+    thinking,
+    fastModel,
+    accurateModel,
+    speedTier,
+    protocol,
+    providerSort,
+    fastGatewayUrl,
+    fastCredentialSettings,
+    fastAuthToken,
+    fastProtocol,
+    accurateGatewayUrl,
+    accurateCredentialSettings,
+    accurateAuthToken,
+    accurateProtocol,
+    escalationModel,
+    escalationGatewayUrl,
+    escalationCredentialSettings,
+    escalationAuthToken,
+    escalationProtocol,
+    configured,
+    hasCredential,
+  };
+}
+
+/**
+ * 解析单次任务的速度档位、模型路由与脉冲增量策略（支持 fast / accurate / auto 任意自定义模型 ID，如 Deepseek V4.1 Flash 1214、D1.3 Ultra）。
+ */
+export function resolveTaskModelProfile({
+  gatewayConfig = {},
+  speedTier,
+  explicitModel,
+  explicitThinking,
+  complexity = 'standard',
+  highVisualFidelity = false,
+} = {}) {
+  const requestedTier = normalizeSpeedTier(speedTier ?? gatewayConfig?.speedTier, 'auto');
+  const effectiveTier = requestedTier !== 'auto'
+    ? requestedTier
+    : ((highVisualFidelity || complexity === 'complex') ? 'accurate' : 'fast');
+
+  const overrideModel = typeof explicitModel === 'string' ? explicitModel.trim() : '';
+  const fallbackModel = gatewayConfig?.route || gatewayConfig?.model || DEFAULT_L2_MODEL;
+  const selectedModel = overrideModel
+    || (effectiveTier === 'fast'
+      ? (gatewayConfig?.fastModel || fallbackModel)
+      : (gatewayConfig?.accurateModel || fallbackModel));
+
+  const overrideThinking = typeof explicitThinking === 'string' ? explicitThinking.trim() : '';
+  const selectedThinking = overrideThinking
+    || (effectiveTier === 'fast' ? 'off' : (gatewayConfig?.thinking || 'off'));
+
+  const resolvedGatewayUrl = (!overrideModel && effectiveTier === 'fast' && gatewayConfig?.fastGatewayUrl)
+    ? gatewayConfig.fastGatewayUrl
+    : ((!overrideModel && effectiveTier === 'accurate' && gatewayConfig?.accurateGatewayUrl)
+      ? gatewayConfig.accurateGatewayUrl
+      : (gatewayConfig?.gatewayUrl || DEFAULT_ANTHROPIC_GATEWAY_URL));
+  const resolvedCredentialSettings = (!overrideModel && effectiveTier === 'fast' && gatewayConfig?.fastCredentialSettings)
+    ? gatewayConfig.fastCredentialSettings
+    : ((!overrideModel && effectiveTier === 'accurate' && gatewayConfig?.accurateCredentialSettings)
+      ? gatewayConfig.accurateCredentialSettings
+      : (gatewayConfig?.credentialSettings || ''));
+  const resolvedAuthToken = (!overrideModel && effectiveTier === 'fast' && gatewayConfig?.fastAuthToken)
+    ? gatewayConfig.fastAuthToken
+    : ((!overrideModel && effectiveTier === 'accurate' && gatewayConfig?.accurateAuthToken)
+      ? gatewayConfig.accurateAuthToken
+      : (gatewayConfig?.gatewayAuthToken || ''));
+  const resolvedProtocol = (!overrideModel && effectiveTier === 'fast' && gatewayConfig?.fastProtocol)
+    ? gatewayConfig.fastProtocol
+    : ((!overrideModel && effectiveTier === 'accurate' && gatewayConfig?.accurateProtocol)
+      ? gatewayConfig.accurateProtocol
+      : (gatewayConfig?.protocol || 'auto'));
+
+  const escModel = gatewayConfig?.escalationModel || '';
+  const escGatewayUrl = gatewayConfig?.escalationGatewayUrl || gatewayConfig?.gatewayUrl || DEFAULT_ANTHROPIC_GATEWAY_URL;
+  const hasEscalation = Boolean(
+    escModel
+    && (escModel !== selectedModel || (escGatewayUrl && escGatewayUrl !== resolvedGatewayUrl)),
+  );
+  const escalation = hasEscalation
+    ? {
+        model: escModel,
+        route: escModel,
+        gatewayUrl: escGatewayUrl,
+        credentialSettings: gatewayConfig?.escalationCredentialSettings || gatewayConfig?.credentialSettings || '',
+        gatewayAuthToken: gatewayConfig?.escalationAuthToken || gatewayConfig?.gatewayAuthToken || '',
+        protocol: gatewayConfig?.escalationProtocol || gatewayConfig?.protocol || 'auto',
+      }
+    : null;
+
+  const enableSnapshotDelta = effectiveTier === 'fast' && !highVisualFidelity;
+  const recommendedDesktopFidelity = requestedTier === 'fast'
+    ? 'fast'
+    : (requestedTier === 'accurate' ? 'high' : 'auto');
+
+  return {
+    requestedTier,
+    effectiveTier,
+    model: selectedModel,
+    route: selectedModel,
+    thinking: selectedThinking,
+    gatewayUrl: resolvedGatewayUrl,
+    credentialSettings: resolvedCredentialSettings || undefined,
+    gatewayAuthToken: resolvedAuthToken || undefined,
+    protocol: resolvedProtocol,
+    providerSort: gatewayConfig?.providerSort || '',
+    escalation,
+    enableSnapshotDelta,
+    recommendedDesktopFidelity,
+  };
 }
 
 function isLoopbackHostname(hostname) {
@@ -198,7 +361,13 @@ export async function resolveSharedGatewayAuthToken({
 
   if (!secret && config.credentialSettings) {
     const settings = JSON.parse(await readFile(config.credentialSettings, 'utf8'));
-    secret = settings.env?.ANTHROPIC_AUTH_TOKEN?.trim() || settings.env?.ANTHROPIC_API_KEY?.trim() || '';
+    secret = settings.env?.ANTHROPIC_AUTH_TOKEN?.trim()
+      || settings.env?.ANTHROPIC_API_KEY?.trim()
+      || settings.env?.OPENROUTER_API_KEY?.trim()
+      || settings.env?.OPENAI_API_KEY?.trim()
+      || (typeof settings.api_key === 'string' ? settings.api_key.trim() : '')
+      || (typeof settings.apiKey === 'string' ? settings.apiKey.trim() : '')
+      || '';
     if (!secret && typeof settings.apiKeyHelper === 'string' && path.isAbsolute(settings.apiKeyHelper.trim())) {
       const helper = settings.apiKeyHelper.trim();
       const { stdout } = await execFileAsync(helper, [], {
@@ -210,8 +379,19 @@ export async function resolveSharedGatewayAuthToken({
     }
   }
 
+  const isOpenRouterUrl = (() => {
+    try {
+      return /openrouter\.ai$/i.test(new URL(String(config?.gatewayUrl || '')).hostname);
+    } catch {
+      return false;
+    }
+  })();
+  const effectiveFallbackEnvKeys = isOpenRouterUrl && !fallbackEnvKeys.includes('OPENROUTER_API_KEY')
+    ? ['OPENROUTER_API_KEY', ...fallbackEnvKeys]
+    : fallbackEnvKeys;
+
   if (!secret) {
-    for (const key of fallbackEnvKeys) {
+    for (const key of effectiveFallbackEnvKeys) {
       const val = env[key]?.trim();
       if (val) {
         secret = val;

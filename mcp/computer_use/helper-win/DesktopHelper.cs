@@ -23,13 +23,31 @@ namespace AapDesktopHelper
         };
 
         private static readonly object StdoutLock = new object();
-        private static readonly Dictionary<long, Dictionary<string, AutomationElement>> A11yCacheByWindow = new Dictionary<long, Dictionary<string, AutomationElement>>();
+        private sealed class A11yCacheBucket
+        {
+            public long Generation;
+            public long WindowId;
+            public Dictionary<string, AutomationElement> Elements;
+        }
+
+        private static readonly Dictionary<long, A11yCacheBucket> A11yCacheByWindow = new Dictionary<long, A11yCacheBucket>();
         private static readonly LinkedList<long> A11yCacheOrder = new LinkedList<long>();
         private static long LastA11yWindowId = 0;
+        private static long GlobalA11yGeneration = 0;
+        private static readonly object TaskStateLock = new object();
+        private static string ActiveTaskId = null;
+        private static volatile bool TaskRevoked = false;
+        private static string TaskRevokedReason = null;
 
-        private static void StoreA11yCache(long windowId, Dictionary<string, AutomationElement> map)
+        private static long StoreA11yCache(long windowId, Dictionary<string, AutomationElement> map)
         {
-            A11yCacheByWindow[windowId] = map;
+            long generation = Interlocked.Increment(ref GlobalA11yGeneration);
+            A11yCacheByWindow[windowId] = new A11yCacheBucket
+            {
+                Generation = generation,
+                WindowId = windowId,
+                Elements = map
+            };
             A11yCacheOrder.Remove(windowId);
             A11yCacheOrder.AddLast(windowId);
             while (A11yCacheOrder.Count > 16)
@@ -39,23 +57,125 @@ namespace AapDesktopHelper
                 A11yCacheByWindow.Remove(oldest);
             }
             LastA11yWindowId = windowId;
+            return generation;
         }
 
-        private static AutomationElement ResolveCachedA11yElement(long? windowId, string eid)
+        private static AutomationElement ResolveCachedA11yElement(long? windowId, string eid, long? expectedGeneration, out string rejectCode, out string rejectReason)
         {
-            if (string.IsNullOrEmpty(eid)) return null;
-            Dictionary<string, AutomationElement> bucket;
-            if (windowId.HasValue && A11yCacheByWindow.TryGetValue(windowId.Value, out bucket))
+            rejectCode = null;
+            rejectReason = null;
+            if (string.IsNullOrEmpty(eid))
             {
-                AutomationElement el;
-                if (bucket.TryGetValue(eid, out el)) return el;
+                rejectCode = "A11Y_ELEMENT_NOT_FOUND";
+                rejectReason = "Accessibility element ID is required.";
+                return null;
             }
-            if (LastA11yWindowId != 0 && A11yCacheByWindow.TryGetValue(LastA11yWindowId, out bucket))
+            A11yCacheBucket bucket = null;
+            if (windowId.HasValue)
             {
-                AutomationElement el;
-                if (bucket.TryGetValue(eid, out el)) return el;
+                // Explicit windowId must never cross-resolve against another window's cache.
+                if (!A11yCacheByWindow.TryGetValue(windowId.Value, out bucket))
+                {
+                    rejectCode = "A11Y_ELEMENT_NOT_FOUND";
+                    rejectReason = "No cached accessibility tree for windowId " + windowId.Value + ".";
+                    return null;
+                }
             }
-            return null;
+            else if (LastA11yWindowId == 0 || !A11yCacheByWindow.TryGetValue(LastA11yWindowId, out bucket))
+            {
+                rejectCode = "A11Y_ELEMENT_NOT_FOUND";
+                rejectReason = "No cached accessibility tree is available.";
+                return null;
+            }
+            AutomationElement el;
+            if (bucket == null || bucket.Elements == null || !bucket.Elements.TryGetValue(eid, out el))
+            {
+                rejectCode = "A11Y_ELEMENT_NOT_FOUND";
+                rejectReason = "Cached accessibility element not found: " + eid;
+                return null;
+            }
+            if (expectedGeneration.HasValue && expectedGeneration.Value != bucket.Generation)
+            {
+                rejectCode = "A11Y_TARGET_STALE";
+                rejectReason = "Accessibility tree generation mismatch (expected " + expectedGeneration.Value + ", current " + bucket.Generation + ").";
+                return null;
+            }
+            return el;
+        }
+
+        private static Dictionary<string, object> HandleTaskBegin(Dictionary<string, object> p)
+        {
+            string requestedTaskId = GetString(p, "taskId");
+            if (string.IsNullOrEmpty(requestedTaskId))
+            {
+                requestedTaskId = Guid.NewGuid().ToString("N");
+            }
+            lock (TaskStateLock)
+            {
+                ActiveTaskId = requestedTaskId;
+                TaskRevoked = false;
+                TaskRevokedByHuman = false;
+                TaskRevokedReason = null;
+            }
+            ResetActionInterruptIfOpen();
+            SafetyMonitorStart(requestedTaskId, GetBool(p, "safetyMonitor", false));
+            return new Dictionary<string, object>
+            {
+                { "taskId", requestedTaskId },
+                { "active", true },
+                { "revoked", false }
+            };
+        }
+
+        private static Dictionary<string, object> HandleTaskRevoke(Dictionary<string, object> p)
+        {
+            string requestedTaskId = GetString(p, "taskId");
+            string reason = GetString(p, "reason") ?? "revoked";
+            bool humanTakeover = GetBool(p, "humanTakeover", false) || reason.IndexOf("human", StringComparison.OrdinalIgnoreCase) >= 0;
+            string resolvedTaskId;
+            bool revokedNow = false;
+            lock (TaskStateLock)
+            {
+                resolvedTaskId = ActiveTaskId;
+                if (string.IsNullOrEmpty(requestedTaskId) || string.IsNullOrEmpty(ActiveTaskId) || requestedTaskId == ActiveTaskId)
+                {
+                    TaskRevoked = true;
+                    if (humanTakeover) TaskRevokedByHuman = true;
+                    TaskRevokedReason = reason;
+                    revokedNow = true;
+                }
+            }
+            if (revokedNow)
+            {
+                SafetyMonitorStop();
+                SignalActionInterrupt("revoke:" + reason);
+            }
+            return new Dictionary<string, object>
+            {
+                { "taskId", resolvedTaskId ?? requestedTaskId },
+                { "revoked", TaskRevoked },
+                { "reason", TaskRevokedReason }
+            };
+        }
+
+        private static Dictionary<string, object> HandleTaskEnd(Dictionary<string, object> p)
+        {
+            string requestedTaskId = GetString(p, "taskId");
+            bool wasRevoked;
+            lock (TaskStateLock)
+            {
+                if (string.IsNullOrEmpty(requestedTaskId) || requestedTaskId == ActiveTaskId)
+                {
+                    ActiveTaskId = null;
+                }
+                wasRevoked = TaskRevoked;
+            }
+            SafetyMonitorStop();
+            return new Dictionary<string, object>
+            {
+                { "ended", true },
+                { "revoked", wasRevoked }
+            };
         }
 
         private static void WriteStdoutLine(object payload)
@@ -87,7 +207,7 @@ namespace AapDesktopHelper
         private static readonly string[] SensitiveTitleKeywords = new[]
         {
             "user account control", "用户帐户控制", "用户账户控制", "windows security", "windows 安全",
-            "windows credential", "凭据", "enter password", "输入密码", "unlock vault", "解锁保管库", "解锁密码",
+            "windows credential", "unlock vault", "解锁保管库",
             "password manager", "1password", "bitwarden", "keepass", "master password"
         };
 
@@ -98,19 +218,29 @@ namespace AapDesktopHelper
 
         private static void SignalActionInterrupt(string reason)
         {
+            if (!string.IsNullOrEmpty(reason)
+                && (reason == "stdin_eof" || reason.StartsWith("abort:") || reason.StartsWith("revoke:")))
+            {
+                lock (TaskStateLock)
+                {
+                    TaskRevoked = true;
+                    TaskRevokedReason = reason;
+                }
+            }
             ActionInterrupt.Set();
             SignalVisualWaitInterrupt(reason);
         }
 
         private static void ResetActionInterruptIfOpen()
         {
-            if (!StdinClosed) ActionInterrupt.Reset();
+            if (!StdinClosed && !TaskRevoked) ActionInterrupt.Reset();
         }
 
         [STAThread]
         private static int Main(string[] args)
         {
             EnableDpiAwareness();
+            EnsureMtaWorkerStarted();
             Console.InputEncoding = new UTF8Encoding(false);
             Console.OutputEncoding = new UTF8Encoding(false);
 
@@ -194,6 +324,8 @@ namespace AapDesktopHelper
 
                 WriteStdoutLine(response);
             }
+            SafetyMonitorStop();
+            StopMtaA11yWorker();
             GuideOverlayManager.Clear();
             StatusOverlayManager.Hide();
             return 0;
@@ -225,8 +357,26 @@ namespace AapDesktopHelper
                     case "accessibility_tree":
                         result = HandleAccessibilityTree(p);
                         break;
+                    case "observe_fused":
+                        result = HandleObserveFused(p);
+                        break;
+                    case "pulse_baseline":
+                        result = HandlePulseBaseline(p);
+                        break;
+                    case "pulse_burst":
+                        result = HandlePulseBurst(p);
+                        break;
                     case "perform_action":
                         result = HandlePerformAction(p);
+                        break;
+                    case "task_begin":
+                        result = HandleTaskBegin(p);
+                        break;
+                    case "task_revoke":
+                        result = HandleTaskRevoke(p);
+                        break;
+                    case "task_end":
+                        result = HandleTaskEnd(p);
                         break;
                     case "overlay_show":
                         result = StatusOverlayManager.Show(
@@ -318,7 +468,20 @@ namespace AapDesktopHelper
                 { "accessibilityTrusted", true },
                 { "screenRecordingGranted", desktopAvailable },
                 { "ready", desktopAvailable },
-                { "hints", hints }
+                { "hints", hints },
+                { "capabilities", new Dictionary<string, object>
+                    {
+                        { "generationLock", true },
+                        { "taskRevocation", true },
+                        { "uipiGuard", true },
+                        { "a11yCache", true },
+                        { "observeFused", true },
+                        { "safetyMonitor", true },
+                        { "actionBurst", true },
+                        { "mtaA11y", true },
+                        { "backgroundRoiDirect", true }
+                    }
+                }
             };
         }
 
@@ -400,6 +563,7 @@ namespace AapDesktopHelper
             var displays = EnumerateDisplays();
             IntPtr foreground = GetForegroundWindow();
             var windows = new List<Dictionary<string, object>>();
+            var pidNameCache = new Dictionary<int, string>();
             string focusedApp = null;
             object focusedPid = null;
             object focusedWindowId = null;
@@ -423,7 +587,12 @@ namespace AapDesktopHelper
                 uint pidVal;
                 GetWindowThreadProcessId(hwnd, out pidVal);
                 int pid = (int)pidVal;
-                string appName = GetProcessNameSafe(pid);
+                string appName;
+                if (!pidNameCache.TryGetValue(pid, out appName))
+                {
+                    appName = GetProcessNameSafe(pid);
+                    pidNameCache[pid] = appName;
+                }
                 if (string.IsNullOrEmpty(title) && string.IsNullOrEmpty(appName)) return true;
 
                 ulong winId = (ulong)hwnd.ToInt64();
@@ -604,6 +773,27 @@ namespace AapDesktopHelper
 
         private static string GetProcessNameSafe(int pid)
         {
+            if (pid > 0)
+            {
+                IntPtr hProcess = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, (uint)pid);
+                if (hProcess != IntPtr.Zero)
+                {
+                    try
+                    {
+                        var sb = new StringBuilder(512);
+                        int size = sb.Capacity;
+                        if (QueryFullProcessImageName(hProcess, 0, sb, ref size) && size > 0)
+                        {
+                            return Path.GetFileNameWithoutExtension(sb.ToString(0, size)) ?? "";
+                        }
+                    }
+                    catch { }
+                    finally
+                    {
+                        CloseHandle(hProcess);
+                    }
+                }
+            }
             try
             {
                 using (var proc = Process.GetProcessById(pid))

@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -70,6 +71,8 @@ pub struct HealthResult {
     pub screen_recording_granted: bool,
     pub ready: bool,
     pub hints: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<BTreeMap<String, bool>>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -263,10 +266,14 @@ pub struct ActionParams {
     pub pid: Option<i32>,
     pub window_id: Option<u64>,
     pub element_id: Option<String>,
+    pub generation: Option<u64>,
     pub duration_ms: Option<u64>,
     /// Immediately restore the user's cursor to its previous logical position after a physical pointer action (<5ms).
     #[serde(default)]
     pub restore_cursor: bool,
+    /// Marks cleanup cursor/focus restore calls so helper revocation latches can allow teardown restoration.
+    #[serde(default)]
+    pub is_restore: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]

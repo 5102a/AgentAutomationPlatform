@@ -308,3 +308,81 @@ test('paired browser reuses pooled session without reloading when startUrl omitt
   assert.deepEqual(gotoUrls, [origin + '/publish']);
   await task3.finish(false);
 });
+
+test('paired run localVerify requires at least one check to transition false -> true across actions', async t => {
+  const origin = 'http://127.0.0.1:9754';
+  let submitted = false;
+  const page = {
+    goto: async () => ({ status: 200 }),
+    waitForLoadState: async () => {},
+    url: () => origin + '/',
+    sendCDP: async (method, params) => {
+      if (method === 'Input.dispatchMouseEvent' && params?.type === 'mouseReleased') {
+        submitted = true;
+      }
+      return {};
+    },
+    evaluate: async (expression, input) => {
+      if (typeof expression === 'string') {
+        return { currentUrl: origin + '/', readyState: 'complete', hasMainContent: true };
+      }
+      if (['renderAnnotationsInPage', 'browserTargetIdentity', 'clearGuideInPage', 'clearAnnotationsInPage'].includes(expression.name)) {
+        return {};
+      }
+      const dom = {
+        window: { innerWidth: 800, innerHeight: 600 },
+        location: { href: origin + '/' },
+        document: {
+          body: { innerText: submitted ? 'Already Visible | Saved OK' : 'Already Visible' },
+          querySelector: () => ({ visibility: 'visible', getBoundingClientRect: () => ({ width: 20, height: 20 }) }),
+        },
+      };
+      return runInNewContext('(' + expression + ')(input)', { ...dom, input });
+    },
+    snapshot: async () => ({
+      xpathMap: { '0-1': '/html/body/button[1]' },
+      urlMap: {},
+      formattedTree: '[0-1] button Save',
+    }),
+  };
+  const task = createStagehandPairedBrowser({
+    origins: [origin],
+    startUrl: origin + '/',
+    testSession: { page, finish: async () => ({ status: 'closed' }) },
+  }, AbortSignal.timeout(5_000));
+  const client = new Client({ name: 'paired-local-verify-test', version: '1.0.0' });
+  const [clientPort, serverPort] = InMemoryTransport.createLinkedPair();
+  t.after(async () => { await task.finish(true); await client.close(); await task.server.close(); });
+  await task.server.connect(serverPort);
+  await client.connect(clientPort);
+
+  await client.callTool({ name: 'snapshot', arguments: {} });
+  // Case B: pre-existing text ("Already Visible") without transition must reject localFinish
+  const rejected = await client.callTool({
+    name: 'run',
+    arguments: {
+      actions: [{ op: 'pointer_click', x: 50, y: 50 }],
+      verify: [{ text: 'Already Visible' }],
+      finishAnswer: 'stale',
+    },
+  });
+  assert.equal(rejected.structuredContent?.localFinish, undefined);
+  assert.match(rejected.content[0].text, /LOCAL VERIFY REJECTED/);
+
+  // Case A: check flips false -> true across the action and finishes locally
+  submitted = false;
+  const accepted = await client.callTool({
+    name: 'run',
+    arguments: {
+      actions: [{ op: 'pointer_click', x: 50, y: 50 }],
+      verify: [{ text: 'Saved OK' }],
+      finishAnswer: { saved: true },
+    },
+  });
+  assert.deepEqual(accepted.structuredContent?.localFinish, {
+    completed: true,
+    answer: { saved: true },
+    sources: [origin + '/'],
+  });
+  assert.match(accepted.content[0].text, /LOCAL VERIFY PASSED/);
+});

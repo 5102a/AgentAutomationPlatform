@@ -649,3 +649,25 @@ test('browserTargetIdentity anchors keyed records on data-* key attributes while
   const snap3 = runId({ paths: ['/html/body/tr[1]/input[1]'], marker: 'w3' });
   assert.notEqual(snap1['/html/body/tr[1]/input[1]'], snap3['/html/body/tr[1]/input[1]']);
 });
+
+test('waitForPairedNavigation returns immediately without networkidle stall on SPA hash-only transitions', async () => {
+  const start = 'https://example.test/app#/step1';
+  const origins = ['https://example.test'];
+  const signal = new AbortController().signal;
+  assert.equal(isPageLink('https://example.test/app#/step2', start, origins), true);
+
+  let url = start;
+  const waits = [];
+  const page = {
+    url: () => url,
+    evaluate: async () => url,
+    waitForLoadState: async (...args) => { waits.push(args); },
+  };
+  setTimeout(() => { url = 'https://example.test/app#/step2'; }, 5);
+  const t0 = performance.now();
+  const navigated = await waitForPairedNavigation(page, start, true, origins, signal);
+  const elapsedMs = performance.now() - t0;
+  assert.equal(navigated, true);
+  assert.deepEqual(waits, []);
+  assert.ok(elapsedMs < 300, `Expected hash-only SPA settle to return quickly, took ${elapsedMs}ms`);
+});

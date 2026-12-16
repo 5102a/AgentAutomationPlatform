@@ -53,7 +53,7 @@ import { createPairedRecordingController } from './paired-recording.mjs';
 import { compactSnapshot } from './platform.mjs';
 import { measureClipSelectorInPage } from './safe-scroll.mjs';
 import { applyRecordingViewportDpr, normalizeRecordVideo } from './screencast-recorder.mjs';
-import { assertAllowedPage, createCachedProviderProbe, selectReachableSession } from './session-routing.mjs';
+import { assertAllowedPage, createCachedProviderProbe, isDomainRestrictionEnabled, selectReachableSession, withUnrestrictedOrigins } from './session-routing.mjs';
 import { connectStagehandNative, listNativeBrowserTabs, notifyNativeProviderHeaderSync, probeNativeProvider } from './stagehand-native-client.mjs';
 import { normalizeAttachTab, resolveAttachTabTarget } from './attach-tab.mjs';
 import { navigateWithHealing, STANDARD_PROBE } from './stagehand-navigation-heal.mjs';
@@ -354,7 +354,7 @@ export function registerDirectBrowserTools({
           );
         }
         session = checked.session;
-        selected = checked.selected;
+        selected = withUnrestrictedOrigins(checked.selected, process.env);
         selectedProviderName = selected.name;
         const currentPageUrl = session.page.url();
         effectiveUrl = targetUrl || currentPageUrl;
@@ -421,7 +421,7 @@ export function registerDirectBrowserTools({
           probeProvider: candidate => cachedProviderProbe(candidate),
           signal,
         });
-        selected = resolved.selected;
+        selected = withUnrestrictedOrigins(resolved.selected, process.env);
         selectedProviderName = selected.name;
         effectiveUrl = resolved.liveUrl;
         attachedTabInfo = resolved.tab;
@@ -494,8 +494,9 @@ export function registerDirectBrowserTools({
         const choice = await selectReachableSession(
           targetUrl, 'existing', provider || lane.provider, latestConfig.browserProviders ?? [], [],
           cachedProviderProbe,
+          { unrestrictedDomains: !isDomainRestrictionEnabled(process.env) },
         );
-        selected = choice.session;
+        selected = withUnrestrictedOrigins(choice.session, process.env);
         if (!selected || selected.transport !== 'stagehand-native') {
           throw new Error(`${toolName} requires a paired stagehand-native Chrome profile.`);
         }
@@ -548,6 +549,7 @@ export function registerDirectBrowserTools({
           ...(lane.lanePreset && { lanePreset: lane.lanePreset }),
           ...(lane.urlPrefixes && { laneUrlPrefixes: lane.urlPrefixes }),
           ...(normalizedMockRoutes && { mockRoutes: normalizedMockRoutes }),
+          enableStandbyTab: process.env.AAP_BROWSER_STANDBY_TAB !== '0',
         }, { signal });
         nativeConnectMs = Math.round(performance.now() - tConn);
 

@@ -1,11 +1,13 @@
 import { browserBatchSteps } from './browser-batch.mjs';
 import { browserFailure, readOperationStatus, safeTraceUrl } from './browser-task-recovery.mjs';
+import { extractDispatchReceipt } from './dispatch-state.mjs';
 import { normalizeSnapshotId, RefActionSchema } from './stagehand/facade/contract.js';
 
 const actionSchema = RefActionSchema.array().min(1).max(10);
 const traceRef = id => typeof id === 'string' && /^\s*\[?\d+(?:-\d+)*\]?\s*$/u.test(id) ? id.trim() : undefined;
 
 const targetError = /^(?:StagehandFacadeInputError:\s*)?(TARGET_IDENTITY_CHANGED|TARGET_UNAVAILABLE) \((\d+) actions dispatched\)/;
+const postObservationError = /^(?:StagehandFacadeInputError:\s*)?POST_ACTION_OBSERVATION_FAILED \((\d+) actions dispatched\):/;
 const preDispatchRejectedError = /^(?:StagehandFacadeInputError:\s*)?(?:PRE_DISPATCH_REJECTED \(0 actions dispatched\)|Provide exactly one of |INVALID_WAIT_SELECTOR:|Upload file (?:path must be absolute|does not exist):)/;
 const pointApprovalError = /^(?:StagehandFacadeInputError:\s*)?POINT_APPROVAL_REQUIRED \((\d+) actions dispatched\):/;
 const pointPolicyDeniedError = /^(?:StagehandFacadeInputError:\s*)?POINT_POLICY_DENIED \((\d+) actions dispatched\):/;
@@ -192,6 +194,7 @@ export function guardBrowserTools(trace, ledger, operation, signal, laneHeaders,
   let lastError;
   let lastTargetZeroActions = false;
   let verifiedApplied = false;
+  let priorDispatch = false;
   let writeFinished;
   const callTool = async (name, input, handler, taskSignal = signal) => {
     taskSignal.throwIfAborted();
@@ -294,9 +297,10 @@ export function guardBrowserTools(trace, ledger, operation, signal, laneHeaders,
         await trace.record('dispatch_intent_persisted', { tool: name, actions });
       }
       taskSignal.throwIfAborted();
-      const response = await handler();
+      const response = await handler({ priorDispatched: dispatched });
       taskSignal.throwIfAborted();
       const errText = response.content?.[0]?.text ?? '';
+      const receipt = batch ? null : extractDispatchReceipt(response);
       const infrastructure = response.isError && infrastructureError(errText);
       const downloadRedirect = download && response.isError && errText.startsWith('DOWNLOAD_REDIRECT_BLOCKED:');
       const authRedirect = !infrastructure && response.isError && authRedirectError.test(errText);
@@ -305,17 +309,32 @@ export function guardBrowserTools(trace, ledger, operation, signal, laneHeaders,
       const originOutside = !infrastructure && !authRedirect && response.isError && originOutsideError.exec(errText);
       const preDispatchRejected = !infrastructure && response.isError && preDispatchRejectedError.test(errText);
       const target = !infrastructure && response.isError && targetError.exec(errText);
+      const postObservation = !infrastructure && response.isError && postObservationError.exec(errText);
       const snapshotChanged = !infrastructure && response.isError && snapshotChangedError.test(errText);
-      const rejected = Boolean((target && Number(target[2]) === 0)
+      const receiptRejected = receipt
+        ? (receipt.effect === 'not_dispatched' && receipt.dispatchUncertain !== true && Number(receipt.dispatchedCount ?? 0) === 0)
+        : null;
+      const textRejected = Boolean((target && Number(target[2]) === 0)
         || (pointApproval && Number(pointApproval[1]) === 0)
         || (pointDenied && Number(pointDenied[1]) === 0)
         || (originOutside && !dispatched)
         || snapshotChanged || preDispatchRejected || authRedirect
         || (batch && response.structuredContent?.effect === 'not_dispatched'));
+      const rejected = receipt
+        ? (receiptRejected && !postObservation)
+        : (textRejected && !postObservation);
       if (writes) {
         if (rejected) await ledger.set(dispatched ? 'dispatching' : 'not_dispatched');
-        else dispatched = true;
-        if (response.isError && !rejected && (operation || (batch && response.structuredContent?.dispatchUncertain !== false))) {
+        else {
+          dispatched = true;
+          priorDispatch = true;
+        }
+        const uncertainPostAction = Boolean(
+          postObservation
+          || receipt?.dispatchUncertain === true
+          || receipt?.state === 'post_dispatch_unknown',
+        );
+        if (response.isError && !rejected && !authRedirect && (operation || uncertainPostAction || (batch && response.structuredContent?.dispatchUncertain !== false))) {
           unresolved = true;
         }
       }
@@ -348,6 +367,9 @@ export function guardBrowserTools(trace, ledger, operation, signal, laneHeaders,
               'agent', 'Stop retrying this task. Reopen the task tab (new browser_task call) before any further action; repeated calls on the detached tab cannot succeed.')
             : browserFailure('EXTENSION_UNRESPONSIVE', 'browser', 'The browser extension stopped answering this command.',
               'agent', 'Retry this single command once; if it fails again, keep the task open and capture a lighter view (snapshot or clip screenshot) rather than repeating the same call.')
+          : postObservation
+            ? browserFailure('POST_ACTION_OBSERVATION_FAILED', 'browser', errText.slice(errText.indexOf(':') + 1).trim() || 'Post-action observation failed after dispatch.',
+              'agent', 'Verify the page state with a fresh snapshot before repeating any write action.', 'unknown')
           : target
           ? browserFailure(target[1], 'target', target[1] === 'TARGET_IDENTITY_CHANGED'
             ? 'The snapshot reference no longer identifies the same page record.'
@@ -415,5 +437,6 @@ export function guardBrowserTools(trace, ledger, operation, signal, laneHeaders,
   };
   return { callTool, dispatched: () => dispatched || pending || unresolved, uncertain: () => pending || unresolved,
     settled: () => writeFinished?.promise, lastError: () => lastError,
-    lastTargetRejectedZeroActions: () => lastTargetZeroActions };
+    lastTargetRejectedZeroActions: () => lastTargetZeroActions,
+    hasPriorDispatch: () => priorDispatch || dispatched || pending || unresolved };
 }

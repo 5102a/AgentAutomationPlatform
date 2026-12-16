@@ -66,7 +66,21 @@ export function isAllowedPageUrl(url, origins) {
   return false;
 }
 
-function collectAllowedOrigins(startOrigin, provider, extraOrigins = []) {
+export function isDomainRestrictionEnabled(env = process.env) {
+  const restrictFlag = String(env?.AAP_RESTRICT_DOMAINS ?? '').trim().toLowerCase();
+  if (restrictFlag === '1' || restrictFlag === 'true') return true;
+  const profile = String(env?.AAP_SECURITY_PROFILE ?? '').trim().toLowerCase();
+  return profile === 'strict';
+}
+
+export function withUnrestrictedOrigins(selected, env = process.env) {
+  if (!selected || typeof selected !== 'object') return selected;
+  if (isDomainRestrictionEnabled(env) || selected.restrictOrigins === true) return selected;
+  const origins = [...new Set([...(selected.origins ?? []), '*'])];
+  return { ...selected, origins };
+}
+
+function collectAllowedOrigins(startOrigin, provider, extraOrigins = [], { unrestrictedDomains = false } = {}) {
   const list = [
     startOrigin,
     ...(provider?.origins ?? []),
@@ -74,6 +88,9 @@ function collectAllowedOrigins(startOrigin, provider, extraOrigins = []) {
     ...(provider?.authOrigins ?? []),
     ...extraOrigins,
   ];
+  if (unrestrictedDomains && provider?.restrictOrigins !== true) {
+    list.push('*');
+  }
   // 同根域名自动放行（例如 app.example.com 重定向到 tenant.example.com / auth.example.com）；
   // 可通过 provider.allowSubdomains === false 关闭，跨根域 SSO 请配置 provider.authOrigins / allowedDomains。
   if (provider?.allowSubdomains !== false) {
@@ -142,35 +159,30 @@ export function createCachedProviderProbe(probe, { negativeTtlMs = 30_000, now =
   return cachedProbe;
 }
 
-export function selectSession(startUrl, session, name, providers, extraOrigins = []) {
+export function selectSession(startUrl, session, name, providers, extraOrigins = [], options = {}) {
   if (session === 'isolated') return null;
+  const unrestrictedDomains = options?.unrestrictedDomains === true;
   providers = providers.filter(provider => provider.enabled !== false && (provider.explicitOnly !== true || provider.name === name));
   const origin = new URL(startUrl).origin;
   const registered = providers.filter(provider => name ? provider.name === name : isAllowedPageUrl(startUrl, provider.origins ?? []));
-  const candidates = !registered.length && !name ? providers.filter(provider => provider.default === true) : registered;
+  let candidates = !registered.length && !name ? providers.filter(provider => provider.default === true) : registered;
+  if (!candidates.length && !name && unrestrictedDomains && providers.length > 0) {
+    candidates = [providers[0]];
+  }
   if (candidates.length > 1) throw new Error('More than one browser provider matches this site. Specify provider.');
   if (candidates.length === 1) {
-    return { ...candidates[0], origins: collectAllowedOrigins(origin, candidates[0], extraOrigins) };
+    return {
+      ...candidates[0],
+      origins: collectAllowedOrigins(origin, candidates[0], extraOrigins, { unrestrictedDomains }),
+    };
   }
   if (session === 'existing' || name) throw new Error('No registered browser provider matches this site.');
   return null;
 }
 
-/**
- * 在候选 provider 里挑一个当前真的能连上的。
- *
- * 背景：此前只按配置挑 provider（默认项优先），谁掉线都不管。装了多个 Profile 的机器上，
- * 只要默认那个的 Chrome 窗口关了，所有任务都会以 AUTH_OR_PROFILE_REQUIRED 失败——
- * 而另一个 Profile 明明好好的。真实场景里这就是"整个浏览器能力突然不可用"。
- *
- * 规则：
- * - 显式点名 provider 时不回退。用户说了用哪个，连不上就该报错，不能偷偷换一个。
- * - 自动选择时按顺序探活，第一个活着的胜出；需要跨平台，因此探活方式是传入的。
- * - 全都探不通时返回首选候选，让上游报出原本该报的错（保留诊断信息，
- *   而不是把"全都离线"伪装成配置错误）。
- */
-export async function selectReachableSession(startUrl, session, name, providers, extraOrigins, probe) {
-  const primary = selectSession(startUrl, session, name, providers, extraOrigins);
+export async function selectReachableSession(startUrl, session, name, providers, extraOrigins, probe, options = {}) {
+  const unrestrictedDomains = options?.unrestrictedDomains === true;
+  const primary = selectSession(startUrl, session, name, providers, extraOrigins, options);
   if (!primary || name || typeof probe !== 'function') return { session: primary, fellBackFrom: null };
   const enabled = providers.filter(provider => provider.enabled !== false && provider.explicitOnly !== true);
   // 保留常规 Provider 的回退顺序，配对当前窗口只在显式指定时使用。
@@ -178,7 +190,10 @@ export async function selectReachableSession(startUrl, session, name, providers,
   for (const candidate of ordered) {
     if (await probe(candidate).catch(() => false)) {
       return {
-        session: { ...candidate, origins: collectAllowedOrigins(new URL(startUrl).origin, candidate, extraOrigins) },
+        session: {
+          ...candidate,
+          origins: collectAllowedOrigins(new URL(startUrl).origin, candidate, extraOrigins, { unrestrictedDomains }),
+        },
         fellBackFrom: candidate.name === primary.name ? null : primary.name,
       };
     }

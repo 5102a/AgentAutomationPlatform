@@ -77,7 +77,14 @@ const critical = [
   [path.join(DIR, 'frontend-audit.mjs'), 'frontend-audit.mjs', ['runFrontendAuditInPage', 'renderCoordinateGridInPage', 'wcagContrastRatio']],
   [path.join(DIR, 'pointer-actions.mjs'), 'pointer-actions.mjs', ['dispatchPointerAction', 'isCoordinatePointerOp']],
   [path.join(DIR, 'safe-scroll.mjs'), 'safe-scroll.mjs', ['scrollElementIntoViewSafe', 'measureClipSelectorInPage', 'resolveXPathGeometryInPage']],
-  [path.join(SHARED_DIR, 'messages-client.mjs'), 'shared/messages-client.mjs', ['callAnthropicMessages']],
+  [path.join(SHARED_DIR, 'messages-client.mjs'), 'shared/messages-client.mjs', ['callAnthropicMessages', 'applyPromptCacheBreakpoints', 'warmGatewayConnection']],
+  [path.join(SHARED_DIR, 'gateway-auth.mjs'), 'shared/gateway-auth.mjs', ['resolveSharedGatewayConfig', 'resolveTaskModelProfile']],
+  [path.join(SHARED_DIR, 'decision-router.mjs'), 'shared/decision-router.mjs', ['classifyTaskRoute', 'matchWarmRecipe', 'runDecisionGate']],
+  [path.join(SHARED_DIR, 'input-router.mjs'), 'shared/input-router.mjs', ['classifyLiveUtterance', 'transcribeVoiceInput', 'normalizeTaskCommandInput']],
+  [path.join(SHARED_DIR, 'pulse-contract.mjs'), 'shared/pulse-contract.mjs', ['createObservationStamp', 'buildPulseSummary']],
+  [path.join(DIR, 'snapshot-delta.mjs'), 'browser_task/snapshot-delta.mjs', ['createSnapshotDeltaTracker', 'resolveSafeSnapshotFoldCount']],
+  [path.join(DIR, 'page-pulse.mjs'), 'browser_task/page-pulse.mjs', ['installPagePulseInPage', 'readPagePulseInPage']],
+  [path.join(DIR, 'action-settle.mjs'), 'browser_task/action-settle.mjs', ['waitForAdaptiveSettle', 'verifyActionControlState']],
 ];
 
 console.log('\n关键导出：');

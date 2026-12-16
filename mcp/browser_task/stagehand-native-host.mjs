@@ -673,6 +673,20 @@ function pushBounded(list, item, max = 50) {
   if (list.length < max) list.push(item);
 }
 
+function pushRing(list, item, max = 50) {
+  list.push(item);
+  while (list.length > max) list.shift();
+}
+
+function recordFailedRequest(diag, entry) {
+  const eventSeq = (diag.eventSeq = (diag.eventSeq || 0) + 1);
+  const stamped = { ...entry, eventSeq };
+  pushBounded(diag.failedRequests, stamped);
+  diag.recentFailedRequests ??= [];
+  pushRing(diag.recentFailedRequests, stamped, 50);
+  diag.failedRequestTotal = (diag.failedRequestTotal || 0) + 1;
+}
+
 function recordDiagnosticEvent(task, method, params) {
   if (!task.diagnostics || !params) return;
   const diag = task.diagnostics;
@@ -768,7 +782,7 @@ function recordDiagnosticEvent(task, method, params) {
   } else if (method === 'Network.responseReceived') {
     const status = params.response?.status;
     if (typeof status === 'number' && status >= 400) {
-      pushBounded(diag.failedRequests, {
+      recordFailedRequest(diag, {
         url: String(params.response?.url || '').slice(0, 500),
         status,
         statusText: params.response?.statusText || '',
@@ -783,7 +797,7 @@ function recordDiagnosticEvent(task, method, params) {
     }
     if (params.requestId) task.networkStats?.requestTimings?.delete(params.requestId);
     if (!params.canceled) {
-      pushBounded(diag.failedRequests, {
+      recordFailedRequest(diag, {
         requestId: params.requestId,
         errorText: params.errorText || 'Loading failed',
         type: params.type || undefined,
@@ -799,8 +813,19 @@ function recordDiagnosticEvent(task, method, params) {
       payloadData: String(params.response?.payloadData || '').slice(0, 500),
       timestamp: Date.now(),
     });
+  } else if (method === 'AAP.dialogOpening') {
+    const eventSeq = (diag.eventSeq = (diag.eventSeq || 0) + 1);
+    diag.dialogState = { status: 'opening', ...params, eventSeq, timestamp: Date.now() };
   } else if (method === 'AAP.dialogHandled') {
-    pushBounded(diag.dialogs, { ...params, timestamp: Date.now() });
+    const eventSeq = (diag.eventSeq = (diag.eventSeq || 0) + 1);
+    const timestamp = Date.now();
+    diag.dialogState = { status: 'handled', ...params, eventSeq, timestamp };
+    pushBounded(diag.dialogs, { ...params, eventSeq, timestamp });
+  } else if (method === 'AAP.dialogFailed') {
+    const eventSeq = (diag.eventSeq = (diag.eventSeq || 0) + 1);
+    const timestamp = Date.now();
+    diag.dialogState = { status: 'failed', ...params, eventSeq, timestamp };
+    pushBounded(diag.dialogs, { ...params, failed: true, eventSeq, timestamp });
   } else if (method === 'AAP.childTabOpened') {
     task.unmonitoredChildTabs ??= new Set();
     if (params.monitored !== true && params.tabId !== undefined) {
@@ -1216,7 +1241,7 @@ const server = createServer(async (req, res) => {
         inFlightNetworkRequests: new Map(),
         lastNetworkActivityAt: 0,
         networkStats: { totalTrackedRequests: 0, endpointCounts: new Map(), requestTimings: new Map() },
-        diagnostics: { consoleErrors: [], pageErrors: [], failedRequests: [], mutatingRequests: [], slowRequests: [], dialogs: [], downloads: [], capturedRequests: [], webSocketFrames: [] },
+        diagnostics: { consoleErrors: [], pageErrors: [], failedRequests: [], recentFailedRequests: [], failedRequestTotal: 0, eventSeq: 0, dialogState: null, mutatingRequests: [], slowRequests: [], dialogs: [], downloads: [], capturedRequests: [], webSocketFrames: [] },
       };
       tasks.set(id, task);
       res.once('close', () => {

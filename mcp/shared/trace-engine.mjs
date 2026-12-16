@@ -17,6 +17,7 @@ import {
 } from './aap-paths.mjs';
 import { getCachedAapRuntimeVersion } from './aap-version.mjs';
 import { rotateJsonlIfOversized } from './artifact-gc.mjs';
+import { buildPulseSummary } from './pulse-contract.mjs';
 import { appendTraceEvent, appendTraceIndex, readTailJsonlEntries, readTraceEvents } from './trace-index.mjs';
 
 export const VALID_TRACE_ID = /^[a-zA-Z0-9_-]{8,80}$/;
@@ -485,6 +486,7 @@ export function summarizeTraceEvents(events, { domain } = {}) {
     .filter(e => e.durationMs > 0)
     .sort((a, b) => b.durationMs - a.durationMs)
     .slice(0, 5);
+  const pulseSummary = buildPulseSummary(events);
 
   return {
     totalMs: Math.round(totalMs),
@@ -517,6 +519,7 @@ export function summarizeTraceEvents(events, { domain } = {}) {
     screenshots,
     childTraceIds,
     anomalyTags: [...anomalySet],
+    ...(pulseSummary.totalPulseEvents > 0 ? { pulseSummary, overlapMs: pulseSummary.overlapMs } : {}),
   };
 }
 

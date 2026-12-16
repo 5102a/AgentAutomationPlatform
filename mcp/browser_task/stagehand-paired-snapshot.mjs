@@ -305,6 +305,19 @@ export async function fetchPairedDownload(page, target, currentUrl, directory, s
   }
 }
 
+function isHashOnlyNavigation(previousUrl, currentUrl) {
+  try {
+    const prev = new URL(previousUrl);
+    const cur = new URL(currentUrl);
+    return prev.origin === cur.origin
+      && prev.pathname === cur.pathname
+      && prev.search === cur.search
+      && prev.hash !== cur.hash;
+  } catch {
+    return false;
+  }
+}
+
 export async function waitForPairedNavigation(page, previousUrl, expectLink, origins, signal) {
   const readHref = () => (typeof page.evaluate === 'function'
     ? page.evaluate(() => location.href).catch(() => page.url())
@@ -318,7 +331,7 @@ export async function waitForPairedNavigation(page, previousUrl, expectLink, ori
   const current = await readHref();
   if (current === previousUrl) return false;
   assertAllowedPage(current, origins);
-  if (expectLink && isPageLink(current, previousUrl, origins)) {
+  if (expectLink && isPageLink(current, previousUrl, origins) && !isHashOnlyNavigation(previousUrl, current)) {
     await page.waitForLoadState('networkidle', 1250).catch(() => {});
     signal.throwIfAborted();
   }
