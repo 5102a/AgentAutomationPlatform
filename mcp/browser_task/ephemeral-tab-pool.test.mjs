@@ -115,3 +115,30 @@ test('ephemeral tab pool defaults to 180s TTL, allows custom TTL up to 2h, expos
   assert.equal(changes.at(-1).activeCount, 0);
   assert.equal(changes.at(-1).maxExpiresAt, 0);
 });
+
+test('checkout enforces TTL even before timer fires and allows only one trusted read recovery', async t => {
+  const pool = createEphemeralTabPool();
+  t.after(() => pool.closeAll());
+  const selected = { name: 'test', profileDirectoryName: 'Profile 2' };
+  const startUrl = 'https://example.test/a';
+  const register = async (fields = {}) => (await pool.register({
+    session: makeMockSession('a'), selected, ttlMs: 5000, recoveryUrl: startUrl, ...fields,
+  })).sessionId;
+  const id = await register();
+  assert.equal(pool.peek(id).health, 'ready');
+  const unsafe = await register();
+  pool.checkout(unsafe);
+  await pool.release(unsafe);
+  const attached = await register({ session: { ...makeMockSession('a'), attachedTab: {} } });
+  const now = Date.now();
+  t.mock.method(Date, 'now', () => now + 6000);
+  assert.equal(pool.peek(id), null);
+  assert.throws(() => pool.checkout(id), { code: 'TAB_SESSION_EXPIRED' });
+  const options = { startUrl, provider: 'test', readOnly: true };
+  for (const fields of [{ provider: 'other' }, { readOnly: false }, { startUrl: undefined }, { startUrl: startUrl + 'x' }]) {
+    assert.equal(pool.takeRecovery(id, { ...options, ...fields }), null);
+  }
+  for (const denied of [unsafe, attached, 'unknown']) assert.equal(pool.takeRecovery(denied, options), null);
+  assert.equal(pool.takeRecovery(id, options).reason, 'idle_timeout');
+  assert.equal(pool.takeRecovery(id, options), null);
+});

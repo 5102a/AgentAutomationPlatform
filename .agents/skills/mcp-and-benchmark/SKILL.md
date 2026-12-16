@@ -70,3 +70,9 @@ node mcp/computer_use/benchmarks/run.mjs --pass-k 3 --check-baseline
 ## Trace 离线诊断回归
 
 调整 [失败细分](../../../docs/trace-diagnosis.md) 时运行 `node scripts/trace-diagnosis.mjs` 离线回放。保留错误码跳过、默认零外发和人工复核边界。真实 MCP 验证仅用已授权合成样本，禁止自动重发。
+
+## 执行可靠性回归
+
+- 取消后用不回包和迟到进度两种下游验证一秒收尾上限，未决写入只查 `aap_resume({op:"status", traceId})`。同一写入号不能跨步骤指纹与业务目标重复绑定。
+- 会话恢复同时测只读同源同路径重建、不同账号拒绝和已写保护。桌面比较 `completionStatus` 与窗口实际读回，不能把模型自报当成独立验证。
+- 查看 `attemptGate` 的首试、含重试的 P95 和配置可比性，旧基线标记为 legacy。Trace 报告先看 coverage、taskMetrics 和 versionComparison.reasons。跨平台脚本用同一组离线夹具，实机依赖和结果按平台分别记录。

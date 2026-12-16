@@ -12,6 +12,7 @@ import {
   createUnifiedTrace,
   diagnoseSingleTrace,
   executeHubTraceQuery,
+  extractHubToolOutcome,
   listUnifiedTraces,
   readRuntimeEvents,
   readTraceDetail,
@@ -217,9 +218,9 @@ test('summarizeTraceEvents attributes browser observation tools to observeMs/cap
     { traceId: 'b1', domain: 'browser', tool: 'browser_task', status: 'ok', target: 'http://127.0.0.1:5352', durationMs: 4000, recordedAt: '2026-12-06T00:00:00.000Z' },
     { traceId: 'b2', domain: 'browser', tool: 'browser_task', status: 'ok', target: 'http://127.0.0.1:5352', durationMs: 4100, recordedAt: '2026-12-06T00:01:00.000Z' },
     { traceId: 'b3', domain: 'browser', tool: 'browser_task', status: 'ok', target: 'http://127.0.0.1:5352', durationMs: 4200, recordedAt: '2026-12-06T00:02:00.000Z' },
-    { traceId: 'r1', domain: 'browser', tool: 'browser_task', status: 'ok', target: 'https://ops.example.com', durationMs: 8000, recordedAt: '2026-12-06T00:03:00.000Z' },
-    { traceId: 'r2', domain: 'browser', tool: 'browser_task', status: 'ok', target: 'https://ops.example.com', durationMs: 8500, recordedAt: '2026-12-06T00:04:00.000Z' },
-    { traceId: 'r3', domain: 'browser', tool: 'browser_task', status: 'ok', target: 'https://ops.example.com', durationMs: 8200, recordedAt: '2026-12-06T00:05:00.000Z' },
+    { traceId: 'r1', workflowHash: 'a'.repeat(64), domain: 'browser', tool: 'browser_task', status: 'ok', target: 'https://ops.example.com', durationMs: 8000, recordedAt: '2026-12-06T00:03:00.000Z' },
+    { traceId: 'r2', workflowHash: 'a'.repeat(64), domain: 'browser', tool: 'browser_task', status: 'ok', target: 'https://ops.example.com', durationMs: 8500, recordedAt: '2026-12-06T00:04:00.000Z' },
+    { traceId: 'r3', workflowHash: 'a'.repeat(64), domain: 'browser', tool: 'browser_task', status: 'ok', target: 'https://ops.example.com', durationMs: 8200, recordedAt: '2026-12-06T00:05:00.000Z' },
   ]);
   assert.equal(report.recipeCandidates.some(c => c.target.includes('127.0.0.1')), false);
   assert.equal(report.recipeCandidates.some(c => c.target === 'https://ops.example.com' && c.readyForPromotion), true);
@@ -265,9 +266,9 @@ test('trace-engine P1 fixes: full redaction, focusedApp target fallback, include
   await mkdir(desktopDir, { recursive: true });
 
   await writeFile(path.join(desktopDir, 'index.jsonl'), [
-    JSON.stringify({ traceId: 'cu_focus_1', tool: 'desktop_batch', ok: true, elapsedMs: 2500, steps: 4, focusedApp: 'Excel', ts: '2026-12-06T01:00:00.000Z' }),
-    JSON.stringify({ traceId: 'cu_focus_2', tool: 'desktop_batch', ok: true, elapsedMs: 2600, steps: 4, focusedApp: 'Excel', ts: '2026-12-06T01:01:00.000Z' }),
-    JSON.stringify({ traceId: 'cu_focus_3', tool: 'desktop_batch', ok: true, elapsedMs: 2400, steps: 4, focusedApp: 'Excel', ts: '2026-12-06T01:02:00.000Z' }),
+    JSON.stringify({ traceId: 'cu_focus_1', tool: 'desktop_batch', ok: true, elapsedMs: 2500, steps: 4, focusedApp: 'Excel', workflowHash: 'b'.repeat(64), ts: '2026-12-06T01:00:00.000Z' }),
+    JSON.stringify({ traceId: 'cu_focus_2', tool: 'desktop_batch', ok: true, elapsedMs: 2600, steps: 4, focusedApp: 'Excel', workflowHash: 'b'.repeat(64), ts: '2026-12-06T01:01:00.000Z' }),
+    JSON.stringify({ traceId: 'cu_focus_3', tool: 'desktop_batch', ok: true, elapsedMs: 2400, steps: 4, focusedApp: 'Excel', workflowHash: 'b'.repeat(64), ts: '2026-12-06T01:02:00.000Z' }),
   ].join('\n') + '\n', 'utf8');
 
   const deskOpt = await executeHubTraceQuery(env, { domain: 'desktop', mode: 'optimize' });
@@ -293,8 +294,10 @@ test('trace-engine P1 fixes: full redaction, focusedApp target fallback, include
   assert.equal(optWithLocal.recipeCandidates[0].target, 'http://127.0.0.1:4173');
 
   // Bounded filtered index scan respects maxEntries cap
-  const capped = await listUnifiedTraces(env, { source: 'browser', tool: 'browser_task', maxEntries: 3 });
+  const coverage = [];
+  const capped = await listUnifiedTraces(env, { coverage, source: 'browser', tool: 'browser_task', maxEntries: 3 });
   assert.equal(capped.length, 3);
+  assert.equal(coverage[0].truncated, true);
   assert.equal(capped[0].traceId, 'bu_local_11');
 });
 
@@ -581,4 +584,78 @@ test('summarizeTraceEvents aggregates pulseSummary and overlapMs without mutatin
   assert.equal(pulsed.overlapMs, 75);
   assert.equal(pulsed.pulseSummary.totalPulseEvents, 1);
   assert.equal(pulsed.pulseSummary.speculativeHitCount, 1);
+});
+
+test('trace evidence gaps never count as healthy execution', () => {
+  assert.equal(analyzeUnifiedTraces([]).successRate, null);
+  const report = analyzeUnifiedTraces([{ tool: 'desktop_task', status: 'failed', traceId: 'missing1' }]);
+  assert.equal(report.failureClusters[0].category, 'missing_error_detail');
+  assert.doesNotMatch(report.recommendations.join(), /运行健康/);
+  assert.equal(diagnoseSingleTrace([{ event: 'tool_interrupted' }]).severity, 'error');
+  assert.equal(diagnoseSingleTrace([{ event: 'trace_finished', effect: 'UNKNOWN' }]).severity, 'warning');
+  assert.equal(extractHubToolOutcome({}, { operation: { operationId: 'op2' } }).operationId, 'op2');
+  assert.equal(extractHubToolOutcome({}, { ok: false, error: { operationId: 'op1' } }).operationId, 'op1');
+});
+
+test('trace evidence separates workflows and measures calls per successful operation', async t => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'aap-evidence-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const env = { AAP_DATA_DIR: dir };
+  for (const [idx, selector] of ['#a', '#b', '#a', '#a', '#a'].entries()) {
+    const trace = await createUnifiedTrace({ domain: 'browser', tool: 'browser_task', env });
+    await trace.record('batch_step', { ok: true, stepSpec: { op: 'read', selector } });
+    await trace.record('model_turn', { inputTokens: 3, outputTokens: 2 });
+    await trace.finish({ ok: true, extraIndex: { origin: 'https://a.test', workflowGoal: idx === 2 ? 'private-goal' : 'normal-goal', operationId: 'op' + idx } });
+    const result = await executeHubTraceQuery(env, { mode: 'optimize', domain: 'browser' });
+    assert.equal(result.suggestedCommands.length, idx === 4 ? 1 : 0);
+  }
+  const rows = await listUnifiedTraces(env, { source: 'browser' });
+  assert.doesNotMatch(await readFile(rows[0].file, 'utf8'), /private-goal|normal-goal|#a/);
+  assert.equal(new Set(rows.map(row => row.workflowHash)).size, 3);
+  assert.equal(analyzeUnifiedTraces(rows.map(row => ({ ...row, workflowHash: undefined }))).suggestedCommands.length, 0);
+  const report = analyzeUnifiedTraces([rows[0], { ...rows[0], traceId: 'retry001', status: 'failed' }]);
+  assert.equal(report.taskMetrics.callsPerSuccess, 2);
+  assert.equal(report.taskMetrics.tokensPerSuccess, 10);
+  assert.equal(report.taskMetrics.p95Calls, 2);
+});
+
+test('taskMetrics deduplicates forwarded traces and marks incomplete version evidence', () => {
+  const opts = { compareFrom: 'v1', compareTo: 'v2' };
+  const row = { tool: 'desktop_task', domain: 'desktop', platform: 'win32', status: 'ok',
+    target: 'Demo', durationMs: 100, workflowHash: 'a'.repeat(64), tokens: { inputTokens: 2, outputTokens: 1 } };
+  const rows = ['v1', 'v2'].flatMap(aapVersion => Array.from({ length: 20 }, (_, idx) => ({
+    ...row, traceId: aapVersion + '_trace_' + idx, operationId: 'op' + idx, aapVersion,
+  })));
+  const withHub = analyzeUnifiedTraces([
+    { ...row, traceId: 'hub_root', domain: 'hub', childTraceIds: [rows[0].traceId] }, rows[0],
+  ]);
+  assert.equal(withHub.taskMetrics.tasks, 1);
+  assert.equal(withHub.taskMetrics.tokensPerSuccess, 3);
+  assert.equal(analyzeUnifiedTraces(rows, opts).versionComparison.comparable, true);
+  const mixed = rows.map((r, i) => ({ ...r, gitSha: i === 0 ? 'aaaaaaab' : 'bbbbbbba' }));
+  assert.ok(analyzeUnifiedTraces(mixed, opts).versionComparison.reasons.includes('mixed_build'));
+  const changedModel = rows.map(r => ({ ...r, model: r.aapVersion === 'v1' ? 'one' : 'two' }));
+  assert.equal(analyzeUnifiedTraces(changedModel, opts).versionComparison.comparable, false);
+  assert.equal(extractHubToolOutcome({ isError: true }, { code: 'BATCH_TARGET_MISSING' }).errorCode, 'BATCH_TARGET_MISSING');
+  assert.equal(analyzeUnifiedTraces(rows, { ...opts, coverage: [{ truncated: true }] }).versionComparison.comparable, false);
+  rows[0].workflowHash = undefined;
+  assert.equal(analyzeUnifiedTraces(rows, opts).versionComparison.comparable, false);
+  rows[0].effect = 'unknown';
+  assert.equal(analyzeUnifiedTraces([rows[0]]).taskMetrics.successes, 0);
+});
+
+test('separate repeated implicit runs, count model requests, and do not promote retries across versions', () => {
+  const row = { domain: 'browser', tool: 'browser_task', status: 'ok', target: 'https://workflow.test',
+    durationMs: 2000, workflowHash: 'b'.repeat(64), modelRequests: 2, operationId: 'browser_implicit:' + '1'.repeat(24) };
+  const records = [1, 2, 3].map(i => ({ ...row, traceId: 'browser_' + i }));
+  const report = analyzeUnifiedTraces(records);
+  assert.equal(report.taskMetrics.tasks, 3);
+  assert.equal(report.taskMetrics.modelRequestsPerSuccess, 2);
+  assert.equal(report.recipeCandidates[0]?.readyForPromotion, true);
+  const retried = records.map((r, i) => ({ ...r, operationId: 'explicit', aapVersion: i === 2 ? 'v2' : 'v1' }));
+  const totals = analyzeUnifiedTraces(retried);
+  assert.equal(totals.taskMetrics.tasks, 2);
+  assert.equal(totals.taskMetrics.p95ModelRequests, 4);
+  assert.equal(totals.suggestedCommands.length, 0);
+  assert.equal(analyzeUnifiedTraces([{ ...row, modelRequests: undefined }]).taskMetrics.modelRequestsPerSuccess, null);
 });

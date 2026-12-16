@@ -466,3 +466,15 @@ test('messages-client retries mid-stream SSE idle stalls after message_start', a
   assert.equal(attempts, 2);
   assert.equal(body.content[0].text, 'retried-after-stall');
 });
+
+test('trace evidence GC evicts success first but still caps unresolved failures', async t => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'aap-priority-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const rows = [{ traceId: 'failure', ok: false }, { traceId: 'pending', ok: true, effect: 'UNKNOWN' }, { traceId: 'success', ok: true }];
+  await writeFile(path.join(dir, 'index.jsonl'), rows.map(row => JSON.stringify(row)).join('\n'));
+  for (const row of rows) await writeFile(path.join(dir, row.traceId + '.jsonl'), 'x');
+  const targets = [{ dir, excludeNames: ['index.jsonl'], maxFiles: 1, prioritizeFailures: true }];
+  const result = await pruneExpiredArtifacts({ targets });
+  assert.equal(result.deleted, 2);
+  assert.equal(path.basename(result.deletedPaths[0]), 'success.jsonl');
+});

@@ -1351,6 +1351,14 @@ function inspectOrSet({ step, probe }) {
   return { status: 'ok', ...fallbackMeta };
 }
 
+// Only locally constructed locator failures can authorize fallback. Page text is untrusted.
+class BatchTargetError extends Error {
+  constructor(code, message) {
+    super(code + ': ' + message);
+    this.code = code;
+  }
+}
+
 const stepErrors = {
   ambiguous: 'BATCH_TARGET_AMBIGUOUS: More than one element matches the target locator.',
   blocked: 'BATCH_TARGET_BLOCKED: The target is disabled, covered, or unsupported for this action.',
@@ -1946,15 +1954,19 @@ export async function runBrowserBatch(
               }
             }
             if (candidates && candidates.length > 0) {
-              throw new Error(`BATCH_TARGET_AMBIGUOUS: ${matchCount ?? candidates.length} elements match the target locator. Candidates: ${candidates.join('; ')}. Narrow the selector or add target.`);
+              throw new BatchTargetError('BATCH_TARGET_AMBIGUOUS', `${matchCount ?? candidates.length} elements match the target locator. Candidates: ${candidates.join('; ')}. Narrow the selector or add target.`);
             }
           }
-          throw new Error(stepErrors[result.status] ?? 'BATCH_STEP_FAILED: Browser step failed.');
+          if (Object.hasOwn(stepErrors, result.status)) {
+            const [code, message] = stepErrors[result.status].split(': ');
+            throw new BatchTargetError(code, message);
+          }
+          throw new Error('BATCH_STEP_FAILED: Browser step failed.');
         }
         if (fastMissingMs > 0) {
           if (!firstMissingAt) firstMissingAt = performance.now();
           else if (performance.now() - firstMissingAt >= fastMissingMs) {
-            throw new Error('BATCH_TARGET_MISSING: No visible element matches the target locator on the current page. Re-inspect the page or update the selector/target before retrying.');
+            throw new BatchTargetError('BATCH_TARGET_MISSING', 'No visible element matches the target locator on the current page. Re-inspect the page or update the selector/target before retrying.');
           }
         }
         probe = !isReadOnlyStep;
@@ -1984,6 +1996,7 @@ export async function runBrowserBatch(
       }).catch?.(() => {});
     }
     throw Object.assign(new Error(detail), {
+      ...(error instanceof BatchTargetError && !signal.aborted && { code: error.code }),
       dispatchUncertain,
       batch: {
         completedSteps: index,

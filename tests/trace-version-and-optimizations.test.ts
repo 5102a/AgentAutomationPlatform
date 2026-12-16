@@ -291,3 +291,15 @@ test('trace suggest returns JSON errors without breaking the next embedded comma
   assert.equal(await runCli(argv, next), 0);
   assert.equal(JSON.parse(next.out).outcome, 'occlusion');
 });
+
+test('empty CLI trace report distinguishes no samples from success and reports scan coverage', async t => {
+  const dataDir = await mkdtemp(join(tmpdir(), 'aap-trace-empty-'));
+  t.after(() => rm(dataDir, { recursive: true, force: true }));
+  const io = captureIo();
+  const code = await runCli(['trace', 'analyze', '--json'], { env: { ...process.env, AAP_DATA_DIR: dataDir }, stdout: io.stdout, stderr: io.stderr });
+  assert.equal(code, 0, io.err);
+  const report = JSON.parse(io.out);
+  assert.equal(report.successRate, null);
+  assert.equal(report.coverage.length, 3);
+  assert.equal(report.taskMetrics.tokensPerSuccess, null);
+});

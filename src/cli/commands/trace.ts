@@ -11,14 +11,6 @@ import type { CliContext } from '../context.ts';
 import { emitResult, renderTable, shortId } from '../format.ts';
 import { loadSharedModule, type TraceEngineModule } from '../shared-loader.ts';
 
-/**
- * 零第三方依赖的 AAP 全系统 Trace 浏览、根因诊断与优化分析命令域（复用 mcp/shared/trace-engine.mjs）：
- * - `aap trace list [--source all|hub|browser|desktop] [--tool <name>] [--status ok|failed|blocked] [--operation <id>] [--recipe <name>] [--anomaly <tag>] [--aap-version <ver>] [--limit N] [--json]`
- * - `aap trace show <traceId> [--source all|hub|browser|desktop] [--tree] [--events] [--limit N] [--json]`
- * - `aap trace analyze [--source all|hub|browser|desktop] [--tool <name>] [--aap-version <ver>] [--by-version] [--days N] [--compare <vA>..<vB>] [--json]`
- * - `aap trace runtime [--component <name>] [--kind <name>] [--limit N] [--json]`
- */
-
 const TRACE_SOURCES = ['all', 'hub', 'browser', 'desktop'] as const;
 export type TraceSource = (typeof TRACE_SOURCES)[number];
 const TRACE_STATUSES = ['ok', 'failed', 'blocked'] as const;
@@ -42,6 +34,10 @@ export interface McpTraceRecord {
   readonly parentTraceId?: string;
   readonly operationId?: string;
   readonly recipeName?: string;
+  readonly workflowHash?: string;
+  readonly completionStatus?: string;
+  readonly verifiedBy?: string;
+  readonly effect?: string;
   readonly target?: string;
   readonly anomalyTags?: readonly string[];
   readonly breakdownMs?: Record<string, number>;
@@ -56,7 +52,9 @@ export interface TraceAnalysisReport {
   readonly succeeded: number;
   readonly failed: number;
   readonly blocked: number;
-  readonly successRate: number;
+  readonly successRate: number | null;
+  readonly coverage: readonly Record<string, unknown>[];
+  readonly taskMetrics: Record<string, number | null>;
   readonly byVersion: readonly Record<string, unknown>[];
   readonly byTool: readonly Record<string, unknown>[];
   readonly failureClusters: readonly {
@@ -271,7 +269,9 @@ export async function runTraceCommand(
   }
 
   const hasFilters = Boolean(toolFilter || statusFilter || aapVersionFilter || operationFilter || recipeFilter || anomalyFilter);
+  const coverage: Record<string, unknown>[] = [];
   let records = await engine.listUnifiedTraces(ctx.env, {
+    coverage,
     source,
     tool: toolFilter,
     status: statusFilter,
@@ -300,8 +300,8 @@ export async function runTraceCommand(
     );
     emitResult(
       ctx,
-      { source, total: records.length, traces: sliced },
-      `全系统 Trace 索引（来源：${source}，共 ${records.length} 条，展示 ${sliced.length} 条）\n${table}`,
+      { source, coverage, total: records.length, traces: sliced },
+      `Trace 索引尾窗（来源：${source}，共 ${records.length} 条，展示 ${sliced.length} 条）\n${table}`,
     );
     return;
   }
@@ -316,14 +316,17 @@ export async function runTraceCommand(
   const report = engine.analyzeUnifiedTraces(records as unknown as readonly Record<string, unknown>[], {
     source,
     windowDays,
-    ...(compareFrom ? { compareFrom } : {}),
+    coverage, ...(compareFrom ? { compareFrom } : {}),
     ...(compareTo ? { compareTo } : {}),
     ...(includeLocalhost ? { includeLocalhost: true } : {}),
   }) as unknown as TraceAnalysisReport;
   const lines = [
     `Trace 分析与优化报告（来源：${report.source}${report.windowDays ? `，近 ${report.windowDays} 天` : ''}${aapVersionFilter ? `，版本 ${engine.normalizeAapVersion(aapVersionFilter)}` : ''}）`,
-    `总计：${report.totalTraces} | 成功 ${report.succeeded} · 失败 ${report.failed} · 安全拦截 ${report.blocked} | 成功率 ${report.successRate}%`,
+    `总计：${report.totalTraces} | 成功 ${report.succeeded} · 失败 ${report.failed} · 安全拦截 ${report.blocked} | 成功率 ${report.successRate == null ? '无样本' : report.successRate + '%'}`,
   ];
+  const metrics = report.taskMetrics;
+  if (metrics?.successes) lines.push(`每成功任务调用 ${metrics.callsPerSuccess}（P95 ${metrics.p95Calls}），Token ${metrics.tokensPerSuccess ?? '-'}（P95 ${metrics.p95Tokens ?? '-'}）`);
+  if (report.versionComparison?.comparable === false) lines.push(`版本差值仅供参考，样本不可比（${String(report.versionComparison.reasons)}）`);
   if (report.byVersion.length > 0 && (byVersionFlag || report.byVersion.some(v => v.aapVersion !== 'unknown'))) {
     lines.push('\n按 AAP 版本汇总：');
     lines.push(renderTable(
@@ -365,9 +368,9 @@ export async function runTraceCommand(
     }
   }
   if (report.recipeCandidates && report.recipeCandidates.length > 0) {
-    lines.push('\n可沉淀为 L1 确定性配方的高频候选：');
+    lines.push('\n高频流程观察与配方候选：');
     for (const cand of report.recipeCandidates) {
-      lines.push(`- ${String(cand.target)} (${String(cand.domain)}, 成功 ${String(cand.okRuns)} 次) → ${String(cand.suggestedCommand)}`);
+      lines.push(`- ${String(cand.target)} (${String(cand.domain)}, 成功 ${String(cand.okRuns)} 次) → ${String(cand.suggestedCommand ?? '证据或收益不足，仅观察')}`);
     }
   }
   lines.push('\n优化建议：');

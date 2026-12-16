@@ -30,6 +30,7 @@ import {
   checkSensitiveWindow,
   checkWindowGuard,
   computeDesktopActionFingerprint,
+  desktopGoalNeedsVerification,
   evaluateDesktopPolicyGate,
   isAppRestrictionEnabled,
   markDesktopOperationDispatching,
@@ -368,7 +369,7 @@ async function runDesktopPolicyAndLedgerGate({
       };
     }
   }
-  return { ok: true, bindingHash };
+  return { ok: true, bindingHash, requireVerification: Boolean(policy.approvalId || policy.relaxedPolicyBypass) };
 }
 
 // 1. desktop_windows: 纯只读列出显示器、窗口、前景应用与系统权限状态（可选一键唤起系统授权页）
@@ -1227,6 +1228,10 @@ server.registerTool('desktop_task', {
   title: 'Desktop Autonomous Task',
   description: 'Run a multi-step autonomous desktop task using the configured L2 VLM sub-agent (Anthropic Messages API compatible) with hybrid accessibility + vision grounding, clipboard/window management, wait_for conditions, numbered UI annotations, optional video recording, focus guards, and human-takeover protection.',
   inputSchema: {
+    verify: z.array(z.object({
+      text: z.string().min(1).max(119).regex(/\S/),
+      title: z.string().min(1).max(119).regex(/\S/).optional(),
+    }).strict()).min(1).max(8).optional().describe('Require unique exact visible AX text or a named value in the original target window before accepting completion.'),
     goal: z.string().min(1).max(2000).optional().describe('Concrete desktop goal to achieve and verify (text default; optional when voice input is supplied).'),
     targetApp: z.string().max(120).optional().describe('Preferred target application name (soft hint by default; pass strictAppScope=true to restrict to this app).'),
     targetWindowId: z.number().int().optional().describe('Preferred target windowId (soft hint by default; pass strictAppScope=true to restrict to this window).'),
@@ -1251,6 +1256,7 @@ server.registerTool('desktop_task', {
   },
 }, async ({
   goal,
+  verify,
   targetApp,
   targetWindowId,
   strictAppScope = false,
@@ -1389,7 +1395,28 @@ server.registerTool('desktop_task', {
     ? modelProfile.recommendedDesktopFidelity
     : fidelity;
 
+  let requireVerification = false;
   const isReadOnlyTask = Boolean(readOnly || guideMode === 'copilot');
+  // Reject impossible verification before gating, reserving an operation, or launching a target app.
+  const missingChecks = !isReadOnlyTask && !verify && (approvalId || desktopGoalNeedsVerification(resolvedGoal));
+  if (missingChecks || (verify && groundingMode === 'vision')) {
+    const errorCode = missingChecks ? 'VERIFICATION_REQUIRED' : 'VERIFICATION_UNAVAILABLE';
+    const message = missingChecks
+      ? 'Provide verify checks for this policy-protected task before requesting approval or dispatch.'
+      : 'AX verification is unavailable in vision mode. Use auto, a11y or hybrid.';
+    const receipt = {
+      traceId: trace.id, completed: false, completionStatus: 'incomplete', effect: 'not_dispatched',
+      errorCode, stopReason: errorCode.toLowerCase(), steps: 0, modelRequests: 0,
+      ...(operationId && { operationId }),
+    };
+    await trace.record('task_failed', { ...receipt, message }).catch(() => {});
+    await appendDesktopTraceIndex(config.traceRoot, {
+      ...traceCtx, ...receipt, tool: 'desktop_task', ok: false, targetApp,
+      elapsedMs: Math.round(performance.now() - taskStartedAt), errorSummary: message,
+    }).catch(() => {});
+    trace.markIndexed?.();
+    return errResult(errorCode, message, receipt);
+  }
   if (!isReadOnlyTask) {
     const gate = await runDesktopPolicyAndLedgerGate({
       tool: 'desktop_task',
@@ -1405,13 +1432,14 @@ server.registerTool('desktop_task', {
       markTraceIndexed: true,
     });
     if (!gate.ok) return gate.response;
+    requireVerification = gate.requireVerification;
   }
   if (guideMode !== 'off') {
     const health = await helper.call('health').catch(() => null);
     const capCheck = checkPlatformCapability(health?.platform || process.platform, 'liveGuideOverlay', `desktop_task(guideMode="${guideMode}")`);
     if (!capCheck.ok) {
       const elapsedMs = Math.round(performance.now() - taskStartedAt);
-      if (operationId) upsertDesktopOperation({ operationId, target: targetApp || 'desktop', state: 'not_dispatched', effect: 'not_dispatched', traceId: trace.id });
+      if (operationId && !isReadOnlyTask) upsertDesktopOperation({ operationId, target: targetApp || 'desktop', state: 'not_dispatched', effect: 'not_dispatched', traceId: trace.id });
       await trace.record('task_failed', { code: capCheck.code, stopReason: 'error', effect: 'not_dispatched', message: capCheck.message, elapsedMs }).catch(() => {});
       await appendDesktopTraceIndex(config.traceRoot, {
         traceId: trace.id,
@@ -1481,6 +1509,8 @@ server.registerTool('desktop_task', {
       resolveEscalationConfig,
       trace,
       goal: resolvedGoal,
+      verify,
+      requireVerification,
       targetApp,
       targetWindowId,
       strictAppScope,
@@ -1497,10 +1527,10 @@ server.registerTool('desktop_task', {
       signal: extra?.signal,
       onBeforeFirstMutation: () => {
         if (taskDispatched) return;
-        taskDispatched = true;
         if (!isReadOnlyTask && operationId) {
           markDesktopOperationDispatching({ operationId, traceId: trace.id });
         }
+        taskDispatched = true;
       },
       onProgress: ev => {
         lastProgressAt = performance.now();
@@ -1515,8 +1545,9 @@ server.registerTool('desktop_task', {
       waitTimeoutMs: Math.min(timeoutMs, 30_000),
     }, runTaskBody);
 
-    const ok = !result.error && result.completed !== false;
-    const stopReason = ok
+    const ok = !result.error && result.completed === true;
+    const { completionStatus, effect: taskEffect } = result;
+    const stopReason = result.stopReason ?? (ok
       ? 'completed'
       : result.blocked === 'sensitive' || result.error?.code === 'SENSITIVE_WINDOW_BLOCKED'
         ? 'sensitive_blocked'
@@ -1527,12 +1558,7 @@ server.registerTool('desktop_task', {
             : result.blocked && result.blocked !== 'none'
               ? `blocked:${result.blocked}`
               : result.error?.code === 'ABORT_ERR' || /timeout|aborted/i.test(String(result.error?.message || ''))
-                ? 'timeout'
-                : result.error
-                  ? 'error'
-                  : result.completed === false
-                    ? 'max_steps_reached'
-                    : 'error';
+                ? 'timeout' : 'error');
     const errorSummary = !ok
       ? String(result.error?.message || result.answer || (result.blocked && result.blocked !== 'none' ? `blocked:${result.blocked}` : 'task incomplete'))
           .replace(/\s+/g, ' ')
@@ -1545,15 +1571,19 @@ server.registerTool('desktop_task', {
           ? 'SENSITIVE_WINDOW_BLOCKED'
           : (result.blocked && result.blocked !== 'none'
             ? `BLOCKED_${String(result.blocked).toUpperCase()}`
-            : (stopReason === 'max_steps_reached' ? 'MAX_STEPS_REACHED' : 'DESKTOP_TASK_FAILED'))))
+            : (result.stopReason?.toUpperCase() || 'DESKTOP_TASK_FAILED'))))
       : undefined;
     const elapsedMs = result.timings?.totalMs ?? Math.round(performance.now() - taskStartedAt);
-    const taskEffect = ok ? 'applied' : (taskDispatched || result.steps > 0 ? 'unknown' : 'not_dispatched');
-    if (operationId) {
+    const receipt = {
+      completionStatus, stopReason, effect: taskEffect,
+      ...(result.verifiedBy && { verifiedBy: result.verifiedBy }),
+      ...(errorCode && { errorCode }),
+    };
+    if (operationId && !isReadOnlyTask) {
       upsertDesktopOperation({
         operationId,
         target: targetApp || 'desktop',
-        state: ok ? 'applied' : (taskEffect === 'not_dispatched' ? 'not_dispatched' : 'unknown'),
+        state: taskEffect,
         effect: taskEffect,
         traceId: trace.id,
       });
@@ -1566,12 +1596,13 @@ server.registerTool('desktop_task', {
       ok,
       completed: result.completed,
       blocked: result.blocked,
-      stopReason,
+      ...receipt,
       targetApp,
       ...(operationId ? { operationId } : {}),
       goal: resolvedGoal.slice(0, 120),
       steps: result.steps,
       modelRequests: result.modelRequests,
+      model: effectiveConfig.route,
       elapsedMs,
       ...(finalSummary ? {
         breakdownMs: finalSummary.breakdownMs,
@@ -1579,7 +1610,6 @@ server.registerTool('desktop_task', {
         tokens: finalSummary.usage,
         anomalyTags: finalSummary.anomalyTags,
       } : {}),
-      ...(errorCode && { errorCode }),
       ...(errorSummary && { errorSummary }),
       recordingPath: result.recording?.path,
     }).catch(() => {});
@@ -1601,7 +1631,8 @@ server.registerTool('desktop_task', {
       ...(normalizedInput.inputSource === 'voice'
         ? { inputSource: 'voice', resolvedGoal, sttLatencyMs: normalizedInput.sttLatencyMs }
         : {}),
-      ...(operationId ? { operationId, effect: taskEffect } : {}),
+      ...receipt,
+      ...(operationId ? { operationId } : {}),
     };
     if (enrichedResult.error) {
       return {
@@ -1619,8 +1650,9 @@ server.registerTool('desktop_task', {
     const isAbort = err?.name === 'AbortError' || err?.code === 'ABORT_ERR' || /aborted|timeout/i.test(String(err?.message || ''));
     const stopReason = isAbort ? 'timeout' : 'error';
     const elapsedMs = Math.round(performance.now() - taskStartedAt);
-    const effect = err.effect || (!taskDispatched || err.code === 'DESKTOP_BUSY' ? 'not_dispatched' : 'unknown');
-    if (operationId) {
+    const effect = taskDispatched ? 'unknown' : 'not_dispatched';
+    const completionStatus = taskDispatched ? 'unknown' : 'incomplete';
+    if (operationId && !isReadOnlyTask) {
       upsertDesktopOperation({
         operationId,
         target: targetApp || 'desktop',
@@ -1643,6 +1675,8 @@ server.registerTool('desktop_task', {
       ok: false,
       completed: false,
       stopReason,
+      completionStatus,
+      effect,
       elapsedMs: partialSummary?.totalMs || elapsedMs,
       steps: partialSteps,
       ...(operationId ? { operationId } : {}),
@@ -1661,6 +1695,10 @@ server.registerTool('desktop_task', {
     return errResult(errCode, err.message, {
       traceId: trace.id,
       effect,
+      completionStatus,
+      stopReason,
+      errorCode: errCode,
+      completed: false,
       ...(gatewayUnavailable ? { recovery: L2_GATEWAY_FALLBACK_RECOVERY } : {}),
     });
   } finally {

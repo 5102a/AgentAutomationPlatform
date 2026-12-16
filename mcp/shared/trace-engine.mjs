@@ -269,6 +269,7 @@ export async function createUnifiedTrace({
           tool,
           tier: baseMeta.tier,
           aapVersion: baseMeta.aapVersion,
+          ...(baseMeta.gitSha ? { gitSha: baseMeta.gitSha } : {}),
           ...(baseMeta.componentVersion ? { componentVersion: baseMeta.componentVersion } : {}),
           platform: baseMeta.platform,
           ...(baseMeta.parentTraceId ? { parentTraceId: baseMeta.parentTraceId } : {}),
@@ -551,9 +552,9 @@ export function diagnoseSingleTrace(events, summary) {
 
   const tags = new Set(sum.anomalyTags || []);
   const errors = (events || []).filter(e =>
-    ['action_error', 'task_failed', 'atomic_action_error', 'inspect_error', 'desktop_windows_error', 'desktop_guide_error', 'helper_rpc_error', 'tool_rejected', 'guard_blocked', 'blocked'].includes(e?.event)
+    ['action_error', 'task_failed', 'tool_interrupted', 'recovery_required', 'atomic_action_error', 'inspect_error', 'desktop_windows_error', 'desktop_guide_error', 'helper_rpc_error', 'tool_rejected', 'guard_blocked', 'blocked'].includes(e?.event)
     || e?.ok === false
-    || (e?.event === 'trace_finished' && e?.ok === false),
+    || ['failed', 'blocked'].includes(e?.status),
   );
 
   if (errors.length > 0) {
@@ -612,7 +613,7 @@ export function diagnoseSingleTrace(events, summary) {
       severity: 'info',
       title: `耗时主要由内部模型推理主导（${primaryBottleneck?.sharePct ?? 0}%）`,
       evidence: `modelMs=${bd.modelMs}ms / totalMs=${sum.totalMs}ms, requests=${sum.counts.modelRequests}, tokens=${sum.usage.inputTokens}+${sum.usage.outputTokens}`,
-      suggestion: '若该流程高频重复，建议用 aap_recipe(op="compile_from_trace") 沉淀为 L1 确定性配方，消除内部 LLM 延迟与 Token 成本。',
+      suggestion: '若该流程高频重复，先查看优化报告中的步骤证据与收益评估。',
     });
   }
   if (tags.has('OBSERVE_LATENCY_HIGH')) {
@@ -643,6 +644,15 @@ export function diagnoseSingleTrace(events, summary) {
     });
   }
 
+  if (!events?.length || events.some(hasUncertainOutcome)) {
+    findings.push({ code: 'OUTCOME_UNVERIFIED', severity: 'warning', title: '缺少完成证据',
+      evidence: '未决操作或轨迹为空', suggestion: '先核对目标端状态和操作账本，避免重复执行。' });
+  }
+  for (const tag of tags) {
+    if (!findings.some(f => f.code === tag)) findings.push({
+      code: tag, severity: 'warning', title: '轨迹异常', evidence: tag, suggestion: '核对事件和最终回执。',
+    });
+  }
   const severity = findings.some(f => f.severity === 'error')
     ? 'error'
     : (findings.some(f => f.severity === 'warning') ? 'warning' : 'ok');
@@ -748,10 +758,10 @@ export function classifyFailureReason(error) {
   if (/max_steps_reached|agent_turns_exhausted/.test(lower)) return 'step_or_turn_limit';
   if (/^task_cancelled\b|cancelled by caller/.test(lower)) return 'cancelled';
   if (/429|rate.?limit|quota|额度|限流/.test(lower)) return 'quota_or_rate_limit';
+  if (/helper_exited|helper_timeout|extension_unresponsive|task_tab_detached/.test(lower)) return 'runtime_unstable';
   if (/timeout|timed out|超时|etimedout/.test(lower)) return 'timeout';
   if (/target_identity_changed|snapshot_changed|target_unavailable|window_not_found|foreground_locked/.test(lower)) return 'target_drift';
   if (/desktop_busy|operation_busy|resource_lease_busy/.test(lower)) return 'resource_busy';
-  if (/helper_exited|helper_timeout|extension_unresponsive|task_tab_detached/.test(lower)) return 'runtime_unstable';
   return 'execution_error';
 }
 
@@ -759,6 +769,11 @@ function percentile(sorted, p) {
   if (sorted.length === 0) return 0;
   const idx = Math.min(sorted.length - 1, Math.max(0, Math.ceil((p / 100) * sorted.length) - 1));
   return sorted[idx];
+}
+
+function hasUncertainOutcome(row) {
+  return Boolean(row && (/unknown|pending|uncertain/i.test(row.effect) ||
+    (row.completionStatus && row.completionStatus !== 'verified') || row.status === 'unknown'));
 }
 
 export function normalizeIndexEntry(item, indexPath, fallbackDomain) {
@@ -780,7 +795,7 @@ export function normalizeIndexEntry(item, indexPath, fallbackDomain) {
     || item.errorCode === 'SENSITIVE_WINDOW_BLOCKED'
     || item.errorCode === 'APPROVAL_REQUIRED'
     || item.errorCode === 'HUMAN_CHANNEL_REQUIRED';
-  const status = isBlocked ? 'blocked' : (item.ok === true ? 'ok' : 'failed');
+  const status = isBlocked ? 'blocked' : (item.ok === true && (!item.status || item.status === 'ok') ? 'ok' : 'failed');
 
   const tool = typeof item.tool === 'string' && item.tool.trim()
     ? item.tool.trim()
@@ -812,6 +827,8 @@ export function normalizeIndexEntry(item, indexPath, fallbackDomain) {
     summary: summary.slice(0, 120),
     status,
     aapVersion: normalizeAapVersion(item.aapVersion),
+    ...(/^[a-f0-9]{7,40}$/i.test(item.gitSha) ? { gitSha: item.gitSha } : {}),
+    ...(typeof item.model === 'string' && item.model ? { model: item.model } : {}),
     ...(typeof item.componentVersion === 'string' && item.componentVersion.trim() ? { componentVersion: item.componentVersion.trim() } : {}),
     ...(typeof item.platform === 'string' && item.platform.trim() ? { platform: item.platform.trim() } : {}),
     ...(stopReason ? { stopReason } : {}),
@@ -821,6 +838,10 @@ export function normalizeIndexEntry(item, indexPath, fallbackDomain) {
     ...(typeof item.parentTraceId === 'string' ? { parentTraceId: item.parentTraceId } : {}),
     ...(typeof item.rootTraceId === 'string' ? { rootTraceId: item.rootTraceId } : {}),
     ...(typeof item.sessionId === 'string' ? { sessionId: item.sessionId } : {}),
+    ...(/^[a-f0-9]{64}$/.test(item.workflowHash) ? { workflowHash: item.workflowHash } : {}),
+    ...(typeof item.completionStatus === 'string' ? { completionStatus: item.completionStatus } : {}),
+    ...(typeof item.effect === 'string' ? { effect: item.effect } : {}),
+    ...(typeof item.verifiedBy === 'string' ? { verifiedBy: item.verifiedBy } : {}),
     ...(typeof item.operationId === 'string' ? { operationId: item.operationId } : {}),
     ...(typeof item.recipeName === 'string' ? { recipeName: item.recipeName } : {}),
     ...(targetKey ? { target: targetKey } : {}),
@@ -830,7 +851,7 @@ export function normalizeIndexEntry(item, indexPath, fallbackDomain) {
     ...(item.targeting && typeof item.targeting === 'object' ? { targeting: item.targeting } : {}),
     ...(typeof item.steps === 'number' ? { steps: item.steps } : {}),
     ...(typeof item.modelRequests === 'number' ? { modelRequests: item.modelRequests } : {}),
-    ...(inputTokens > 0 || outputTokens > 0 ? { tokens: { inputTokens, outputTokens } } : {}),
+    ...(tokensObj && (inputTokens > 0 || outputTokens > 0 || item.modelRequests === 0) ? { tokens: { inputTokens, outputTokens } } : {}),
   };
 }
 
@@ -838,7 +859,7 @@ export function normalizeIndexEntry(item, indexPath, fallbackDomain) {
  * 有界尾部索引读取：为过滤与统计查询施加字节/条数上限，避免超长 index.jsonl 触发全量读盘 OOM。
  */
 async function readBoundedIndexTail(filePath, {
-  maxBytes = DEFAULT_INDEX_SCAN_MAX_BYTES,
+  scan, maxBytes = DEFAULT_INDEX_SCAN_MAX_BYTES,
   maxEntries = DEFAULT_INDEX_SCAN_MAX_ENTRIES,
 } = {}) {
   const capBytes = Math.max(4096, Number(maxBytes) || DEFAULT_INDEX_SCAN_MAX_BYTES);
@@ -855,6 +876,7 @@ async function readBoundedIndexTail(filePath, {
       throw err;
     }
     if (fileSize === 0) return [];
+    scan.indexBytes = fileSize;
     const bytesToRead = Math.min(fileSize, capBytes);
     startOffset = fileSize - bytesToRead;
     const buf = Buffer.alloc(bytesToRead);
@@ -872,6 +894,8 @@ async function readBoundedIndexTail(filePath, {
     if (totalRead === 0 && startOffset > 0 && attempt === 0) {
       continue;
     }
+    scan.bytesRead = totalRead;
+    scan.truncated = totalRead < fileSize;
     raw = buf.subarray(0, totalRead).toString('utf8');
     break;
   }
@@ -881,14 +905,16 @@ async function readBoundedIndexTail(filePath, {
   }
   const lines = raw.split(/\r?\n/);
   const entries = [];
-  for (let i = lines.length - 1; i >= 0 && entries.length < capEntries; i -= 1) {
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
     const line = lines[i].trim();
     if (!line) continue;
     try {
+      if (entries.length >= capEntries) { scan.truncated = true; break; }
       const parsed = JSON.parse(line);
       if (parsed && typeof parsed === 'object') entries.push(parsed);
+      else scan.invalidLines += 1;
     } catch {
-      // 跳过损坏或半写行
+      scan.invalidLines += 1;
     }
   }
   return entries;
@@ -906,7 +932,7 @@ export async function listUnifiedTraces(env = process.env, {
   recipeName,
   anomalyTag,
   onlyFailed = false,
-  tailLimit,
+  tailLimit, coverage = [],
   maxTailBytes = DEFAULT_INDEX_SCAN_MAX_BYTES,
   maxEntries = DEFAULT_INDEX_SCAN_MAX_ENTRIES,
 } = {}) {
@@ -923,12 +949,21 @@ export async function listUnifiedTraces(env = process.env, {
 
   let results = [];
   for (const target of targets) {
-    const entries = typeof tailLimit === 'number' && tailLimit > 0
-      ? (await readTailJsonlEntries(target.indexPath, { limit: tailLimit, maxTailBytes })).entries
-      : await readBoundedIndexTail(target.indexPath, { maxBytes: maxTailBytes, maxEntries });
+    const scan = { domain: target.domain, indexBytes: 0, bytesRead: 0, truncated: false, invalidLines: 0 };
+    coverage.push(scan);
+    const entries = await readBoundedIndexTail(target.indexPath, {
+      scan, maxBytes: maxTailBytes, maxEntries: tailLimit > 0 ? Math.min(tailLimit, maxEntries) : maxEntries,
+    });
+    scan.scanned = entries.length;
     for (const item of entries) {
       const normalized = normalizeIndexEntry(item, target.indexPath, target.domain);
-      if (normalized) results.push(normalized);
+      if (normalized) {
+        results.push(normalized);
+        if (normalized.recordedAt) {
+          scan.newestAt ??= normalized.recordedAt;
+          scan.oldestAt = normalized.recordedAt;
+        }
+      } else scan.invalidLines += 1;
     }
   }
 
@@ -944,12 +979,57 @@ export async function listUnifiedTraces(env = process.env, {
   return results.sort((a, b) => b.recordedAt.localeCompare(a.recordedAt));
 }
 
+// Implicit IDs hash goal + target and are reused across distinct runs.
+function explicitOperation(row) {
+  return row.operationId && !/^browser_implicit:[a-f0-9]{24}$/.test(row.operationId) ? row.operationId : null;
+}
+
+// Only merge retries of the same explicit operation on the same version.
+function taskMetrics(items) {
+  const parents = new Set(items.map(r => r.parentTraceId).filter(Boolean));
+  const ids = new Set(items.map(r => r.traceId));
+  for (const r of items) {
+    if (r.childTraceIds?.some(id => ids.has(id))) parents.add(r.traceId);
+  }
+  const tasks = new Map();
+  const seen = new Set();
+  let unlinkedCalls = 0;
+  for (const r of items) {
+    if (parents.has(r.traceId) || !/^(browser|desktop)_(task|batch)$/.test(r.tool) || seen.has(r.traceId)) continue;
+    seen.add(r.traceId);
+    const operation = explicitOperation(r);
+    if (!operation) unlinkedCalls++;
+    const key = JSON.stringify([r.aapVersion, r.tool, operation, operation ? null : r.traceId]);
+    const task = tasks.get(key) || { calls: 0, modelRequests: 0, durationMs: 0, tokens: 0, missing: false, success: false };
+    task.calls++;
+    task.modelRequests += r.domain !== 'hub' && Number.isFinite(r.modelRequests) ? r.modelRequests : NaN;
+    task.durationMs += r.durationMs > 0 ? r.durationMs : NaN;
+    task.success ||= r.status === 'ok' && !hasUncertainOutcome(r);
+    if (r.tokens && r.domain !== 'hub') task.tokens += (r.tokens.inputTokens ?? 0) + (r.tokens.outputTokens ?? 0);
+    else task.missing = true;
+    tasks.set(key, task);
+  }
+  const successes = [...tasks.values()].filter(task => task.success);
+  const measured = successes.filter(task => !task.missing);
+  const modeled = successes.filter(task => Number.isFinite(task.modelRequests));
+  const mean = (rows, field) => rows.length ? Math.round(rows.reduce((n, row) => n + row[field], 0) * 100 / rows.length) / 100 : null;
+  const p95 = (rows, field) => rows.length ? percentile(rows.map(row => row[field]).sort((a, b) => a - b), 95) : null;
+  return {
+    tasks: tasks.size, successes: successes.length, tokenSamples: measured.length, unlinkedCalls,
+    modelSamples: modeled.length, modelRequestsPerSuccess: mean(modeled, 'modelRequests'),
+    p95ModelRequests: p95(modeled, 'modelRequests'),
+    callsPerSuccess: mean(successes, 'calls'), tokensPerSuccess: mean(measured, 'tokens'),
+    p95DurationMs: p95(successes.filter(task => Number.isFinite(task.durationMs)), 'durationMs'),
+    p95Calls: p95(successes, 'calls'), p95Tokens: p95(measured, 'tokens'),
+  };
+}
+
 /**
  * 跨端综合分析与优化洞察引擎（耗时归因、定位健康度、Recipe 候选、版本回归对比）。
  */
 export function analyzeUnifiedTraces(records, {
   source = 'all',
-  windowDays = null,
+  coverage = [], windowDays = null,
   compareFrom,
   compareTo,
   includeLocalhost = false,
@@ -958,7 +1038,7 @@ export function analyzeUnifiedTraces(records, {
   const failed = records.filter(r => r.status === 'failed').length;
   const blocked = records.filter(r => r.status === 'blocked').length;
   const total = records.length;
-  const successRate = total > 0 ? Math.round((succeeded / total) * 1000) / 10 : 100;
+  const successRate = total > 0 ? Math.round((succeeded / total) * 1000) / 10 : null;
 
   const summarizeGroup = items => {
     const okCount = items.filter(i => i.status === 'ok').length;
@@ -969,6 +1049,7 @@ export function analyzeUnifiedTraces(records, {
     const tokenTotals = items.map(i => (i.tokens?.inputTokens ?? 0) + (i.tokens?.outputTokens ?? 0)).filter(v => v > 0);
     const avgTokens = tokenTotals.length > 0 ? Math.round(tokenTotals.reduce((s, v) => s + v, 0) / tokenTotals.length) : 0;
     return {
+      taskMetrics: taskMetrics(items),
       total: items.length,
       succeeded: okCount,
       failed: failCount,
@@ -1041,15 +1122,15 @@ export function analyzeUnifiedTraces(records, {
   // 3. 失败根因聚类
   const clusterMap = new Map();
   for (const r of records) {
-    if (r.status === 'ok' || !r.error) continue;
-    const category = classifyFailureReason(r.error);
+    if (r.status === 'ok') continue;
+    const category = r.error ? classifyFailureReason(r.error) : 'missing_error_detail';
     const key = `${category}::${r.tool}`;
     const existing = clusterMap.get(key) ?? {
       category,
       tool: r.tool,
       count: 0,
       sampleTraceIds: [],
-      sampleError: r.error.slice(0, 200),
+      sampleError: r.error?.slice(0, 200) || '缺少错误详情',
     };
     existing.count += 1;
     if (existing.sampleTraceIds.length < 5 && !existing.sampleTraceIds.includes(r.traceId)) {
@@ -1102,21 +1183,25 @@ export function analyzeUnifiedTraces(records, {
   const includeLocalhostCandidates = Boolean(includeLocalhost);
   const candidateMap = new Map();
   for (const r of records) {
-    if (r.status !== 'ok' || !r.target) continue;
+    if (r.domain === 'hub' || r.status !== 'ok' || !r.target || hasUncertainOutcome(r) || r.recipeName) continue;
     if (!includeLocalhostCandidates && r.domain === 'browser' && EPHEMERAL_LOOPBACK_RE.test(String(r.target))) continue;
     const isL2Task = r.tool === 'browser_task' || r.tool === 'desktop_task';
     const isAdHocBatch = (r.tool === 'browser_batch' || r.tool === 'desktop_batch') && !r.recipeName;
     if (!isL2Task && !isAdHocBatch) continue;
-    const key = `${r.domain}::${r.tool}::${r.target}`;
+    const hash = /^[a-f0-9]{64}$/.test(r.workflowHash) ? r.workflowHash : null;
+    const key = JSON.stringify([r.domain, r.tool, r.target, hash]);
     const cur = candidateMap.get(key) ?? {
       domain: r.domain,
       target: r.target,
       tool: r.tool,
-      okRuns: 0,
+      hash, runs: new Set(), okRuns: 0,
       totalDurationMs: 0,
       totalSteps: 0,
       sampleTraceId: r.traceId,
     };
+    const run = explicitOperation(r) || r.traceId;
+    if (!run || cur.runs.has(run)) continue;
+    cur.runs.add(run);
     cur.okRuns += 1;
     cur.totalDurationMs += r.durationMs;
     cur.totalSteps += typeof r.steps === 'number' ? r.steps : 0;
@@ -1129,7 +1214,7 @@ export function analyzeUnifiedTraces(records, {
       const avgSteps = c.totalSteps > 0 ? Math.round((c.totalSteps / c.okRuns) * 10) / 10 : 0;
       const isL2 = c.tool === 'browser_task' || c.tool === 'desktop_task';
       // JIT 热路径晋升门槛：近窗至少成功 3 次且有明显省时/多步收益（防一次性脚本膨胀入库）
-      const readyForPromotion = c.okRuns >= 3 && (isL2 || avgDurationMs >= 2000 || avgSteps >= 3);
+      const readyForPromotion = Boolean(c.hash) && c.okRuns >= 3 && (isL2 || avgDurationMs >= 2000 || avgSteps >= 3);
       return {
         domain: c.domain,
         tool: c.tool,
@@ -1140,9 +1225,9 @@ export function analyzeUnifiedTraces(records, {
         readyForPromotion,
         promotionHint: readyForPromotion
           ? 'Meets JIT hot-path threshold (>=3 successful runs); promote and merge into a deterministic recipe.'
-          : 'Observed repeat pattern (2 runs); wait for >=3 runs before auto-promoting to avoid recipe bloat.',
+          : 'Insufficient step evidence, repetitions or expected savings. Observe only.',
         sampleTraceId: c.sampleTraceId,
-        suggestedCommand: `aap recipe compile-from-trace ${c.sampleTraceId} --domain ${c.domain} --dry-run --json`,
+        ...(readyForPromotion ? { suggestedCommand: `aap recipe compile-from-trace ${c.sampleTraceId} --domain ${c.domain} --dry-run --json` } : {}),
       };
     })
     .sort((a, b) => Number(b.readyForPromotion) - Number(a.readyForPromotion) || b.okRuns - a.okRuns || b.avgDurationMs - a.avgDurationMs)
@@ -1155,7 +1240,19 @@ export function analyzeUnifiedTraces(records, {
     const vTo = normalizeAapVersion(compareTo);
     const fromRow = byVersion.find(v => v.aapVersion === vFrom) || null;
     const toRow = byVersion.find(v => v.aapVersion === vTo) || null;
+    const reasons = [];
+    if (!fromRow || !toRow) reasons.push('missing_version');
+    if (vFrom === vTo || [vFrom, vTo].includes('unknown')) reasons.push('invalid_pair');
+    if (Math.min(fromRow?.total || 0, toRow?.total || 0) < 20) reasons.push('small_sample');
+    if ([vFrom, vTo].some(v => new Set((verMap.get(v) ?? []).map(r => r.gitSha).filter(Boolean)).size > 1)) reasons.push('mixed_build');
+    const cohort = version => (verMap.get(version) || []).map(r =>
+      JSON.stringify([r.domain, r.tool, r.platform, r.target, r.model, r.workflowHash])).sort();
+    if (JSON.stringify(cohort(vFrom)) !== JSON.stringify(cohort(vTo))) reasons.push('different_workload');
+    if ([fromRow, toRow].some(row => row && row.taskMetrics.successes !== row.taskMetrics.tokenSamples)) reasons.push('missing_tokens');
+    if (coverage.some(s => s.truncated || s.invalidLines)) reasons.push('partial_index');
+    if ([vFrom, vTo].some(v => verMap.get(v)?.some(r => !r.platform || !r.target || !r.operationId || !r.durationMs || !/^[a-f0-9]{64}$/.test(r.workflowHash) || hasUncertainOutcome(r)))) reasons.push('insufficient_evidence');
     versionComparison = {
+      comparable: !reasons.length, reasons,
       from: vFrom,
       to: vTo,
       baseline: fromRow,
@@ -1192,7 +1289,7 @@ export function analyzeUnifiedTraces(records, {
   for (const h of targetingHealth.filter(item => item.rawCoordPct >= 50 && item.runs >= 2).slice(0, 2)) {
     recommendations.push(`目标 ${h.target}（${h.domain}）裸坐标点击占比高达 ${h.rawCoordPct}%（${h.runs} 次），建议优化该应用的 A11y/OCR 定位或改用快捷键。`);
   }
-  for (const cand of recipeCandidates.slice(0, 2)) {
+  for (const cand of recipeCandidates.filter(c => c.readyForPromotion).slice(0, 2)) {
     const isL2Cand = cand.tool === 'browser_task' || cand.tool === 'desktop_task';
     const candLabel = isL2Cand ? `L2 任务（${cand.tool}）` : `高频批处理（${cand.tool}）`;
     recommendations.push(`${candLabel}在 ${cand.target} 已成功执行 ${cand.okRuns} 次（均耗 ${(cand.avgDurationMs / 1000).toFixed(1)}s），建议编译为零 LLM 配方：${cand.suggestedCommand}`);
@@ -1202,22 +1299,26 @@ export function analyzeUnifiedTraces(records, {
       recommendations.push(`工具 ${t.tool} P95 耗时达 ${Math.round(t.p95DurationMs / 1000)}s，建议改走 L0/L1 工具或沉淀配方。`);
     }
   }
+  if (records.some(hasUncertainOutcome)) recommendations.push('存在未确认的操作结果，先核对操作账本和目标端状态。');
+  if (anomalySummary.length) recommendations.push('检查异常标签及相关轨迹，确认目标端结果。');
+  if (coverage.some(scan => scan.truncated || scan.invalidLines)) recommendations.push('索引窗口截断或含损坏记录，统计仅覆盖可读样本。');
   if (records.length > 0 && recommendations.length === 0) {
-    recommendations.push('近期全部跨端执行轨迹运行健康，无显著失败聚集或定位退化。');
+    recommendations.push('窗口内可见记录，无显著失败聚集或定位退化。');
   }
 
   const suggestedCommands = [];
   if (failureClusters[0]?.sampleTraceIds[0]) {
     suggestedCommands.push(`aap trace show ${failureClusters[0].sampleTraceIds[0]} --tree --json`);
   }
-  if (recipeCandidates[0]) {
+  if (recipeCandidates[0]?.readyForPromotion) {
     suggestedCommands.push(recipeCandidates[0].suggestedCommand);
   }
 
   return {
     source,
     windowDays,
-    totalTraces: total,
+    taskMetrics: taskMetrics(records),
+    coverage, totalTraces: total,
     succeeded,
     failed,
     blocked,
@@ -1236,6 +1337,8 @@ export function analyzeUnifiedTraces(records, {
 
 export function extractHubToolOutcome(res, parsedPayload) {
   const sc = parsedPayload ?? res?.structuredContent ?? null;
+  const operationId = [sc?.operationId, sc?.error?.operationId, sc?.error?.details?.operationId, sc?.operation?.operationId, sc?.approval?.operationId, sc?.operation?.id]
+    .find(id => typeof id === 'string' && id.trim());
   if (sc?.status === 'approval_required') {
     return {
       ok: false,
@@ -1243,13 +1346,13 @@ export function extractHubToolOutcome(res, parsedPayload) {
       errorCode: 'APPROVAL_REQUIRED',
       errorSummary: sc.message || 'Action requires human approval.',
       childTraceId: typeof sc.traceId === 'string' ? sc.traceId : undefined,
-      operationId: typeof sc.operationId === 'string' ? sc.operationId : undefined,
+      operationId,
     };
   }
   const isErr = Boolean(res?.isError) || sc?.ok === false;
   const errObj = sc?.error;
   const errorCode = isErr
-    ? (typeof errObj === 'object' && errObj?.code ? String(errObj.code) : (typeof sc?.errorCode === 'string' ? sc.errorCode : 'TOOL_ERROR'))
+    ? (typeof errObj === 'object' && errObj?.code ? String(errObj.code) : ([sc?.errorCode, sc?.code].find(c => typeof c === 'string' && c) ?? 'TOOL_ERROR'))
     : undefined;
   const errorSummary = isErr
     ? (typeof errObj === 'object' && errObj?.message ? String(errObj.message) : (typeof sc?.message === 'string' ? sc.message : (typeof res?.content?.[0]?.text === 'string' ? res.content[0].text : '')))
@@ -1261,7 +1364,7 @@ export function extractHubToolOutcome(res, parsedPayload) {
     errorCode,
     errorSummary,
     childTraceId: typeof sc?.traceId === 'string' ? sc.traceId : undefined,
-    operationId: typeof sc?.operationId === 'string' ? sc.operationId : undefined,
+    operationId,
   };
 }
 
@@ -1296,7 +1399,9 @@ export async function executeHubTraceQuery(env = process.env, args = {}) {
     return await readTraceDetail(env, { domain, traceId, limit: limit ?? 100, includeTree: true });
   }
 
+  const coverage = [];
   let records = await listUnifiedTraces(env, {
+    coverage,
     source: domain,
     tool,
     operationId,
@@ -1315,6 +1420,7 @@ export async function executeHubTraceQuery(env = process.env, args = {}) {
       });
     }
     return analyzeUnifiedTraces(records, {
+      coverage,
       source: domain,
       windowDays: typeof days === 'number' && days > 0 ? days : null,
       compareFrom,
@@ -1326,7 +1432,7 @@ export async function executeHubTraceQuery(env = process.env, args = {}) {
   const capped = Math.max(1, Math.min(200, Number(limit) || 20));
   return {
     source: domain,
-    total: records.length,
+    coverage, total: records.length,
     traces: records.slice(0, capped),
   };
 }

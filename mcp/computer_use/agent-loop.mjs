@@ -278,12 +278,14 @@ function compactA11yStateSignature(a11y) {
 }
 
 export async function runDesktopAgentTask({
-  helper,
+  helper: client,
   config,
   authToken,
   resolveEscalationConfig = null,
   trace,
   goal,
+  verify,
+  requireVerification = false,
   targetApp,
   targetWindowId,
   strictAppScope = false,
@@ -302,6 +304,20 @@ export async function runDesktopAgentTask({
   onProgress,
   onBeforeFirstMutation,
 }) {
+  // Move the ledger to dispatching only after scope and argument checks, at the helper boundary.
+  let dispatchStarted = false;
+  const helper = {
+    onEvent: client.onEvent?.bind(client),
+    async call(method, params, options) {
+      if (!dispatchStarted && method === 'perform_action'
+        && !['clipboard_read', 'wait', 'wait_for_visual', 'wait_for_settle'].includes(params.action)) {
+        onBeforeFirstMutation?.();
+        dispatchStarted = true;
+      }
+      return client.call(method, params, options);
+    },
+  };
+
   const recConfig = normalizeDesktopRecordVideo(
     recordVideo,
     path.join(config.stateDir || path.dirname(config.screenshotRoot), 'recordings'),
@@ -1530,6 +1546,23 @@ export async function runDesktopAgentTask({
     throw new Error(`Unsupported action type: ${actType}`);
   };
 
+  // Bind caller checks to the original window. Never follow an agent-selected replacement.
+  let goalWindow;
+  let goalInitiallyUnmet = false;
+  const checkGoal = async () => {
+    if (!goalWindow || groundingMode === 'vision') return false;
+    const { windowId, pid, appName } = goalWindow;
+    const snap = await helper.call('list_windows', {}, { signal: deadline });
+    if (!snap.windows?.some(w => w.windowId === windowId && w.pid === pid && w.appName === appName)
+      || !checkSensitiveWindow(snap, { targetWindowId: windowId }).ok) return false;
+    const tree = await helper.call('accessibility_tree', {
+      windowId, maxDepth: snap.platform === 'darwin' ? MACOS_AX_DEPTH : 10, maxNodes: 120,
+    }, { signal: deadline });
+    return (tree?.windowId == null || tree.windowId === windowId)
+      && (tree?.pid == null || tree.pid === pid)
+      && verify.every(check => matchesResult(tree, check));
+  };
+
   const finalizeResult = async payload => {
     if (recState?.active) {
       await captureRecordingFrame({ hudText: payload.completed ? 'Done' : 'End' });
@@ -1541,8 +1574,16 @@ export async function runDesktopAgentTask({
     const totalMs = Math.round(performance.now() - startedAt);
     const summary = trace.summarize(totalMs);
     await trace.record('task_summary', summary).catch(() => {});
+    const completionStatus = payload.completed
+      ? (payload.verifiedBy ? 'verified' : 'self_reported')
+      : payload.actions?.some(action => !['wait', 'clipboard_read'].includes(action.tool) && action.action !== 'read')
+        ? 'partial' : dispatchStarted ? 'unknown' : 'incomplete';
+    const effect = !dispatchStarted ? 'not_dispatched'
+      : payload.verifiedBy === 'batch' || (payload.verifiedBy === 'goal' && goalInitiallyUnmet) ? 'applied' : 'unknown';
     return {
       ...payload,
+      completionStatus,
+      effect,
       ...(annotatedShots.length ? { annotations: annotatedShots } : {}),
       ...(recording ? { recording } : {}),
       timings: { totalMs, ...summary.breakdownMs },
@@ -1550,17 +1591,31 @@ export async function runDesktopAgentTask({
     };
   };
 
-  const finishTask = async ({ completed, blocked = 'none', answer, verifiedBy }) => {
+  const finishTask = async ({ completed, blocked = 'none', answer, verifiedBy, stopReason }) => {
+    if (blocked !== 'none') completed = false;
+    if (completed && (verify || requireVerification)) {
+      verifiedBy = undefined;
+      if (verify && await checkGoal().catch(() => false)) {
+        verifiedBy = 'goal';
+      } else {
+        completed = false;
+        stopReason = 'verification_failed';
+        answer = 'Completion could not be verified. Check the target before retrying.';
+      }
+    }
+    if (!completed && blocked === 'none') stopReason ??= 'model_incomplete';
+    const receipt = { ...(verifiedBy && { verifiedBy }), ...(stopReason && { stopReason }) };
     // 已通过本地确定性断言验证的结果，不再被临界超时推翻
     if (!verifiedBy) deadline.throwIfAborted();
     await trace.record('task_finished', {
       completed,
       blocked,
-      ...(verifiedBy ? { verifiedBy } : {}),
+      ...receipt,
       ...(answer !== undefined ? { answerPreview: sanitizeTraceText(String(answer), 300) } : {}),
     });
     return await finalizeResult({
       completed,
+      ...receipt,
       blocked,
       answer,
       steps: stepCount,
@@ -1579,6 +1634,12 @@ export async function runDesktopAgentTask({
   deadline.addEventListener('abort', onDeadlineAbort, { once: true });
 
   const runLoop = async () => {
+  if ((requireVerification && !verify) || (verify && groundingMode === 'vision')) {
+    return await finishTask({
+      completed: false, stopReason: verify ? 'verification_unavailable' : 'verification_required',
+      answer: 'Provide AX checks and a compatible grounding mode before dispatch.',
+    });
+  }
   void warmGatewayConnection(config.gatewayUrl).catch(() => {});
   const healthInfo = await helper.call('health', {}, { signal: deadline }).catch(() => null);
   helperCapabilities = healthInfo?.capabilities || {};
@@ -1592,7 +1653,7 @@ export async function runDesktopAgentTask({
   // bind its windowId & localized alias without stealing or changing window focus.
   // Only launch targetApp if no visible window exists yet.
   let initialWinSnap = null;
-  if (targetApp && !readOnly) {
+  if (targetApp && !effectiveReadOnly) {
     const beforeFocus = await helper.call('list_windows', {}, { signal: deadline });
     for (const alias of resolveDesktopAppCandidates(targetApp, beforeFocus.platform || process.platform)) {
       if (!allowedApps.some(item => item.toLowerCase() === alias.toLowerCase())) allowedApps.push(alias);
@@ -1608,7 +1669,6 @@ export async function runDesktopAgentTask({
       const candidates = resolveDesktopAppCandidates(targetApp, beforeFocus.platform || process.platform);
       let focused = false;
       let lastFocusErr = null;
-      onBeforeFirstMutation?.();
       for (const candidate of candidates) {
         try {
           await helper.call('perform_action', { action: 'focus_app', appName: candidate }, { signal: deadline });
@@ -1635,6 +1695,18 @@ export async function runDesktopAgentTask({
   const initialObs = await captureObservation('step-0', targetApp || effectiveWindowId ? 'window' : 'full', true, {
     prefetchedWinSnap: initialWinSnap,
   });
+  const goalId = targetWindowId ?? effectiveWindowId ?? initialObs.winSnap.focusedWindowId;
+  goalWindow = initialObs.winSnap.windows?.find(w => w.windowId === goalId && goalId != null
+    && (!targetApp || resolveDesktopAppCandidates(targetApp, initialObs.winSnap.platform)
+      .some(candidate => matchesAppName(w.appName, candidate))));
+  // A matching final value proves current state only. Require a comparable pre-dispatch observation for an effect.
+  const before = initialObs.a11y;
+  if (verify && !dispatchStarted && goalWindow && effectiveWindowId === goalId
+    && before?.elements?.length && !before.truncated
+    && (before.windowId == null || before.windowId === goalId)
+    && (before.pid == null || before.pid === goalWindow.pid)) {
+    goalInitiallyUnmet = verify.some(check => !matchesResult(before, check));
+  }
   const runtimePlatform = initialObs.winSnap?.platform || process.platform;
   platformCaps = getDesktopPlatformCapabilities(runtimePlatform).capabilities;
   const WINDOWS_ONLY_TOOLS = new Set(['drag_path', 'mouse_move_relative', 'key_hold', 'show_desktop']);
@@ -1746,6 +1818,8 @@ export async function runDesktopAgentTask({
   ];
 
   let finishNudged = false;
+  let stagnantKey;
+  let stagnantCount = 0;
   while (stepCount <= maxSteps) {
     deadline.throwIfAborted();
     const midpointEscalate = stepCount >= 5 && stepCount >= Math.floor(maxSteps * 0.5);
@@ -1833,7 +1907,7 @@ export async function runDesktopAgentTask({
 
     messages.push({ role: 'assistant', content: assistantContent });
     if (toolUses.length === 0) {
-      if (verificationOnly && finishNudged) break;
+      if (verificationOnly) break;
       if (!finishNudged && stepCount <= maxSteps) {
         finishNudged = true;
         messages.push({
@@ -1850,17 +1924,10 @@ export async function runDesktopAgentTask({
         .map(b => b.text)
         .join('\n')
         .trim();
-      await trace.record('task_finished', { completed: false, blocked: 'none', reason: 'no_finish_tool_call' });
-      return await finalizeResult({
+      return await finishTask({
         completed: false,
-        blocked: 'none',
+        stopReason: 'no_finish_tool_call',
         answer: textAnswer || 'Model stopped without calling finish to confirm completion.',
-        steps: stepCount,
-        actions: actionLog,
-        modelRequests,
-        usage: { inputTokens: totalInputTokens, outputTokens: totalOutputTokens },
-        screenshots,
-        traceId: trace.id,
       });
     }
 
@@ -1873,7 +1940,7 @@ export async function runDesktopAgentTask({
         && typeof input.finishAnswer === 'string' ? input.finishAnswer.trim() : '';
       if (call.name === 'finish') {
         return await finishTask({
-          completed: Boolean(input.completed),
+          completed: input.completed === true,
           blocked: input.blocked ?? 'none',
           answer: String(input.answer ?? ''),
         });
@@ -1885,6 +1952,18 @@ export async function runDesktopAgentTask({
         }] });
         continue;
       }
+      // Count identical ineffective requests only. A changed target or a new strategy resets the streak.
+      const actionKey = JSON.stringify([effectiveWindowId, call.name, input.actions ?? input]);
+      if (actionKey !== stagnantKey) stagnantCount = 0;
+      if (stagnantCount >= 2) {
+        return await finishTask({
+          completed: false, stopReason: 'no_progress',
+          answer: 'Repeated action produced no observable progress. Inspect the target before retrying.',
+        });
+      }
+      stagnantKey = actionKey;
+      const previousCount = stagnantCount;
+      stagnantCount = 0;
       stepCount += 1;
       if (showIndicator && overlayShownByTask) {
         void helper.call('overlay_update', {
@@ -1894,6 +1973,10 @@ export async function runDesktopAgentTask({
       const isReadOnlyTool = ['list_windows', 'observe', 'switch_display', 'wait', 'wait_for', 'annotate', 'recording', 'guide_step'].includes(call.name)
         || (call.name === 'clipboard' && input.action === 'read');
       const isMutating = !isReadOnlyTool;
+
+      if (effectiveReadOnly && isMutating && !(call.name === 'scroll' && guideMode !== 'copilot')) {
+        return await finishTask({ completed: false, blocked: 'permission', answer: 'Action disallowed in read-only mode.' });
+      }
 
       // Guard before mutating actions:
       // - Always block sensitive windows (Keychain / password prompts) on BOTH focused and target window.
@@ -1939,7 +2022,6 @@ export async function runDesktopAgentTask({
             }
           }
         }
-        onBeforeFirstMutation?.();
       }
 
       try {
@@ -1972,6 +2054,7 @@ export async function runDesktopAgentTask({
         if (call.name === 'observe') {
           const isPlainObserve = !input.region && !input.highDetail && typeof input.windowId !== 'number' && typeof input.displayId !== 'number';
           if (isPlainObserve && lastToolWasPlainObserve) {
+            stagnantCount = previousCount + 1;
             toolResults.push({
               type: 'tool_result',
               tool_use_id: call.id,
@@ -2075,6 +2158,7 @@ export async function runDesktopAgentTask({
             }
           }
           if (batchError) {
+            stagnantCount = previousCount + 1;
             lastActionErrorStreak += 1;
             const failedItem = batch[failedIndex];
             const remaining = batch.slice(failedIndex).map(it => `${it.type}${it.elementId ? `(${it.elementId})` : ''}`);
@@ -2754,6 +2838,8 @@ export async function runDesktopAgentTask({
           const singleNoChange = call.name !== 'scroll'
             && call.name !== 'wait'
             && ((axVerify && axVerify.ok === false) || (beforeStateSig && afterStateSig && beforeStateSig === afterStateSig));
+          // AX summaries and settle samples can miss caret, canvas or off-tree changes.
+          // Escalate observation but reserve the hard stop for explicit failures.
           if (singleNoChange) {
             lastActionErrorStreak += 1;
           } else {
@@ -2809,6 +2895,7 @@ export async function runDesktopAgentTask({
             traceId: trace.id,
           });
         }
+        stagnantCount = previousCount + 1;
         lastActionErrorStreak += 1;
         await trace.record('action_error', { step: stepCount, tool: call.name, code: err.code, message: err.message });
         const ownedWindowClosed = err.code === 'WINDOW_NOT_FOUND' && ownedWindowAnchorId !== undefined;
@@ -2862,6 +2949,7 @@ export async function runDesktopAgentTask({
   return await finalizeResult({
     completed: false,
     blocked: 'none',
+    stopReason: 'max_steps_reached',
     answer: `Reached maxSteps (${maxSteps}) before verifying completion.`,
     steps: stepCount,
     actions: actionLog,

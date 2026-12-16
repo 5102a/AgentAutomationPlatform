@@ -20,6 +20,8 @@ export function createEphemeralTabPool({
   onChange,
 } = {}) {
   const entries = new Map();
+  // Keep only a bounded, short-lived proof of origin, never the tab/transport.
+  const retired = new Map();
   let closed = false;
   let registerLock = Promise.resolve();
 
@@ -37,7 +39,7 @@ export function createEphemeralTabPool({
 
   const isSessionTransportDead = session => {
     try {
-      return Boolean(session?.isTransportClosed?.());
+      return Boolean(session?.isTransportClosed?.() || session?.page?.isClosed?.());
     } catch {
       return true;
     }
@@ -86,6 +88,13 @@ export function createEphemeralTabPool({
     if (!entry) return { status: 'already_closed', reason };
     clearTimer(entry);
     entries.delete(sessionId);
+    if (!closed && entry.recoveryUrl && !entry.busy && ['idle_timeout', 'transport_closed'].includes(reason)) {
+      if (retired.size >= maxSessions) retired.delete(retired.keys().next().value);
+      retired.set(sessionId, {
+        reason, startUrl: entry.recoveryUrl, provider: entry.selected.name,
+        profileDirectoryName: entry.selected.profileDirectoryName, until: Date.now() + DEFAULT_IDLE_TTL_MS,
+      });
+    }
     notifyChange();
     try {
       const cleanup = await entry.session.finish(false);
@@ -93,6 +102,16 @@ export function createEphemeralTabPool({
     } catch {
       return { status: 'unverified', reason };
     }
+  };
+
+  const currentEntry = sessionId => {
+    const entry = entries.get(sessionId);
+    if (!entry || entry.busy) return entry;
+    const reason = Date.now() >= entry.expiresAt ? 'idle_timeout'
+      : isSessionTransportDead(entry.session) ? 'transport_closed' : null;
+    if (!reason) return entry;
+    void evictEntry(sessionId, reason);
+    return null;
   };
 
   const armIdleTimer = (sessionId, entry, ttlMs) => {
@@ -134,10 +153,18 @@ export function createEphemeralTabPool({
 
     getActiveSummary,
 
+    takeRecovery(sessionId, { startUrl, provider, readOnly }) {
+      currentEntry(sessionId);
+      const proof = retired.get(sessionId);
+      if (!proof || closed || !readOnly || !startUrl || startUrl !== proof.startUrl
+        || (provider && provider !== proof.provider) || Date.now() >= proof.until) return null;
+      retired.delete(sessionId);
+      return proof;
+    },
+
     peek(sessionId) {
-      const entry = entries.get(sessionId);
+      const entry = currentEntry(sessionId);
       if (!entry) return null;
-      if (isSessionTransportDead(entry.session)) return null;
       let url = '';
       try {
         url = entry.session?.page?.url?.() || '';
@@ -149,13 +176,15 @@ export function createEphemeralTabPool({
         selected: entry.selected,
         shieldMode: entry.shieldMode ?? null,
         busy: entry.busy,
+        health: entry.busy ? 'busy' : 'ready',
+        remainingTtlMs: entry.busy ? null : Math.max(0, entry.expiresAt - Date.now()),
         idleTtlMs: entry.idleTtlMs,
         expiresAt: entry.expiresAt,
         url,
       };
     },
 
-    async register({ session, selected, ttlMs, shieldMode = null }) {
+    async register({ session, selected, ttlMs, shieldMode = null, recoveryUrl }) {
       const task = registerLock.then(async () => {
         if (closed) {
           await session?.finish?.(false).catch(() => {});
@@ -180,6 +209,8 @@ export function createEphemeralTabPool({
           session,
           selected,
           shieldMode: shieldMode ?? null,
+          recoveryUrl: !shieldMode && !session.attachedTab && selected?.name && selected.profileDirectoryName
+            ? recoveryUrl : undefined,
           busy: false,
           createdAt: Date.now(),
           lastUsedAt: Date.now(),
@@ -196,23 +227,16 @@ export function createEphemeralTabPool({
       return await task;
     },
 
-    checkout(sessionId) {
-      const entry = entries.get(sessionId);
+    checkout(sessionId, { readOnly = false, provider, startUrl } = {}) {
+      const entry = currentEntry(sessionId);
       if (!entry) {
         throw Object.assign(
           new Error(`TAB_SESSION_EXPIRED: Session "${sessionId}" does not exist or was auto-reclaimed after idle timeout. Call browser_task or browser_extract with startUrl and keepSession=true (or custom sessionTtlMs) to open a fresh tab.`),
           { code: 'TAB_SESSION_EXPIRED' },
         );
       }
-      if (isSessionTransportDead(entry.session)) {
-        clearTimer(entry);
-        entries.delete(sessionId);
-        notifyChange();
-        void entry.session?.finish?.(false).catch(() => {});
-        throw Object.assign(
-          new Error(`TAB_SESSION_EXPIRED: Session "${sessionId}" transport is closed and was evicted. Open a fresh tab session.`),
-          { code: 'TAB_SESSION_EXPIRED' },
-        );
+      if (provider && provider !== entry.selected?.name) {
+        throw Object.assign(new Error('The requested provider does not own this session.'), { code: 'SESSION_REUSE_OPTION_CONFLICT' });
       }
       if (entry.busy) {
         throw Object.assign(
@@ -221,6 +245,7 @@ export function createEphemeralTabPool({
         );
       }
       clearTimer(entry);
+      if (!readOnly || (startUrl && startUrl !== entry.recoveryUrl)) entry.recoveryUrl = undefined;
       entry.busy = true;
       entry.lastUsedAt = Date.now();
       notifyChange();
@@ -252,6 +277,7 @@ export function createEphemeralTabPool({
 
     async closeAll() {
       closed = true;
+      retired.clear();
       const ids = [...entries.keys()];
       await Promise.all(ids.map(id => evictEntry(id, 'shutdown')));
       notifyChange();

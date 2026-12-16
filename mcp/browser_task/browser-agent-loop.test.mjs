@@ -921,3 +921,33 @@ test('runInProcessBrowserAgent switches to resolveEscalationTarget after consecu
   assert.equal(seenCalls[2].url, '/strong/v1/messages');
   assert.equal(seenCalls[2].toolsCount, 2);
 });
+
+test('browser keeps the proven compatible parameter set within a task after opaque HTTP 400', async t => {
+  const mcpServer = new McpServer({ name: 'test-fallback', version: '1' });
+  mcpServer.registerTool('snapshot', { inputSchema: {} }, async () => ({ content: [] }));
+  const attempts = [];
+  let accepted = 0;
+  const gateway = createServer(async (req, res) => {
+    const body = JSON.parse(await new Response(req).text());
+    attempts.push(Boolean(body.thinking));
+    res.setHeader('content-type', 'application/json');
+    if (body.thinking) {
+      res.statusCode = 400;
+      return res.end(JSON.stringify({ error: { message: 'Unsupported parameter' } }));
+    }
+    const text = ++accepted === 1 ? 'Reading done.' : '{"completed":true,"answer":"ok"}';
+    res.end(JSON.stringify({ model: 'm', content: [{ type: 'text', text }], stop_reason: 'end_turn' }));
+  });
+  gateway.listen(0, '127.0.0.1');
+  await once(gateway, 'listening');
+  t.after(() => gateway.close());
+  const result = await runInProcessBrowserAgent({
+    mcpServer, gatewayUrl: 'http://127.0.0.1:' + gateway.address().port + '/v1/messages',
+    authToken: 'test', model: 'm', systemPrompt: 'test', initialPrompt: 'read',
+    maxTurns: 3, allowedTools: [], signal: AbortSignal.timeout(5000),
+  });
+  assert.deepEqual(attempts, [true, false, false]);
+  assert.equal(result.requests, attempts.length);
+  assert.equal(result.timings.durationsMs.length, attempts.length);
+  assert.equal(JSON.parse(result.result).answer, 'ok');
+});

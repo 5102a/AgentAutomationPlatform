@@ -28,6 +28,24 @@
 | `desktop_guide` | 无 | 屏幕高亮引导（零注入请人类亲手点击/输入敏感或受限步骤，支持 `show`/`clear`） |
 | `desktop_trace` | 无 | 传入 `traceId` 读取单次脱敏事件与耗时拆解；**省略 `traceId`** 从 `traces/index.jsonl` 列表回捞最近轨迹（支持 `tool` 与 `onlyFailed` 过滤） |
 
+### 桌面任务的完成证据
+
+`desktop_task` 在执行循环结束后，回执与轨迹索引都提供 `completionStatus`、`stopReason` 和 `effect`。旧字段 `completed` 仍兼容普通模型自报。需要确定性结果时检查以下证据。
+
+| completionStatus | 含义 |
+| --- | --- |
+| verified | 本地核验通过。verifiedBy 为 goal 时证明调用方要求的界面状态，batch 时证明批次断言的变化，annotation 时只证明标注图片已保存。 |
+| self_reported | 模型报告已完成，未独立验证。 |
+| partial | 已收到部分动作回执，整体目标未确认。 |
+| incomplete | 未完成，且没有派发写操作。 |
+| unknown | 已尝试派发，效果无法确认。 |
+
+可传 `verify: [{ "title": "Display", "text": "924" }]`（Hub 通过 advanced.verify）要求在初始目标窗口重新读取无障碍树。支持 1 至 8 项，每项的文本与可选标题均为非空字符串，少于 120 个 UTF-16 码元。有标题时按唯一标题核对值，省略时按唯一标题或值精确匹配。窗口或进程变更、敏感窗口、树被截断、仅视觉模式、匹配不唯一均无法通过。目标校验只证明当时的界面状态，无法证明动作次数或远端业务已生效。要求审批的任务（含宽松策略放行）和带审批票据的写任务必须提供校验条件，缺少时返回 VERIFICATION_REQUIRED。仅视觉模式传入校验条件时返回 VERIFICATION_UNAVAILABLE。这两种情形会在核销票据、登记操作和派发动作前拒绝。执行后未通过校验时返回 VERIFICATION_FAILED。
+
+自报写入、仅凭标注确认的其他写入和中断后的未确认写入均为 `effect=unknown`，先核对目标，禁止盲重试。重复使用相同 operationId 会要求对账。未派发写入为 not_dispatched。只有已派发且目标或批次的前后观测证明状态变化时才标记 applied。例如将显示值设为 7，从 0 变到 7 可标记 applied，原本就是 7 时只确认最终状态，效果仍为 unknown。
+
+模型主动结束但未完成返回 MODEL_INCOMPLETE。提醒后仍未调用 finish 返回 NO_FINISH_TOOL_CALL。只有实际耗尽预算且无法结束时返回 MAX_STEPS_REACHED。连续两次相同请求明确失败后，第三次在派发前以 NO_PROGRESS 停止。无障碍摘要未变或短暂采样未见变化时，只升级观察，避免截断方向键、绘图等操作。对应 stopReason 使用小写。可在 Windows、macOS 及 Linux 上用合成 Helper 与本地模拟网关复验，真实目标校验依赖桌面原生 Helper 和无障碍权限。
+
 ### macOS 桌面权限
 
 1. 在实际使用 AAP 的同一客户端运行 `aap_discover({ topic: "windows" })`，独立 Computer Use MCP 使用 `desktop_windows({})`。分别查看 `permissions.accessibilityTrusted` 和 `permissions.screenRecordingGranted`。这一步只做权限预检。

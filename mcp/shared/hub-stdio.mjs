@@ -10,6 +10,7 @@ import { resolveSharedGatewayConfig } from './gateway-auth.mjs';
 import { PROVIDER_NAME_RE, readProviderHeaderStore, summarizeHeaderStoreForMcp } from './header-profiles.mjs';
 import { normalizeRouteTemplate } from './recipe-compiler.mjs';
 import { buildGrantScopeSummary } from './state-kernel.mjs';
+import { listUnifiedTraces, VALID_TRACE_ID } from './trace-engine.mjs';
 
 export const HUB_PROTOCOL_VERSION = '2024-11-05';
 const MAX_CHILD_STDERR_BYTES = 8 * 1024;
@@ -281,7 +282,22 @@ export function createStdioMcpChild(entryPath, {
       entry.timer = setTimeout(onTimeout, Math.max(100, ms));
       entry.timer.unref?.();
     };
+    entry.cancel = reason => {
+      if (entry.cancelling) return;
+      entry.cancelling = true;
+      // Cancelled MCP handlers may suppress the response. Still accept a real cleanup receipt.
+      clearTimeout(entry.timer);
+      entry.timer = setTimeout(() => {
+        pending.delete(id);
+        if (progressToken !== undefined) pendingByProgressToken.delete(progressToken);
+        reject(Object.assign(new Error('Downstream did not acknowledge cancellation. Verify the target before repeating any write.'),
+          { code: 'TASK_CANCELLED', effect: 'unknown' }));
+      }, 1000);
+      entry.timer.unref?.();
+      sendRaw({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: id, reason } });
+    };
     entry.bumpOnProgress = () => {
+      if (entry.cancelling) return;
       const remainingCap = hardCapMs - (Date.now() - startedAt);
       if (remainingCap > 5_000) arm(Math.min(remainingCap, Math.max(60_000, timeoutMs)));
     };
@@ -314,8 +330,9 @@ export function createStdioMcpChild(entryPath, {
 
   return {
     getStderrTail: () => stderrTail,
-    async callTool(name, args, { meta, timeoutMs, onRequestId } = {}) {
+    async callTool(name, args, { meta, timeoutMs, onRequestId, signal } = {}) {
       await ready;
+      if (signal?.aborted) throw Object.assign(new Error('Cancelled before dispatch.'), { code: 'TASK_CANCELLED', effect: 'not_dispatched' });
       const params = {
         name,
         arguments: args,
@@ -326,7 +343,7 @@ export function createStdioMcpChild(entryPath, {
     },
     cancelRequest(requestId, reason = 'Cancelled by client') {
       if (requestId === undefined || requestId === null) return;
-      sendRaw({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId, reason } });
+      pending.get(requestId)?.cancel(reason);
     },
     async close() {
       rl.close();
@@ -716,7 +733,8 @@ export async function tryBrowserRecipeFastPath({
   // 若携带 browser_batch 不支持的 L2 高级参数（mock/lane/video/visual/guide 等），跳过快路径直走 L2
   if (hasUnsupportedBatchAdvancedParams(adv)) return null;
 
-  const fallbackToL2 = adv?.fallbackToL2 !== false;
+  // An approval binds the exact batch. Never transfer that grant to another executor.
+  const fallbackToL2 = adv?.fallbackToL2 !== false && !args.approvalId;
   const recipeParams = adv?.recipeParams && typeof adv.recipeParams === 'object' ? adv.recipeParams : {};
   let rec = null;
 
@@ -784,6 +802,11 @@ export async function tryBrowserRecipeFastPath({
     strippedLeadingGoto = true;
   }
 
+  // L1 binds operationId to a step fingerprint, L2 to the business goal. Choose a
+  // single owner before any reservation; never delete/rebind a row to force fallback.
+  const protectedBatch = (args.operationId || adv?.operation?.id) && !isBrowserStepsReadOnly(renderedSteps);
+  if (protectedBatch && fallbackToL2 && !(args.dryRun ?? adv?.dryRun)) return null;
+
   const effAttachTab = args.attachTab ?? adv?.attachTab;
   const effSessionId = args.sessionId ?? adv?.sessionId;
   const effKeepSession = args.keepSession ?? adv?.keepSession;
@@ -799,7 +822,7 @@ export async function tryBrowserRecipeFastPath({
     ...(adv?.lanePreset !== undefined ? { lanePreset: adv.lanePreset } : {}),
     ...(adv?.laneHeaders !== undefined ? { laneHeaders: adv.laneHeaders } : {}),
     ...(adv?.laneUrlPrefixes !== undefined ? { laneUrlPrefixes: adv.laneUrlPrefixes } : {}),
-    ...(extraAuth?.operationId || args.operationId ? { operationId: extraAuth?.operationId || args.operationId } : {}),
+    ...(extraAuth?.operationId || args.operationId || adv?.operation?.id ? { operationId: extraAuth?.operationId || args.operationId || adv.operation.id } : {}),
     ...(extraAuth?.approvalId || args.approvalId ? { approvalId: extraAuth?.approvalId || args.approvalId } : {}),
     ...(extraAuth?.wasDryRun ? { dryRun: false } : (args.dryRun ?? adv?.dryRun) !== undefined ? { dryRun: args.dryRun ?? adv?.dryRun } : {}),
     ...(adv?.humanize !== undefined ? { humanize: adv.humanize } : {}),
@@ -833,7 +856,7 @@ export async function tryBrowserRecipeFastPath({
       return { response: res };
     }
     const effect = sc?.effect ?? sc?.error?.effect ?? (isUncertainWrite ? 'unknown' : undefined);
-    const canFallback = fallbackToL2
+    const canFallback = fallbackToL2 && !protectedBatch
       && !isUncertainWrite
       && FALLBACK_ELIGIBLE_DRIFT_CODES.has(errCode)
       && effect === 'not_dispatched';
@@ -873,7 +896,7 @@ export async function tryBrowserRecipeFastPath({
     if (!check.ok) {
       const updated = kernel.recordRecipeOutcome(rec.name, false);
       const assertionEffect = sc?.effect ?? (isBrowserStepsReadOnly(renderedSteps) ? 'not_dispatched' : 'applied');
-      const canFallback = fallbackToL2 && !isUncertainWrite && assertionEffect === 'not_dispatched';
+      const canFallback = fallbackToL2 && !protectedBatch && !isUncertainWrite && assertionEffect === 'not_dispatched';
       await ctx.hubTrace?.record('recipe_fast_path_fallback', {
         recipe: rec.name,
         reason: 'RECIPE_ASSERTION_FAILED',
@@ -920,4 +943,58 @@ export async function tryBrowserRecipeFastPath({
     sources: Array.isArray(sc?.sources) && sc.sources.length > 0 ? sc.sources : [sc?.finalUrl || args.startUrl],
   };
   return { response: okJson(payload) };
+}
+
+export async function handleHubResumeTool({ args, kernel, env, okJson, errJson }) {
+  const { op, operationId, approvalId, decision, confirmedEffect } = args;
+  if (op === 'status') {
+    if (approvalId && !operationId) {
+      const apr = kernel.getApproval(approvalId);
+      return apr ? okJson({ ok: true, approval: apr }) : errJson('APPROVAL_NOT_FOUND', `Approval ${approvalId} not found.`);
+    }
+    if (!operationId && args.traceId !== undefined) {
+      const { traceId } = args;
+      if (typeof traceId !== 'string' || !VALID_TRACE_ID.test(traceId)) return errJson('INVALID_TRACE_ID', 'Invalid traceId.');
+      const matches = kernel.operationsForTrace(traceId);
+      if (traceId.startsWith('hub_')) {
+        // A cancelled RPC can lack a childTraceId in the Hub. The worker still records its parent.
+        for (const row of await listUnifiedTraces(env)) {
+          if (row.parentTraceId !== traceId) continue;
+          matches.push(...kernel.operationsForTrace(row.traceId));
+          if (matches.length > 1) break;
+        }
+      }
+      if (matches.length > 1) return errJson('AMBIGUOUS_OPERATION', 'Multiple operations matched. Supply the operationId.');
+      return matches.length ? okJson({ ok: true, operation: matches[0] })
+        : errJson('OPERATION_NOT_FOUND', 'No matching ledger entry found. Verify the target before retrying.');
+    }
+    if (!operationId) return errJson('MISSING_OPERATION_ID', 'operationId, traceId or approvalId is required for status.');
+    const record = kernel.getOperation(operationId);
+    return record ? okJson({ ok: true, operation: record }) : errJson('OPERATION_NOT_FOUND', `Operation ${operationId} not found.`);
+  }
+  if (op === 'reconcile_confirm') {
+    if (!operationId || !confirmedEffect) return errJson('INVALID_ARGS', 'operationId and confirmedEffect are required.');
+    if (confirmedEffect !== 'applied' && confirmedEffect !== 'not_dispatched') {
+      return errJson('INVALID_ARGS', `Invalid confirmedEffect "${confirmedEffect}". Must be "applied" or "not_dispatched".`);
+    }
+    if (kernel.getApprovalPolicyMode(env) === 'strict') {
+      return errJson(
+        'HUMAN_CHANNEL_REQUIRED',
+        `Reconciling operation "${operationId}" in strict approval policy mode requires human CLI confirmation ("aap recipe reconcile ${operationId} --effect ${confirmedEffect}") rather than agent self-confirmation.`,
+        { operationId, confirmedEffect },
+      );
+    }
+    try {
+      const updated = kernel.transitionOperation(operationId, { state: confirmedEffect, effect: confirmedEffect });
+      return okJson({ ok: true, operation: updated });
+    } catch (err) {
+      if (err?.code === 'OPERATION_NOT_FOUND') {
+        return errJson('OPERATION_NOT_FOUND', `Operation ${operationId} not found.`, { operationId });
+      }
+      throw err;
+    }
+  }
+  if (!approvalId || !decision) return errJson('INVALID_ARGS', 'approvalId and decision are required for decide.');
+  const res = kernel.decideApproval(approvalId, decision, { actor: 'agent', env });
+  return res.ok ? okJson(res) : errJson(res.code, res.message || `Failed to decide approval ${approvalId}.`, res);
 }

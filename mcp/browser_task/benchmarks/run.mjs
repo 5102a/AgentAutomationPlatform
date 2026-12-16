@@ -142,6 +142,40 @@ export function percentile(values, p = 95) {
   return sorted[idx];
 }
 
+// Attempt 1 is the first scheduled trial, not the first one to finish.
+// Time parallel retries by wall clock, never by adding overlapping durations.
+export function evaluateAttemptGate(results, baseline, config, policy = {}) {
+  const first = results.map(r => r.attempts?.[0]);
+  const reference = results.map(r => baseline.tasks?.[r.id]);
+  const reasons = [];
+  const mismatches = Object.keys(config).filter(key =>
+    baseline.config?.[key] !== undefined && baseline.config[key] !== config[key]);
+  if (mismatches.length) reasons.push('configuration:' + mismatches.join(','));
+  const validTime = value => Number.isFinite(value) && value >= 0;
+  const legacy = reference.some(r => !validTime(r?.firstAttemptMs) || !validTime(r?.endToEndMs))
+    || Object.keys(config).some(key => baseline.config?.[key] === undefined);
+  const firstAttemptRate = results.length ? first.filter(a => a?.ok).length / results.length : null;
+  const minFirstAttemptRate = policy.minFirstAttemptRate ?? 0.95;
+  if (firstAttemptRate === null || firstAttemptRate < minFirstAttemptRate) reasons.push('first_attempt_rate');
+  if (!results.length || first.some(a => !validTime(a?.elapsedMs)) || results.some(r => !validTime(r.endToEndMs))) {
+    reasons.push('missing_timing');
+  }
+  const firstAttemptP95Ms = percentile(first.map(a => a?.elapsedMs).filter(validTime));
+  const endToEndP95Ms = percentile(results.map(r => r.endToEndMs).filter(validTime));
+  const referenceFirst = reference.map(r => r?.firstAttemptMs ?? r?.bestElapsedMs);
+  const referenceTotal = reference.map(r => r?.endToEndMs);
+  const checkTail = (label, elapsedMs, times) => {
+    const bestElapsedMs = percentile(times);
+    if (!evaluateEfficiency({ ok: true, elapsedMs }, { bestElapsedMs }, policy).withinFloor) reasons.push(label);
+  };
+  if (!reference.length || !referenceFirst.every(validTime)) reasons.push('missing_baseline');
+  else if (!mismatches.length) {
+    checkTail('first_attempt_p95', firstAttemptP95Ms, referenceFirst);
+    if (referenceTotal.every(validTime)) checkTail('end_to_end_p95', endToEndP95Ms, referenceTotal);
+  }
+  return { passed: reasons.length === 0, reasons, legacy, minFirstAttemptRate, firstAttemptRate, firstAttemptP95Ms, endToEndP95Ms };
+}
+
 function createSemaphore(limit) {
   if (!limit || limit <= 0) return async fn => fn();
   let active = 0;
@@ -388,6 +422,7 @@ async function runSingleAttempt(executor, task, fixtureServer, opts, baselineEnt
     const eff = evaluateEfficiency({ ok, elapsedMs }, baselineEntry, efficiencyPolicy);
     return {
       attempt: attemptIndex + 1,
+      startedAt: t0,
       ok,
       elapsedMs,
       model: sc.model ?? candidate?.model ?? null,
@@ -414,6 +449,7 @@ async function runSingleAttempt(executor, task, fixtureServer, opts, baselineEnt
   } catch (err) {
     return {
       attempt: attemptIndex + 1,
+      startedAt: t0,
       ok: false,
       elapsedMs: Date.now() - t0,
       model: candidate?.model ?? null,
@@ -492,6 +528,7 @@ async function runTaskPassK(executor, task, fixtureServer, opts, baselineEntry, 
     }
   }
 
+  const endToEndMs = Date.now() - Math.min(...attempts.map(a => a.startedAt));
   const passedAttempts = attempts.filter(a => a.ok);
   const qualifiedAttempts = attempts.filter(a => a.qualified);
   const passedCount = passedAttempts.length;
@@ -544,6 +581,7 @@ async function runTaskPassK(executor, task, fixtureServer, opts, baselineEntry, 
     passK: `${passedCount}/${attempts.length} (need ${opts.minPasses})`,
     qualifiedK: `${qualifiedCount}/${attempts.length}`,
     elapsedMs: repElapsedMs,
+    endToEndMs,
     modelRequests: repModelRequests,
     usage: totalUsage.input_tokens > 0 || totalUsage.output_tokens > 0 ? totalUsage : null,
     ...(totalCostUsd !== null ? { costUsd: totalCostUsd } : {}),
@@ -554,6 +592,7 @@ async function runTaskPassK(executor, task, fixtureServer, opts, baselineEntry, 
       attempt: a.attempt,
       ok: a.ok,
       elapsedMs: a.elapsedMs,
+      modelRequests: a.modelRequests,
       ratio: a.efficiency?.ratio ?? null,
       qualified: a.qualified,
       ...(a.usage ? { usage: a.usage } : {}),
@@ -893,17 +932,23 @@ if (isCli) {
         ])
       );
 
+      const experimentConfig = {
+        model: candidate.model ?? null,
+        thinking: process.env.AAP_THINKING_EFFORT?.trim() || gatewayCfg.thinking || 'disabled',
+        visualFidelity: candidate.visualFidelity ?? opts.visualFidelity ?? 'standard',
+        session: opts.session,
+        concurrency: effectiveConcurrency,
+        heavyConcurrency: effectiveHeavyConcurrency,
+        passK: `${opts.minPasses}/${opts.attempts}`,
+        earlyStop: opts.earlyStop,
+      };
+      const attemptGate = evaluateAttemptGate(results, baseline, experimentConfig, registry.efficiencyPolicy);
       const summary = {
         candidate: candidate.name,
         driver: candidate.driver,
         ...(candidate.model ? { model: candidate.model } : {}),
-        experimentConfig: {
-          thinking: process.env.AAP_THINKING_EFFORT?.trim() || gatewayCfg.thinking || 'disabled',
-          visualFidelity: candidate.visualFidelity ?? opts.visualFidelity ?? 'standard',
-          session: opts.session,
-          concurrency: effectiveConcurrency,
-          heavyConcurrency: effectiveHeavyConcurrency,
-        },
+        experimentConfig,
+        attemptGate: { ...attemptGate, enforced: opts.checkBaseline },
         passed,
         firstAttemptPassed,
         total: results.length,
@@ -933,14 +978,10 @@ if (isCli) {
 
       // 单候选默认模式保留原有 baseline.json 更新语义
       if (candidates.length === 1) {
-        const floorPassed = !opts.checkBaseline || avgEfficiency >= (registry.efficiencyPolicy?.minEfficiencyRatio ?? 0.8);
-        if (opts.resetBaseline && passed === results.length) {
+        const floorPassed = !opts.checkBaseline || (attemptGate.passed && avgEfficiency >= summary.minEfficiencyFloor);
+        if (opts.resetBaseline && results.length > 0 && passed === results.length && floorPassed) {
           baseline.config = {
-            concurrency: effectiveConcurrency,
-            heavyConcurrency: effectiveHeavyConcurrency,
-            activeProviders,
-            passK: `${opts.minPasses}/${opts.attempts}`,
-            session: opts.session,
+            ...experimentConfig, activeProviders,
             updatedAt: new Date().toISOString(),
           };
           baseline.tasks = {};
@@ -948,6 +989,8 @@ if (isCli) {
             baseline.tasks[r.id] = {
               bestElapsedMs: r.elapsedMs,
               lastElapsedMs: r.elapsedMs,
+              firstAttemptMs: r.attempts[0].elapsedMs,
+              endToEndMs: r.endToEndMs,
               bestModelRequests: r.modelRequests ?? null,
               updatedAt: new Date().toISOString(),
             };
@@ -969,13 +1012,9 @@ if (isCli) {
             },
           ].slice(-30);
           await writeFile(BASELINE_FILE, JSON.stringify(baseline, null, 2) + '\n', 'utf8');
-        } else if (opts.updateBaseline && passed === results.length && floorPassed) {
+        } else if (opts.updateBaseline && results.length > 0 && passed === results.length && floorPassed) {
           baseline.config = {
-            concurrency: effectiveConcurrency,
-            heavyConcurrency: effectiveHeavyConcurrency,
-            activeProviders,
-            passK: `${opts.minPasses}/${opts.attempts}`,
-            session: opts.session,
+            ...experimentConfig, activeProviders,
             updatedAt: new Date().toISOString(),
           };
           for (const r of results) {
@@ -983,6 +1022,8 @@ if (isCli) {
             baseline.tasks[r.id] = {
               bestElapsedMs: prev ? Math.min(prev.bestElapsedMs, r.elapsedMs) : r.elapsedMs,
               lastElapsedMs: r.elapsedMs,
+              firstAttemptMs: r.attempts[0].elapsedMs,
+              endToEndMs: r.endToEndMs,
               bestModelRequests: prev && prev.bestModelRequests && r.modelRequests
                 ? Math.min(prev.bestModelRequests, r.modelRequests)
                 : (r.modelRequests ?? prev?.bestModelRequests ?? null),
@@ -1077,11 +1118,11 @@ if (isCli) {
   if (candidateRuns.length === 1) {
     const only = candidateRuns[0].summary;
     console.log(JSON.stringify({ summary: only, awards }, null, 2));
-    const failedGate = only.passed !== only.total || (opts.checkBaseline && only.avgEfficiency < (registry.efficiencyPolicy?.minEfficiencyRatio ?? 0.8));
+    const failedGate = only.passed !== only.total || (opts.checkBaseline && (!only.attemptGate.passed || only.avgEfficiency < only.minEfficiencyFloor));
     process.exit(failedGate ? 1 : 0);
   } else {
     console.log(JSON.stringify({ awards, leaderboard, summaries: candidateRuns.map(r => r.summary) }, null, 2));
-    const allPassed = candidateRuns.every(r => r.summary.passed === r.summary.total && r.scorecard.gates.passed);
+    const allPassed = candidateRuns.every(r => r.summary.passed === r.summary.total && r.scorecard.gates.passed && (!opts.checkBaseline || (r.summary.attemptGate.passed && r.summary.avgEfficiency >= r.summary.minEfficiencyFloor)));
     process.exit(allPassed ? 0 : 1);
   }
 }

@@ -620,3 +620,28 @@ test('trace-to-eval redacts PII/secrets/domains, classifies archetypes, and gene
   assert.equal(regCheck.ok, true, `generated task invalid: ${regCheck.errors.join('; ')}`);
   assert.match(scaffold.fixtureHtml, /type="password"/);
 });
+
+test('first-attempt gate catches hidden retries, slow first attempts and incompatible baselines', async () => {
+  const { evaluateAttemptGate } = await import('./benchmarks/run.mjs');
+  const task = (ok, elapsedMs = 100) => ({
+    id: 'demo', ok: true, endToEndMs: elapsedMs + 150,
+    attempts: [{ ok, elapsedMs }, { ok: true, elapsedMs: 100 }, { ok: true, elapsedMs: 100 }],
+  });
+  const config = { model: 'm', session: 'isolated', concurrency: 1 };
+  const baseline = { config, tasks: { demo: { bestElapsedMs: 100, firstAttemptMs: 100, endToEndMs: 250 } } };
+  const evaluate = item => evaluateAttemptGate([item], baseline, config);
+  assert.equal(evaluate(task(true)).passed, true);
+  const retry = evaluate(task(false, 5000));
+  assert.equal(retry.passed, false);
+  assert.equal(retry.firstAttemptRate, 0);
+  assert.equal(retry.firstAttemptP95Ms, 5000);
+  assert.equal(retry.endToEndP95Ms, 5150);
+  assert.equal(evaluate(task(true, 5000)).passed, false);
+  assert.equal(evaluate({ ...task(true), endToEndMs: 8000 }).passed, false);
+  assert.equal(evaluateAttemptGate([task(true)], baseline, { ...config, model: 'other' }).passed, false);
+  assert.equal(evaluateAttemptGate([], baseline, config).passed, false);
+  assert.equal(evaluateAttemptGate([task(true)], { tasks: {} }, config).passed, false);
+  const legacy = evaluateAttemptGate([task(true)], { tasks: { demo: { bestElapsedMs: 100 } } }, config);
+  assert.equal(legacy.passed, true);
+  assert.equal(legacy.legacy, true);
+});

@@ -159,7 +159,7 @@ test('AAP Browser Use anonymous browser MCP end to end', { timeout: 240_000 }, a
     for (const [i, name] of ['lane-serial', 'lane-parallel', 'lane-default'].entries()) {
       const result = checkSuccess(results[i], name);
       assert.equal(result.answer, 184);
-      assert.equal(result.tabCleanup.status, 'closed');
+      assert.equal(result.tabCleanup.status, 'closed', name + ' did not return a close receipt');
       const { events } = fixture.route(name);
       for (const action of ['entry', 'redirect', 'frame', 'resource', 'worker-script', 'worker-fetch']) {
         assert.ok(events.some(event => event.action === action), name + ' missing request: ' + action);
@@ -176,7 +176,7 @@ test('AAP Browser Use anonymous browser MCP end to end', { timeout: 240_000 }, a
     ]) {
       const result = checkSuccess(await task(name + '/', 'Read the threshold after the Service Worker activates.', options), name);
       assert.equal(result.answer, 184);
-      assert.equal(result.tabCleanup.status, 'closed');
+      assert.equal(result.tabCleanup.status, 'closed', name + ' did not return a close receipt');
       const { events } = fixture.route(name);
       await waitFor(() => events.some(event => event.action === 'activated'), 'The page did not report Service Worker activation.');
       assert.deepEqual(events.map(event => event.action), ['entry', 'sw.js', 'probe', 'activated']);
@@ -278,7 +278,16 @@ test('AAP Browser Use anonymous browser MCP end to end', { timeout: 240_000 }, a
       (await trace(result.structuredContent.traceId)).some(event => event.event === 'request_finished'), 'Browser cleanup did not finish.')));
     await client.close();
     await connect();
-    const [applied, retried] = (await Promise.all(names.map(submit))).map((result, i) => checkSuccess(result, names[i]));
+    const receipts = await Promise.all(names.map(submit));
+    for (const [i, result] of receipts.entries()) {
+      if (result.isError) {
+        const events = await trace(result.structuredContent.traceId);
+        t.diagnostic(JSON.stringify({ route: names[i], events: fixture.route(names[i]).events,
+          failures: events.filter(ev => ev.error || ev.ok === false || ev.event === 'tool_interrupted')
+            .map(({ event, error, detail }) => ({ event, error, detail })) }));
+      }
+    }
+    const [applied, retried] = receipts.map((result, i) => checkSuccess(result, names[i]));
     assert.equal(applied.effect, 'applied');
     assert.equal(retried.effect, 'applied');
     assert.deepEqual(fixture.route('lost-applied').events, ['POST commit', 'GET status']);

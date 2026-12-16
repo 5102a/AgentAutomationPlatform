@@ -288,6 +288,7 @@ export function registerDirectBrowserTools({
     writeLeaseOrigin = null,
     shieldMode = null,
     requiresUnshieldedWrites = false,
+    readOnly = false,
     traceStartFields = {},
     extraSignal,
     extraMeta,
@@ -318,7 +319,18 @@ export function registerDirectBrowserTools({
           { code: 'INVALID_EXECUTION_SCOPE' },
         );
       }
+      const safeRead = readOnly && !normalizedAttachTab && !clearOriginStorage && !shieldMode
+        && !mockRoutes && !lanePreset && !laneHeaders && !laneUrlPrefixes && !dialogPolicy;
+      const recovery = activeSessionId && safeRead
+        ? tabPool.takeRecovery(activeSessionId, { startUrl: targetUrl, provider, readOnly: true })
+        : null;
+      if (recovery) {
+        provider = recovery.provider;
+        activeSessionId = null;
+      }
+      const sessionRecovery = recovery && { previousSessionId: incomingSessionId, reason: recovery.reason };
       await trace?.record('task_started', {
+        ...(sessionRecovery && { sessionRecovery }),
         tool: toolName,
         ...(targetUrl ? { url: safeTraceUrl(targetUrl) } : {}),
         ...(activeSessionId ? { sessionId: activeSessionId, sessionReused: true } : {}),
@@ -343,7 +355,7 @@ export function registerDirectBrowserTools({
             { code: 'SESSION_REUSE_OPTION_CONFLICT' },
           );
         }
-        const checked = tabPool.checkout(activeSessionId);
+        const checked = tabPool.checkout(activeSessionId, { provider, readOnly: safeRead, startUrl: targetUrl });
         checkedOutFromPool = true;
         if (requiresUnshieldedWrites && (checked.shieldMode === 'readonly' || checked.shieldMode === 'dryrun' || checked.shieldMode === 'authorized_write_gate')) {
           checkedOutFromPool = false;
@@ -496,6 +508,9 @@ export function registerDirectBrowserTools({
           cachedProviderProbe,
         );
         selected = choice.session;
+        if (recovery && (selected?.name !== recovery.provider || selected.profileDirectoryName !== recovery.profileDirectoryName)) {
+          throw Object.assign(new Error('Recovery requires the original Chrome profile.'), { code: 'SESSION_REUSE_OPTION_CONFLICT' });
+        }
         if (!selected || selected.transport !== 'stagehand-native') {
           throw new Error(`${toolName} requires a paired stagehand-native Chrome profile.`);
         }
@@ -594,7 +609,7 @@ export function registerDirectBrowserTools({
           return await tabPool.release(activeSessionId, { close: true });
         }
         if (keepSession && !keepOpen && !forceClose) {
-          const reg = await tabPool.register({ session: s, selected, ttlMs: sessionTtlMs, shieldMode });
+          const reg = await tabPool.register({ session: s, selected, ttlMs: sessionTtlMs, shieldMode, recoveryUrl: safeRead ? targetUrl : undefined });
           activeSessionId = reg.sessionId;
           return { status: 'kept_alive', sessionId: reg.sessionId, idleTtlMs: reg.idleTtlMs, expiresAt: reg.expiresAt };
         }
@@ -606,7 +621,8 @@ export function registerDirectBrowserTools({
         selected,
         effectiveUrl,
         attachedTab: attachedTabInfo,
-        sessionReused: Boolean(incomingSessionId),
+        sessionReused: checkedOutFromPool,
+        sessionRecovery,
         getSessionId: () => activeSessionId,
         markBatchDispatched: () => { batchDispatched = true; },
         trace,
@@ -689,6 +705,7 @@ export function registerDirectBrowserTools({
           ...(Array.isArray(error?.candidates) ? { candidates: error.candidates } : {}),
           ...(retainedSessionId ? {
             sessionId: retainedSessionId,
+            sessionHealth: 'ready',
             ...(tabCleanup?.idleTtlMs ? { sessionTtlMs: tabCleanup.idleTtlMs } : {}),
             ...(tabCleanup?.expiresAt ? { sessionExpiresAt: new Date(tabCleanup.expiresAt).toISOString() } : {}),
           } : {}),
@@ -980,6 +997,7 @@ export function registerDirectBrowserTools({
       laneHeaders,
       laneUrlPrefixes,
       mockRoutes: effectiveMockRoutes,
+      readOnly: true,
       shieldMode: shieldEnabled ? 'readonly' : (Array.isArray(mockRoutes) && mockRoutes.length > 0 ? 'mock' : null),
       viewport,
       colorScheme,
@@ -1002,7 +1020,7 @@ export function registerDirectBrowserTools({
         ...(viewport && { viewport }),
         ...(colorScheme && { colorScheme }),
       },
-      execute: async ({ session, selected, attachedTab, sessionReused, getSessionId, trace, traceCtx, started, nativeConnectMs, gotoMs, waitMs, closeSession }) => {
+      execute: async ({ session, selected, attachedTab, sessionReused, sessionRecovery, getSessionId, trace, traceCtx, started, nativeConnectMs, gotoMs, waitMs, closeSession }) => {
         assertAllowedPage(session.page.url());
         const tEval = performance.now();
         const extracted = await session.page.evaluate(({ entries: selList, limit, frameSel, pierce }) => {
@@ -1190,16 +1208,18 @@ export function registerDirectBrowserTools({
             ...(diagnosticsCounts && { diagnosticsCounts }),
           }).catch(() => {});
         }
-        const retainedId = effectiveKeepSession ? getSessionId() : null;
+        const retainedId = tabCleanup?.status === 'kept_alive' ? getSessionId() : null;
         const effectiveAccessGate = pageTelemetry?.accessGate || extracted.accessGate;
         const output = {
           ...(trace && { traceId: trace.id }),
           ...(retainedId ? {
             sessionId: retainedId,
+            sessionHealth: 'ready',
             sessionTtlMs: tabCleanup?.idleTtlMs ?? DEFAULT_IDLE_TTL_MS,
             ...(tabCleanup?.expiresAt ? { sessionExpiresAt: new Date(tabCleanup.expiresAt).toISOString() } : {}),
           } : {}),
           ...(sessionReused ? { sessionReused: true } : {}),
+          ...(sessionRecovery && { sessionRecovery }),
           ...(attachedTab ? { attachedTab } : {}),
           provider: selected.name,
           ...extracted,
@@ -1439,6 +1459,8 @@ export function registerDirectBrowserTools({
       ...(foreground ? { foreground: true } : {}),
       ...(effectiveShieldRoutes ? { mockRoutes: effectiveShieldRoutes } : {}),
       shieldMode: dryRun ? 'dryrun' : (hasWriteGate ? 'authorized_write_gate' : null),
+      readOnly: !operationId && !approvalId && !dryRun && !keepOpen && !recordVideo
+        && steps.every(step => ['read', 'extract', 'wait'].includes(step.op)),
       requiresUnshieldedWrites: hasMutatingSteps && !dryRun && !hasWriteGate,
       ...(hasMutatingSteps && !dryRun ? { writeLeaseOrigin: startRoute } : {}),
       timeoutMs: effectiveBatchTimeoutMs,
@@ -1452,7 +1474,7 @@ export function registerDirectBrowserTools({
         ...(resolvedHumanize ? { humanizePreset: resolvedHumanize.preset } : {}),
         ...(resolvedRecordVideo ? { recordVideo: true } : {}),
       },
-      execute: async ({ session, selected, effectiveUrl, attachedTab, sessionReused, getSessionId, markBatchDispatched, trace, traceCtx, started, leaseWaitedMs, nativeConnectMs, gotoMs, closeSession, signal }) => {
+      execute: async ({ session, selected, effectiveUrl, attachedTab, sessionReused, sessionRecovery, getSessionId, markBatchDispatched, trace, traceCtx, started, leaseWaitedMs, nativeConnectMs, gotoMs, closeSession, signal }) => {
         const runStartUrl = effectiveUrl || session.page.url();
         assertAllowedPage(runStartUrl);
         const cleanStart = sanitizeReplayUrl(runStartUrl);
@@ -1696,15 +1718,17 @@ export function registerDirectBrowserTools({
         };
         await trace?.record('task_completed', { ...entry, timings, tabCleanup: tabCleanup?.status }).catch(() => {});
         if (trace) await appendBrowserTraceIndex(recoveryRoot, { ...entry, ...traceCtx, traceId: trace.id, ok: true }).catch(() => {});
-        const retainedId = (!dryRun && !hasWriteGate && effectiveKeepSession) ? getSessionId() : null;
+        const retainedId = tabCleanup?.status === 'kept_alive' ? getSessionId() : null;
         const output = {
           ...(trace && { traceId: trace.id }),
           ...(retainedId ? {
             sessionId: retainedId,
+            sessionHealth: 'ready',
             sessionTtlMs: tabCleanup?.idleTtlMs ?? DEFAULT_IDLE_TTL_MS,
             ...(tabCleanup?.expiresAt ? { sessionExpiresAt: new Date(tabCleanup.expiresAt).toISOString() } : {}),
           } : {}),
           ...(sessionReused ? { sessionReused: true } : {}),
+          ...(sessionRecovery && { sessionRecovery }),
           ...(attachedTab ? { attachedTab } : {}),
           ...(operationId && hasMutatingSteps && !dryRun ? { operationId, effect: 'applied' } : {}),
           ...(dryRun ? { dryRun: true, interceptedRequests: [] } : {}),
@@ -1819,6 +1843,7 @@ export function registerDirectBrowserTools({
     return await withDirectPairedSession({
       toolName: 'browser_inspect',
       errorCode: 'BROWSER_INSPECT_FAILED',
+      readOnly: true,
       startUrl: targetUrl,
       attachTab,
       sessionId,
@@ -1848,7 +1873,7 @@ export function registerDirectBrowserTools({
         ...(viewport && { viewport }),
         ...(colorScheme && { colorScheme }),
       },
-      execute: async ({ session, selected, attachedTab, sessionReused, getSessionId, trace, traceCtx, started, nativeConnectMs, gotoMs, waitMs, closeSession, signal }) => {
+      execute: async ({ session, selected, attachedTab, sessionReused, sessionRecovery, getSessionId, trace, traceCtx, started, nativeConnectMs, gotoMs, waitMs, closeSession, signal }) => {
         const resolvedScreenshotDir = screenshotDir?.trim()
           ? (path.isAbsolute(screenshotDir.trim()) ? screenshotDir.trim() : (() => { throw new Error('screenshotDir must be an absolute path.'); })())
           : path.join(path.dirname(configFile), 'screenshots');
@@ -2077,15 +2102,17 @@ export function registerDirectBrowserTools({
           }).catch(() => {});
         }
 
-        const retainedId = effectiveKeepSession ? getSessionId() : null;
+        const retainedId = tabCleanup?.status === 'kept_alive' ? getSessionId() : null;
         const output = {
           ...(trace && { traceId: trace.id }),
           ...(retainedId ? {
             sessionId: retainedId,
+            sessionHealth: 'ready',
             sessionTtlMs: tabCleanup?.idleTtlMs ?? DEFAULT_IDLE_TTL_MS,
             ...(tabCleanup?.expiresAt ? { sessionExpiresAt: new Date(tabCleanup.expiresAt).toISOString() } : {}),
           } : {}),
           ...(sessionReused ? { sessionReused: true } : {}),
+          ...(sessionRecovery && { sessionRecovery }),
           ...(attachedTab ? { attachedTab } : {}),
           url: finalUrl,
           provider: selected.name,

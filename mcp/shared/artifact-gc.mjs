@@ -10,6 +10,7 @@ import {
   resolveHubTracesDir,
   resolveRuntimeTracesDir,
 } from './aap-paths.mjs';
+import { readTailJsonlEntries } from './trace-index.mjs';
 import { atomicWriteText } from './atomic-fs.mjs';
 import { acquireCrossProcessLease } from './cross-process-lease.mjs';
 
@@ -41,7 +42,7 @@ export function buildDefaultGcTargets({
       { dir: path.join(effectiveBrowserRoot, 'screenshots'), extensions: ['.png', '.jpg', '.jpeg'], maxAgeMs: 7 * 24 * 3600 * 1000, maxBytes: 300 * 1024 * 1024 },
       { dir: path.join(effectiveBrowserRoot, 'recordings'), prefixes: ['.frames-'], maxAgeMs: 6 * 3600 * 1000 },
       { dir: path.join(effectiveBrowserRoot, 'recordings'), extensions: ['.mp4', '.webm', '.html'], maxAgeMs: 14 * 24 * 3600 * 1000, maxBytes: 1024 * 1024 * 1024 },
-      { dir: effectiveBrowserTracesDir, extensions: ['.jsonl'], excludeNames: ['index.jsonl'], maxAgeMs: 14 * 24 * 3600 * 1000, maxFiles: 500, maxBytes: 200 * 1024 * 1024 },
+      { dir: effectiveBrowserTracesDir, extensions: ['.jsonl'], excludeNames: ['index.jsonl'], prioritizeFailures: true, maxAgeMs: 14 * 24 * 3600 * 1000, maxFiles: 500, maxBytes: 200 * 1024 * 1024 },
     );
   }
   if (effectiveComputerRoot) {
@@ -49,12 +50,12 @@ export function buildDefaultGcTargets({
       { dir: path.join(effectiveComputerRoot, 'screenshots'), extensions: ['.png', '.jpg', '.jpeg'], maxAgeMs: 7 * 24 * 3600 * 1000, maxBytes: 300 * 1024 * 1024 },
       { dir: path.join(effectiveComputerRoot, 'recordings'), prefixes: ['.frames-'], maxAgeMs: 6 * 3600 * 1000 },
       { dir: path.join(effectiveComputerRoot, 'recordings'), extensions: ['.mp4', '.webm', '.html'], maxAgeMs: 14 * 24 * 3600 * 1000, maxBytes: 1024 * 1024 * 1024 },
-      { dir: effectiveComputerTracesDir, extensions: ['.jsonl'], excludeNames: ['index.jsonl'], maxAgeMs: 14 * 24 * 3600 * 1000, maxFiles: 500, maxBytes: 200 * 1024 * 1024 },
+      { dir: effectiveComputerTracesDir, extensions: ['.jsonl'], excludeNames: ['index.jsonl'], prioritizeFailures: true, maxAgeMs: 14 * 24 * 3600 * 1000, maxFiles: 500, maxBytes: 200 * 1024 * 1024 },
     );
   }
   if (effectiveHubTracesDir) {
     targets.push(
-      { dir: effectiveHubTracesDir, extensions: ['.jsonl'], excludeNames: ['index.jsonl'], maxAgeMs: 14 * 24 * 3600 * 1000, maxFiles: 800, maxBytes: 150 * 1024 * 1024 },
+      { dir: effectiveHubTracesDir, extensions: ['.jsonl'], excludeNames: ['index.jsonl'], prioritizeFailures: true, maxAgeMs: 14 * 24 * 3600 * 1000, maxFiles: 800, maxBytes: 150 * 1024 * 1024 },
     );
   }
   if (effectiveRuntimeTracesDir) {
@@ -159,9 +160,23 @@ export async function pruneExpiredArtifacts({
       }
     }
 
-    // 2. 再按条目数和字节上限从最旧开始淘汰
+    // 2. TTL 为硬上限。容量不足时优先淘汰普通记录，同级仍按时间排序。
     let totalBytes = remaining.reduce((sum, item) => sum + item.bytes, 0);
     let keptCount = remaining.length;
+    if (target.prioritizeFailures && ((maxFiles && keptCount > maxFiles) || (maxBytes && totalBytes > maxBytes))) {
+      const index = path.join(dir, 'index.jsonl');
+      const info = await lstat(index).catch(() => null);
+      if (info?.isFile()) {
+        const { entries } = await readTailJsonlEntries(index, {
+          limit: 500, maxTailBytes: 4 * 1024 * 1024,
+          filter: row => row.ok !== true || row.status && row.status !== 'ok'
+            || row.completionStatus && row.completionStatus !== 'verified' || /unknown|pending/i.test(row.effect),
+        }).catch(() => ({ entries: [] }));
+        const priority = new Set(entries.map(row => row.traceId + '.jsonl'));
+        const rank = item => Number(priority.has(path.basename(item.fullPath)));
+        remaining.sort((a, b) => rank(a) - rank(b));
+      }
+    }
     for (const item of remaining) {
       if (deleted >= maxDelete) break;
       if (item.rmFailed) continue;

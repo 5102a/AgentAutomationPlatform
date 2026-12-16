@@ -44,6 +44,16 @@ export function computeDesktopActionFingerprint({ target = 'desktop', text = '',
   return computeActionFingerprint({ domain: 'desktop', target, text, steps, goal });
 }
 
+// Inspect the same policy rules without issuing or consuming a ticket.
+export function desktopGoalNeedsVerification(goal, env = process.env) {
+  const kernel = openStateKernel({ env });
+  try {
+    return ['require_approval', 'require_human_approval'].includes(kernel.evaluatePolicy('desktop', goal).action);
+  } finally {
+    kernel.close();
+  }
+}
+
 /**
  * 基于单文件 SQLite 状态内核（state/aap.db）执行桌面高危写操作策略评估与重入式审批核销（统一委托 state-kernel.evaluatePolicyGate）。
  */

@@ -181,6 +181,7 @@ export async function openBrowserOperation(
       ? () => rm(err.lockPath, { force: true }).catch(() => {})
       : undefined;
     return {
+      operationId,
       error: { ...failure, previousTraceId: err.owner?.meta?.traceId },
       reconcileInterrupted,
       clearStaleLease,
@@ -200,6 +201,7 @@ export async function openBrowserOperation(
     if (existing && existing.bindingHash && existing.bindingHash !== binding) {
       await close();
       return {
+        operationId,
         error: browserFailure(
           'OPERATION_ID_CONFLICT',
           'dispatch',
