@@ -9,7 +9,7 @@ import {
 import { guardBrowserTools } from './browser-task-guard.mjs';
 
 export function failedBrowserTask(error, traceId, fields = {}) {
-  const structuredContent = { ...fields, traceId, error };
+  const structuredContent = { ...fields, traceId, error, ...(fields.operationId && error.effect && { effect: error.effect }) };
   return { isError: true, structuredContent, content: [{ type: 'text', text: JSON.stringify(structuredContent) }] };
 }
 
@@ -56,10 +56,10 @@ export async function runBrowserTaskWithinDeadline(root, run, args, signal, budg
         const unknown = status.mayHaveEffect?.() ?? true;
         const canReconcile = Boolean(args.operation?.statusUrl);
         return unknown
-          ? browserFailure('RECONCILIATION_REQUIRED', 'reconcile', 'The deadline ended with a possibly dispatched operation. Cleanup is continuing.',
+          ? { ...browserFailure('RECONCILIATION_REQUIRED', 'reconcile', 'The deadline ended with a possibly dispatched operation. Cleanup is continuing.',
             canReconcile ? 'agent' : 'human', canReconcile
               ? 'Use the same operation ID to reconcile after cleanup releases the operation lease.'
-              : 'Inspect the original trace and verify the business record before repeating this operation.', 'unknown')
+              : 'Inspect the original trace and verify the business record before repeating this operation.', 'unknown'), reason: 'CLEANUP_NOT_CONFIRMED' }
           : isCallerCancel
             ? browserFailure('TASK_CANCELLED', 'browser', 'The browser task was cancelled by the caller before any write was dispatched.',
               'agent', 'Retry only if the caller still requires this task.')
@@ -68,7 +68,7 @@ export async function runBrowserTaskWithinDeadline(root, run, args, signal, budg
       };
       const finishCancelled = () => {
         resolve(failedBrowserTask(status.abortFailure(), status.traceId, {
-          ...(args.operation && { operationId: args.operation.id }),
+          ...(status.operationId && { operationId: status.operationId }),
           tabCleanup: { status: 'pending' }, budget,
         }));
       };
@@ -98,8 +98,9 @@ export async function runCheckedBrowserTask(root, run, args, signal, status = {}
   const statusUrl = operation?.statusUrl && URL.parse(operation.statusUrl)?.href;
   const statusHeaders = !laneUrlPrefixes || (statusUrl && laneUrlPrefixes.some(prefix => statusUrl.startsWith(prefix)))
     ? laneHeaders : undefined;
+  status.operationId = operation?.id;
   const fail = error => {
-    finalResult = failedBrowserTask(error, trace?.id, operation && { operationId: operation.id });
+    finalResult = failedBrowserTask(error, trace?.id, status.operationId && { operationId: status.operationId });
     return finalResult;
   };
   let trace;
@@ -198,6 +199,7 @@ export async function runCheckedBrowserTask(root, run, args, signal, status = {}
     ledger = (isUnlockedReadOnly || isDryRunPreview)
       ? { last: () => undefined, set: async () => {}, close: async () => {} }
       : await openBrowserOperation(root, args, trace, stateOptions);
+    status.operationId = ledger.operationId ?? operation?.id;
     const reconcile = async ({ allowRelease = true } = {}) => {
       if (!operation?.statusUrl) return { state: 'unknown', reason: 'AUTHORITATIVE_STATUS_REQUIRED' };
       const opStatus = await readOperationStatus(operation, signal, statusHeaders);
@@ -219,17 +221,17 @@ export async function runCheckedBrowserTask(root, run, args, signal, status = {}
         'unknown');
       const detail = {
         ...error,
-        ...(opStatus?.reason && { reason: opStatus.reason }),
+        reason: opStatus?.reason ?? (opStatus ? 'STATUS_UNKNOWN' : 'DISPATCH_UNCONFIRMED'),
         ...(cause && { cause }),
         previousTraceId: ledger.last()?.traceId,
       };
-      await trace.record('recovery_required', { code: detail.code, mode: detail.recovery.mode, reason: detail.reason, ...(cause?.code ? { causeCode: cause.code } : {}) }).catch(() => {});
+      await trace.record('recovery_required', { operationId: status.operationId, effect: detail.effect, code: detail.code, mode: detail.recovery.mode, reason: detail.reason, ...(cause?.code ? { causeCode: cause.code } : {}) }).catch(() => {});
       const { cause: _ignoredCause, ...restFields } = fields ?? {};
-      finalResult = failedBrowserTask(detail, trace.id, { ...restFields, operationId: operation?.id });
+      finalResult = failedBrowserTask(detail, trace.id, { ...restFields, operationId: status.operationId });
       return finalResult;
     };
     const reconciled = output => {
-      const structuredContent = { ...output?.structuredContent, traceId: trace.id, operationId: operation.id,
+      const structuredContent = { ...output?.structuredContent, traceId: trace.id, operationId: ledger.operationId,
         effect: 'applied', reconciled: true };
       structuredContent.answer ??= 'Authoritative status confirmed that the operation was applied.';
       finalResult = { structuredContent, content: [{ type: 'text', text: JSON.stringify(structuredContent) }, ...(output?.content.slice(1) ?? [])] };
@@ -247,7 +249,7 @@ export async function runCheckedBrowserTask(root, run, args, signal, status = {}
     const last = ledger.last();
     unresolvedPrior = ['dispatching', 'cleanup_unverified'].includes(last?.state);
     ledgerRead = true;
-    if (last?.state === 'applied' && operation) {
+    if (last?.state === 'applied') {
       await trace.record('replay_prevented', { state: 'applied', previousTraceId: last.traceId });
       return reconciled();
     }
@@ -380,6 +382,13 @@ export async function runCheckedBrowserTask(root, run, args, signal, status = {}
     }
     if (guard.uncertain() || (result.isError && guard.dispatched())) {
       const { tabCleanup, budget, downloadArtifacts } = result.structuredContent ?? {};
+      // A resumed operation already proved non-delivery before dispatch. If the
+      // new observation failed, check once more without unlocking or replaying.
+      if (last?.state === 'dispatching' && operation?.statusUrl && !signal.aborted
+        && tabCleanup?.status === 'closed' && originalError?.code === 'BROWSER_EXECUTION_FAILED') {
+        const proof = await reconcile({ allowRelease: false });
+        if (proof.state === 'applied') return reconciled();
+      }
       const cause = originalError && typeof originalError === 'object'
         ? {
             code: originalError.code,
@@ -415,7 +424,12 @@ export async function runCheckedBrowserTask(root, run, args, signal, status = {}
     }
     if (operation) return fail(browserFailure('OPERATION_NOT_DISPATCHED', 'dispatch', 'The requested business operation did not reach the browser action boundary.',
       'agent', 'Review the trace and use an alternate observed route to the same business target.'));
-    if (guard.dispatched()) await ledger.set('returned');
+    if (guard.dispatched()) {
+      await ledger.set('returned');
+      const structuredContent = { ...result.structuredContent, operationId: ledger.operationId };
+      finalResult = { ...result, structuredContent, content: [{ type: 'text', text: JSON.stringify(structuredContent) }, ...(result.content?.slice(1) ?? [])] };
+      return finalResult;
+    }
     return result;
   } catch (error) {
     // throwIfAborted() 原样抛出 signal.reason，其名称、错误码和消息都可能由调用方指定。
@@ -492,12 +506,16 @@ export async function runCheckedBrowserTask(root, run, args, signal, status = {}
         traceId: trace.id,
         ...traceMeta,
         tool: 'browser_task',
+        workflowGoal: args.goal,
         ok,
         ...(isApprovalBlocked ? { status: 'blocked', stopReason: 'approval_required' } : {}),
         elapsedMs,
         provider: args.provider ?? args.session ?? 'auto',
         url: safeTraceUrl(startUrl),
-        ...(operation?.id || sc?.operationId ? { operationId: operation?.id || sc?.operationId } : {}),
+        ...trace.executionMetrics,
+        ...(status.operationId || sc?.operationId ? { operationId: status.operationId || sc?.operationId } : {}),
+        ...(errObj?.reason && { reason: errObj.reason }),
+        ...(sc?.effect || errObj?.effect ? { effect: sc?.effect || errObj.effect } : {}),
         ...(summary ? {
           breakdownMs: summary.breakdownMs,
           tokens: summary.usage,

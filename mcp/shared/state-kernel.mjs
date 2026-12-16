@@ -629,6 +629,12 @@ export function openStateKernel({ dbPath = resolveStateDbPath(), env } = {}) {
     return row ? formatOp(row) : null;
   }
 
+  function operationsForTrace(traceId) {
+    if (!traceId) return [];
+    // Two hits suffice to reject ambiguous lookups. This query never changes ledger state.
+    return db.prepare('SELECT * FROM operations WHERE trace_id = ? LIMIT 2').all(traceId).map(formatOp);
+  }
+
   function formatOp(row) {
     return {
       operationId: row.operation_id,
@@ -1265,6 +1271,7 @@ export function openStateKernel({ dbPath = resolveStateDbPath(), env } = {}) {
     transitionOperation,
     upsertOperation,
     getOperation,
+    operationsForTrace,
     getApprovalPolicyMode,
     setApprovalPolicyMode,
     issueApproval,

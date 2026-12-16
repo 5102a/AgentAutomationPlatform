@@ -108,6 +108,7 @@ export async function connectStagehandNative(config) {
   let closed = false;
   const page = {
     url: () => currentUrl,
+    isClosed: () => currentUrl.endsWith('/lost') && tabSeq === 3 || currentUrl.endsWith('/lost-direct'),
     goto: async url => {
       gotoCount += 1;
       currentUrl = url;
@@ -115,7 +116,8 @@ export async function connectStagehandNative(config) {
     },
     waitForLoadState: async () => {},
     sendCDP: async () => ({}),
-    evaluate: async (fn) => {
+    evaluate: async (fn, args) => {
+      if (args?.step) return { status: 'missing' };
       if (typeof fn === 'string') {
         return { currentUrl, readyState: 'complete', hasMainContent: true };
       }
@@ -302,6 +304,31 @@ registerHooks({
     'server.mjs must emit notifications/aap/session_lease when supervised');
   assert.equal(leaseNotifications.at(-1)?.activeCount, 0,
     'final session_lease notification after closing all tabs must report activeCount=0');
+
+  const startUrl = 'https://studio.example.test/lost';
+  const read = { startUrl, mode: 'readonly', goal: '读取状态', keepSession: true };
+  const old = (await call(read)).structuredContent;
+  assert.ok(old.sessionId, JSON.stringify(old));
+  const sessionId = old.sessionId;
+  for (const unsafe of [{ mode: 'auto' }, { provider: 'other' }, { startUrl: undefined }]) {
+    const denied = await call({ ...read, sessionId, ...unsafe });
+    assert.equal(denied.structuredContent?.error?.code, 'TAB_SESSION_EXPIRED');
+  }
+  const fresh = (await call({ ...read, sessionId })).structuredContent;
+  assert.equal(fresh.sessionRecovery?.reason, 'transport_closed', JSON.stringify(fresh));
+  assert.notEqual(fresh.sessionId, sessionId);
+  assert.equal(fresh.sessionReused, undefined);
+  assert.equal((await call({ ...read, sessionId })).structuredContent.error.code, 'TAB_SESSION_EXPIRED');
+
+  const directUrl = 'https://studio.example.test/lost-direct';
+  const expired = (await call({ ...read, startUrl: directUrl })).structuredContent;
+  const batch = args => client.callTool({ name: 'browser_batch', arguments: args });
+  const direct = await batch({ sessionId: expired.sessionId, startUrl: directUrl, steps: [{ op: 'wait', ms: 50 }] });
+  assert.equal(direct.structuredContent?.sessionRecovery?.reason, 'transport_closed', JSON.stringify(direct));
+  const missing = await batch({ sessionId: fresh.sessionId, steps: [{ op: 'extract', selector: '#missing' }] });
+  assert.equal(missing.structuredContent?.code, 'BATCH_TARGET_MISSING', JSON.stringify(missing));
+  assert.equal(missing.structuredContent?.effect, 'not_dispatched');
+  assert.equal(missing.structuredContent?.completedSteps, 0);
 
   // 9) 其他互斥/必填参数校验
   const missingBoth = await call({ goal: '缺少 startUrl 和 sessionId' });

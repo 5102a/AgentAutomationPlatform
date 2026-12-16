@@ -52,7 +52,8 @@
 > 注：日常开发回归仍可用 `--pass-k 2/3`（带早停）提速省费；但正式横评必须使用 `--trials 3`，否则早停会破坏 `pass^3` 与无偏 `pass@1`。
 
 ### 4. 效率与成本观测轴（独立呈现，画帕累托前沿）
-- **耗时**：`medianElapsedMs`（P50）、`p95ElapsedMs`（P95）
+- **耗时**沿用 `medianElapsedMs` 和 `p95ElapsedMs`。另看 `summary.attemptGate`。首试按调度编号取第一个样本，失败计入首试 P95。每题 `endToEndMs` 从首次获得执行槽到全部尝试结束，含后续排队、失败和重试。并行尝试按墙钟计时，避免叠加重叠时间。
+- 开启 `--check-baseline` 后，首试成功率默认至少 95%（可在注册表 `efficiencyPolicy.minFirstAttemptRate` 设置），首试和端到端 P95 复用效率容差。未通过时命令失败且不更新基线。基线缺题或记录的模型、思考、会话、并发、视觉、早停、Pass@K 配置不一致时拒绝比较。旧基线标记 `legacy`，缺首试值时以历史代表耗时作参考，缺端到端值时只报告实测值。用独立受控运行建立新基线，勿覆盖不同任务集的结果。
 - **用量与成本**：`totalUsage`（`input / output / cache_read`）、可选 `totalCostUsd` / `costPerPassedTaskUsd`
 - **过程健康度**：平均模型轮次、工具调用报错率、工具分布 `toolDistribution`
 

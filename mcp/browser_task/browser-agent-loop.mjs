@@ -451,7 +451,6 @@ export async function runInProcessBrowserAgent({
         foldStride: 3,
       });
       const sendTurn = async (turnMaxTokens, upgraded = false) => {
-        modelRequests += 1;
         const started = performance.now();
         const invokeGateway = async (useCache, sendThinking) => {
           const cachedReq = activeProtocol === 'anthropic'
@@ -462,6 +461,8 @@ export async function runInProcessBrowserAgent({
                 enablePromptCache: useCache,
               })
             : { system: systemPrompt, tools: anthropicTools, messages: compacted };
+          modelRequests += 1;
+          const requestStart = performance.now();
           return await callModelMessages({
             url: activeGatewayUrl,
             authToken: activeAuthToken,
@@ -472,12 +473,13 @@ export async function runInProcessBrowserAgent({
             messages: cachedReq.messages,
             tools: cachedReq.tools,
             maxTokens: Math.max(turnMaxTokens, thinkingCfg.minMaxTokens),
-            ...(sendThinking ? { thinking: thinkingCfg.thinking } : {}),
+            // Undefined re-enables the client's default thinking block.
+            thinking: sendThinking ? thinkingCfg.thinking : null,
             ...(sendThinking && thinkingCfg.outputConfig ? { outputConfig: thinkingCfg.outputConfig } : {}),
             stream: true,
             signal,
             onProgress: () => onProgress?.(false),
-          });
+          }).finally(() => requestDurationsMs.push(Math.round(performance.now() - requestStart)));
         };
         let res;
         try {
@@ -495,17 +497,21 @@ export async function runInProcessBrowserAgent({
             } else if (disableThinkingSupported) {
               try {
                 res = await invokeGateway(promptCacheEnabled, false);
+                disableThinkingSupported = false;
               } catch (err2) {
                 const errMsg2 = String(err2?.message || '');
                 const nonParam400_2 = /context.?length|max.?tokens|too.?long|content.?filter|safety/i.test(errMsg2);
                 if (promptCacheEnabled && err2?.status === 400 && !nonParam400_2) {
                   res = await invokeGateway(false, false);
+                  promptCacheEnabled = false;
+                  disableThinkingSupported = false;
                 } else {
                   throw err2;
                 }
               }
             } else if (promptCacheEnabled) {
               res = await invokeGateway(false, false);
+              promptCacheEnabled = false;
             } else {
               throw err;
             }
@@ -515,7 +521,6 @@ export async function runInProcessBrowserAgent({
         }
         const { body } = res;
         const durationMs = Math.round(performance.now() - started);
-        requestDurationsMs.push(durationMs);
         if (typeof body.model === 'string' && body.model.trim()) {
           models.add(body.model.trim());
         }
@@ -764,6 +769,7 @@ export async function runInProcessBrowserAgent({
           const esc = await resolveEscalationTarget(signal).catch(() => null);
           if (esc?.model) {
             activeModel = esc.model;
+            disableThinkingSupported = true;
             activeGatewayUrl = esc.gatewayUrl || activeGatewayUrl;
             activeAuthToken = esc.authToken || activeAuthToken;
             activeProtocol = detectGatewayProtocol(activeGatewayUrl, esc.protocol || activeProtocol);

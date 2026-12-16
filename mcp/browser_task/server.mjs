@@ -487,7 +487,23 @@ async function runBrowserTaskRequest({ parallel, lanePreset, laneHeaders, laneUr
     }
     const peeked = tabPool.peek(incomingSessionId);
     if (!peeked) {
-      if (tabPool.has(incomingSessionId)) await tabPool.close(incomingSessionId).catch(() => {});
+      const recovery = tabPool.takeRecovery(incomingSessionId, {
+        startUrl: args.startUrl, provider: args.provider,
+        readOnly: args.mode === 'readonly' && !args.operation && !args.approvalId && !parallel
+          && !args.keepOpen && !args.downloadDir && !args.recordVideo && !args.dialogPolicy,
+      });
+      if (recovery) {
+        const latest = await readState(configFile).catch(() => null);
+        let selected;
+        try {
+          selected = selectSession(args.startUrl, 'existing', recovery.provider, latest?.browserProviders ?? []);
+        } catch { return profileUnavailable(); }
+        if (selected?.profileDirectoryName !== recovery.profileDirectoryName) return profileUnavailable();
+        return checkedTask(
+          { ...args, sessionId: undefined, provider: recovery.provider, keepSession: effectiveKeepSession },
+          extra, { selected, inputMeta, sessionRecovery: { previousSessionId: incomingSessionId, reason: recovery.reason } },
+        );
+      }
       return failedBrowserTask(browserFailure('TAB_SESSION_EXPIRED', 'browser',
         `Session "${incomingSessionId}" does not exist or was auto-reclaimed after idle timeout.`,
         'agent', 'Omit sessionId and call browser_task with startUrl and keepSession=true (or custom sessionTtlMs) to open a fresh resident tab.'));
@@ -727,9 +743,24 @@ async function runBrowserTaskRequest({ parallel, lanePreset, laneHeaders, laneUr
             ? { laneHeaders: laneOptions.laneHeaders, ...(laneOptions.lanePreset && { lanePreset: laneOptions.lanePreset }), selected: null }
             : { laneHeaders: laneOptions.laneHeaders, ...(laneOptions.lanePreset && { lanePreset: laneOptions.lanePreset }), mockRoutes: laneOptions.mockRoutes, laneUrlPrefixes: laneOptions.laneUrlPrefixes, selected: laneOptions.selected })
         : undefined;
-      return runBrowserTask(readArgs, { ...extra, signal: childSignal, _meta: undefined }, {
+      const replicaStart = performance.now();
+      const result = await runBrowserTask(readArgs, { ...extra, signal: childSignal, _meta: undefined }, {
         readOnly: true, progress, trace, traceMeta: replicaTraceMeta, ...replicaLaneOptions,
       });
+      // Read replicas bypass runCheckedBrowserTask and own their final index row.
+      if (!trace.isIndexed()) {
+        const elapsedMs = Math.round(performance.now() - replicaStart);
+        const summary = trace.summarize(elapsedMs);
+        const error = result.structuredContent?.error;
+        await appendBrowserTraceIndex(recoveryRoot, {
+          traceId: trace.id, ...replicaTraceMeta, tool: 'browser_task', workflowGoal: readArgs.goal,
+          ok: !result.isError, elapsedMs, url: safeTraceUrl(readArgs.startUrl), ...trace.executionMetrics,
+          breakdownMs: summary.breakdownMs, tokens: summary.usage, anomalyTags: summary.anomalyTags,
+          ...(error && { errorCode: error.code, errorSummary: error.message?.slice(0, 180) }),
+        }).catch(() => {});
+        trace.markIndexed();
+      }
+      return result;
     },
   });
   const parallelInfo = {
@@ -768,7 +799,7 @@ function profileUnavailable(traceId) {
     'agent', 'Call browser_profiles; choose an authorized paired profile, or use an isolated session if login is unnecessary.'), traceId);
 }
 
-async function runBrowserTask({ goal, startUrl, sessionId, keepSession, sessionTtlMs, mode = 'auto', guideMode = 'off', operation, recoveryHint, foreground = false, dialogPolicy, viewport, colorScheme, downloadDir, recordVideo, humanize, session = 'auto', provider, keepOpen = false, screenshotDir, returnImages = true, visualFidelity, referenceImages, speedTier, model: explicitModel, thinking: explicitThinking, dryRun = false, timeoutMs }, extra, { readOnly = false, preparation, progress, trace, guard, traceMeta = {}, authContext = null, laneHeaders, lanePreset, laneUrlPrefixes, mockRoutes, selected, failoverFrom, explicitStartUrl, attachTab, attachedTabMeta, inputMeta } = {}) {
+async function runBrowserTask({ goal, startUrl, sessionId, keepSession, sessionTtlMs, mode = 'auto', guideMode = 'off', operation, recoveryHint, foreground = false, dialogPolicy, viewport, colorScheme, downloadDir, recordVideo, humanize, session = 'auto', provider, keepOpen = false, screenshotDir, returnImages = true, visualFidelity, referenceImages, speedTier, model: explicitModel, thinking: explicitThinking, dryRun = false, timeoutMs }, extra, { readOnly = false, preparation, progress, trace, guard, traceMeta = {}, authContext = null, laneHeaders, lanePreset, laneUrlPrefixes, mockRoutes, selected, failoverFrom, explicitStartUrl, attachTab, attachedTabMeta, inputMeta, sessionRecovery } = {}) {
   const started = performance.now();
   const startedAt = Date.now();
   const incomingSessionId = sessionId?.trim() || null;
@@ -786,6 +817,7 @@ async function runBrowserTask({ goal, startUrl, sessionId, keepSession, sessionT
     cleanupInfo?.status === 'kept_alive'
       ? {
           sessionId: cleanupInfo.sessionId,
+          sessionHealth: 'ready',
           sessionTtlMs: cleanupInfo.idleTtlMs,
           sessionExpiresAt: new Date(cleanupInfo.expiresAt).toISOString(),
           ...(sessionReused ? { sessionReused: true } : {}),
@@ -821,6 +853,8 @@ async function runBrowserTask({ goal, startUrl, sessionId, keepSession, sessionT
           selected,
           ttlMs: sessionTtlMs,
           shieldMode: null,
+          recoveryUrl: mode === 'readonly' && !operation && !attachTab && !laneHeaders && !mockRoutes
+            && !downloadDir && !recordVideo && !dialogPolicy && !guard?.dispatched?.() ? startUrl : undefined,
         });
         activePoolSessionId = reg.sessionId;
         poolCleanupResult = {
@@ -868,6 +902,7 @@ async function runBrowserTask({ goal, startUrl, sessionId, keepSession, sessionT
       await appendBrowserTraceIndex(recoveryRoot, {
         traceId: trace.id,
         tool: 'browser_task',
+        workflowGoal: goal,
         ok: false,
         elapsedMs: Math.round(performance.now() - started),
         provider: provider ?? session ?? 'auto',
@@ -901,6 +936,7 @@ async function runBrowserTask({ goal, startUrl, sessionId, keepSession, sessionT
           traceId: trace.id,
           ...traceMeta,
           tool: 'browser_task',
+          workflowGoal: goal,
           ok: false,
           elapsedMs: Math.round(performance.now() - started),
           provider: 'isolated',
@@ -1098,6 +1134,7 @@ async function runBrowserTask({ goal, startUrl, sessionId, keepSession, sessionT
         traceId: trace.id,
         ...traceMeta,
         tool: 'browser_task',
+        workflowGoal: goal,
         ok: true,
         elapsedMs: dryRunPayload.elapsedMs,
         provider: selected?.name ?? 'isolated',
@@ -1131,7 +1168,10 @@ async function runBrowserTask({ goal, startUrl, sessionId, keepSession, sessionT
     if (incomingSessionId) {
       let checked;
       try {
-        checked = tabPool.checkout(incomingSessionId);
+        checked = tabPool.checkout(incomingSessionId, {
+          readOnly: mode === 'readonly' && !operation && !downloadDir && !recordVideo && !dialogPolicy,
+          startUrl: explicitStartUrl,
+        });
       } catch (poolErr) {
         const code = poolErr?.code === 'TAB_SESSION_BUSY' ? 'TAB_SESSION_BUSY' : 'TAB_SESSION_EXPIRED';
         return failedBrowserTask(browserFailure(code, 'browser', String(poolErr?.message || poolErr),
@@ -1514,6 +1554,7 @@ async function runBrowserTask({ goal, startUrl, sessionId, keepSession, sessionT
     const output = {
       ...(tabCleanup && { tabCleanup }),
       ...buildSessionFields(tabCleanup),
+      ...(sessionRecovery && { sessionRecovery }),
       ...(attachedTabInfo ? { attachedTab: attachedTabInfo } : {}),
       ...(screenshots.length > 0 && { screenshots }),
       ...(downloadArtifacts.length > 0 && { downloadArtifacts }),
@@ -1561,24 +1602,15 @@ async function runBrowserTask({ goal, startUrl, sessionId, keepSession, sessionT
       ...(recording && { recording: { format: recording.format, frames: recording.frames, durationMs: recording.durationMs, ...(recording.rawDurationMs !== undefined ? { rawDurationMs: recording.rawDurationMs } : {}), ...(recording.trimmedIdleMs > 0 ? { trimmedIdleMs: recording.trimmedIdleMs } : {}), speed: recording.speed } }),
       tabCleanup: tabCleanup?.status,
     });
-    if (trace) {
-      const sum = trace.summarize?.(output.elapsedMs);
-      await appendBrowserTraceIndex(recoveryRoot, {
-        traceId: trace.id,
-        ...traceMeta,
-        tool: 'browser_task',
-        ok: true,
-        elapsedMs: output.elapsedMs,
-        provider: existing?.name ?? 'isolated',
-        url: safeTraceUrl(preflight?.url ?? startUrl),
-        ...(operation?.id ? { operationId: operation.id } : {}),
-        modelRequests: output.modelRequests,
-        browserActions: actions,
-        ...(sum ? { breakdownMs: sum.breakdownMs, tokens: sum.usage, anomalyTags: sum.anomalyTags } : {}),
-        ...(diagnosticsCounts && { diagnosticsCounts }),
-      }).catch(() => {});
-      trace.markIndexed?.();
-    }
+    // Final outcome (including reconciliation) belongs to runCheckedBrowserTask.
+    if (trace) trace.executionMetrics = {
+      provider: existing?.name ?? 'isolated',
+      url: safeTraceUrl(preflight?.url ?? startUrl),
+      modelRequests: output.modelRequests,
+      model: output.model,
+      browserActions: actions,
+      ...(diagnosticsCounts && { diagnosticsCounts }),
+    };
     return { content, structuredContent: output };
   } catch (error) {
     const isCallerCancel = Boolean(signal.aborted && !idleController.signal.aborted && signal.reason?.name !== 'TimeoutError');
@@ -1734,27 +1766,8 @@ async function runBrowserTask({ goal, startUrl, sessionId, keepSession, sessionT
           'agent', stage === 'gateway' ? 'Check model gateway availability before retrying.'
             : 'Inspect the trace. Refresh the page evidence or use a different observed route before retrying.');
     const failedElapsedMs = Math.round(performance.now() - started);
-    const errorSummary = message.replace(/\s+/g, ' ').trim().slice(0, 180);
     await trace?.record('task_failed', { stage, error: failure.code, detail: message.slice(0, 300), elapsedMs: failedElapsedMs, browserActions: actions, tabCleanup: tabCleanup?.status }).catch(() => {});
-    if (trace) {
-      const sum = trace.summarize?.(failedElapsedMs);
-      await appendBrowserTraceIndex(recoveryRoot, {
-        traceId: trace.id,
-        ...traceMeta,
-        tool: 'browser_task',
-        ok: false,
-        elapsedMs: failedElapsedMs,
-        provider: selected?.name ?? 'isolated',
-        url: safeTraceUrl(startUrl),
-        ...(operation?.id ? { operationId: operation.id } : {}),
-        browserActions: actions,
-        ...(sum ? { breakdownMs: sum.breakdownMs, tokens: sum.usage, anomalyTags: sum.anomalyTags } : {}),
-        errorCode: failure.code,
-        ...(errorSummary && { errorSummary }),
-        stage,
-      }).catch(() => {});
-      trace.markIndexed?.();
-    }
+    if (trace) trace.executionMetrics = { provider: selected?.name ?? 'isolated', browserActions: actions, stage };
     const artifacts = browser?.downloadArtifacts?.() ?? [];
     return failedBrowserTask(failure, trace?.id, {
       ...buildSessionFields(tabCleanup),

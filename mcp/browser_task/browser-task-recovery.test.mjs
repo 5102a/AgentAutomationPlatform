@@ -58,8 +58,18 @@ test('protected writes reconcile with their original lane and actual profile, pr
   // 共 3 次请求；这是刻意的：网络层抖动不该直接升级人工。
   assert.equal(probes.length, 4);
 
-  assert.equal((await run(legacy, lost)).structuredContent.error.code, 'RECONCILIATION_REQUIRED');
+  const firstLost = (await run(legacy, lost)).structuredContent;
+  assert.equal(firstLost.error.code, 'RECONCILIATION_REQUIRED');
+  assert.match(firstLost.operationId, /^browser_implicit:[a-f0-9]{24}$/);
+  assert.equal(firstLost.effect, 'unknown');
   const implicit = await run({ ...legacy, selectedSession, laneHeaders }, unexpected);
+  assert.equal(implicit.structuredContent.operationId, firstLost.operationId);
+  const { listBrowserTraces } = await import('./browser-task-recovery.mjs');
+  const row = (await listBrowserTraces(root)).find(row => row.traceId === firstLost.traceId);
+  assert.equal(row.operationId, firstLost.operationId);
+  assert.equal(row.reason, 'AUTHORITATIVE_STATUS_REQUIRED');
+  assert.equal(row.effect, 'unknown');
+  assert.equal(JSON.stringify(row).includes(legacy.goal), false);
   assert.equal(implicit.structuredContent.error.reason, 'AUTHORITATIVE_STATUS_REQUIRED');
   const kernel = openStateKernel({ env: { AAP_DATA_DIR: root } });
   try {
@@ -431,4 +441,84 @@ test('copilot guideMode without operation runs unlocked and enforces readOnlyMod
     return success;
   }, { goal: 'Guide user to click submit', startUrl: 'https://example.com/form', guideMode: 'copilot' }, new AbortController().signal);
   assert.equal(result.isError, undefined);
+});
+
+test('confirmed implicit applied blocks replay and returns the original ledger ID', async t => {
+  const root = await mkdtemp(path.join(tmpdir(), 'aap-implicit-applied-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const args = { goal: 'Submit', startUrl: 'https://example.test/form' };
+  const run = task => runCheckedBrowserTask(root, task, args, new AbortController().signal);
+  const first = await run(async (_trace, guard) => {
+    await guard.callTool('run', input, async () => aborted);
+    return aborted;
+  });
+  const { operationId } = first.structuredContent;
+  const kernel = openStateKernel({ env: { AAP_DATA_DIR: root } });
+  try {
+    kernel.transitionOperation(operationId, { state: 'applied', effect: 'applied' });
+    assert.equal(kernel.getOperation(operationId).state, 'applied');
+  } finally { kernel.close(); }
+  let calls = 0;
+  const next = await run(() => { calls++; return aborted; });
+  assert.equal(calls, 0);
+  assert.equal(next.structuredContent.operationId, operationId);
+  assert.equal(next.structuredContent.reconciled, true);
+  assert.equal(next.structuredContent.effect, 'applied');
+});
+
+test('implicit returned can run again and does not claim a business effect', async t => {
+  const root = await mkdtemp(path.join(tmpdir(), 'aap-implicit-returned-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const args = { goal: 'Fill', startUrl: 'https://example.test/form' };
+  let calls = 0;
+  const run = () => runCheckedBrowserTask(root, async (_trace, guard) => {
+    calls++;
+    await guard.callTool('run', input, async () => ({ content: [{ type: 'text', text: 'Filled' }] }));
+    return { structuredContent: { answer: 'Filled' }, content: [] };
+  }, args, new AbortController().signal);
+  const first = await run();
+  const next = await run();
+  assert.equal(calls, 2);
+  assert.match(first.structuredContent.operationId, /^browser_implicit:/);
+  assert.equal(next.structuredContent.operationId, first.structuredContent.operationId);
+  assert.equal(next.structuredContent.effect, undefined);
+});
+
+test('resumed write with lost observation accepts only positive authoritative evidence, never another dispatch', async t => {
+  const root = await mkdtemp(path.join(tmpdir(), 'aap-resumed-'));
+  const methods = [];
+  let state = 'not_applied';
+  let operationId;
+  const site = createServer((req, res) => {
+    methods.push(req.method);
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ operationId, state }));
+  });
+  site.listen(0, '127.0.0.1');
+  t.after(async () => { site.close(); site.closeAllConnections(); await rm(root, { recursive: true, force: true }); });
+  await once(site, 'listening');
+  const startUrl = 'http://127.0.0.1:' + site.address().port;
+  for (const outcome of ['applied', 'unknown', 'not_applied']) {
+    operationId = 'receipt-' + outcome;
+    state = 'not_applied';
+    let writes = 0;
+    const execute = () => runCheckedBrowserTask(root, async (_trace, guard) => {
+      await guard.callTool('run', input, async () => {
+        if (++writes === 2) state = outcome;
+        return { isError: true, content: [{ type: 'text', text: 'Post-action observation lost' }] };
+      });
+      return failedBrowserTask(browserFailure('BROWSER_EXECUTION_FAILED', 'agent', 'Observation lost', 'agent', 'Inspect.'), undefined, { tabCleanup: { status: 'closed' } });
+    }, { goal: 'Test operation', startUrl, operation: { id: operationId, statusUrl: startUrl + '/status' } }, new AbortController().signal);
+    methods.length = 0;
+    assert.equal((await execute()).structuredContent.error.code, 'RECONCILIATION_REQUIRED');
+    assert.deepEqual(methods, []);
+    const second = (await execute()).structuredContent;
+    if (outcome === 'applied') assert.equal(second.effect, 'applied');
+    else assert.equal(second.error.code, 'RECONCILIATION_REQUIRED');
+    assert.deepEqual(methods, ['GET', 'GET']);
+    assert.equal(writes, 2);
+    const k = openStateKernel({ env: { AAP_DATA_DIR: root } });
+    try { assert.equal(k.getOperation(operationId).effect, outcome === 'applied' ? 'applied' : 'unknown'); }
+    finally { k.close(); }
+  }
 });

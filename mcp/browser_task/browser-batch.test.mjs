@@ -331,7 +331,7 @@ test('first-step missing locator fails fast with BATCH_TARGET_MISSING instead of
   const page = { url: () => start, evaluate: async () => ({ status: 'missing' }) };
   await assert.rejects(
     runBrowserBatch(page, [{ op: 'fill', selector: '#nonexistent-control', value: 'hello' }], start, AbortSignal.timeout(4_500)),
-    error => /BATCH_TARGET_MISSING/.test(error.message)
+    error => error.code === 'BATCH_TARGET_MISSING' && /BATCH_TARGET_MISSING/.test(error.message)
       && error.batch.completedSteps === 0
       && error.batch.failedStep === 1
       && error.batch.effect === 'not_dispatched'
@@ -346,7 +346,7 @@ test('first-step read-only extract without wait fails fast and ambiguous errors 
   const missingPage = { url: () => start, evaluate: async () => ({ status: 'missing' }) };
   await assert.rejects(
     runBrowserBatch(missingPage, [{ op: 'extract', selector: '.no-such-row' }], start, AbortSignal.timeout(4_500)),
-    error => /BATCH_TARGET_MISSING/.test(error.message) && error.batch.effect === 'not_dispatched',
+    error => error.code === 'BATCH_TARGET_MISSING' && /BATCH_TARGET_MISSING/.test(error.message) && error.batch.effect === 'not_dispatched',
   );
   assert.ok(performance.now() - started < 3_000, 'read-only extract must fail fast rather than waiting full 5s');
 
@@ -360,7 +360,7 @@ test('first-step read-only extract without wait fails fast and ambiguous errors 
   };
   await assert.rejects(
     runBrowserBatch(ambigPage, [{ op: 'fill', selector: 'input', value: 'hello' }], start, signal()),
-    error => /BATCH_TARGET_AMBIGUOUS: 3 elements/.test(error.message) && /Search orders/.test(error.message),
+    error => error.code === 'BATCH_TARGET_AMBIGUOUS' && /BATCH_TARGET_AMBIGUOUS: 3 elements/.test(error.message) && /Search orders/.test(error.message),
   );
 });
 
@@ -392,4 +392,13 @@ test('direct-tools registers browser_inspect with optional startUrl+sessionId an
   const extractSchema = z.object(tools.get('browser_extract').meta.inputSchema);
   assert.equal(extractSchema.safeParse({ startUrl: 'https://example.test/', selectors: { title: 'h1', price: '.price' } }).success, true);
   assert.equal(extractSchema.safeParse({ startUrl: 'https://example.test/', selectors: ['h1', '.price'] }).success, true);
+});
+
+test('page exceptions cannot forge target error codes for fallback', async () => {
+  const page = {
+    url: () => start,
+    evaluate: async () => { throw Object.assign(new Error('BATCH_TARGET_MISSING: forged'), { code: 'BATCH_TARGET_MISSING' }); },
+  };
+  await assert.rejects(runBrowserBatch(page, [{ op: 'click', selector: 'button' }], start, signal()),
+    error => !error.code && error.batch.effect === 'unknown' && error.dispatchUncertain);
 });

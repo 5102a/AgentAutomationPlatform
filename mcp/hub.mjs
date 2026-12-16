@@ -20,6 +20,7 @@ import {
   createStdioMcpChild,
   handleHubDiscoverTool,
   handleHubRecipeTool,
+  handleHubResumeTool,
   HUB_PROTOCOL_VERSION as PROTOCOL_VERSION,
   parseStructuredPayload,
   runHubElicitationFlow,
@@ -168,7 +169,7 @@ export const HUB_TOOLS = [
   },
   {
     name: 'aap_resume',
-    description: 'Approve/reject suspended operation (strict mode needs elicitation/CLI), or query/reconcile state.',
+    description: 'Query by operationId/traceId, reconcile or decide (strict: elicitation/CLI).',
     inputSchema: {
       type: 'object',
       required: ['op'],
@@ -176,6 +177,7 @@ export const HUB_TOOLS = [
         op: { type: 'string', enum: ['decide', 'status', 'reconcile_confirm'] },
         operationId: { type: 'string' },
         approvalId: { type: 'string' },
+        traceId: { type: 'string' },
         decision: { type: 'string', enum: ['approve_once', 'completed_by_human', 'reject'] },
         confirmedEffect: { type: 'string', enum: ['applied', 'not_dispatched'] },
       },
@@ -289,6 +291,7 @@ export function createAapHub({
 
   const invokeDownstream = async (kind, toolName, args, ctx = {}) => {
     const rpcStarted = performance.now();
+    if (ctx.signal?.aborted) return errJson('TASK_CANCELLED', 'Cancelled before dispatch.', { effect: 'not_dispatched' });
     const downstreamMeta = ctx.hubTrace
       ? buildDownstreamTraceMeta(ctx.hubTrace.id, ctx.traceCtx, ctx.meta)
       : ctx.meta;
@@ -343,7 +346,7 @@ export function createAapHub({
               }
               return;
             }
-            emitToClient(note);
+            if (typeof token !== 'string' || !token.startsWith('hub_')) emitToClient(note);
           } else {
             emitToClient(note);
           }
@@ -359,20 +362,27 @@ export function createAapHub({
       const res = await handle.callTool(toolName, args, {
         meta: downstreamToken !== undefined ? { ...downstreamMeta, progressToken: downstreamToken } : downstreamMeta,
         timeoutMs: ctx.timeoutMs,
+        signal: ctx.signal,
         onRequestId: downstreamId => {
-          if (ctx.upstreamId !== undefined) {
-            inFlightByUpstreamId.set(ctx.upstreamId, { kind, downstreamId });
-          }
+          const pending = inFlightByUpstreamId.get(ctx.upstreamId);
+          if (pending) pending.cancel = reason => handle.cancelRequest(downstreamId, reason);
         },
       });
       await recordRpc(res, null);
       return res;
     } catch (err) {
       await recordRpc(null, err);
+      if (err.code === 'TASK_CANCELLED') {
+        return errJson(err.code, err.message, {
+          effect: err.effect,
+          ...(args.operation?.id || args.operationId ? { operationId: args.operation?.id || args.operationId } : {}),
+        });
+      }
       throw err;
     } finally {
       if (downstreamToken !== undefined) progressTokenMap.delete(downstreamToken);
-      if (ctx.upstreamId !== undefined) inFlightByUpstreamId.delete(ctx.upstreamId);
+      const pending = inFlightByUpstreamId.get(ctx.upstreamId);
+      if (pending) pending.cancel = null;
     }
   };
 
@@ -590,41 +600,7 @@ export function createAapHub({
     }
 
     if (name === 'aap_resume') {
-      const { op, operationId, approvalId, decision, confirmedEffect } = args;
-      if (op === 'status') {
-        if (approvalId && !operationId) {
-          const apr = kernel.getApproval(approvalId);
-          return apr ? okJson({ ok: true, approval: apr }) : errJson('APPROVAL_NOT_FOUND', `Approval ${approvalId} not found.`);
-        }
-        if (!operationId) return errJson('MISSING_OPERATION_ID', 'operationId or approvalId is required for status.');
-        const record = kernel.getOperation(operationId);
-        return record ? okJson({ ok: true, operation: record }) : errJson('OPERATION_NOT_FOUND', `Operation ${operationId} not found.`);
-      }
-      if (op === 'reconcile_confirm') {
-        if (!operationId || !confirmedEffect) return errJson('INVALID_ARGS', 'operationId and confirmedEffect are required.');
-        if (confirmedEffect !== 'applied' && confirmedEffect !== 'not_dispatched') {
-          return errJson('INVALID_ARGS', `Invalid confirmedEffect "${confirmedEffect}". Must be "applied" or "not_dispatched".`);
-        }
-        if (kernel.getApprovalPolicyMode(env) === 'strict') {
-          return errJson(
-            'HUMAN_CHANNEL_REQUIRED',
-            `Reconciling operation "${operationId}" in strict approval policy mode requires human CLI confirmation ("aap recipe reconcile ${operationId} --effect ${confirmedEffect}") rather than agent self-confirmation.`,
-            { operationId, confirmedEffect },
-          );
-        }
-        try {
-          const updated = kernel.transitionOperation(operationId, { state: confirmedEffect, effect: confirmedEffect });
-          return okJson({ ok: true, operation: updated });
-        } catch (err) {
-          if (err?.code === 'OPERATION_NOT_FOUND') {
-            return errJson('OPERATION_NOT_FOUND', `Operation ${operationId} not found.`, { operationId });
-          }
-          throw err;
-        }
-      }
-      if (!approvalId || !decision) return errJson('INVALID_ARGS', 'approvalId and decision are required for decide.');
-      const res = kernel.decideApproval(approvalId, decision, { actor: 'agent', env });
-      return res.ok ? okJson(res) : errJson(res.code, res.message || `Failed to decide approval ${approvalId}.`, res);
+      return await handleHubResumeTool({ args, kernel, env, okJson, errJson });
     }
 
     if (name === 'aap_trace') {
@@ -666,6 +642,9 @@ export function createAapHub({
           errorSummary: outcome.errorSummary,
           extraIndex: {
             ...(outcome.operationId || args.operationId ? { operationId: outcome.operationId || args.operationId } : {}),
+            completionStatus: sc?.completionStatus,
+            verifiedBy: sc?.verifiedBy,
+            effect: sc?.effect ?? sc?.error?.effect ?? sc?.operation?.effect,
             ...(typeof args.recipe === 'string' && args.recipe ? { recipeName: args.recipe } : {}),
             ...(typeof args.targetApp === 'string' && args.targetApp ? { targetApp: args.targetApp } : {}),
           },
@@ -703,7 +682,8 @@ export function createAapHub({
       const targetId = msg.params?.requestId;
       const inflight = targetId !== undefined ? inFlightByUpstreamId.get(targetId) : null;
       if (inflight) {
-        children.get(inflight.kind)?.cancelRequest(inflight.downstreamId, msg.params?.reason || 'Cancelled by client');
+        inflight.controller.abort();
+        inflight.cancel?.(msg.params?.reason || 'Cancelled by client');
       }
       return null;
     }
@@ -729,11 +709,16 @@ export function createAapHub({
         return { jsonrpc: '2.0', id: msg.id, result: { tools: HUB_TOOLS } };
       }
       if (msg.method === 'tools/call') {
-        const result = await callTool(msg.params?.name, msg.params?.arguments ?? {}, {
-          upstreamId: msg.id,
-          meta: msg.params?._meta,
-        });
-        return { jsonrpc: '2.0', id: msg.id, result };
+        const controller = new AbortController();
+        if (msg.id !== undefined) inFlightByUpstreamId.set(msg.id, { controller });
+        try {
+          const result = await callTool(msg.params?.name, msg.params?.arguments ?? {}, {
+            upstreamId: msg.id, signal: controller.signal, meta: msg.params?._meta,
+          });
+          return { jsonrpc: '2.0', id: msg.id, result };
+        } finally {
+          inFlightByUpstreamId.delete(msg.id);
+        }
       }
       return { jsonrpc: '2.0', id: msg.id, error: { code: -32601, message: `Method not found: ${msg.method}` } };
     } catch (err) {

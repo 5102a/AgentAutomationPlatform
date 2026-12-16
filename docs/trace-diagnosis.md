@@ -74,3 +74,17 @@ export async function suggestApprovedFile(client, file) {
 若提供概率分布，必须完整覆盖三项、值在零到一之间、总和与一相差不超过百万分之一，且所选项不能低于最高项。异常回执转复核。评测还要求单次有非负费用和整数毫秒回执。校验失败停止本组，不将未校验内容写入记录。按失败的样本 ID 核账后再决定下一步。
 
 如需在独立授权下重新测量，使用 [evaluate](../scripts/trace-diagnosis.mjs) 的 `evaluate('dev', { chooseOne, record })` 或 `evaluate('holdout', { chooseOne, record })`。仅对上述合成样本使用，先检查夹具，再提供同一回调和逐行落盘的 `record(row)`。新结果单独保存，不覆盖已冻结的对照。
+
+## 索引覆盖与任务统计
+
+CLI 的 trace list、trace analyze 和 MCP 的 list、optimize 在 JSON 中返回每域 coverage。默认每域最多读取索引尾部 4 MiB、5,000 条，未过滤列表可使用更短的尾窗。indexBytes、bytesRead、scanned、invalidLines、truncated 说明过滤前的读取范围，oldestAt 和 newestAt 为有时间戳的首尾样本。已轮转的历史不可见，truncated 为 false 也不保证请求的时间窗有完整留存。空样本 successRate 为 null，缺失错误详情单列 missing_error_detail。索引与详情各自轮转，索引命中后仍可能查不到详情。
+
+默认 Trace 详情按 14 天硬期限回收。条数或字节超限时，优先保留尾部 4 MiB 索引中最近 500 条失败、拦截或未决记录的详情，同级先淘汰旧文件。仍超限时这些详情也会淘汰，单轮删除数继续受 GC 预算限制。
+
+totalTraces 和 successRate 统计各层调用回执。总体、按工具、按版本另给 taskMetrics，只统计 browser/desktop 的 task 和 batch。可见父子关系去掉父层转发，按版本、工具与显式 operationId 合并重试。由目标生成的 browser_implicit 编号会跨次复用，因此与无编号调用一样逐条计入 unlinkedCalls。成功任务至少有一次成功且该次无未决标记。callsPerSuccess、tokensPerSuccess 计算这些任务在窗口内的平均调用次数和 Token，含同操作号的失败尝试。modelRequestsPerSuccess 和 p95ModelRequests 计算有完整模型调用计数的成功任务，分母为 modelSamples。缺失用量或仅有 Hub 转发记录的任务不参与 Token 均值，tokenSamples 为实际分母。p95Calls、p95Tokens、p95DurationMs 按成功任务取最近秩，耗时累加各次调用，缺测返回 null。过滤和截断会影响分母，未关联的调用无法推断是否属于同一个用户目标。
+
+versionComparison.delta 保留描述性差值。comparable 要求不同已知版本各至少 20 条，同一版本没有混用多个已知提交，平台、域、工具、目标、已记录模型和步骤指纹的样本构成一致，且操作号、用量、耗时、完成证据和索引覆盖无已知缺口。reasons 给出不满足条件的原因。20 条是 P95 可取第 19 个顺序统计量的最低观察门槛，不代表统计显著。
+
+## 配方候选
+
+成功任务写索引时，对不超过 512 KiB 的完整本地轨迹复用配方编译器，质量合格后将步骤骨架、坐标与可用目标描述合成 workflowHash。workflowGoal 只参与哈希，不写入索引。旧索引缺指纹时保留观察计数，不生成编译命令。按域、工具、目标和指纹分组，同一显式操作号只计一次，隐式操作按独立轨迹计数。至少三次成功且为 L2 任务、平均耗时至少两秒或平均至少三步时才给出 dry-run 建议。未决回执不参加晋升。命令仅供审查，仍需检查最新轨迹和目标端状态。

@@ -50,9 +50,9 @@ export interface TraceEngineModule {
   normalizeAapVersion(value: unknown): string;
   appendRuntimeEvent(entry: Record<string, unknown>, opts?: { env?: NodeJS.ProcessEnv }): Promise<unknown>;
   readRuntimeEvents(env?: NodeJS.ProcessEnv, opts?: { limit?: number; component?: string; kind?: string }): Promise<{ filePath: string; total: number; events: Array<Record<string, unknown>> }>;
-  listUnifiedTraces(env?: NodeJS.ProcessEnv, opts?: { source?: 'all' | 'hub' | 'browser' | 'desktop'; tool?: string; status?: 'ok' | 'failed' | 'blocked'; aapVersion?: string; operationId?: string; recipeName?: string; anomalyTag?: string; onlyFailed?: boolean; tailLimit?: number }): Promise<Array<Record<string, unknown>>>;
+  listUnifiedTraces(env?: NodeJS.ProcessEnv, opts?: { source?: 'all' | 'hub' | 'browser' | 'desktop'; tool?: string; status?: 'ok' | 'failed' | 'blocked'; aapVersion?: string; operationId?: string; recipeName?: string; anomalyTag?: string; onlyFailed?: boolean; tailLimit?: number; coverage?: Record<string, unknown>[] }): Promise<Array<Record<string, unknown>>>;
   readTraceDetail(env?: NodeJS.ProcessEnv, opts?: { domain?: 'all' | 'hub' | 'browser' | 'desktop'; traceId: string; limit?: number; includeTree?: boolean }): Promise<Record<string, unknown>>;
-  analyzeUnifiedTraces(records: readonly Record<string, unknown>[], opts?: { source?: 'all' | 'hub' | 'browser' | 'desktop'; windowDays?: number | null; compareFrom?: string; compareTo?: string; includeLocalhost?: boolean }): Record<string, unknown>;
+  analyzeUnifiedTraces(records: readonly Record<string, unknown>[], opts?: { source?: 'all' | 'hub' | 'browser' | 'desktop'; windowDays?: number | null; compareFrom?: string; compareTo?: string; includeLocalhost?: boolean; coverage?: Record<string, unknown>[] }): Record<string, unknown>;
 }
 
 export interface TraceIndexModule {

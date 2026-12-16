@@ -88,6 +88,8 @@ aap trace suggest --sample <file> [--mode rules|prepare|system-one|replay] [--re
 aap trace runtime [--component <name>] [--kind <name>] [--limit N] [--json]
 ```
 
+- `list` 和 `analyze` 的 JSON 包含各域的 `coverage`。空样本的成功率为 `null`。用 `taskMetrics` 查看去除 Hub 转发重复后的每次成功调用数、模型请求、Token 和 P95。对比版本前检查 `versionComparison.comparable` 与 `reasons`，详见[指标口径](trace-diagnosis.md)。
+- Hub 可用 `aap_resume({op:"status",traceId})` 查询浏览器、桌面或 Hub 轨迹对应的操作账本。已知操作号时优先传 `operationId`。父子关联限可读取的索引窗口，多条命中报 `AMBIGUOUS_OPERATION`。查无记录不能证明未执行。取消后下游静默时，Hub 等待一秒收尾，返回 `TASK_CANCELLED`。若效果未知，先在目标端核实，禁止自动重放。
 - 默认 `--source all` 聚合 Hub、Browser Use 与 Computer Use 全部工具的脱敏轨迹；`show` 输出耗时瀑布、关联截图、父子调用树与自动根因诊断；`analyze` 输出阶段耗时归因、定位健康度、Recipe 沉淀候选与版本回归对比；`runtime` 查看 Supervisor / Helper / CLI 更新生命周期事件。
 
 - `suggest` 仅接受一条经人工脱敏的独立失败样本。默认 rules 离线运行，prepare 预览最小请求，replay 必须配合 `--receipt <file>` 离线核对同一请求的回执，system-one 仅在嵌入式宿主注入已授权的 MCP 回调时可外发一次。JSON 保留 `category`，在 `outcome` 中给出跳过、复核或细分建议。明确缺证或否定时转复核。非法样本输出 JSON 错误并返回非零退出码。详见[输入限制、接入示例和离线回放](trace-diagnosis.md)。

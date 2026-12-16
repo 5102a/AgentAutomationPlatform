@@ -1,4 +1,6 @@
-import { appendFile, mkdir, open, stat } from 'node:fs/promises';
+import { appendFile, lstat, mkdir, open, stat } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { compileRecipeArtifactFromTraceEvents } from './recipe-compiler.mjs';
 import path from 'node:path';
 import { readJsonlTolerant } from './atomic-fs.mjs';
 
@@ -17,7 +19,26 @@ export async function appendTraceEvent(filePath, entry) {
 /**
  * 统一跨端索引追加（Browser / Desktop 共用同一契约：ts, traceId, domain, tool, ok, elapsedMs, aapVersion...）。
  */
-export async function appendTraceIndex(indexPath, entry) {
+export async function appendTraceIndex(indexPath, { workflowGoal, ...entry }) {
+  if (entry.domain !== 'hub' && entry.ok && !entry.recipeName && /^(browser|desktop)_(task|batch)$/.test(entry.tool)
+      && /^[a-zA-Z0-9_-]{8,80}$/.test(entry.traceId)) {
+    // 只从完整的小轨迹取可回放骨架。缺证仍写索引，不晋升。
+    try {
+      const file = path.join(path.dirname(indexPath), entry.traceId + '.jsonl');
+      const info = await lstat(file);
+      if (info.isFile() && info.size <= 512 * 1024) {
+        const { events, corruptLines } = await readTraceEvents(file);
+        if (!corruptLines && !events.some(ev => ev.ok === false || ev.dryRun)) {
+          const { steps, skeletonHash, quality } = compileRecipeArtifactFromTraceEvents(events, { domain: entry.domain });
+          if (steps.length && skeletonHash && quality?.promotionEligible) {
+            const coords = steps.map(s => [s.x, s.y, s.endX, s.endY]);
+            const workflowHash = createHash('sha256').update(JSON.stringify([skeletonHash, coords, workflowGoal ?? entry.goal])).digest('hex');
+            entry = { ...entry, workflowHash };
+          }
+        }
+      }
+    } catch { /* best effort, never block the index write */ }
+  }
   await mkdir(path.dirname(indexPath), { recursive: true, mode: 0o700 });
   const record = { ts: new Date().toISOString(), ...entry };
   await appendFile(indexPath, `${JSON.stringify(record)}\n`, { encoding: 'utf8', mode: 0o600 });

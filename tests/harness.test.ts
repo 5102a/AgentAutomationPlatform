@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile, execFileSync, spawnSync } from 'node:child_process';
-import { cp, mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
+import { cp, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, join, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -33,12 +33,21 @@ function runHarness(target: string): Promise<Run> {
 async function copyRepository(): Promise<{ base: string; root: string }> {
   const base = await mkdtemp(join(tmpdir(), 'aap-harness-'));
   const target = join(base, 'repo');
-  await cp(root, target, {
-    recursive: true,
-    force: true,
-    filter: source => !skipEntry(basename(source)),
-  });
-  return { base, root: target };
+  const skillRoots = ['.agents', '.claude'].map(dir => join(root, dir, 'skills') + sep);
+  try {
+    await cp(root, target, {
+      recursive: true,
+      force: true,
+      // Local Skill junctions point outside the repository. Never copy or traverse them.
+      filter: async source => !skipEntry(basename(source)) && !(
+        skillRoots.some(prefix => source.startsWith(prefix)) && (await lstat(source)).isSymbolicLink()
+      ),
+    });
+    return { base, root: target };
+  } catch (error) {
+    await dispose(base);
+    throw error;
+  }
 }
 
 async function dispose(folder: string): Promise<void> {

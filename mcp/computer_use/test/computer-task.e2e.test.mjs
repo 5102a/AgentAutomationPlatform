@@ -4,6 +4,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
+import { computeActionFingerprint, openStateKernel } from '../../shared/state-kernel.mjs';
 import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
@@ -534,6 +535,7 @@ test('aap_computer_use end-to-end: windows, inspect, act, VLM task loop, focus g
       arguments: { goal: 'Set the display to 924', targetApp: 'Calculator', background: true, maxSteps: 1 },
     });
     assert.equal(locallyVerified.structuredContent.completed, true);
+    assert.equal(locallyVerified.structuredContent.verifiedBy, 'batch');
     assert.equal(locallyVerified.structuredContent.answer, 'Display verified.');
     assert.equal(locallyVerified.structuredContent.modelRequests, 1);
     assert.equal(JSON.parse(await readFile(stateFile, 'utf8')).captures.length - capturesBeforeVerification, 1);
@@ -725,6 +727,7 @@ test('aap_computer_use v1.1 VLM loop: clipboard, window_manage, wait_for, annota
       arguments: { goal: 'Save an annotated screenshot', targetWindowId: 601, returnImages: false },
     });
     assert.equal(verifiedAnnotation.structuredContent.completed, true);
+    assert.equal(verifiedAnnotation.structuredContent.verifiedBy, 'annotation');
     assert.equal(verifiedAnnotation.structuredContent.modelRequests, 1);
     assert.match(verifiedAnnotation.structuredContent.answer, /Verified 1 numbered marker/);
     assert.deepEqual(verifiedAnnotation.structuredContent.annotations[0].labels, ['Saved Button']);
@@ -1022,6 +1025,10 @@ test('aap_computer_use P0 security, macOS honest capabilities, stopOnError=false
         escapeToolResult = body.messages.at(-1).content.find(b => b.tool_use_id === 'esc1');
         content = [{ type: 'tool_use', id: 'esc2', name: 'finish', input: { completed: false, answer: 'Blocked from focusing Terminal.', blocked: 'none' } }];
       }
+    } else if (mode === 'repeat_observe') {
+      content = [{ type: 'tool_use', id: 'o' + body.messages.length, name: 'observe', input: {} }];
+    } else if (mode === 'stalled') {
+      content = [{ type: 'tool_use', id: 'k' + body.messages.length, name: 'hotkey', input: { keys: ['END'] } }];
     } else if (mode === 'plain_text_no_finish') {
       content = [{ type: 'text', text: 'I think it might be done without calling finish.' }];
     } else if (mode === 'darwin_caps') {
@@ -1046,7 +1053,7 @@ test('aap_computer_use P0 security, macOS honest capabilities, stopOnError=false
   const transport = new StdioClientTransport({
     command: process.execPath,
     args: [ENTRY],
-    env: { ...process.env, AAP_DATA_DIR: workDir, AAP_COMPUTER_USE_CONFIG: configFile, AAP_COMPUTER_HELPER_BIN: mockHelper },
+    env: { ...process.env, AAP_DATA_DIR: workDir, AAP_STATE_DB: path.join(workDir, 'test.db'), AAP_APPROVAL_POLICY_MODE: 'relaxed', AAP_COMPUTER_USE_CONFIG: configFile, AAP_COMPUTER_HELPER_BIN: mockHelper },
   });
   const client = new Client({ name: 'computer-use-p0-client', version: '1.0.0' });
 
@@ -1107,11 +1114,88 @@ test('aap_computer_use P0 security, macOS honest capabilities, stopOnError=false
     mode = 'win_single_click';
     const clickTask = await client.callTool({
       name: 'desktop_task',
-      arguments: { goal: 'Click once on Calculator', targetWindowId: 501, returnImages: false },
+      arguments: { goal: 'Click once on Calculator', operationId: 'single', targetWindowId: 501, returnImages: false },
     });
     assert.equal(clickTask.structuredContent.completed, true);
+    assert.equal(clickTask.structuredContent.completionStatus, 'self_reported');
+    assert.equal(clickTask.structuredContent.effect, 'unknown');
     const stAfterClick = JSON.parse(await readFile(stateFile, 'utf8'));
     assert.equal(stAfterClick.actions.filter(a => a.action === 'click').length, 1);
+
+    const replay = await client.callTool({
+      name: 'desktop_task',
+      arguments: { goal: 'Click once on Calculator', operationId: 'single', targetWindowId: 501, returnImages: false },
+    });
+    assert.equal(replay.structuredContent.error.code, 'RECONCILIATION_REQUIRED');
+    const run = async args => (await client.callTool({
+      name: 'desktop_task', arguments: { goal: 'Check display', targetWindowId: 501, returnImages: false, ...args },
+    })).structuredContent;
+    const mismatch = await run({ verify: [{ title: 'Display', text: '999' }] });
+    assert.equal(mismatch.completed, false);
+    assert.equal(mismatch.errorCode, 'VERIFICATION_FAILED');
+    assert.equal(mismatch.completionStatus, 'partial');
+    assert.equal(mismatch.effect, 'unknown');
+    const checked = await run({ verify: [{ title: 'Display', text: '7' }] });
+    assert.equal(checked.verifiedBy, 'goal');
+    assert.equal(checked.completionStatus, 'verified');
+    assert.equal(checked.effect, 'unknown'); // 7 -> 7 is a state match only
+    const stateBefore = JSON.parse(await readFile(stateFile, 'utf8'));
+    await writeFile(stateFile, JSON.stringify({ ...stateBefore, displayValue: '0' }));
+    const changed = await run({ targetApp: '计算器', verify: [{ title: 'Display', text: '7' }] });
+    assert.equal(changed.verifiedBy, 'goal');
+    assert.equal(changed.effect, 'applied'); // 0 -> 7
+    const beforeRisk = JSON.parse(await readFile(stateFile, 'utf8')).actions;
+
+    // Even a permitted high-risk task cannot establish success via an agent assertion.
+    const risk = await run({ goal: 'Confirm payment' });
+    assert.equal(risk.errorCode, 'VERIFICATION_REQUIRED');
+    assert.equal(risk.effect, 'not_dispatched');
+    const kernel = openStateKernel({ env: { AAP_STATE_DB: path.join(workDir, 'test.db'), AAP_APPROVAL_POLICY_MODE: 'standard' } });
+    assert.equal(kernel.dbPath, path.join(workDir, 'test.db'));
+    let vision;
+    try {
+      const goal = 'Check display';
+      const actionHash = computeActionFingerprint({ domain: 'desktop', target: 'desktop', goal, text: goal });
+      const { approvalId } = kernel.issueApproval({ operationId: 'vision', actionHash, actionSummary: 'mock' });
+      assert.equal(kernel.decideApproval(approvalId, 'approve_once').ok, true);
+      vision = await run({ groundingMode: 'vision', verify: [{ text: '7' }], operationId: 'vision', approvalId });
+      assert.equal(vision.errorCode, 'VERIFICATION_UNAVAILABLE');
+      assert.equal(vision.effect, 'not_dispatched');
+      assert.equal(kernel.getApproval(approvalId).status, 'approved');
+      assert.equal(kernel.getOperation('vision'), null);
+      assert.equal(kernel.getOperation('single').effect, 'unknown');
+    } finally {
+      kernel.close();
+    }
+    assert.deepEqual(JSON.parse(await readFile(stateFile, 'utf8')).actions, beforeRisk);
+
+    mode = 'darwin_caps';
+    const read = await run({ readOnly: true, operationId: 'single', verify: [{ title: 'Display', text: '7' }] });
+    assert.equal(read.completionStatus, 'verified');
+    assert.equal(read.effect, 'not_dispatched');
+    const missing = await run({ readOnly: true, verify: [{ text: '7' }] });
+    assert.equal(missing.completionStatus, 'incomplete'); // ambiguous: button label and display value
+
+    mode = 'stalled';
+    const keys = await run({ maxSteps: 4 });
+    assert.equal(keys.steps, 4); // AX summary alone cannot show caret progress.
+    mode = 'repeat_observe';
+    const stalled = await run({ maxSteps: 6 });
+    assert.equal(stalled.steps, 3); // first observation followed by two explicit duplicate rejections
+    assert.equal(stalled.stopReason, 'no_progress');
+    mode = 'stalled';
+    const exhausted = await run({ maxSteps: 1 });
+    assert.equal(exhausted.errorCode, 'MAX_STEPS_REACHED');
+    assert.equal(exhausted.steps, 1);
+    assert.equal(exhausted.modelRequests, 2); // one action, one finish-only request
+    const refused = await run({ readOnly: true });
+    assert.equal(refused.blocked, 'permission');
+    assert.equal(refused.effect, 'not_dispatched');
+    const indexed = await client.callTool({ name: 'desktop_trace', arguments: { limit: 20 } });
+    for (const result of [mismatch, checked, changed, risk, vision, stalled, exhausted]) {
+      const entry = indexed.structuredContent.traces.find(row => row.traceId === result.traceId);
+      for (const key of ['completionStatus', 'stopReason', 'effect', 'verifiedBy', 'errorCode']) assert.equal(entry[key], result[key], key);
+    }
 
     // 4. Sandbox escape prevention for focus_app only when strictAppScope is explicitly enabled
     mode = 'sandbox_escape';
@@ -1120,6 +1204,8 @@ test('aap_computer_use P0 security, macOS honest capabilities, stopOnError=false
       arguments: { goal: 'Stay inside Calculator', targetApp: 'Calculator', strictAppScope: true, returnImages: false },
     });
     assert.equal(escTask.structuredContent.completed, false);
+    assert.equal(escTask.structuredContent.stopReason, 'model_incomplete');
+    assert.equal(escTask.structuredContent.effect, 'not_dispatched');
     assert.equal(escapeToolResult?.is_error, true);
     assert.match(escapeToolResult?.content?.[0]?.text || '', /Refusing to focus "Terminal" outside restricted target scope/);
 
@@ -1130,6 +1216,7 @@ test('aap_computer_use P0 security, macOS honest capabilities, stopOnError=false
       arguments: { goal: 'Verify plain text stop', targetApp: 'Calculator', returnImages: false },
     });
     assert.equal(noFinishTask.structuredContent.completed, false);
+    assert.equal(noFinishTask.structuredContent.errorCode, 'NO_FINISH_TOOL_CALL');
 
     // 6. macOS honest capability gating (CAPABILITY_UNSUPPORTED + pruned activeTools)
     await writeFile(stateFile, JSON.stringify({

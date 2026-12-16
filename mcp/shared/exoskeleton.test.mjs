@@ -697,6 +697,22 @@ test('browser_task transparent Recipe Fast-Path hits zero-LLM batch, falls back 
   assert.equal(blocked.isError, true);
   assert.equal(blocked.structuredContent.error.code, 'RECONCILIATION_REQUIRED');
   assert.equal(calls.length, 1, 'must NOT fall back to L2 after an uncertain write');
+
+  // A browser_batch binding is different from a browser_task binding. Never reserve both for one ID.
+  const protectedArgs = {
+    goal: 'Query order status', startUrl: 'https://portal.example.test/orders', operationId: 'bound-write',
+    advanced: { recipe: 'order-status-lookup', recipeParams: { orderId: 'ORD-44' } },
+  };
+  calls.length = 0;
+  batchMode = 'drift';
+  await hub.callTool('browser_task', protectedArgs);
+  assert.deepEqual(calls.map(c => c.toolName), ['browser_task']);
+  assert.equal(calls[0].args.operation.id, protectedArgs.operationId);
+  calls.length = 0;
+  await hub.callTool('browser_task', { ...protectedArgs, operationId: 'batch-only',
+    advanced: { ...protectedArgs.advanced, fallbackToL2: false } });
+  assert.deepEqual(calls.map(c => c.toolName), ['browser_batch']);
+  assert.equal(calls[0].args.operationId, 'batch-only');
 });
 
 test('web-dry-run builds write-shield mockRoutes, redacts sensitive body fields, and extracts intercepted diffs', () => {
@@ -1206,9 +1222,9 @@ test('Direction 3: Recipe JIT lifecycle (skeleton merge, quality score, sliding 
 
   // 5. Trace JIT 热路径晋升门槛：3 次 L2 / 3 次无名 browser_batch 触发 readyForPromotion
   const insights = analyzeUnifiedTraces([
-    { traceId: 't1', domain: 'browser', tool: 'browser_batch', status: 'ok', target: 'https://erp.test', durationMs: 3200, steps: 4, recordedAt: new Date().toISOString() },
-    { traceId: 't2', domain: 'browser', tool: 'browser_batch', status: 'ok', target: 'https://erp.test', durationMs: 2800, steps: 4, recordedAt: new Date().toISOString() },
-    { traceId: 't3', domain: 'browser', tool: 'browser_batch', status: 'ok', target: 'https://erp.test', durationMs: 3100, steps: 4, recordedAt: new Date().toISOString() },
+    { traceId: 't1', domain: 'browser', tool: 'browser_batch', status: 'ok', target: 'https://erp.test', workflowHash: 'a'.repeat(64), durationMs: 3200, steps: 4, recordedAt: new Date().toISOString() },
+    { traceId: 't2', domain: 'browser', tool: 'browser_batch', status: 'ok', target: 'https://erp.test', workflowHash: 'a'.repeat(64), durationMs: 2800, steps: 4, recordedAt: new Date().toISOString() },
+    { traceId: 't3', domain: 'browser', tool: 'browser_batch', status: 'ok', target: 'https://erp.test', workflowHash: 'a'.repeat(64), durationMs: 3100, steps: 4, recordedAt: new Date().toISOString() },
     { traceId: 't4', domain: 'browser', tool: 'browser_task', status: 'ok', target: 'https://crm.test', durationMs: 9000, steps: 6, recordedAt: new Date().toISOString() },
     { traceId: 't5', domain: 'browser', tool: 'browser_task', status: 'ok', target: 'https://crm.test', durationMs: 8000, steps: 6, recordedAt: new Date().toISOString() },
   ]);
@@ -2502,4 +2518,74 @@ test('built-in gates distinguish observations from high-risk actions and preserv
   } finally {
     kernel.close();
   }
+});
+
+test('resume status resolves a downstream or parent trace without mutating or guessing the operation', async t => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'aap-resume-'));
+  const kernel = openStateKernel({ dbPath: ':memory:' });
+  const hub = createAapHub({ kernel, env: { AAP_DATA_DIR: dir } });
+  t.after(async () => { await hub.close(); await rm(dir, { recursive: true, force: true }); });
+  const parentTraceId = 'hub_parent_0001';
+  const traceId = 'browser_child_0001';
+  const folder = path.join(dir, 'mcp', 'browser_task', 'browser-recovery', 'traces');
+  await mkdir(folder, { recursive: true });
+  await writeFile(path.join(folder, 'index.jsonl'), JSON.stringify({ ts: new Date().toISOString(), traceId, parentTraceId, tool: 'browser_task', ok: false }));
+  const op = kernel.upsertOperation({ operationId: 'browser_implicit:demo', traceId, domain: 'browser', state: 'dispatching', effect: 'unknown' });
+  const query = async id => (await hub.callTool('aap_resume', { op: 'status', traceId: id })).structuredContent;
+  assert.deepEqual((await query(traceId)).operation, op);
+  assert.deepEqual((await query(parentTraceId)).operation, op);
+  assert.equal((await query('../invalid')).error.code, 'INVALID_TRACE_ID');
+  assert.equal((await query('hub_missing_id')).error.code, 'OPERATION_NOT_FOUND');
+  kernel.upsertOperation({ operationId: 'second', traceId, domain: 'browser', state: 'unknown', effect: 'unknown' });
+  assert.equal((await query(traceId)).error.code, 'AMBIGUOUS_OPERATION');
+  assert.deepEqual(kernel.getOperation(op.operationId), op);
+});
+
+test('Hub cancels a silent MCP after bounded grace without confusing a concurrent request', async t => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'aap-silent-cancel-'));
+  const fake = path.join(dir, 'silent.mjs');
+  await writeFile(fake, `
+    import { createInterface } from 'node:readline';
+    const send = value => console.log(JSON.stringify(value));
+    let progressToken;
+    createInterface({ input: process.stdin }).on('line', line => {
+      const { method, params, id } = JSON.parse(line);
+      if (method === 'initialize') send({ id, result: {} });
+      if (method === 'tools/call') {
+        if (params.arguments.goal === 'probe') return send({ id, result: { structuredContent: { ok: true } } });
+        progressToken = params._meta.progressToken;
+        send({ method: 'notifications/progress', params: { progressToken, progress: 1 } });
+      }
+      if (method === 'notifications/cancelled') {
+        send({ method: 'notifications/progress', params: { progressToken, progress: 2 } });
+        // MCP SDK may omit the final response after cancellation.
+      }
+    });
+  `);
+  let ready;
+  const started = new Promise(resolve => { ready = resolve; });
+  const hub = createAapHub({
+    kernel: openStateKernel({ dbPath: ':memory:' }), env: { ...process.env, AAP_DATA_DIR: dir },
+    downstreamEntries: { browser: fake }, sendToClient: ready,
+  });
+  t.after(async () => { await hub.close(); await rm(dir, { recursive: true, force: true }); });
+  const call = (id, goal) => hub.handleJsonRpc({ id, method: 'tools/call', params: {
+    name: 'browser_task', arguments: { goal, mode: 'interactive' }, _meta: { progressToken: id },
+  } });
+  const pending = call(10, 'change');
+  await started;
+  const cancel = requestId => hub.handleJsonRpc({ method: 'notifications/cancelled', params: { requestId } });
+  await cancel(10);
+  await cancel(10);
+  assert.equal((await call(11, 'probe')).result.structuredContent.ok, true);
+  const reply = await Promise.race([pending, new Promise(resolve => setTimeout(resolve, 3000).unref())]);
+  assert.ok(reply, 'silent cancellation must not wait for the RPC deadline');
+  assert.equal(reply.result.structuredContent.error.code, 'TASK_CANCELLED');
+  assert.equal(reply.result.structuredContent.effect, 'unknown');
+  assert.ok(reply.result.structuredContent.hubTraceId);
+  const immediate = call(12, 'probe');
+  await cancel(12);
+  const early = (await immediate).result.structuredContent;
+  assert.equal(early.error.code, 'TASK_CANCELLED');
+  assert.equal(early.effect, 'not_dispatched');
 });
