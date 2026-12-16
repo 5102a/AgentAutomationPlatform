@@ -13,6 +13,7 @@ import {
   posixNativeMessagingDirs,
   readState,
   renderPosixNativeLauncher,
+  updateNativeConfig,
   writeState,
 } from './stagehand-native-state.mjs';
 
@@ -26,7 +27,6 @@ const configFile = path.resolve(resolveBrowserConfigPath(process.env));
 const rawArgs = process.argv.slice(2).filter(Boolean);
 let initMode = false;
 let initProfileName = 'default';
-const initOrigins = [];
 const requested = [];
 for (let i = 0; i < rawArgs.length; i += 1) {
   const arg = rawArgs[i];
@@ -38,10 +38,9 @@ for (let i = 0; i < rawArgs.length; i += 1) {
   } else if (arg.startsWith('--profile=')) {
     initProfileName = arg.slice('--profile='.length);
     initMode = true;
-  } else if (arg === '--origin' && rawArgs[i + 1]) {
-    initOrigins.push(rawArgs[++i]);
-  } else if (arg.startsWith('--origin=')) {
-    initOrigins.push(arg.slice('--origin='.length));
+  } else if (arg === '--origin' || arg.startsWith('--origin=')) {
+    // Older setup scripts still pass this retired option.
+    if (arg === '--origin' && rawArgs[i + 1]) i++;
   } else {
     requested.push(arg);
   }
@@ -65,14 +64,10 @@ if (initMode) {
       enabled: true,
       default: config.browserProviders.length === 0,
       transport: 'stagehand-native',
-      origins: initOrigins,
     });
   } else {
     existingProvider.enabled = true;
     existingProvider.transport = 'stagehand-native';
-    if (initOrigins.length > 0) {
-      existingProvider.origins = [...new Set([...(existingProvider.origins ?? []), ...initOrigins])];
-    }
   }
   if (requested.length === 0) requested.push('--all');
 }
@@ -85,9 +80,6 @@ const selectedProviders = requested.length === 0 || requested.includes('--all')
       if (!match) throw new Error('Specify enabled local browser provider(s) in local.json (or pass --init / --all): ' + name);
       return match;
     });
-if (selectedProviders.length === 0) {
-  throw new Error('Specify an enabled local browser provider in local.json (or rerun with --init to create a default profile).');
-}
 const resolvedPythonw = process.platform === 'win32'
   ? (config.pythonw || resolveDefaultPythonw(process.env))
   : null;
@@ -99,7 +91,7 @@ if (resolvedPythonw && !config.pythonw) {
 }
 for (const item of selectedProviders) item.transport = 'stagehand-native';
 const nativeProviders = enabledProviders.filter(item => item.transport === 'stagehand-native');
-const hostProviderArg = nativeProviders.length > 1 || requested.includes('--all') ? '*' : selectedProviders[0].name;
+const hostProviderArg = nativeProviders.length > 1 || !requested.length || requested.includes('--all') ? '*' : selectedProviders[0].name;
 
 await mkdir(path.dirname(configFile), { recursive: true });
 
@@ -131,14 +123,18 @@ if (process.platform === 'win32') {
   const revision = createHash('sha256').update(await readFile(source)).digest('hex').slice(0, 12);
   const exe = path.join(folder, 'launcher-' + revision + '.exe');
   const hostManifest = path.join(folder, 'native-host.json');
-  const registry = 'HKCU\\Software\\Google\\Chrome\\NativeMessagingHosts\\' + nativeHostName;
+  const registries = ['Google\\Chrome', 'Microsoft\\Edge', 'Chromium'].map(
+    product => 'HKCU\\Software\\' + product + '\\NativeMessagingHosts\\' + nativeHostName,
+  );
   const reg = path.join(windows, 'System32/reg.exe');
-  const current = await hidden(reg, ['query', registry, '/ve']).catch(error => {
-    if (error.code !== 1) throw error;
-    return null;
-  });
-  if (current && !current.stdout.toLowerCase().includes(hostManifest.toLowerCase())) {
-    throw new Error('The Chrome Native Messaging name is registered to another host.');
+  for (const registry of registries) {
+    const current = await hidden(reg, ['query', registry, '/ve']).catch(error => {
+      if (error.code !== 1) throw error;
+      return null;
+    });
+    if (current && !current.stdout.toLowerCase().includes(hostManifest.toLowerCase())) {
+      throw new Error('The Native Messaging name is registered to another host.');
+    }
   }
   const built = await access(exe).then(() => true, error => {
     if (error.code === 'ENOENT') return false;
@@ -149,7 +145,7 @@ if (process.platform === 'win32') {
   ]);
   await writeFile(launcherFile, [process.execPath, hostScript, configFile, hostProviderArg].join('\n') + '\n');
   await writeState(hostManifest, { name: nativeHostName, description: 'AAP Stagehand', path: exe, type: 'stdio', allowed_origins: allowedOrigins });
-  await hidden(reg, ['add', registry, '/ve', '/t', 'REG_SZ', '/d', hostManifest, '/f']);
+  for (const registry of registries) await hidden(reg, ['add', registry, '/ve', '/t', 'REG_SZ', '/d', hostManifest, '/f']);
 } else {
   const launcher = path.join(folder, 'launcher.sh');
   const targetDirs = posixNativeMessagingDirs(process.platform, homedir());
@@ -182,7 +178,19 @@ if (process.platform === 'win32') {
   }
 }
 
-await writeState(configFile, config);
+// Extension workers may enroll as soon as their host manifest is visible.
+await updateNativeConfig(configFile, current => {
+  if (resolvedPythonw) current.pythonw ??= resolvedPythonw;
+  for (const selected of selectedProviders) {
+    const item = current.browserProviders.find(p => p.name === selected.name);
+    if (item) {
+      item.transport = 'stagehand-native';
+      if (initMode && item.name === initProfileName) item.enabled = true;
+    } else if (initMode && selected.name === initProfileName) {
+      current.browserProviders.push(selected);
+    }
+  }
+});
 console.log('Registered AAP Stagehand for: ' + selectedProviders.map(item => `${item.name}${item.profileDirectoryName ? ` (${item.profileDirectoryName})` : ''}`).join(', '));
 console.log('Host mode: ' + (hostProviderArg === '*' ? 'multi-profile (*)' : hostProviderArg));
 console.log('Config file: ' + configFile);

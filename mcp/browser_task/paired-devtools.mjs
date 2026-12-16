@@ -38,7 +38,7 @@ export function registerPairedDevtoolsTool({ server, handle, config, currentUrl,
   }, handle(async (page, input) => {
     const t0 = performance.now();
     const curUrl = await currentUrl(page);
-    assertAllowedPage(curUrl, config.origins);
+    assertAllowedPage(curUrl);
     let result;
     if (input.action === 'storage_get' || input.action === 'storage_set' || input.action === 'storage_clear') {
       const scope = input.scope || 'localStorage';

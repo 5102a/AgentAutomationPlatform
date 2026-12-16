@@ -3,6 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
+import { formatHeaderExport, parseCurlHeaders, parseHeaderInput, shouldActivateNewProfile } from '../browser_task/stagehand-extension/header-io.mjs';
 import {
   HEADER_PROFILES_SCHEMA,
   applyHeaderProfilesImport,
@@ -12,7 +13,6 @@ import {
   getEffectiveManualHeaders,
   headerProfilesPath,
   normalizeHeaderStore,
-  parseCurlHeaders,
   parseHeaderProfilesImport,
   readProviderHeaderStore,
   resolveLanePresetAcrossProviders,
@@ -94,6 +94,13 @@ test('JSON export/import supports standard v1, redaction, merge/replace, and loc
   assert.equal(exportedAll.profiles[0].id, undefined);
   assert.equal(exportedAll.profiles[0].headers[1].value, '<REDACTED>');
 
+  for (const strategy of ['merge', 'replace']) {
+    const restored = applyHeaderProfilesImport(store, parseHeaderProfilesImport(exportedAll), { strategy }).store;
+    assert.equal(restored.profiles[0].headers[1].value, 'Bearer secret-token');
+    const fresh = applyHeaderProfilesImport({}, parseHeaderProfilesImport(exportedAll), { strategy }).store;
+    assert.deepEqual(fresh.profiles[0].headers.map(h => h.name), ['x-lane', 'x-off']);
+  }
+
   const exportedSingle = exportHeaderProfilesJson(store, { scope: 'single', profileName: 'gray', redactSensitive: false });
   assert.equal(exportedSingle.profiles.length, 1);
   assert.equal(exportedSingle.profiles[0].name, 'gray');
@@ -124,6 +131,33 @@ test('JSON export/import supports standard v1, redaction, merge/replace, and loc
   assert.equal(replaced.total, 1);
   assert.equal(replaced.store.profiles[0].name, 'legacyCanary');
   assert.equal(replaced.store.profiles[0].headers[0].name, 'x-canary');
+});
+
+test('plain header lines preserve literal values and share cURL filtering and de-duplication', () => {
+  const entries = parseCurlHeaders([
+    '', '  x-use-ppe: 1', 'x-tt-env: old', 'X-TT-ENV: ppe_demo  ',
+    'x-request-id: #demo', 'x-ignore-cache: 1', '', 'x-url: https://example.test:8443/a',
+    "x-note: -H 'x-other: no'", 'bad line', 'https://example.test', 'Host: blocked', 'user-agent: test',
+  ].join('\r\n'));
+  assert.deepEqual(entries.filter(h => h.recommended).map(h => [h.name, h.value]), [
+    ['x-use-ppe', '1'], ['X-TT-ENV', 'ppe_demo'], ['x-request-id', '#demo'], ['x-ignore-cache', '1'],
+    ['x-url', 'https://example.test:8443/a'], ['x-note', "-H 'x-other: no'"],
+  ]);
+  assert.equal(entries.find(h => h.lower === 'host')?.forbidden, true);
+  assert.equal(entries.find(h => h.lower === 'user-agent')?.isNoise, true);
+  assert.deepEqual(parseCurlHeaders('https://example.test'), []);
+  assert.deepEqual(parseCurlHeaders("curl https://example.test --data 'x-fake: 1'"), []);
+});
+
+test('cURL import only reads top-level header arguments and preserves quoted values', () => {
+  const body = "curl https://example.test --data-raw 'text -H \"x-ghost: from-body\"'";
+  assert.deepEqual(parseCurlHeaders(body), []);
+  assert.throws(() => parseHeaderInput(body));
+  const cmd = body + " --header='x-real: A^\"B' -H 'x-name: it'\\''s'";
+  for (const entries of [parseCurlHeaders(cmd), parseHeaderInput(cmd).headers]) {
+    assert.deepEqual(entries.map(h => h.value), ['A^"B', "it's"]);
+  }
+  assert.equal(parseHeaderInput('curl.exe ^"https://example.test^" ^\r\n -H ^"x-key: win^"').headers[0].value, 'win');
 });
 
 test('cURL parser extracts headers across Bash/Windows formats and filters browser noise', () => {
@@ -263,5 +297,37 @@ test('header validation rejects protocol headers and MCP resolution enforces pro
     assert.equal(authEntry.manualOnly, true);
   } finally {
     await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('new profile imports never implicitly activate a saved profile or sensitive header', () => {
+  const backup = parseHeaderInput({ profiles: [{ name: 'private', headers: { 'x-test': '1' } }], activeProfile: null });
+  assert.equal(shouldActivateNewProfile(backup, backup.profiles[0].headers), false);
+  const lines = parseHeaderInput('x-test: 1\nAuthorization: example');
+  assert.equal(shouldActivateNewProfile(lines, lines.headers), false);
+  assert.equal(shouldActivateNewProfile(lines, [lines.headers[0]]), true);
+});
+
+test('unified header I/O round trips K-V, cURL and profile JSON without losing literal values', () => {
+  const headers = [
+    { name: 'x-request-id', value: '#demo' },
+    { name: 'x-note', value: "it's 12:05" },
+    { name: 'x-off', value: 'omit', enabled: false },
+  ];
+  const data = { profiles: [{ name: 'demo', headers }], activeProfile: 'demo' };
+  for (const format of ['kv', 'curl']) {
+    const parsed = parseHeaderInput(formatHeaderExport(data, format));
+    assert.equal(parsed.format, format);
+    assert.deepEqual(parsed.headers.map(h => h.value), ['#demo', "it's 12:05"]);
+  }
+  const restored = parseHeaderInput(formatHeaderExport(data, 'json'));
+  assert.equal(restored.activeProfile, 'demo');
+  assert.equal(restored.profiles[0].headers[2].enabled, false);
+  assert.equal(parseHeaderInput('{"x-tt-env":"demo","x-use-ppe":1}').headers[1].value, '1');
+  assert.equal(parseHeaderInput({ name: 'one', headers: { 'x-test': 'abc' } }).profiles[0].name, 'one');
+  assert.equal(parseHeaderInput({ lanePresets: { team: { headers: { 'x-a': 'a' } } } }).profiles[0].name, 'team');
+  for (const input of ['{broken\nx-test: fallback', '[]', 'not headers', {}, { 'x-a': 'b\r\nx-forged: 1' },
+    { profiles: [{ name: 'same', headers }, { name: 'Same', headers }] }, { profiles: [{ name: 'empty' }] }]) {
+    assert.throws(() => parseHeaderInput(input));
   }
 });

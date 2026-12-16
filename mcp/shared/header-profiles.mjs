@@ -36,8 +36,6 @@ export const MCP_RESERVED_HEADER_RE = /^(?:accept|authorization|connection|conte
 
 export const SENSITIVE_HEADER_RE = /^(?:authorization|cookie2?|set-cookie|x-api-key|api-key|x-auth-token|x-csrf-token|x-xsrf-token|proxy-authorization)$/i;
 
-export const CURL_NOISE_HEADER_RE = /^(?:host|content-length|connection|keep-alive|transfer-encoding|upgrade|te|trailer|via|expect|date|accept|accept-encoding|accept-language|user-agent|origin|referer|cookie2?|cache-control|pragma|priority|dnt|upgrade-insecure-requests|content-type)$|^(?:sec-|proxy-|access-control-request-)/i;
-
 function isPlainObject(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   const proto = Object.getPrototypeOf(value);
@@ -372,11 +370,16 @@ export function applyHeaderProfilesImport(store, imported, { strategy = 'merge' 
   for (const incoming of imported.profiles) {
     const key = incoming.name.toLowerCase();
     const idx = nextProfiles.findIndex(p => p.name.toLowerCase() === key);
+    const previous = base.profiles.find(p => p.name.toLowerCase() === key);
+    const headers = incoming.headers.flatMap(h => {
+      if (h.value !== '<REDACTED>' || !SENSITIVE_HEADER_RE.test(h.name)) return h;
+      return previous?.headers.find(old => old.name.toLowerCase() === h.name.toLowerCase()) ?? [];
+    });
     if (idx >= 0) {
-      nextProfiles[idx] = { ...incoming, id: nextProfiles[idx].id };
+      nextProfiles[idx] = { ...incoming, headers, id: nextProfiles[idx].id };
       updated += 1;
     } else {
-      nextProfiles.push({ ...incoming });
+      nextProfiles.push({ ...incoming, headers });
       added += 1;
     }
   }
@@ -401,59 +404,6 @@ export function applyHeaderProfilesImport(store, imported, { strategy = 'merge' 
   }, { provider: base.provider });
 
   return { store: nextStore, added, updated, total: nextStore.profiles.length };
-}
-
-function unescapeDoubleQuoted(raw) {
-  return raw.replace(/\\(["\\$`])/g, '$1');
-}
-
-function unescapeAnsiC(raw) {
-  return raw.replace(/\\(['"\\nrt])/g, (_, ch) => {
-    if (ch === 'n') return '\n';
-    if (ch === 'r') return '\r';
-    if (ch === 't') return '\t';
-    return ch;
-  });
-}
-
-/**
- * 解析 cURL 命令中的全部 -H / --header（兼容 Bash 单双引号、$'...'、\ 续行与 Windows ^ 转义）。
- * 仅提取 Header，不提取 URL / HTTP 方法等其他字段。
- */
-export function parseCurlHeaders(curlText) {
-  const normalized = String(curlText ?? '')
-    .replace(/\\\r?\n/g, ' ')
-    .replace(/\^\r?\n/g, ' ')
-    .replace(/\^"/g, '"');
-  const map = new Map();
-  const re = /(?:^|[\s;|&])(?:-H|--header)(?:=|\s+)(?:\$'((?:\\.|[^'\\])*)'|'([^']*)'|"((?:\\.|[^"\\])*)"|([^\s'"]+))/g;
-  let match;
-  while ((match = re.exec(normalized)) !== null) {
-    let raw = '';
-    if (match[1] !== undefined) raw = unescapeAnsiC(match[1]);
-    else if (match[2] !== undefined) raw = match[2];
-    else if (match[3] !== undefined) raw = unescapeDoubleQuoted(match[3]);
-    else if (match[4] !== undefined) raw = match[4];
-    const colon = raw.indexOf(':');
-    if (colon <= 0) continue;
-    const name = raw.slice(0, colon).trim();
-    const value = raw.slice(colon + 1).trim();
-    const info = classifyHeaderName(name);
-    if (!info.valid && !info.forbidden) continue;
-    if (value.length > MAX_HEADER_VALUE_LEN || !HEADER_VALUE_RE.test(value)) continue;
-    const isNoise = info.forbidden || CURL_NOISE_HEADER_RE.test(info.lower);
-    map.set(info.lower, {
-      name,
-      lower: info.lower,
-      value,
-      forbidden: info.forbidden,
-      sensitive: info.sensitive,
-      mcpReserved: info.mcpReserved,
-      isNoise,
-      recommended: !info.forbidden && !isNoise,
-    });
-  }
-  return [...map.values()];
 }
 
 function quoteSingleShell(str) {

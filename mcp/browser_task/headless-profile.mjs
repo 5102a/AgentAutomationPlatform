@@ -13,7 +13,7 @@ import { promisify } from 'node:util';
 import { resolveAapUpdateHome, resolveBrowserConfigPath } from '../shared/aap-paths.mjs';
 import { resolveDefaultChrome, resolveSafeTmpDir } from './platform.mjs';
 import { connectStagehandNative } from './stagehand-native-client.mjs';
-import { extensionIdFromManifestKey, nativeFiles, nativeHostName, posixNativeMessagingDirs, readState, writeState } from './stagehand-native-state.mjs';
+import { extensionIdFromManifestKey, nativeFiles, nativeHostName, posixNativeMessagingDirs, readState, updateNativeConfig, writeState } from './stagehand-native-state.mjs';
 
 const execFileAsync = promisify(execFile);
 const VALID_NAME = /^[A-Za-z0-9_-]{1,40}$/;
@@ -203,35 +203,32 @@ export async function invalidateStaleExtensionServiceWorker({
 
 async function ensureConfigAndRegisterNative(configFile, root, providerSpec, setDefault, { skipRegister = false } = {}) {
   await mkdir(path.dirname(configFile), { recursive: true });
-  const config = (await readState(configFile)) ?? { browserProviders: [] };
-  config.browserProviders ??= [];
-  const existing = config.browserProviders.find(item => item.name === providerSpec.name);
-  if (setDefault) {
-    for (const item of config.browserProviders) item.default = false;
-  }
-  if (existing) {
-    existing.displayName = providerSpec.displayName || existing.displayName || defaultHeadlessDisplayName(providerSpec.name);
-    existing.profileDirectoryName = 'Default';
-    existing.transport = 'stagehand-native';
-    existing.enabled = true;
-    existing.headless = true;
-    existing.userDataDir = providerSpec.userDataDir;
-    if (providerSpec.origins) existing.origins = providerSpec.origins;
-    if (setDefault) existing.default = true;
-  } else {
-    config.browserProviders.push({
-      name: providerSpec.name,
-      displayName: providerSpec.displayName || defaultHeadlessDisplayName(providerSpec.name),
-      profileDirectoryName: 'Default',
-      origins: providerSpec.origins ?? [],
-      default: Boolean(setDefault || !config.browserProviders.some(item => item.default)),
-      enabled: true,
-      transport: 'stagehand-native',
-      headless: true,
-      userDataDir: providerSpec.userDataDir,
-    });
-  }
-  await writeState(configFile, config);
+  const config = await updateNativeConfig(configFile, config => {
+    const existing = config.browserProviders.find(item => item.name === providerSpec.name);
+    if (setDefault) {
+      for (const item of config.browserProviders) item.default = false;
+    }
+    if (existing) {
+      existing.displayName = providerSpec.displayName || existing.displayName || defaultHeadlessDisplayName(providerSpec.name);
+      existing.profileDirectoryName = 'Default';
+      existing.transport = 'stagehand-native';
+      existing.enabled = true;
+      existing.headless = true;
+      existing.userDataDir = providerSpec.userDataDir;
+      if (setDefault) existing.default = true;
+    } else {
+      config.browserProviders.push({
+        name: providerSpec.name,
+        displayName: providerSpec.displayName || defaultHeadlessDisplayName(providerSpec.name),
+        profileDirectoryName: 'Default',
+        default: Boolean(setDefault || !config.browserProviders.some(item => item.default)),
+        enabled: true,
+        transport: 'stagehand-native',
+        headless: true,
+        userDataDir: providerSpec.userDataDir,
+      });
+    }
+  });
 
   if (!skipRegister) {
     const setupScript = path.join(root, 'setup-stagehand-native.mjs');
@@ -310,9 +307,6 @@ async function startOne(configFile, root, name, flags, { prevStateHint = null } 
   const userDataDir = path.join(profilesRoot, name, 'user-data');
   const logFile = path.join(profilesRoot, `${name}.log`);
   const sf = stateFilePath(configFile, name);
-  const origins = flags.origins
-    ? flags.origins.split(',').map(s => s.trim()).filter(Boolean)
-    : undefined;
   const remoteDebugPort = flags['remote-debug-port']
     ? Number.parseInt(flags['remote-debug-port'], 10)
     : undefined;
@@ -324,7 +318,6 @@ async function startOne(configFile, root, name, flags, { prevStateHint = null } 
     name,
     displayName: flags['display-name'],
     userDataDir,
-    origins,
   }, Boolean(flags.default), { skipRegister: Boolean(flags['skip-register']) });
 
   const prevState = (await readState(sf)) ?? prevStateHint;
@@ -633,11 +626,9 @@ async function main() {
   if (command === 'remove') {
     if (!target) throw new Error('用法：node headless-profile.mjs remove <name> [--json]');
     await stopOne(configFile, target);
-    const config = await readState(configFile);
-    if (config?.browserProviders) {
+    await updateNativeConfig(configFile, config => {
       config.browserProviders = config.browserProviders.filter(item => item.name !== target);
-      await writeState(configFile, config);
-    }
+    });
     const files = nativeFiles(configFile, target);
     await rm(files.pairing, { force: true }).catch(() => {});
     await rm(files.endpoint, { force: true }).catch(() => {});

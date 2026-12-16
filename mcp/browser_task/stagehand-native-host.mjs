@@ -14,7 +14,7 @@ import {
   stripMockRoutesForExtension,
 } from './mock-routes.mjs';
 import {
-  NATIVE_WINDOW_INSTANCE, clearNativeWindowEndpoint, listUnregisteredChromeProfiles, nativeFiles,
+  NATIVE_WINDOW_INSTANCE, clearNativeWindowEndpoint, describeNativeProviders, detectNativeProfiles, listUnregisteredChromeProfiles, nativeFiles,
   pairCurrentNativeWindow, publishNativeWindowEndpoint, readChromeProfileNames, readState,
   revokeNativeWindowPairing, writeState,
 } from './stagehand-native-state.mjs';
@@ -176,21 +176,22 @@ function status(message, options = {}) {
 }
 async function collectProfileStatus() {
   const profileNames = await readChromeProfileNames();
+  const described = await describeNativeProviders(configFile, providers);
   const overview = [];
-  for (const item of providers) {
+  for (const item of described) {
     const itemFiles = nativeFiles(configFile, item.name);
     const saved = await readState(itemFiles.pairing);
     const displayName = item.displayName || profileNames[item.profileDirectoryName] || item.profileDirectoryName;
     overview.push({
       name: item.name,
-      profile: item.profileDirectoryName,
+      profile: item.detectedProfile || item.profileDirectoryName,
       displayName,
       paired: Boolean(saved),
       current: Boolean(paired && provider?.name === item.name),
       ...(item.explicitOnly === true ? { instanceBound: true } : {}),
     });
   }
-  return { overview, discoveredProfiles: listUnregisteredChromeProfiles(configuredProviders, profileNames) };
+  return { overview, discoveredProfiles: listUnregisteredChromeProfiles([...configuredProviders, ...described], profileNames) };
 }
 async function sendPairedStatus() {
   const profileStatus = await collectProfileStatus();
@@ -462,7 +463,8 @@ async function handleNative(message) {
     if (!canApproveCurrentWindow() || message.instance !== instance) {
       throw new Error('Invalid current-window pairing approval.');
     }
-    const registration = await pairCurrentNativeWindow(configFile, instance, message.token);
+    const hint = await detectNativeProfiles([message.profileMarker]).then(h => h.get(message.profileMarker)).catch(() => null);
+    const registration = await pairCurrentNativeWindow(configFile, instance, message.token, hint);
     if (closing) return;
     const target = registration.provider;
     if (!configuredProviders.some(item => item.name === target.name)) configuredProviders.push(target);
@@ -1491,7 +1493,11 @@ async function listen(record) {
     try {
       await publishNativeWindowEndpoint(configFile, record, port);
     } catch (error) {
+      // The credential is durable. Reconnect via hello instead of attempting a second enrollment.
+      server.closeAllConnections();
       await new Promise(resolve => server.close(() => resolve()));
+      process.stdin.destroy();
+      await stop();
       throw error;
     }
   } else {

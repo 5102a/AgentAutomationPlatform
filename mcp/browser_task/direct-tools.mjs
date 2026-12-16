@@ -42,24 +42,24 @@ import {
   exportHeaderProfilesJson,
   exportProfileAsCurl,
   normalizeHeaderProfile,
-  parseCurlHeaders,
   parseHeaderProfilesImport,
   readProviderHeaderStore,
   summarizeHeaderStoreForMcp,
   writeProviderHeaderStore,
 } from '../shared/header-profiles.mjs';
+import { formatHeaderExport, isMaskedHeader, parseCurlHeaders, parseHeaderInput } from './stagehand-extension/header-io.mjs';
 import { normalizeMockRoutes } from './mock-routes.mjs';
 import { createPairedRecordingController } from './paired-recording.mjs';
 import { compactSnapshot } from './platform.mjs';
 import { measureClipSelectorInPage } from './safe-scroll.mjs';
 import { applyRecordingViewportDpr, normalizeRecordVideo } from './screencast-recorder.mjs';
-import { assertAllowedPage, createCachedProviderProbe, isDomainRestrictionEnabled, selectReachableSession, withUnrestrictedOrigins } from './session-routing.mjs';
+import { assertAllowedPage, createCachedProviderProbe, selectReachableSession, selectSession } from './session-routing.mjs';
 import { connectStagehandNative, listNativeBrowserTabs, notifyNativeProviderHeaderSync, probeNativeProvider } from './stagehand-native-client.mjs';
 import { normalizeAttachTab, resolveAttachTabTarget } from './attach-tab.mjs';
 import { navigateWithHealing, STANDARD_PROBE } from './stagehand-navigation-heal.mjs';
 import { capturePairedScreenshot } from './stagehand-paired-browser.mjs';
 import { buildGrantScopeSummary, computeActionFingerprint, evaluatePolicyGate, openStateKernel, sanitizeReplayUrl } from '../shared/state-kernel.mjs';
-import { listUnregisteredChromeProfiles, nativeFiles, readChromeProfileNames, readState } from './stagehand-native-state.mjs';
+import { describeNativeProviders, listUnregisteredChromeProfiles, nativeFiles, readChromeProfileNames, readState } from './stagehand-native-state.mjs';
 import {
   buildAuthorizedWriteGateRoutes,
   buildDryRunMockRoutes,
@@ -354,14 +354,14 @@ export function registerDirectBrowserTools({
           );
         }
         session = checked.session;
-        selected = withUnrestrictedOrigins(checked.selected, process.env);
+        selected = checked.selected;
         selectedProviderName = selected.name;
         const currentPageUrl = session.page.url();
         effectiveUrl = targetUrl || currentPageUrl;
         if (targetUrl) {
-          assertAllowedPage(targetUrl, selected.origins);
+          assertAllowedPage(targetUrl);
         } else if (currentPageUrl) {
-          assertAllowedPage(currentPageUrl, selected.origins);
+          assertAllowedPage(currentPageUrl);
         }
         if (writeLeaseOrigin) {
           const routeKey = writeLeaseOrigin === 'session'
@@ -397,7 +397,7 @@ export function registerDirectBrowserTools({
             readState: () => session.page.evaluate(STANDARD_PROBE),
           });
           await (toolName === 'browser_batch' ? withBatchDeadline(signal, navigate) : navigate());
-          assertAllowedPage(session.page.url(), selected.origins);
+          assertAllowedPage(session.page.url());
           gotoMs = Math.round(performance.now() - tGoto);
         }
       } else if (normalizedAttachTab) {
@@ -421,11 +421,11 @@ export function registerDirectBrowserTools({
           probeProvider: candidate => cachedProviderProbe(candidate),
           signal,
         });
-        selected = withUnrestrictedOrigins(resolved.selected, process.env);
+        selected = resolved.selected;
         selectedProviderName = selected.name;
         effectiveUrl = resolved.liveUrl;
         attachedTabInfo = resolved.tab;
-        assertAllowedPage(effectiveUrl, selected.origins);
+        assertAllowedPage(effectiveUrl);
         if (writeLeaseOrigin) {
           const routeKey = writeLeaseOrigin === 'session'
             ? (() => { try { const u = new URL(effectiveUrl); return `${u.origin}${u.pathname}`; } catch { return 'default'; } })()
@@ -474,7 +474,7 @@ export function registerDirectBrowserTools({
           ? await session.page.evaluate(() => String(location.href || '')).catch(() => '')
           : '') || session.page.url() || effectiveUrl;
         effectiveUrl = liveUrl;
-        assertAllowedPage(effectiveUrl, selected.origins);
+        assertAllowedPage(effectiveUrl);
         gotoMs = 0;
       } else {
         if (!targetUrl) {
@@ -492,15 +492,14 @@ export function registerDirectBrowserTools({
         });
         const normalizedMockRoutes = mockRoutes !== undefined ? normalizeMockRoutes(mockRoutes) : undefined;
         const choice = await selectReachableSession(
-          targetUrl, 'existing', provider || lane.provider, latestConfig.browserProviders ?? [], [],
+          targetUrl, 'existing', provider || lane.provider, latestConfig.browserProviders ?? [],
           cachedProviderProbe,
-          { unrestrictedDomains: !isDomainRestrictionEnabled(process.env) },
         );
-        selected = withUnrestrictedOrigins(choice.session, process.env);
+        selected = choice.session;
         if (!selected || selected.transport !== 'stagehand-native') {
           throw new Error(`${toolName} requires a paired stagehand-native Chrome profile.`);
         }
-        assertAllowedPage(targetUrl, selected.origins);
+        assertAllowedPage(targetUrl);
         if (choice.fellBackFrom) {
           await trace?.record('provider_failover', { from: choice.fellBackFrom, to: selected.name }).catch(() => {});
         }
@@ -664,7 +663,7 @@ export function registerDirectBrowserTools({
             effect: 'not_dispatched',
             recovery: {
               mode: 'human',
-              action: 'Sign in to the required SSO page in the selected Chrome Profile, or add the SSO origin to provider.authOrigins.',
+              action: 'Sign in to the required SSO page in the selected Chrome Profile.',
             },
           }
         : undefined;
@@ -704,8 +703,8 @@ export function registerDirectBrowserTools({
 
   server.registerTool('browser_profiles', {
     description: [
-      'Read-only discovery of local Chrome profiles and live pairing status (no LLM, no browser tab opened).',
-      'USE FOR: checking configured provider names in providers, and finding local Chrome profiles that have no provider mapping in discoveredProfiles.',
+      'Read-only discovery of local browser profiles and live pairing status (no LLM, no browser tab opened).',
+      'USE FOR: checking configured provider names in providers, and finding local browser profiles that have no provider mapping in discoveredProfiles.',
       'DO NOT USE FOR: opening pages or mutating profile configuration.',
     ].join(' '),
     inputSchema: {},
@@ -715,7 +714,7 @@ export function registerDirectBrowserTools({
     const trace = await createBrowserTrace(recoveryRoot, { tool: 'browser_profiles', ...traceCtx }).catch(() => null);
     try {
       const latestConfig = (await readState(configFile)) ?? config;
-      const configuredProviders = latestConfig.browserProviders ?? [];
+      const configuredProviders = await describeNativeProviders(configFile, latestConfig.browserProviders ?? []);
       const providers = configuredProviders.filter(item => item.enabled !== false);
       const profileNames = await readChromeProfileNames();
       const discoveredProfiles = listUnregisteredChromeProfiles(configuredProviders, profileNames);
@@ -728,13 +727,13 @@ export function registerDirectBrowserTools({
         return {
           provider: item.name,
           displayName: item.displayName || profileNames[item.profileDirectoryName] || item.profileDirectoryName,
-          profileDirectoryName: item.profileDirectoryName,
+          profileDirectoryName: item.detectedProfile || item.profileDirectoryName,
           default: item.default === true,
           ...(item.explicitOnly === true ? { explicitOnly: true } : {}),
           transport: item.transport || 'stagehand-native',
           paired: Boolean(binding),
           online: Boolean(probed.reachable),
-          origins: item.origins ?? [],
+          origins: ['*'],
         };
       }));
       const elapsedMs = Math.round(performance.now() - started);
@@ -1004,7 +1003,7 @@ export function registerDirectBrowserTools({
         ...(colorScheme && { colorScheme }),
       },
       execute: async ({ session, selected, attachedTab, sessionReused, getSessionId, trace, traceCtx, started, nativeConnectMs, gotoMs, waitMs, closeSession }) => {
-        assertAllowedPage(session.page.url(), selected.origins);
+        assertAllowedPage(session.page.url());
         const tEval = performance.now();
         const extracted = await session.page.evaluate(({ entries: selList, limit, frameSel, pierce }) => {
           const splitDeep = s => String(s || '').split(/\s*>>>\s*/).map(x => x.trim()).filter(Boolean);
@@ -1096,7 +1095,7 @@ export function registerDirectBrowserTools({
             ...(accessGate ? { accessGate } : {}),
           };
         }, { entries: selectorEntries, limit: maxTextChars, frameSel: frame || '', pierce: pierceShadow });
-        assertAllowedPage(extracted.url, selected.origins);
+        assertAllowedPage(extracted.url);
         const extractMs = Math.round(performance.now() - tEval);
 
         let probeOut;
@@ -1126,7 +1125,7 @@ export function registerDirectBrowserTools({
         let snapshotMs = 0;
         if (includeSnapshot) {
           const tSnap = performance.now();
-          assertAllowedPage(session.page.url(), selected.origins);
+          assertAllowedPage(session.page.url());
           snapshot = compactSnapshot((await session.page.snapshot({ includeIframes: Boolean(includeIframes) })).formattedTree);
           snapshotMs = Math.round(performance.now() - tSnap);
         }
@@ -1252,7 +1251,7 @@ export function registerDirectBrowserTools({
       laneHeaders: z.record(z.string().max(128), z.string().max(1024)).optional().describe('Optional task-scoped HTTP routing headers (isolated from extension manual headers).'),
       laneUrlPrefixes: z.array(z.string()).min(1).max(16).optional().describe('Optional absolute HTTP(S) URL prefixes for scoped lane headers.'),
       steps: browserBatchSteps,
-      allowCrossOrigin: z.boolean().optional().describe('Allow cross-origin navigation/redirects within the paired profile allowed origins list (default false).'),
+      allowCrossOrigin: z.boolean().optional().describe('Deprecated. HTTP(S) navigation across sites is always available.'),
       operationId: z.string().max(120).optional().describe('Optional stable operation ID for side-effect ledger and policy approval binding.'),
       approvalId: z.string().max(120).optional().describe('Optional HITL approval ticket ID when a safety policy or dryRun intercepts a high-risk batch.'),
       dryRun: z.boolean().optional().describe('Intercept real outgoing write mutations (REST write, GraphQL mutation, file upload, sendBeacon) via smart CDP Fetch shield and return a redacted diff + semantic sideEffectHash + approval ticket.'),
@@ -1267,7 +1266,7 @@ export function registerDirectBrowserTools({
       ...(humanizeSchema ? { humanize: humanizeSchema.optional().describe('Optional human-like interaction mode for smooth demo recordings (curved mouse movement, click ripple, natural typing, eased scrolling). Defaults to false.') } : {}),
       timeoutMs: browserBatchTimeout,
     },
-  }, async ({ startUrl: targetUrl, attachTab, sessionId, keepSession, sessionTtlMs, provider, lanePreset, laneHeaders, laneUrlPrefixes, steps, allowCrossOrigin = false, operationId, approvalId, dryRun = false, allowReadOnlyQueries = true, readOnlyUrlPatterns, clearOriginStorage = false, viewport, colorScheme, foreground = false, keepOpen = false, recordVideo, humanize, timeoutMs }, extra) => {
+  }, async ({ startUrl: targetUrl, attachTab, sessionId, keepSession, sessionTtlMs, provider, lanePreset, laneHeaders, laneUrlPrefixes, steps, operationId, approvalId, dryRun = false, allowReadOnlyQueries = true, readOnlyUrlPatterns, clearOriginStorage = false, viewport, colorScheme, foreground = false, keepOpen = false, recordVideo, humanize, timeoutMs }, extra) => {
     const tool = 'browser_batch';
     const effectiveKeepSession = keepSession !== undefined ? Boolean(keepSession) : sessionTtlMs !== undefined;
     let normalizedAttachTab = null;
@@ -1448,7 +1447,6 @@ export function registerDirectBrowserTools({
       traceStartFields: {
         ops: steps.map(step => step.op),
         ...(targetUrl ? { replayUrl: sanitizeReplayUrl(targetUrl) } : {}),
-        ...(allowCrossOrigin ? { allowCrossOrigin: true } : {}),
         ...(dryRun ? { dryRun: true } : {}),
         ...(hasWriteGate ? { authorizedWriteGate: true } : {}),
         ...(resolvedHumanize ? { humanizePreset: resolvedHumanize.preset } : {}),
@@ -1456,17 +1454,11 @@ export function registerDirectBrowserTools({
       },
       execute: async ({ session, selected, effectiveUrl, attachedTab, sessionReused, getSessionId, markBatchDispatched, trace, traceCtx, started, leaseWaitedMs, nativeConnectMs, gotoMs, closeSession, signal }) => {
         const runStartUrl = effectiveUrl || session.page.url();
-        const effectiveOrigins = authorizedGrantScope?.allowExtraOrigins?.length > 0
-          ? [...new Set([...(selected.origins ?? []), ...authorizedGrantScope.allowExtraOrigins])]
-          : selected.origins;
-        assertAllowedPage(runStartUrl, effectiveOrigins);
+        assertAllowedPage(runStartUrl);
         const cleanStart = sanitizeReplayUrl(runStartUrl);
         if (cleanStart) {
           await trace?.record('page_navigated', { url: cleanStart }).catch(() => {});
         }
-        const allowedOrigins = (allowCrossOrigin || authorizedGrantScope?.allowExtraOrigins?.length > 0)
-          ? (Array.isArray(effectiveOrigins) && effectiveOrigins.length > 0 ? effectiveOrigins : ['*'])
-          : null;
         const issueBatchDryRunApproval = async ({ sideEffectSummary, resultPayload, diagnostics, pageTelemetry, runtimeContract, batchMs, batchError = null }) => {
           const interceptedRequests = sideEffectSummary.httpWrites;
           const tFinish = performance.now();
@@ -1566,8 +1558,6 @@ export function registerDirectBrowserTools({
         let result;
         try {
           result = await runBrowserBatch(session.page, steps, runStartUrl, signal, {
-            allowCrossOrigin,
-            allowedOrigins,
             session,
             humanize: humanizeCtrl,
             recording: recordingCtrl,
@@ -1655,7 +1645,7 @@ export function registerDirectBrowserTools({
           savedRecording = await recordingCtrl.finalize().catch(() => null);
         }
         if (hasMutatingSteps) markBatchDispatched();
-        assertAllowedPage(result.url, effectiveOrigins);
+        assertAllowedPage(result.url);
         const cleanEnd = sanitizeReplayUrl(result.url);
         if (cleanEnd && cleanEnd !== cleanStart) {
           await trace?.record('page_navigated', { url: cleanEnd }).catch(() => {});
@@ -1886,7 +1876,7 @@ export function registerDirectBrowserTools({
 
         for (let inspectAttempt = 0; inspectAttempt < 2; inspectAttempt += 1) {
           finalUrl = session.page.url();
-          assertAllowedPage(finalUrl, selected.origins);
+          assertAllowedPage(finalUrl);
           placed = [];
           overlayMs = 0;
           captureMs = 0;
@@ -1901,7 +1891,7 @@ export function registerDirectBrowserTools({
           if (session.page.url() !== finalUrl) {
             const nextUrl = session.page.url();
             if (inspectAttempt === 0 && isSameOrigin(finalUrl, nextUrl)) {
-              assertAllowedPage(nextUrl, selected.origins);
+              assertAllowedPage(nextUrl);
               await delay(250, undefined, { signal });
               continue;
             }
@@ -1955,7 +1945,7 @@ export function registerDirectBrowserTools({
 
           if (annotations.length > 0) {
             const tOverlay = performance.now();
-            assertAllowedPage(session.page.url(), selected.origins);
+            assertAllowedPage(session.page.url());
             placed = await session.page.evaluate(renderAnnotationsInPage, {
               containerId: ANNOTATE_CONTAINER_ID,
               items: annotations.map(item => ({
@@ -1980,7 +1970,7 @@ export function registerDirectBrowserTools({
               if (session.page.url() !== finalUrl) {
                 const nextUrl = session.page.url();
                 if (inspectAttempt === 0 && isSameOrigin(finalUrl, nextUrl)) {
-                  assertAllowedPage(nextUrl, selected.origins);
+                  assertAllowedPage(nextUrl);
                   shouldRetrySpaNav = true;
                 } else {
                   throw new Error('The page navigated before screenshot capture.');
@@ -2000,7 +1990,7 @@ export function registerDirectBrowserTools({
                 if (session.page.url() !== finalUrl) {
                   const nextUrl = session.page.url();
                   if (inspectAttempt === 0 && isSameOrigin(finalUrl, nextUrl)) {
-                    assertAllowedPage(nextUrl, selected.origins);
+                    assertAllowedPage(nextUrl);
                     shouldRetrySpaNav = true;
                   } else {
                     throw new Error('The page navigated during screenshot capture.');
@@ -2036,7 +2026,7 @@ export function registerDirectBrowserTools({
           if (session.page.url() !== finalUrl) {
             const nextUrl = session.page.url();
             if (inspectAttempt === 0 && isSameOrigin(finalUrl, nextUrl)) {
-              assertAllowedPage(nextUrl, selected.origins);
+              assertAllowedPage(nextUrl);
               await delay(250, undefined, { signal });
               continue;
             }
@@ -2159,7 +2149,7 @@ export function registerDirectBrowserTools({
       extraMeta: extra?._meta,
       execute: async ({ session, selected, trace, traceCtx, started, closeSession }) => {
         const finalGuideUrl = session.page.url() || targetUrl;
-        assertAllowedPage(finalGuideUrl, selected.origins);
+        assertAllowedPage(finalGuideUrl);
         const rendered = await session.page.evaluate(renderGuideInPage, {
           containerId: GUIDE_CONTAINER_ID,
           themes: GUIDE_STYLE_THEME,
@@ -2238,7 +2228,7 @@ export function registerDirectBrowserTools({
 
   server.registerTool('browser_headers', {
     description: [
-      'Manage per-Chrome-profile HTTP Header Profiles shared between the AAP Chrome extension panel, MCP browser tasks (lanePreset), JSON import/export, and cURL.',
+      'Manage per-Chrome-profile HTTP Header Profiles shared between the AAP Chrome extension panel, MCP browser tasks (lanePreset), JSON import/export, cURL and plain header lines.',
       'Each Chrome profile (provider) maintains its own independent set of header profiles, per-header toggles, a one-click manual injection toggle, and active profile selection (including null for empty config).',
       'Manual extension headers and toggles only apply to non-MCP tabs; MCP-controlled task tabs always ignore all manual extension settings.',
     ].join(' '),
@@ -2249,6 +2239,8 @@ export function registerDirectBrowserTools({
         'delete',
         'toggle_header',
         'set_manual_active',
+        'import',
+        'export',
         'import_json',
         'export_json',
         'import_curl',
@@ -2258,18 +2250,20 @@ export function registerDirectBrowserTools({
       name: z.string().max(120).nullable().optional().describe('Header Profile name. For set_manual_active, pass null or empty string to switch manual tabs to empty config (does not affect MCP tasks).'),
       enabled: z.boolean().optional().describe('Enable/disable flag for op="toggle_header".'),
       masterEnabled: z.boolean().optional().describe('One-click manual injection toggle for non-MCP tabs in set_manual_active.'),
-      activateForManualTabs: z.boolean().optional().describe('When true on upsert/import_curl, also set this profile active for non-MCP manual tabs (default false).'),
+      activateForManualTabs: z.boolean().optional().describe('When true on upsert or header import, also set this profile active for non-MCP manual tabs (default false).'),
       headers: z.union([
         z.array(headerItemSchema).max(64),
         z.record(z.string().max(128), z.string().max(1024)),
       ]).optional().describe('Headers for op="upsert" (array of {name, value, enabled?} or key-value map).'),
       headerName: z.string().trim().min(1).max(128).optional().describe('Target header name for op="toggle_header".'),
+      input: z.union([z.string().min(1).max(262_144), z.record(z.string(), z.unknown())]).optional().describe('For import: Key: Value lines, cURL, a JSON header map or Profile configuration. Use name to append to an existing profile or create one.'),
+      format: z.enum(['kv', 'curl', 'json']).optional().describe('For export: kv (default), curl -H fragments, or JSON with profile names and toggles.'),
       json: z.union([z.string().max(262_144), z.record(z.string(), z.unknown())]).optional().describe('JSON payload (string or object) for op="import_json".'),
-      strategy: z.enum(['merge', 'replace']).optional().describe('Import strategy for op="import_json" (default "merge").'),
-      scope: z.enum(['all', 'single']).optional().describe('Export scope for op="export_json" (default "all").'),
-      redactSensitive: z.boolean().optional().describe('Redact sensitive headers on export_json / export_curl (default true for export_json, false for export_curl).'),
-      curl: z.string().min(1).max(65_536).optional().describe('cURL command string for op="import_curl".'),
-      includeNoise: z.boolean().optional().describe('Include browser-managed headers when importing cURL (default false).'),
+      strategy: z.enum(['merge', 'replace']).optional().describe('Profile JSON import strategy (default merge).'),
+      scope: z.enum(['all', 'single']).optional().describe('Export scope: single (default for export) or all (JSON only, default for export_json).'),
+      redactSensitive: z.boolean().optional().describe('Redact sensitive headers on export (default true).'),
+      curl: z.string().min(1).max(65_536).optional().describe('cURL command or newline-separated Key: Value headers for op="import_curl".'),
+      includeNoise: z.boolean().optional().describe('Include browser-managed headers when importing cURL or K-V (default false).'),
       url: z.string().trim().min(1).max(2048).optional().describe('Optional HTTP(S) URL for op="export_curl" to output a full curl command.'),
     },
   }, async (args, extra) => {
@@ -2325,6 +2319,17 @@ export function registerDirectBrowserTools({
         });
       };
 
+      if (op === 'export') {
+        const format = args.format ?? 'kv';
+        const scope = args.scope ?? 'single';
+        if (scope === 'all' && format !== 'json') return fail('INVALID_ARGS', 'Only JSON supports scope="all".');
+        const data = exportHeaderProfilesJson(store, {
+          scope, profileName: args.name?.trim(), redactSensitive: args.redactSensitive !== false,
+        });
+        if (!data.profiles.length) return fail('HEADER_PROFILE_NOT_FOUND', 'Select a header profile or specify name.');
+        return ok({ ok: true, op, provider: targetProvider, format, scope, text: formatHeaderExport(data, format) });
+      }
+
       if (op === 'export_json') {
         const scope = args.scope === 'single' ? 'single' : 'all';
         const data = exportHeaderProfilesJson(store, {
@@ -2347,7 +2352,7 @@ export function registerDirectBrowserTools({
         }
         const curlText = exportProfileAsCurl(prof, {
           url: args.url,
-          redactSensitive: args.redactSensitive === true,
+          redactSensitive: args.redactSensitive !== false,
         });
         return ok({
           ok: true,
@@ -2439,11 +2444,16 @@ export function registerDirectBrowserTools({
         });
       }
 
-      if (op === 'import_json') {
-        if (args.json === undefined) return fail('INVALID_ARGS', 'json payload is required for op="import_json".');
-        const imported = parseHeaderProfilesImport(args.json);
+      if (op === 'import' && args.input === undefined) return fail('INVALID_ARGS', 'input is required for import.');
+      const detected = op === 'import' ? parseHeaderInput(args.input) : null;
+      const named = args.name?.trim();
+      if (detected?.profiles?.length > 1 && named) return fail('INVALID_ARGS', 'Omit name for multiple profiles.');
+      if (op === 'import_json' || (detected?.profiles && !named)) {
+        if (!detected && args.json === undefined) return fail('INVALID_ARGS', 'json payload is required for op="import_json".');
+        const imported = parseHeaderProfilesImport(detected ?? args.json);
         const applied = applyHeaderProfilesImport(store, imported, { strategy: args.strategy || 'merge' });
         return await persistAndSync(applied.store, {
+          ...(detected && { format: detected.format }),
           strategy: args.strategy || 'merge',
           added: applied.added,
           updated: applied.updated,
@@ -2451,22 +2461,22 @@ export function registerDirectBrowserTools({
         });
       }
 
-      if (op === 'import_curl') {
-        if (!args.curl) return fail('INVALID_ARGS', 'curl string is required for op="import_curl".');
-        const parsed = parseCurlHeaders(args.curl);
-        const chosen = parsed.filter(item => !item.forbidden && (args.includeNoise ? true : item.recommended));
-        if (chosen.length === 0) {
-          return fail('NO_HEADERS_EXTRACTED', 'No eligible HTTP headers were found in the supplied cURL command.');
-        }
-        const cleanName = typeof args.name === 'string' && args.name.trim()
-          ? args.name.trim()
-          : `curl-import-${store.profiles.length + 1}`;
+      if (op === 'import_curl' || detected) {
+        if (!detected && !args.curl) return fail('INVALID_ARGS', 'curl string is required for op="import_curl".');
+        if (detected && args.strategy === 'replace') return fail('INVALID_ARGS', 'Only profile JSON without name can replace all profiles.');
+        const parsed = detected ? detected.headers ?? detected.profiles[0].headers : parseCurlHeaders(args.curl);
+        const chosen = parsed.filter(item => !item.forbidden && !isMaskedHeader(item) && (args.includeNoise || !item.isNoise));
+        if (chosen.length === 0) return fail('NO_HEADERS_EXTRACTED', 'No eligible HTTP headers were found.');
+        let suffix = store.profiles.length + 1;
+        const prefix = detected ? 'headers-import-' : 'curl-import-';
+        while (!named && store.profiles.some(p => p.name.toLowerCase() === prefix + suffix)) suffix++;
+        const cleanName = named || prefix + suffix;
         const idx = store.profiles.findIndex(p => p.name.toLowerCase() === cleanName.toLowerCase());
         const existingHeaders = idx >= 0 ? store.profiles[idx].headers.map(h => ({ ...h })) : [];
         for (const h of chosen) {
           const hIdx = existingHeaders.findIndex(e => e.name.trim().toLowerCase() === h.lower);
-          if (hIdx >= 0) existingHeaders[hIdx] = { ...existingHeaders[hIdx], value: h.value, enabled: true };
-          else existingHeaders.push({ name: h.name, value: h.value, enabled: true });
+          if (hIdx >= 0) existingHeaders[hIdx] = { ...existingHeaders[hIdx], value: h.value, enabled: h.enabled !== false };
+          else existingHeaders.push({ name: h.name, value: h.value, enabled: h.enabled !== false });
         }
         const nextProf = normalizeHeaderProfile({
           id: idx >= 0 ? store.profiles[idx].id : undefined,
@@ -2479,6 +2489,7 @@ export function registerDirectBrowserTools({
         const nextActiveId = args.activateForManualTabs === true ? nextProf.id : store.activeProfileId;
         return await persistAndSync({ ...store, profiles: nextProfiles, activeProfileId: nextActiveId }, {
           profile: nextProf.name,
+          ...(detected && { format: detected.format }),
           importedHeaders: chosen.map(h => h.name),
           skippedCount: parsed.length - chosen.length,
         });

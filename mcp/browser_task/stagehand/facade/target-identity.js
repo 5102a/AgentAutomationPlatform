@@ -1,5 +1,5 @@
 // Serialized into the page by both Stagehand runtimes.
-export function browserTargetIdentity({ paths, xpath, targetXpath, expected, op, marker, selector, origin, deltaX = 0, deltaY = 600, includeStates = false, nativePointer = false, fallbackClickIfUndelivered = false, pointerDispatched = false, chunkPhase = 'single' }) {
+export function browserTargetIdentity({ paths, xpath, targetXpath, expected, op, marker, selector, deltaX = 0, deltaY = 600, includeStates = false, nativePointer = false, fallbackClickIfUndelivered = false, pointerDispatched = false, chunkPhase = 'single' }) {
   const normalize = text => (text ?? '').replace(/\s+/g, ' ').trim().slice(0, 360);
   const evalStep = (root, seg) => {
     if (!root || !seg) return null;
@@ -430,7 +430,7 @@ export function browserTargetIdentity({ paths, xpath, targetXpath, expected, op,
     }
     return matches[0];
   };
-  if (selector !== undefined && location.origin !== origin) return 'outside';
+  if (selector !== undefined && !/^https?:$/.test(new URL(location.href).protocol)) return 'outside';
   let element;
   try { element = resolveTarget(); }
   catch (error) { return error.message === 'ambiguous' ? 'ambiguous' : 'invalid'; }
@@ -632,7 +632,7 @@ export function browserTargetIdentity({ paths, xpath, targetXpath, expected, op,
         try { actionUrl = new URL(action, location.href); } catch {}
         if (!actionUrl) return 'blocked';
         if (actionUrl.protocol === 'http:' || actionUrl.protocol === 'https:') {
-          if (actionUrl.origin !== origin) return 'outside';
+          if (actionUrl.username || actionUrl.password) return 'outside';
         } else if (actionUrl.protocol !== 'javascript:') {
           return 'blocked';
         }

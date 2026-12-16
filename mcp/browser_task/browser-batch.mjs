@@ -12,7 +12,6 @@ import {
 } from './browser-readonly-probe.mjs';
 import { dispatchPointerAction, isCoordinatePointerOp } from './pointer-actions.mjs';
 import { isAllowedPageUrl } from './session-routing.mjs';
-import { browserTargetIdentity } from './stagehand/facade/target-identity.js';
 
 const selector = z.string().trim().min(1).max(300);
 const frameSelector = z.string().trim().min(1).max(300).optional();
@@ -248,19 +247,6 @@ export function isMutatingBrowserBatchSteps(steps) {
   });
 }
 
-function isOriginAllowed(urlStr, origin, allowCrossOrigin, allowedOrigins) {
-  let parsed;
-  try {
-    parsed = new URL(urlStr);
-  } catch {
-    return false;
-  }
-  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
-  if (!allowCrossOrigin) return parsed.origin === origin;
-  if (!Array.isArray(allowedOrigins) || allowedOrigins.length === 0) return true;
-  return isAllowedPageUrl(parsed.href, allowedOrigins);
-}
-
 const FORBIDDEN_EVAL_ACTION_PATTERNS = [
   { re: /\bdocument\s*\.\s*cookie\b/i, reason: 'document.cookie access is forbidden in eval_action.' },
   { re: /\b(?:localStorage|sessionStorage|indexedDB)\b/i, reason: 'Direct storage token access is forbidden in eval_action.' },
@@ -452,31 +438,10 @@ function buildUploadLocatorExpression({ selector: sel, target, frame }) {
  * 在页面内执行单个确定性声明式步骤：支持 Shadow DOM（`>>>`）与同源 Iframe（`frame`）穿透、
  * CSS + 语义双定位退避、contenteditable 写入、check / press / hover / scroll / extract / wait / click / drag。
  */
-function inspectOrSet({ step, origin, probe, allowCrossOrigin = false, allowedOrigins = null }) {
+function inspectOrSet({ step, probe }) {
   const originAllowed = rawUrl => {
-    let parsed;
-    try { parsed = new URL(rawUrl, location.href); }
-    catch { return false; }
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
-    if (!allowCrossOrigin) return parsed.origin === origin;
-    if (!Array.isArray(allowedOrigins) || allowedOrigins.length === 0) return true;
-    if (allowedOrigins.includes('*') || allowedOrigins.includes(parsed.origin)) return true;
-    const host = parsed.hostname.toLowerCase();
-    for (const entry of allowedOrigins) {
-      const raw = String(entry ?? '').trim();
-      const wc = /^(?:(https?):\/\/)?\*\.([a-z0-9.-]+)(?::(\d+))?$/i.exec(raw);
-      if (wc) {
-        if (wc[1] && parsed.protocol !== `${wc[1].toLowerCase()}:`) continue;
-        if (wc[3] && parsed.port !== wc[3]) continue;
-        const rootHost = wc[2].toLowerCase();
-        if (host === rootHost || host.endsWith(`.${rootHost}`)) return true;
-      } else {
-        try {
-          if (new URL(raw.includes('://') ? raw : `https://${raw}`).origin === parsed.origin) return true;
-        } catch {}
-      }
-    }
-    return false;
+    const parsed = URL.parse(rawUrl, location.href);
+    return Boolean(parsed && /^https?:$/.test(parsed.protocol) && !parsed.username && !parsed.password);
   };
 
   if (!originAllowed(location.href)) return { status: 'outside' };
@@ -1390,7 +1355,7 @@ const stepErrors = {
   ambiguous: 'BATCH_TARGET_AMBIGUOUS: More than one element matches the target locator.',
   blocked: 'BATCH_TARGET_BLOCKED: The target is disabled, covered, or unsupported for this action.',
   invalid: 'BATCH_INVALID_SELECTOR: Provide a valid CSS selector.',
-  outside: 'BATCH_ORIGIN_CHANGED: The page left the allowed origin.',
+  outside: 'BATCH_ORIGIN_CHANGED: Expected an HTTP(S) page without embedded credentials.',
   stale: 'BATCH_TARGET_CHANGED: The target changed before the action.',
 };
 
@@ -1443,10 +1408,10 @@ export async function runBrowserBatch(
   steps,
   startUrl,
   signal,
-  { onStep, allowCrossOrigin = false, allowedOrigins = null, session = null, humanize = null, recording = null } = {},
+  { onStep, session = null, humanize = null, recording = null } = {},
 ) {
   const activeHumanize = humanize?.config?.enabled ? humanize : null;
-  const origin = new URL(startUrl).origin;
+  if (!isAllowedPageUrl(startUrl)) throw new Error(stepErrors.outside);
   const output = [];
   const driftDetected = [];
   const knownTabUrls = new Map();
@@ -1468,7 +1433,7 @@ export async function runBrowserBatch(
     for (const step of steps) {
       // --- goto: 跨页/受控导航原语 ---
       if (step.op === 'goto') {
-        if (!isOriginAllowed(step.url, origin, allowCrossOrigin, allowedOrigins)) {
+        if (!isAllowedPageUrl(step.url)) {
           throw new Error(stepErrors.outside);
         }
         if (typeof page.goto !== 'function') {
@@ -1480,7 +1445,7 @@ export async function runBrowserBatch(
         }));
         if (recording?.isActive?.()) await recording.captureKeyframe(page, 'post', { op: 'goto' }).catch(() => {});
         const landedUrl = page.url();
-        if (!isOriginAllowed(landedUrl, origin, allowCrossOrigin, allowedOrigins)) {
+        if (!isAllowedPageUrl(landedUrl)) {
           throw new Error(stepErrors.outside);
         }
         const stepOut = { op: 'goto', url: landedUrl };
@@ -1523,7 +1488,7 @@ export async function runBrowserBatch(
         }
         if (step.action === 'open') {
           if (!session?.openTab) throw new Error('BATCH_TAB_UNSUPPORTED: Tab control requires a paired Stagehand session.');
-          if (!isOriginAllowed(step.url, origin, allowCrossOrigin, allowedOrigins)) {
+          if (!isAllowedPageUrl(step.url)) {
             throw new Error(stepErrors.outside);
           }
           const created = await withBatchDeadline(signal, () => session.openTab(step.url));
@@ -1547,12 +1512,12 @@ export async function runBrowserBatch(
             knownTabUrls.set(step.tabId, preCheckedUrl);
           }
         }
-        if (preCheckedUrl && preCheckedUrl !== 'about:blank' && !isOriginAllowed(preCheckedUrl, origin, allowCrossOrigin, allowedOrigins)) {
+        if (preCheckedUrl && preCheckedUrl !== 'about:blank' && !isAllowedPageUrl(preCheckedUrl)) {
           throw new Error(stepErrors.outside);
         }
         const switched = await withBatchDeadline(signal, () => session.switchTab(step.tabId));
         const switchedUrl = switched?.url || await readLivePageUrl();
-        if (switchedUrl && switchedUrl !== 'about:blank' && !isOriginAllowed(switchedUrl, origin, allowCrossOrigin, allowedOrigins)) {
+        if (switchedUrl && switchedUrl !== 'about:blank' && !isAllowedPageUrl(switchedUrl)) {
           throw new Error(stepErrors.outside);
         }
         mutated = true;
@@ -1618,7 +1583,7 @@ export async function runBrowserBatch(
         }
         const sanitized = sanitizeProbeOutput(rawVal, { maxBytes: 16_384 });
         const landedUrl = await readLivePageUrl();
-        if (landedUrl && landedUrl !== 'about:blank' && !isOriginAllowed(landedUrl, origin, allowCrossOrigin, allowedOrigins)) {
+        if (landedUrl && landedUrl !== 'about:blank' && !isAllowedPageUrl(landedUrl)) {
           throw new Error(stepErrors.outside);
         }
         output.push({
@@ -1654,10 +1619,7 @@ export async function runBrowserBatch(
           if (step.selector || step.target) {
             const locRes = await withBatchDeadline(signal, () => page.evaluate(inspectOrSet, {
               step,
-              origin,
               probe: 'locate',
-              ...(allowCrossOrigin ? { allowCrossOrigin: true } : {}),
-              ...(Array.isArray(allowedOrigins) ? { allowedOrigins } : {}),
             })).catch(() => null);
             if (locRes?.status === 'ok' && locRes.geo) {
               if (recording?.isActive?.()) await recording.captureKeyframe(page, 'pre', { op: 'scroll' }).catch(() => {});
@@ -1697,10 +1659,7 @@ export async function runBrowserBatch(
         const beforeUrlHuman = step.waitForNavigation ? await readLivePageUrl() : page.url();
         const locateTarget = () => withBatchDeadline(signal, () => page.evaluate(inspectOrSet, {
           step,
-          origin,
           probe: 'locate',
-          ...(allowCrossOrigin ? { allowCrossOrigin: true } : {}),
-          ...(Array.isArray(allowedOrigins) ? { allowedOrigins } : {}),
         }));
         let loc = await locateTarget().catch(() => null);
         // 短暂等待动态元素出现
@@ -1727,10 +1686,7 @@ export async function runBrowserBatch(
             // 兼容监听原生 HTML5 DragEvent 的页面：若源节点未被 pointer drag 移除则补发一次 DragEvent
             await page.evaluate(inspectOrSet, {
               step,
-              origin,
               probe: false,
-              ...(allowCrossOrigin ? { allowCrossOrigin: true } : {}),
-              ...(Array.isArray(allowedOrigins) ? { allowedOrigins } : {}),
             }).catch(() => {});
             if (recording?.isActive?.()) {
               await delay(60, undefined, { signal }).catch(() => {});
@@ -1777,7 +1733,7 @@ export async function runBrowserBatch(
                   await delay(20, undefined, { signal });
                   currentNavUrl = await readLivePageUrl();
                 }
-                if (!isOriginAllowed(currentNavUrl, origin, allowCrossOrigin, allowedOrigins)) {
+                if (!isAllowedPageUrl(currentNavUrl)) {
                   throw new Error(stepErrors.outside);
                 }
                 dispatchUncertain = false;
@@ -1820,10 +1776,7 @@ export async function runBrowserBatch(
               }
               await withBatchDeadline(signal, () => page.evaluate(inspectOrSet, {
                 step,
-                origin,
                 probe: 'clear_focus',
-                ...(allowCrossOrigin ? { allowCrossOrigin: true } : {}),
-                ...(Array.isArray(allowedOrigins) ? { allowedOrigins } : {}),
               }));
               await withBatchDeadline(signal, () => activeHumanize.typeViaCdp(step.value, {
                 isSecret: Boolean(geo?.isPassword),
@@ -1831,10 +1784,7 @@ export async function runBrowserBatch(
               }));
               const syncRes = await withBatchDeadline(signal, () => page.evaluate(inspectOrSet, {
                 step,
-                origin,
                 probe: 'sync_fill',
-                ...(allowCrossOrigin ? { allowCrossOrigin: true } : {}),
-                ...(Array.isArray(allowedOrigins) ? { allowedOrigins } : {}),
               }));
               if (recording?.isActive?.()) {
                 await delay(60, undefined, { signal }).catch(() => {});
@@ -1882,8 +1832,6 @@ export async function runBrowserBatch(
       const stepSignal = stepTimeout ? AbortSignal.any([signal, stepTimeout.signal]) : signal;
       let probe = false;
       const isReadOnlyStep = READ_ONLY_OPS.has(step.op);
-      const hasDeepOrFrame = Boolean(step.frame || (typeof step.selector === 'string' && step.selector.includes('>>>')));
-      const useLegacyClick = step.op === 'click' && Boolean(step.selector) && !step.target && !allowCrossOrigin && !hasDeepOrFrame;
       // 尚未触发任何动作/导航的首步（含无等待条件的首步 read/extract/check）若持续找不到目标，快速止损返回明确错误，
       // 避免无谓死等满 5s 才报误导性的 BATCH_TIMEOUT_OR_CANCELLED（带 text/contains 异步等待断言的 read 与 wait 保持原等待语义）。
       const expectsAsyncRead = step.op === 'read' && Boolean(step.text || step.contains);
@@ -1896,15 +1844,7 @@ export async function runBrowserBatch(
         const canDispatch = !isReadOnlyStep && !probe;
         let result;
         try {
-          result = await withBatchDeadline(stepSignal, async () => useLegacyClick
-            ? { status: await page.evaluate(browserTargetIdentity, { selector: step.selector, origin, op: probe ? 'check' : 'click' }) }
-            : await page.evaluate(inspectOrSet, {
-                step,
-                origin,
-                probe,
-                ...(allowCrossOrigin ? { allowCrossOrigin: true } : {}),
-                ...(Array.isArray(allowedOrigins) ? { allowedOrigins } : {}),
-              }));
+          result = await withBatchDeadline(stepSignal, () => page.evaluate(inspectOrSet, { step, probe }));
         } catch (evalErr) {
           if (stepSignal.aborted || signal.aborted || evalErr?.name === 'TimeoutError' || evalErr?.name === 'AbortError') {
             if (canDispatch && !probe) mutated = dispatchUncertain = true;
@@ -1933,7 +1873,7 @@ export async function runBrowserBatch(
               await delay(20, undefined, { signal });
               currentNavUrl = await readLivePageUrl();
             }
-            if (!isOriginAllowed(currentNavUrl, origin, allowCrossOrigin, allowedOrigins)) {
+            if (!isAllowedPageUrl(currentNavUrl)) {
               throw new Error(stepErrors.outside);
             }
             dispatchUncertain = false;
@@ -2026,7 +1966,7 @@ export async function runBrowserBatch(
     }
 
     const url = await readLivePageUrl();
-    if (!isOriginAllowed(url, origin, allowCrossOrigin, allowedOrigins)) throw new Error(stepErrors.outside);
+    if (!isAllowedPageUrl(url)) throw new Error(stepErrors.outside);
     return {
       steps: output,
       url,

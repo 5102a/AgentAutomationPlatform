@@ -1518,6 +1518,7 @@ function connect() {
     return Promise.resolve();
   }
   native = port;
+  let nextEnrollmentAt = 0;
   let headlessAutoApproved = false;
   handshake = new Promise(resolve => {
     port.onMessage.addListener(message => {
@@ -1527,6 +1528,31 @@ function connect() {
         state = message;
         if (Array.isArray(message.activeTaskIds)) {
           void reconcileExternalState({ activeTaskIds: message.activeTaskIds }).catch(() => {});
+        }
+        const initial = nextEnrollmentAt === 0;
+        if (initial || message.canUnpair) nextEnrollmentAt = Infinity;
+        if ((initial || Date.now() >= nextEnrollmentAt) && message.canApproveCurrent && !message.canUnpair && native === port) {
+          // A later status heartbeat retries a transient enrollment failure with the same identity.
+          nextEnrollmentAt = Date.now() + 15_000;
+          void identity().then(async data => {
+            if (data.autoPairDisabled || (data.token && !data.pendingPair)) {
+              nextEnrollmentAt = Infinity;
+              return resolve();
+            }
+            data.token ??= randomKey();
+            data.pendingPair = true;
+            const profileMarker = crypto.randomUUID();
+            await chrome.storage.local.set({ identity: data, profileMarker });
+            if (native === port) port.postMessage({ type: 'approve_current', ...data, profileMarker });
+          }).catch(() => resolve());
+          return;
+        }
+        if (message.canUnpair) {
+          void identity().then(async data => {
+            if (!data.pendingPair) return;
+            delete data.pendingPair;
+            await chrome.storage.local.set({ identity: data });
+          }).catch(() => {});
         }
         if (message.autoApproveProvider && !headlessAutoApproved && native === port) {
           headlessAutoApproved = true;
@@ -2824,6 +2850,8 @@ chrome.runtime.onMessage.addListener((request, sender, reply) => {
       const next = await sendForStatus({ type: 'unpair', ...data }, { confirmUnpair: instanceBound });
       if (instanceBound && (next?.canApproveCurrent !== true || next.canUnpair)) return next ?? state;
       delete data.token;
+      delete data.pendingPair;
+      data.autoPairDisabled = true;
       await chrome.storage.local.set({ identity: data });
       manualHeaderState.provider = '';
       manualHeaderState.activeTasks = [];

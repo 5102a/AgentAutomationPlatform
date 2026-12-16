@@ -315,6 +315,8 @@ test('aap hub exposes compact <=6KB tool surface, strips goto on browser recipe 
   assert.equal(toolNames.includes('browser_extract'), false);
   assert.equal(toolNames.includes('browser_batch'), false);
   assert.equal(toolNames.includes('browser_task'), true);
+  const headerOps = tools.find(t => t.name === 'browser_headers').inputSchema.properties.op.enum;
+  for (const op of ['import', 'export', 'import_json', 'export_json', 'import_curl', 'export_curl']) assert.ok(headerOps.includes(op));
   const schemaBytes = Buffer.byteLength(JSON.stringify(tools), 'utf8');
   assert.ok(schemaBytes < 5_000, `Expected compact Hub schema < 5KB, got ${schemaBytes}B`);
   const desktopBatchTool = tools.find(item => item.name === 'desktop_batch');
@@ -1715,6 +1717,11 @@ test('hub & hub-stdio P0/P1: fast-path guards, query-aware goto remap, desktop_i
   assert.equal(calls[0].args.name, 'staging-order');
   assert.equal(calls[0].args.headers[0].name, 'x-canary-env');
 
+  for (const [op, params] of [['import', { input: 'x-tt-env: ppe_demo' }], ['export', { format: 'kv' }]]) {
+    await hub.callTool('browser_headers', { op, provider: 'work', name: 'demo', params });
+    assert.deepEqual(calls.at(-1).args, { op, provider: 'work', name: 'demo', ...params });
+  }
+
   // 4f. Post-execution assertion failure on mutating recipe must NOT fall back to L2
   calls.length = 0;
   batchResponse = batchArgs => {
@@ -2466,4 +2473,33 @@ test('state-kernel historical schema snapshot upgrade and backup/restore round-t
   assert.equal(criticalStillBlocked.allowed, false);
   assert.equal(criticalStillBlocked.approvalRequired, true);
   restoredB.close();
+});
+
+test('built-in gates distinguish observations from high-risk actions and preserve custom rules', () => {
+  const kernel = openStateKernel({ dbPath: ':memory:' });
+  try {
+    for (const domain of ['browser', 'desktop']) {
+      for (const text of ['查看“确认支付”按钮', '检查永久删除按钮是否可见', 'Find the Pay Now button', 'read Delete permanently label']) {
+        assert.equal(evaluatePolicyGate({ domain, text, kernel }).allowed, true);
+      }
+      for (const text of ['点击确认支付', '查看永久删除按钮，然后点击', 'Place order', 'click Pay Now']) {
+        assert.equal(evaluatePolicyGate({ domain, text, kernel }).approvalRequired, true);
+      }
+      for (const text of ['确认支付', '永久删除']) {
+        const batches = domain === 'browser'
+          ? [
+            [{ op: 'read', selector: '#confirm', text }, { op: 'click', selector: '#confirm' }],
+            [{ op: 'wait', text }, { op: 'press', key: 'Enter' }],
+          ]
+          : [[{ action: 'wait', text }, { action: 'ax_press', elementId: 'confirm' }]];
+        for (const steps of batches) {
+          assert.equal(evaluatePolicyGate({ domain, steps, kernel }).approvalRequired, true);
+        }
+      }
+    }
+    kernel.upsertPolicyRule({ ruleId: 'custom', matchPattern: '查看永久删除', action: 'deny' });
+    assert.equal(evaluatePolicyGate({ domain: 'browser', text: '查看永久删除按钮', kernel }).code, 'POLICY_DENIED');
+  } finally {
+    kernel.close();
+  }
 });

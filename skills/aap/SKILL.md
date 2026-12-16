@@ -28,7 +28,7 @@ description: AAP（Personal Agent 物理外骨骼与确定性执行外挂）路�
 
 **macOS 桌面权限**：先用 `aap_discover({ topic: "windows" })` 或独立 MCP 的 `desktop_windows({})` 分别回读 AX 和录屏授权。用户明确要引导时才加 `promptPermissions: true`，每次仅请求下一项缺失权限，两项都缺时先辅助功能。由用户为 macOS 识别的应用授权，再从同一客户端去掉该参数回验。系统提示重开应用时，重开后重连原 MCP 并回验。
 
-`aap_discover(topic="profiles")` 会列出本机未登记的 Chrome Profile（`discoveredProfiles`）。浏览器调用使用 `providers` 中已登记且配对在线的 provider。多 Profile 宿主可在当前窗口的扩展里点击「配对当前窗口」，随后用 `explicitOnly` 项的名称显式选择该窗口。
+通过 `aap_discover(topic="profiles")` 查看本机浏览器的 Profile。Firefox 和可读取的 Safari Profile 仅展示，标记为 `pairingSupported: false`。`discoveredProfiles` 列出尚未关联的目录，`providers` 列出配对与在线状态。首次连接多 Profile Native Host 时扩展自动注册，使用返回的 `explicitOnly` Provider 名称调用。新连接不会替代默认账号，取消授权后不会自动重绑。HTTP(S) 访问、跳转和下载不再按域名过滤，旧 `origins` 配置不参与选账号或授权。
 
 ## 二、安全护栏与人机接力铁律（严禁绕过）
 
@@ -41,6 +41,7 @@ description: AAP（Personal Agent 物理外骨骼与确定性执行外挂）路�
 5. **一需求一插件 Header Profile（调试验收联动规范）**：每个 Chrome Profile（`provider`）的 AAP 插件独立维护一套持久化 Header Profile 组（落盘 `stagehand-native-<provider>.headers.json`，关浏览器/重启不丢失）。当某需求需要带泳道/灰度/测试请求头（或用户贴出 `curl` / Header JSON）做浏览器调试验收时：
    - **优先先建持久化需求 Profile，再引用执行**：先在验收所用的 Chrome Profile 下调用 `browser_headers({ op: "upsert" | "import_curl" | "import_json", provider, name: "<需求标识>", headers: [...], activateForManualTabs: false })` 沉淀为该浏览器 Profile 的插件配置（自动热推到插件下拉框，默认不抢占用户当前手动页；仅在用户希望立刻手动切换查看时设 `activateForManualTabs: true`）。
    - **执行验收与手动看页严格隔离**：在 `browser_task`（统一 Hub 放 `advanced.lanePreset`）、`browser_batch` / `browser_extract` / `browser_inspect` 中传 `provider` + `lanePreset: "<需求标识>"` 执行验收。MCP 任务 Tab 通过 DNR `excludedTabIds` 始终忽略插件面板的手动 Profile 选择与一键启停开关（含空配置），避免多需求并行或手动看页相互干扰。
+   - 扩展新建默认键为 `x-tt-env`。「导入 / 导出」自动识别 K-V、cURL、JSON。Hub 传 `op="import", params={input: text}` 或 `op="export", params={format: "kv"}`。独立 MCP 直接传 `input` 或 `format`。默认脱敏。Hub 导出全部 Profile 用 `params={format: "json", scope: "all"}`。
    - **查询、开关与 cURL/JSON 复用**：先用 `aap_discover(topic='browser.lane')` 或 `browser_headers(op='list', provider)` 查看已有需求 Profile；终端跑 `curl` 调试可调 `browser_headers(op='export_curl', provider, name)` 复用同一份 Header；支持 `toggle_header`、`set_manual_active`（切 Profile / `name: null` 切空配置 / `masterEnabled` 一键启停）、`export_json` 与 `delete`。
 
 ---

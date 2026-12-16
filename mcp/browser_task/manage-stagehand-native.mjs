@@ -1,7 +1,7 @@
 import { rm } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import path from 'node:path';
-import { nativeFiles, readChromeProfileNames, readState, writeState } from './stagehand-native-state.mjs';
+import { describeNativeProviders, nativeFiles, readChromeProfileNames, readState, updateNativeConfig } from './stagehand-native-state.mjs';
 
 const configFile = path.resolve(
   process.env.AAP_BROWSER_TASK_CONFIG || path.join(homedir(), '.local/share/aap/mcp/browser_task/local.json'),
@@ -26,7 +26,7 @@ const profileNames = await readChromeProfileNames();
 
 if (command === 'list') {
   const rows = [];
-  for (const item of providers) {
+  for (const item of await describeNativeProviders(configFile, providers)) {
     const files = nativeFiles(configFile, item.name);
     const binding = await readState(files.pairing);
     const endpoint = await readState(files.endpoint);
@@ -35,14 +35,14 @@ if (command === 'list') {
     rows.push({
       name: item.name,
       displayName,
-      profile: item.profileDirectoryName,
+      profile: item.detectedProfile || item.profileDirectoryName,
       enabled: item.enabled !== false,
       default: item.default === true,
       transport: item.transport || 'stagehand-native',
       paired: Boolean(binding),
       online,
       port: online ? endpoint.port : null,
-      origins: item.origins ?? [],
+      origins: ['*'],
     });
   }
   if (jsonMode) {
@@ -86,12 +86,15 @@ if (command === 'list') {
   if (!/^Profile \d+$|^Default$/.test(newProfile)) {
     throw new Error('无效的 Chrome Profile 目录名（示例：Default 或 Profile 18）：' + newProfile);
   }
-  const provider = providers.find(item => item.name === name);
-  if (!provider) throw new Error('未找到 Provider：' + name);
-  const previous = provider.profileDirectoryName;
-  provider.profileDirectoryName = newProfile;
-  provider.transport = 'stagehand-native';
-  await writeState(configFile, config);
+  let previous;
+  await updateNativeConfig(configFile, current => {
+    const provider = current.browserProviders.find(item => item.name === name);
+    if (!provider) throw new Error('未找到 Provider：' + name);
+    if (provider.explicitOnly) throw new Error('实例绑定的 Provider 不能重分配到其他 Profile。');
+    previous = provider.profileDirectoryName;
+    provider.profileDirectoryName = newProfile;
+    provider.transport = 'stagehand-native';
+  });
   const files = nativeFiles(configFile, name);
   await rm(files.pairing, { force: true });
   await rm(files.endpoint, { force: true });

@@ -64,7 +64,7 @@ test('AAP Browser Use anonymous browser MCP end to end', { timeout: 240_000 }, a
     await rm(dir, { recursive: true, force: true, maxRetries: 4, retryDelay: 150 });
     assert.deepEqual(fixture.errors, [], fixture.errors.join('\n'));
   });
-  const profileEnv = { HOME: dir, USERPROFILE: dir, LOCALAPPDATA: dir };
+  const profileEnv = { HOME: dir, USERPROFILE: dir, LOCALAPPDATA: dir, APPDATA: dir, XDG_CONFIG_HOME: path.join(dir, '.config') };
   const [chromeState] = chromeLocalStatePaths(process.platform, dir, profileEnv);
   await mkdir(path.dirname(chromeState), { recursive: true });
   await writeFile(chromeState, JSON.stringify({ profile: { info_cache: {
@@ -289,7 +289,7 @@ test('AAP Browser Use anonymous browser MCP end to end', { timeout: 240_000 }, a
     }
   });
 
-  await t.test('browser_headers manages per-profile Header Profiles with toggles, empty config, JSON and cURL import/export', async () => {
+  await t.test('browser_headers manages per-profile Header Profiles with toggles, empty config, header lines, JSON and cURL import/export', async () => {
     const up = checkSuccess(await call('browser_headers', {
       op: 'upsert',
       provider: 'work',
@@ -342,6 +342,15 @@ test('AAP Browser Use anonymous browser MCP end to end', { timeout: 240_000 }, a
     }), 'import_curl');
     assert.deepEqual(impCurl.importedHeaders, ['x-canary']);
 
+    const impLines = checkSuccess(await call('browser_headers', {
+      op: 'import_curl',
+      provider: 'work',
+      name: 'from-curl',
+      curl: 'x-use-ppe: 1\nx-tt-env: ppe_demo\nx-request-id: #demo\nx-ignore-cache: 1',
+    }), 'import header lines');
+    assert.deepEqual(impLines.importedHeaders, ['x-use-ppe', 'x-tt-env', 'x-request-id', 'x-ignore-cache']);
+    assert.equal(impLines.summary.activeProfile, null);
+
     const impJson = checkSuccess(await call('browser_headers', {
       op: 'import_json',
       provider: 'qa',
@@ -355,6 +364,52 @@ test('AAP Browser Use anonymous browser MCP end to end', { timeout: 240_000 }, a
     const listedWork = checkSuccess(await call('browser_headers', { op: 'list', provider: 'work' }), 'list work');
     const listedQa = checkSuccess(await call('browser_headers', { op: 'list', provider: 'qa' }), 'list qa');
     assert.equal(listedWork.providers[0].profileCount, 2);
+    const imported = listedWork.providers[0].profiles.find(p => p.name === 'from-curl');
+    assert.equal(imported.headerCount, 5);
+    assert.equal(imported.headers.find(h => h.name === 'x-request-id').value, '#demo');
     assert.equal(listedQa.providers[0].profileCount, 1);
+
+    const io = async args => checkSuccess(await call('browser_headers', { provider: 'work', ...args }), 'headers ' + args.op);
+    const name = 'unified';
+    const kv = await io({ op: 'import', name, input: 'x-request-id: #demo\nx-tt-env: ppe_test' });
+    assert.equal(kv.format, 'kv');
+    const flat = await io({ op: 'import', name, input: { 'x-use-ppe': 1, Authorization: 'fixture-secret' } });
+    assert.equal(flat.format, 'json');
+    const curl = await io({ op: 'import', name, input: "curl https://example.test -H 'X-TT-ENV: ppe_new' -H 'User-Agent: ignored'" });
+    assert.equal(curl.format, 'curl');
+    assert.equal(curl.skippedCount, 1);
+    const defaultExport = await io({ op: 'export', name });
+    assert.equal(defaultExport.format, 'kv');
+    assert.equal(defaultExport.text, 'x-request-id: #demo\nx-tt-env: ppe_new\nx-use-ppe: 1\nAuthorization: <REDACTED>');
+    await io({ op: 'toggle_header', name, headerName: 'x-use-ppe', enabled: false });
+    for (const format of ['kv', 'curl', 'json']) {
+      const out = await io({ op: 'export', format, name });
+      assert.match(out.text, /<REDACTED>/);
+      assert.doesNotMatch(out.text, /fixture-secret/);
+      assert.equal(out.text.includes('x-use-ppe'), format === 'json');
+      if (format === 'curl') assert.match(out.text, /-H 'x-request-id: #demo'/);
+    }
+    assert.match((await io({ op: 'export', name, redactSensitive: false })).text, /fixture-secret/);
+    assert.doesNotMatch((await io({ op: 'export_curl', name })).curl, /fixture-secret/);
+    for (const args of [
+      { op: 'import', input: defaultExport.text },
+      { op: 'import_curl', curl: "-H 'Authorization: <REDACTED>' -H 'x-tt-env: ppe_new'" },
+    ]) {
+      const result = await io({ ...args, name });
+      assert.ok(!result.importedHeaders.includes('Authorization'));
+      assert.match((await io({ op: 'export', name, redactSensitive: false })).text, /fixture-secret/);
+    }
+    await io({ op: 'toggle_header', name, headerName: 'x-use-ppe', enabled: false });
+    const all = await io({ op: 'export', format: 'json', scope: 'all' });
+    assert.equal(JSON.parse(all.text).profiles.length, 3);
+    const restored = await io({ op: 'import', provider: 'qa', strategy: 'replace', input: all.text });
+    assert.equal(restored.total, 3);
+    assert.equal(restored.summary.profiles.find(p => p.name === name).enabledHeaderCount, 2);
+    for (const args of [
+      { op: 'import', input: '{bad\nx-tt-env: no', strategy: 'replace' },
+      { op: 'import', input: 'x-tt-env: no', strategy: 'replace' },
+      { op: 'export', format: 'curl', scope: 'all' },
+    ]) assert.equal((await call('browser_headers', { provider: 'work', ...args })).isError, true);
+    assert.equal((await io({ op: 'export', format: 'json', scope: 'all' })).text, all.text);
   });
 });

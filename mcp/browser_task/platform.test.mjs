@@ -338,7 +338,7 @@ test('restartProfileWithSessionCookies preserves only session cookies across res
   assert.equal(offlineRes.restoredSessionCookies, 0);
 });
 
-test('session-routing supports same-root subdomains, explicit authOrigins, and diagnostic error messages', () => {
+test('session routing ignores legacy domain rules but rejects unsafe URLs', () => {
   const providers = [
     {
       name: 'work-profile',
@@ -352,17 +352,14 @@ test('session-routing supports same-root subdomains, explicit authOrigins, and d
   const workSession = selectSession('https://app.acme.test/drive/home/', 'existing', 'work-profile', providers);
   assert.equal(isAllowedPageUrl('https://tenant-a.acme.test/drive/home/', workSession.origins), true);
   assert.equal(isAllowedPageUrl('https://sso.identity-provider.test/oauth', workSession.origins), true);
-  assert.equal(isAllowedPageUrl('https://evil.example.com/', workSession.origins), false);
-  assert.throws(
-    () => assertAllowedPage('https://evil.example.com/phish', workSession.origins),
-    /actual=https:\/\/evil\.example\.com.*allowed=/,
-  );
-
-  // 显式关闭同根域自动通配时仅放行精确 origin
+  for (const url of ['file:///x', 'javascript:alert(1)', 'data:text/html,x', 'https://user:pass@host/', 'invalid']) {
+    assert.equal(isAllowedPageUrl(url, ['*']), false);
+    assert.throws(() => assertAllowedPage(url, ['*']), /HTTP/);
+  }
   const strictSession = selectSession('https://portal.example.org/docs', 'existing', 'strict-profile', providers);
   assert.equal(isAllowedPageUrl('https://portal.example.org/other', strictSession.origins), true);
-  assert.equal(isAllowedPageUrl('https://sub.example.org/', strictSession.origins), false);
-  assert.equal(isAllowedPageUrl('https://other-site.org/', strictSession.origins), false);
+  assert.equal(isAllowedPageUrl('https://sub.example.org/', strictSession.origins), true);
+  assert.equal(isAllowedPageUrl('https://other-site.org/', strictSession.origins), true);
 });
 
 

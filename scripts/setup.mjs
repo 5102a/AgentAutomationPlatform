@@ -210,7 +210,7 @@ function main() {
     console.log(`     Then open chrome://extensions -> Developer mode -> Load unpacked -> select: ${extensionDir}`);
   } else {
     console.log(`  3. Open chrome://extensions -> enable Developer mode -> Load unpacked -> select: ${extensionDir}`);
-    console.log('     Click the AAP extension icon to pair your Chrome profile.');
+    console.log('     The extension pairs automatically on first connection. Check aap_discover(topic="profiles") for its provider.');
   }
   if (process.platform === 'darwin') {
     console.log('  4. (Optional, for macOS Desktop Computer Use) Run: node mcp/computer_use/setup-macos.mjs --wait');

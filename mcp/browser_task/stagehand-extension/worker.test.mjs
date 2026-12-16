@@ -731,7 +731,7 @@ test('header_profiles_updated with empty store from already-paired provider clea
   assert.equal(posted.some(m => m.type === 'header_profiles_save'), false, 'must NOT overwrite empty remote store with stale local profiles');
 });
 
-test('current Chrome window pairing is opt-in and keeps local state until confirmed unpair', { timeout: 2000 }, async () => {
+test('manual pairing keeps local state until confirmed unpair and disables auto-enrollment', { timeout: 2000 }, async () => {
   const instance = '1cb2d680-7c28-4c6c-b54a-6ec2a2e35af0';
   const storage = { identity: { instance } };
   const messages = [];
@@ -821,6 +821,7 @@ test('current Chrome window pairing is opt-in and keeps local state until confir
   unpairStatuses = [pairedStatus, { canApproveCurrent: true }];
   const unpaired = await popup({ type: 'unpair' });
   assert.equal(unpaired.canApproveCurrent, true);
+  assert.equal(storage.identity.autoPairDisabled, true);
   assert.equal(storage.identity.token, undefined);
   assert.equal(manualHeaderState.provider, '');
   assert.equal(manualHeaderState.activeTasks.length, 0);

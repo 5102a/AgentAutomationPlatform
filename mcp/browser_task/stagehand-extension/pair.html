@@ -90,8 +90,7 @@
     </div>
 
     <div class="action-strip">
-      <button type="button" class="chip-btn" id="btn-import-curl">↳ 导入 cURL</button>
-      <button type="button" class="chip-btn" id="btn-json-io">⇄ 导入 / 导出 JSON</button>
+      <button type="button" class="chip-btn" id="btn-header-io">⇄ 导入 / 导出</button>
     </div>
 
     <div class="empty-card hidden" id="empty-card">
@@ -101,7 +100,7 @@
       </div>
       <div class="empty-actions">
         <button type="button" class="icon-btn sm primary" id="btn-empty-new">新建 Profile</button>
-        <button type="button" class="icon-btn sm" id="btn-empty-json">导入 JSON</button>
+        <button type="button" class="icon-btn sm" id="btn-empty-import">导入配置</button>
       </div>
     </div>
 
@@ -143,63 +142,56 @@
     <div id="mcp-tasks-box" style="display:flex;flex-direction:column;gap:5px"></div>
   </footer>
 
-  <!-- 模态框：JSON 导入 / 导出 -->
-  <div class="modal-backdrop hidden" id="modal-json">
-    <div class="modal" role="dialog" aria-modal="true" aria-label="JSON 配置导入与导出">
+  <div class="modal-backdrop hidden" id="modal-io">
+    <div class="modal" role="dialog" aria-modal="true" aria-label="Header 导入与导出">
       <div class="modal-head">
-        <span>JSON 配置导入 / 导出</span>
-        <button type="button" class="del-btn" data-close="modal-json">✕</button>
-      </div>
-      <div class="seg-row">
-        <button type="button" class="chip-btn active" data-json-mode="export">导出 JSON</button>
-        <button type="button" class="chip-btn" data-json-mode="import">导入 JSON</button>
-      </div>
-
-      <div id="json-export-pane" style="display:flex;flex-direction:column;gap:7px">
-        <div class="seg-row">
-          <label class="radio-label"><input type="radio" name="exp-scope" value="all" checked> 导出全部 Profile</label>
-          <label class="radio-label"><input type="radio" name="exp-scope" value="single"> 仅当前 Profile</label>
+        <div class="io-tabs">
+          <button type="button" data-io-mode="import">导入</button>
+          <button type="button" data-io-mode="export">导出</button>
         </div>
+        <button type="button" class="del-btn" aria-label="关闭" data-close="modal-io">✕</button>
+      </div>
+      <div class="io-pane" id="import-pane">
+        <div class="modal-head">
+          <label for="import-text">粘贴请求头或配置</label>
+          <button type="button" class="chip-btn" id="btn-read-file">选择文件</button>
+          <input type="file" id="import-file" accept=".txt,.curl,.json,.sh,text/plain,application/json" class="hidden">
+        </div>
+        <textarea id="import-text" class="code-area" spellcheck="false" placeholder="自动识别 K-V、cURL 或 JSON&#10;&#10;x-tt-env: ppe_demo&#10;x-use-ppe: 1"></textarea>
+        <div id="import-feedback" class="sub-note" role="status"></div>
+        <div id="import-warning" class="feedback-err hidden">含敏感请求头。配置启用后，普通标签页的请求也会携带这些值。</div>
+        <div id="import-preview" class="curl-preview-list hidden"></div>
+        <div id="import-strategy" class="seg-row hidden">
+          <label class="radio-label"><input type="radio" name="imp-strategy" value="merge" checked> 合并，同名更新</label>
+          <label class="radio-label"><input type="radio" name="imp-strategy" value="replace"> 覆盖全部 Profile</label>
+        </div>
+        <div class="modal-foot">
+          <button type="button" class="icon-btn sm" id="btn-append">追加到当前 Profile</button>
+          <button type="button" class="icon-btn sm primary" id="btn-import">导入为新 Profile</button>
+        </div>
+      </div>
+      <div class="io-pane hidden" id="export-pane">
+        <div class="seg-row">
+          <strong>导出格式</strong>
+          <div class="io-tabs">
+            <button type="button" data-format="kv">K-V</button>
+            <button type="button" data-format="curl">cURL</button>
+            <button type="button" data-format="json">JSON</button>
+          </div>
+        </div>
+        <div id="export-scope" class="seg-row hidden">
+          <label class="radio-label"><input type="radio" name="exp-scope" value="single" checked> 当前 Profile</label>
+          <label class="radio-label"><input type="radio" name="exp-scope" value="all"> 全部 Profile</label>
+        </div>
+        <div class="sub-note" id="export-note" role="status"></div>
+        <textarea id="export-text" class="code-area" aria-label="导出预览" readonly spellcheck="false"></textarea>
         <label class="radio-label sub-note">
-          <input type="checkbox" id="exp-redact" checked> 导出时脱敏敏感头（如 Authorization / Cookie）
+          <input type="checkbox" id="exp-redact" checked> 脱敏敏感请求头（如 Authorization 和 Cookie）
         </label>
-        <textarea id="json-export-text" class="code-area" readonly></textarea>
         <div class="modal-foot">
-          <button type="button" class="icon-btn sm" id="btn-copy-json">复制 JSON</button>
-          <button type="button" class="icon-btn sm primary" id="btn-download-json">下载 .json</button>
+          <button type="button" class="icon-btn sm" id="btn-download">下载</button>
+          <button type="button" class="icon-btn sm primary" id="btn-copy">复制</button>
         </div>
-      </div>
-
-      <div id="json-import-pane" class="hidden" style="display:flex;flex-direction:column;gap:7px">
-        <div class="seg-row">
-          <label class="radio-label"><input type="radio" name="imp-strategy" value="merge" checked> 合并（保留其它，同名更新）</label>
-          <label class="radio-label"><input type="radio" name="imp-strategy" value="replace"> 覆盖全部</label>
-        </div>
-        <textarea id="json-import-text" class="code-area" placeholder="粘贴 aap.header-profiles JSON 或 local.json lanePresets 结构…"></textarea>
-        <div id="json-import-feedback" class="sub-note">支持单套/整组 JSON 及 local.json lanePresets 兼容格式。</div>
-        <div class="modal-foot">
-          <label class="icon-btn sm file-upload-btn">
-            读取 .json<input type="file" id="json-file-input" accept=".json,application/json" class="hidden">
-          </label>
-          <button type="button" class="icon-btn sm primary" id="btn-apply-json">确认导入</button>
-        </div>
-      </div>
-    </div>
-  </div>
-
-  <!-- 模态框：从 cURL 导入 -->
-  <div class="modal-backdrop hidden" id="modal-curl">
-    <div class="modal" role="dialog" aria-modal="true" aria-label="从 cURL 导入 Header">
-      <div class="modal-head">
-        <span>从 cURL 导入 Header</span>
-        <button type="button" class="del-btn" data-close="modal-curl">✕</button>
-      </div>
-      <textarea id="curl-input" class="code-area" style="min-height:84px" placeholder="粘贴 curl ... -H 'x-canary-env: staging-1' ..."></textarea>
-      <div class="sub-note">仅提取 Header，自动过滤浏览器托管噪音头：</div>
-      <div class="curl-preview-list" id="curl-preview-list"></div>
-      <div class="modal-foot">
-        <button type="button" class="icon-btn sm" id="btn-curl-to-current">追加到当前 Profile</button>
-        <button type="button" class="icon-btn sm primary" id="btn-curl-to-new">导入为新 Profile</button>
       </div>
     </div>
   </div>
@@ -238,6 +230,6 @@
 
   <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 </div>
-<script src="pair.js" defer></script>
+<script type="module" src="pair.js"></script>
 </body>
 </html>
