@@ -249,7 +249,7 @@ test('paired browser reuses pooled session without reloading when startUrl omitt
     },
     waitForLoadState: async () => {},
     url: () => location.href,
-    evaluate: async expression => typeof expression === 'string'
+    evaluate: async expression => expression.name === 'controlInPage' ? { seq: 0 } : typeof expression === 'string'
       ? { currentUrl: location.href, readyState: 'complete', hasMainContent: true }
       : expression.name === 'clearGuideInPage'
         ? {}
@@ -313,6 +313,7 @@ test('paired browser reuses pooled session without reloading when startUrl omitt
 test('paired run localVerify requires at least one check to transition false -> true across actions', async t => {
   const origin = 'http://127.0.0.1:9754';
   let submitted = false;
+  let receipt = '';
   const page = {
     goto: async () => ({ status: 200 }),
     waitForLoadState: async () => {},
@@ -343,14 +344,14 @@ test('paired run localVerify requires at least one check to transition false -> 
     snapshot: async () => ({
       xpathMap: { '0-1': '/html/body/button[1]' },
       urlMap: {},
-      formattedTree: '[0-1] button Save',
+      formattedTree: '[0-1] button Save' + (submitted ? receipt : ''),
     }),
   };
-  const task = createStagehandPairedBrowser({
-    origins: [origin],
-    startUrl: origin + '/',
+  const config = {
+    origins: [origin], startUrl: origin + '/', goal: 'Save',
     testSession: { page, finish: async () => ({ status: 'closed' }) },
-  }, AbortSignal.timeout(5_000));
+  };
+  const task = createStagehandPairedBrowser(config, AbortSignal.timeout(5_000));
   const client = new Client({ name: 'paired-local-verify-test', version: '1.0.0' });
   const [clientPort, serverPort] = InMemoryTransport.createLinkedPair();
   t.after(async () => { await task.finish(true); await client.close(); await task.server.close(); });
@@ -386,4 +387,22 @@ test('paired run localVerify requires at least one check to transition false -> 
     sources: [origin + '/'],
   });
   assert.match(accepted.content[0].text, /LOCAL VERIFY PASSED/);
+
+  for (const [goal, line, message] of [
+    ['Save and attach a screenshot', '', /screenshot/],
+    ['保存后截图留证', '', /screenshot/],
+    ['Report the save confirmation', '\nSaved OK | count=42', /receipt/],
+  ]) {
+    submitted = false;
+    receipt = line;
+    config.goal = goal;
+    const pending = await client.callTool({
+      name: 'run', arguments: {
+        actions: [{ op: 'pointer_click', x: 50, y: 50 }],
+        verify: [{ text: 'Saved OK' }], finishAnswer: 'Saved OK',
+      },
+    });
+    assert.equal(pending.structuredContent?.localFinish, undefined);
+    assert.match(pending.content[0].text, message);
+  }
 });

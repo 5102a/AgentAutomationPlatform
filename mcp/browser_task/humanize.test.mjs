@@ -154,9 +154,8 @@ test('createHumanizeController 驱动真实 CDP 曲线点击、拖拽、滚轮�
   const inserts = cdpCalls.filter(c => c.method === 'Input.insertText');
   assert.equal(keyDowns.map(k => k.params.text).join(''), 'Ab');
   assert.equal(inserts.map(i => i.params.text).join(''), '中');
-  const hudTexts = evalCalls.filter(a => a && typeof a.text === 'string').map(a => a.text);
-  assert.ok(hudTexts.length >= 1);
-  assert.ok(hudTexts.every(t => !t.includes('Ab中') && t.includes('••••••')), `password leaked into HUD: ${JSON.stringify(hudTexts)}`);
+  assert.ok(evalCalls.some(a => a?.state === 'type' && a.hint === '填写'));
+  assert.ok(!JSON.stringify(evalCalls).includes('Ab中'));
 });
 
 test('createHumanizeController 响应 AbortSignal 立即中断', async () => {
@@ -274,3 +273,22 @@ test('target-identity 守卫忽略已失焦旧控件的原生 change 尾事件�
   assert.equal(runId({ op: 'finish', marker: 'g2' }), 'stale');
 });
 
+
+test('natural movement accounts for transport delay but preserves the target and explicit samples', async () => {
+  const moves = [];
+  const page = {
+    async sendCDP(_, p) {
+      if (p.type === 'mouseMoved') moves.push([p.x,p.y]);
+      await new Promise(resolve => setTimeout(resolve, 45));
+    },
+    async evaluate() { return { w: 1280, h: 800 }; },
+  };
+  const ctrl = createHumanizeController(page, { preset: 'natural', seed: 12, speed: 2 });
+  await ctrl.moveTo(920, 625);
+  assert.deepEqual(moves.at(-1), [920,625]);
+  assert.ok(moves.length >= 3);
+  moves.length = 0;
+  await ctrl.moveTo(100, 120, { steps: 10, allowOvershoot: false });
+  assert.ok(moves.length >= 10);
+  assert.deepEqual(moves.at(-1), [100,120]);
+});

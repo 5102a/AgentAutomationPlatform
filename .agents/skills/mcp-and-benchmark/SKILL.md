@@ -1,6 +1,6 @@
 ---
 name: mcp-and-benchmark
-description: 开发、优化、打包或实机回归 AAP Browser Use 与 Computer Use MCP 时加载，覆盖共享层、热重载 Supervisor、Windows 无黑框隐藏链与 65+65 端到端 Benchmark 规范。
+description: 开发、优化、打包或实机回归 AAP Browser Use 与 Computer Use MCP 时加载，覆盖共享层、热重载 Supervisor、Windows 无黑框隐藏链与 滚动 Browser Use 和桌面 Benchmark 规范。
 ---
 
 # MCP 开发与实机端到端回归（mcp-and-benchmark）
@@ -9,13 +9,13 @@ description: 开发、优化、打包或实机回归 AAP Browser Use 与 Compute
 
 - 修改 `mcp/hub.mjs`、`mcp/browser_task/`、`mcp/computer_use/`、`mcp/shared/`、`mcp/supervisor.mjs`、`mcp/catalog.mjs` 或 `mcp/clients.mjs`。
 - 调整 Chrome 扩展 `stagehand-extension/worker.js` 或 Windows 原生桌面助手 `helper-win/*.cs`。
-- 需要执行 Browser Use（65 条）与 Computer Use（65 条）真实端到端 Benchmark 回归。
+- 需要执行 Browser Use（常规 74 条，完整 80 条）与 Computer Use（65 条）真实端到端 Benchmark 回归。
 
 ## 权威源码入口
 
 | 事项 | 权威入口 |
 | --- | --- |
-| 统一精简外骨骼 Hub（9 核心工具 / `<4.5KB` Schema） | [mcp/hub.mjs](../../../mcp/hub.mjs) |
+| 统一精简外骨骼 Hub（10 核心工具 / `<5KB` Schema） | [mcp/hub.mjs](../../../mcp/hub.mjs) |
 | 跨 MCP 共享底座（路径/状态内核/租约锁/原子写/GC/认证/VLM/尾窗 Trace/视频编码） | [mcp/shared/](../../../mcp/shared/) |
 | MCP 无感热重载常驻外壳 | [mcp/supervisor.mjs](../../../mcp/supervisor.mjs)、[mcp/supervisor.test.mjs](../../../mcp/supervisor.test.mjs) |
 | MCP 注册发现与客户端配置迁移 | [mcp/catalog.mjs](../../../mcp/catalog.mjs)、[mcp/clients.mjs](../../../mcp/clients.mjs) |
@@ -50,7 +50,8 @@ pnpm run check:harness
 pnpm run check
 
 # 2. 全量实机端到端 Benchmark（必须在非沙箱真实桌面/配对 Chrome 下串行执行；默认单 Profile concurrency=16 / heavy=3 与 pass@2/3 智能早停，禁止随意覆盖 baseline.json）
-node mcp/browser_task/benchmarks/run.mjs --pass-k 2/3 --check-baseline
+node mcp/browser_task/benchmarks/run.mjs --no-clear-locks --pass-k 2/3 --check-baseline
+# --regular fixed 原 65 + 移动 9；all 再加 6 道新题；legacy 原 65；默认 rolling 以 --seed 和 selectedIds 回放。
 node mcp/computer_use/benchmarks/run.mjs --pass-k 3 --check-baseline
 ```
 
@@ -67,6 +68,10 @@ node mcp/computer_use/benchmarks/run.mjs --pass-k 3 --check-baseline
 - **Windows UIPI 检查**：跑 Computer Use 65 条前确认前台无管理员权限（`TokenElevation=1`）全屏窗口占用，否则非提权 Helper 会触发 `FOREGROUND_LOCKED_BY_ELEVATED_WINDOW`。
 - **禁止特化拟合**：任何 Benchmark 失败修复必须基于通用机制，不得针对具体测试用例 ID 或固定标题写特判。
 
+## Web 走查实机验收
+
+见[走查与接管](../../../docs/web-review.md)。先运行 `test:mcp-unit`，再指定测试用 `AAP_REVIEW_PROVIDER` 和独立 `AAP_REVIEW_OUTPUT` 跑 `test:browser-mcp`，分别核对未改动报告、接管时序、独立点击计数、前后截图及同一问题复验结果。
+
 ## Trace 离线诊断回归
 
 调整 [失败细分](../../../docs/trace-diagnosis.md) 时运行 `node scripts/trace-diagnosis.mjs` 离线回放。保留错误码跳过、默认零外发和人工复核边界。真实 MCP 验证仅用已授权合成样本，禁止自动重发。
@@ -76,3 +81,5 @@ node mcp/computer_use/benchmarks/run.mjs --pass-k 3 --check-baseline
 - 取消后用不回包和迟到进度两种下游验证一秒收尾上限，未决写入只查 `aap_resume({op:"status", traceId})`。同一写入号不能跨步骤指纹与业务目标重复绑定。
 - 会话恢复同时测只读同源同路径重建、不同账号拒绝和已写保护。桌面比较 `completionStatus` 与窗口实际读回，不能把模型自报当成独立验证。
 - 查看 `attemptGate` 的首试、含重试的 P95 和配置可比性，旧基线标记为 legacy。Trace 报告先看 coverage、taskMetrics 和 versionComparison.reasons。跨平台脚本用同一组离线夹具，实机依赖和结果按平台分别记录。
+
+移动 Web 实测另设 AAP_MOBILE_OUTPUT，使用上述 browser-mcp 套件。确认横向轮播、原生滚动、触摸提交和旋转恢复都成功，并核对服务端请求、精确 PNG 尺寸及 mobileVerified。仅缩小桌面宽度不能算移动模拟通过。

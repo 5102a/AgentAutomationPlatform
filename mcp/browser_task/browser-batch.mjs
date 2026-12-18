@@ -1,3 +1,5 @@
+import { dispatchTouchAction } from './touch-input.mjs';
+import { pageControl } from './control.mjs';
 import { addAbortListener } from 'node:events';
 import { access } from 'node:fs/promises';
 import path from 'node:path';
@@ -192,6 +194,21 @@ const evalActionStep = z.strictObject({
   timeoutMs: z.number().int().min(100).max(10_000).optional(),
 });
 
+const touchPoint = z.strictObject({
+  x: z.number().min(0).max(10_000),
+  y: z.number().min(0).max(10_000),
+});
+const tapSelectorStep = z.strictObject({ op: z.literal('tap'), selector });
+const tapPointStep = touchPoint.extend({ op: z.literal('tap') });
+const swipeStep = z.strictObject({
+  op: z.literal('swipe'),
+  from: touchPoint,
+  to: touchPoint,
+  durationMs: z.number().int().min(50).max(3000).optional(),
+}).refine(({ from, to }) => Math.hypot(from.x - to.x, from.y - to.y) >= 24, {
+  message: 'Swipe distance must be at least 24 CSS pixels to avoid interpreting it as a tap.',
+});
+
 const pointerClickStep = z.strictObject({
   op: z.literal('pointer_click'),
   x: z.number().min(0).max(10_000),
@@ -235,6 +252,9 @@ export const browserBatchSteps = z.array(z.union([
   dialogStep,
   tabStep,
   evalActionStep,
+  tapSelectorStep,
+  tapPointStep,
+  swipeStep,
   pointerClickStep,
   pointerDragStep,
   pointerWheelStep,
@@ -790,7 +810,7 @@ function inspectOrSet({ step, probe }) {
   const resolveSingleTarget = () => resolveLocatorPair(step.selector, step.target);
 
   // --- locate probe（供拟人演示模式在派发动作前解析视口几何坐标，零写副作用） ---
-  if (probe === 'locate') {
+  if (probe === 'locate' || probe === 'tap') {
     const computeGeometry = node => {
       if (!node || node.nodeType !== 1 || typeof node.getBoundingClientRect !== 'function') return null;
       const doc = node.ownerDocument || targetDoc;
@@ -811,7 +831,8 @@ function inspectOrSet({ step, probe }) {
       const vw = window.innerWidth || document.documentElement?.clientWidth || 1280;
       const vh = window.innerHeight || document.documentElement?.clientHeight || 800;
       const marginY = Math.min(80, Math.round(vh * 0.12));
-      const inViewport = vy >= marginY && vy <= vh - marginY && vx >= 8 && vx <= vw - 8;
+      const inViewport = probe === 'tap' ? vx >= 0 && vx < vw && vy >= 0 && vy < vh
+        : vy >= marginY && vy <= vh - marginY && vx >= 8 && vx <= vw - 8;
       const neededDeltaY = inViewport ? 0 : Math.round(vy - vh * 0.45);
       let hitSelf = false;
       if (inViewport) {
@@ -824,7 +845,7 @@ function inspectOrSet({ step, probe }) {
           }
           if (hit) {
             const lbl = hit.closest?.('label');
-            hitSelf = Boolean(node.contains(hit) || hit.contains(node) || (lbl && lbl.control === node));
+            hitSelf = Boolean(node.contains(hit) || (probe !== 'tap' && hit.contains(node)) || (lbl && lbl.control === node));
           }
         } catch {}
       }
@@ -885,6 +906,7 @@ function inspectOrSet({ step, probe }) {
         }
       }
     }
+    if (probe === 'tap') scrollIntoViewSafe(el);
     return {
       status: 'ok',
       geo: computeGeometry(el),
@@ -1427,6 +1449,8 @@ export async function runBrowserBatch(
   signal,
   { onStep, session = null, humanize = null, recording = null } = {},
 ) {
+  const control = pageControl(page);
+  if (control) signal = AbortSignal.any([signal, control.stopSignal]);
   const activeHumanize = humanize?.config?.enabled ? humanize : null;
   if (!isAllowedPageUrl(startUrl)) throw new Error(stepErrors.outside);
   const output = [];
@@ -1438,7 +1462,7 @@ export async function runBrowserBatch(
   let stepStartedAt = performance.now();
   const inferStepTargeting = (step, matchedBy) => {
     if (!step || typeof step !== 'object') return 'none';
-    if (isCoordinatePointerOp(step.op)) return 'raw_coord';
+    if (isCoordinatePointerOp(step.op) || step.op === 'swipe' || (step.op === 'tap' && !step.selector)) return 'raw_coord';
     if (matchedBy === 'semantic' || step.target || step.selector) return 'a11y_id';
     return 'none';
   };
@@ -1464,6 +1488,7 @@ export async function runBrowserBatch(
   try {
     for (const step of steps) {
       stepStartedAt = performance.now();
+      await control?.check();
       // --- goto: 跨页/受控导航原语 ---
       if (step.op === 'goto') {
         if (!isAllowedPageUrl(step.url)) {
@@ -1524,7 +1549,8 @@ export async function runBrowserBatch(
           if (!isAllowedPageUrl(step.url)) {
             throw new Error(stepErrors.outside);
           }
-          const created = await withBatchDeadline(signal, () => session.openTab(step.url));
+          const open = () => session.openTab(step.url);
+          const created = await withBatchDeadline(signal, () => control ? control.switchTarget(open) : open());
           if (Number.isInteger(created?.tabId)) {
             knownTabUrls.set(created.tabId, created?.url || step.url);
           }
@@ -1548,7 +1574,8 @@ export async function runBrowserBatch(
         if (preCheckedUrl && preCheckedUrl !== 'about:blank' && !isAllowedPageUrl(preCheckedUrl)) {
           throw new Error(stepErrors.outside);
         }
-        const switched = await withBatchDeadline(signal, () => session.switchTab(step.tabId));
+        const switchTab = () => session.switchTab(step.tabId);
+        const switched = await withBatchDeadline(signal, () => control ? control.switchTarget(switchTab) : switchTab());
         const switchedUrl = switched?.url || await readLivePageUrl();
         if (switchedUrl && switchedUrl !== 'about:blank' && !isAllowedPageUrl(switchedUrl)) {
           throw new Error(stepErrors.outside);
@@ -1625,6 +1652,31 @@ export async function runBrowserBatch(
           ...(sanitized.truncated ? { truncated: true } : {}),
         });
         await emitStep({ stepIndex: index + 1, step, ok: true, url: landedUrl });
+        index += 1;
+        continue;
+      }
+
+      if (step.op === 'tap' || step.op === 'swipe') {
+        if (recording?.isActive?.()) await recording.captureKeyframe(page, 'pre', { op: step.op }).catch(() => {});
+        const locate = step.selector ? async () => {
+          const result = await page.evaluate(inspectOrSet, {
+            step: { op: 'click', selector: step.selector }, probe: 'tap',
+          });
+          if (result.status === 'missing') throw new BatchTargetError('BATCH_TARGET_MISSING', 'No visible element matches the tap selector.');
+          if (result.status !== 'ok' || !result.geo?.hitSelf) {
+            const [code, message] = (stepErrors[result.status] ?? stepErrors.blocked).split(': ');
+            throw new BatchTargetError(code, message);
+          }
+          return { x: result.geo.x, y: result.geo.y };
+        } : undefined;
+        const receipt = await withBatchDeadline(signal, () => dispatchTouchAction(page, step, {
+          signal, humanize: activeHumanize, locate,
+          onDispatch() { mutated = dispatchUncertain = true; },
+        }));
+        dispatchUncertain = false;
+        if (recording?.isActive?.()) await recording.captureKeyframe(page, 'post', { op: step.op }).catch(() => {});
+        output.push(receipt);
+        await emitStep({ stepIndex: index + 1, step, ok: true });
         index += 1;
         continue;
       }
@@ -1717,6 +1769,7 @@ export async function runBrowserBatch(
               { x: loc.dst.x, y: loc.dst.y },
             ));
             // 兼容监听原生 HTML5 DragEvent 的页面：若源节点未被 pointer drag 移除则补发一次 DragEvent
+            await control?.check();
             await page.evaluate(inspectOrSet, {
               step,
               probe: false,
@@ -1807,6 +1860,7 @@ export async function runBrowserBatch(
               if (geo) {
                 await withBatchDeadline(signal, () => activeHumanize.pressAndReleaseAt(geo.x, geo.y, { op: 'fill', button: 'left', clickCount: 1 }));
               }
+              await control?.check();
               await withBatchDeadline(signal, () => page.evaluate(inspectOrSet, {
                 step,
                 probe: 'clear_focus',
@@ -1815,6 +1869,7 @@ export async function runBrowserBatch(
                 isSecret: Boolean(geo?.isPassword),
                 op: 'fill',
               }));
+              await control?.check();
               const syncRes = await withBatchDeadline(signal, () => page.evaluate(inspectOrSet, {
                 step,
                 probe: 'sync_fill',
@@ -1841,7 +1896,7 @@ export async function runBrowserBatch(
               continue;
             }
 
-            // 3) press：更新按键 HUD；select / check：仅做虚拟指针按压+水波纹视觉反馈（避免触发原生 OS 下拉菜单或重复翻转复选框），状态变更由 inspectOrSet 确定性执行
+            // 3) press：更新按键 HUD；select / check：仅提示语义动作（避免触发原生 OS 下拉菜单或重复翻转复选框），状态变更由 inspectOrSet 确定性执行
             if (step.op === 'press') {
               await activeHumanize.showKeyPress(step.key);
             } else if ((step.op === 'select' || step.op === 'check') && geo) {
@@ -1851,9 +1906,15 @@ export async function runBrowserBatch(
         }
       }
 
-      // --- wait(ms): 纯定时暂停（无需评估 DOM） ---
+      const showWait = step.op === 'wait' ? activeHumanize?.showWait : null;
+      // --- wait(ms): 纯定时暂停 ---
       if (step.op === 'wait' && step.ms && !step.selector && !step.target && !step.text && !step.settled) {
-        await delay(step.ms, undefined, { signal });
+        await showWait?.(true);
+        try {
+          await delay(step.ms, undefined, { signal });
+        } finally {
+          await showWait?.(false);
+        }
         output.push({ op: 'wait' });
         await emitStep({ stepIndex: index + 1, step, ok: true });
         index += 1;
@@ -1879,6 +1940,7 @@ export async function runBrowserBatch(
       let ctxRetryCount = 0;
 
       try {
+      await showWait?.(true);
       while (true) {
         if (stepTimeout?.signal.aborted && !signal.aborted) {
           if (firstMissingAt > 0) {
@@ -1894,6 +1956,7 @@ export async function runBrowserBatch(
         }
         stepSignal.throwIfAborted();
         const canDispatch = !isReadOnlyStep && !probe;
+        if (canDispatch) await control?.check();
         let result;
         try {
           result = await withBatchDeadline(stepSignal, () => page.evaluate(inspectOrSet, { step, probe }));
@@ -2048,6 +2111,7 @@ export async function runBrowserBatch(
       }
       } finally {
         stepTimeout?.clear();
+        await showWait?.(false);
       }
     }
 
@@ -2059,7 +2123,7 @@ export async function runBrowserBatch(
       ...(driftDetected.length > 0 ? { driftDetected } : {}),
     };
   } catch (error) {
-    const detail = signal.aborted ? 'BATCH_TIMEOUT_OR_CANCELLED: Batch stopped before verification.' : error.message;
+    const detail = control?.stopSignal.aborted ? 'BROWSER_CONTROL_STOPPED' : signal.aborted ? 'BATCH_TIMEOUT_OR_CANCELLED: Batch stopped before verification.' : error.message;
     const failureContext = !dispatchUncertain ? await captureFailureContext(page, signal) : undefined;
     if (index < steps.length) {
       await emitStep({

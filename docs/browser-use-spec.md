@@ -2,6 +2,8 @@
 
 `aap_browser_use` 是 AAP 面向主 Agent 的**“目标驱动、受控、零干扰、可自愈”浏览器执行子系统**，服务于前端端到端回归、UI 视觉走查、跨页取证与受控业务操作。
 
+桌面与手机模式可在同一会话切换。设备实测、触摸操作、用户标注及原位复验见[网页走查与接管](web-review.md)。
+
 ## 一、核心定位与边界
 
 - **上层契约**：主 Agent 只下达目标、起始页、模式与安全边界，不背 DOM/选择器/翻页细节；只收回结构化答案、来源 URL、标注截图、耗时拆解与可追溯 `traceId`。
@@ -101,17 +103,34 @@ const result = await runInProcessBrowserAgent({
 待核验异常先核对原任务回执和错误码。按 [Trace 诊断](trace-diagnosis.md) 用 `aap trace suggest --sample sample.json --json` 离线检查人工摘要。需要复现时，对获准的本地失败记录执行 `node mcp/browser_task/benchmarks/trace-to-eval.mjs --trace <file> --out <private-dir> --json`，人工检查草案脱敏与预期，再把最小反例加入循环回归。不要自动转发草案或重跑原任务。
 
 ### 6. 去重、多维度、可持续演进的端到端评测库
-- 真实端到端任务清单维护在 [benchmarks/tasks.json](../mcp/browser_task/benchmarks/tasks.json)，运行器与维度去重守卫在 [benchmarks/run.mjs](../mcp/browser_task/benchmarks/run.mjs)。
+### 常规 Browser Use Benchmark
+
+从仓库根目录运行。配对浏览器需已关联 Chrome、AAP 扩展和 Native Host，模型沿用本机配置。Windows 仍通过隐藏入口启动。每个移动场景都是单独评分的真实任务，M06–M09 使用配对 Chrome，其他移动题覆盖隔离 Chromium 和派发前保护。iPhone 是 Chromium 设备模拟，不能代表真实 Safari。使用 `--providers single` 固定单一 Profile，默认策略按当前在线 Profile 调度。
+
+| 运行方式 | 组成 | 适用范围 |
+| --- | --- | --- |
+| `pnpm run bench:browser --check-baseline` | 62 道原题、3 道替换题、9 道移动题 | 每周常规回归，74 题 |
+| `pnpm run bench:browser --regular fixed` | 原 65 题和移动 9 题 | 固定回放，74 题 |
+| `pnpm run bench:browser --regular all` | 原 65 题、移动 9 题与全部 6 道替换题 | 题库扩展或整体验收，80 题 |
+| `pnpm run bench:browser --regular legacy` | 只跑原 65 题 | 与历史直接对比 |
+
+直接使用 `node mcp/browser_task/benchmarks/run.mjs --no-clear-locks` 也支持上述参数。默认每周一 UTC 零点切换轮换序号，每周换下一个候选并回补一个旧题。每个候选只占用同分类、同子类、同难度、同读写模式的历史题位。暂时退出当周的旧题仍保留，安全关卡、固定题与空白对照不参与轮换。当前常规覆盖 10 个大类、19 个子类、57 个复杂度组合。轮换不使用盲测题，不自动将已见候选标成盲测。开发新业务样本时，在[候选清单](../mcp/browser_task/benchmarks/regular-reserve.json)声明 replaces，添加同源测试页面与终态断言，在 all 模式核验覆盖和重复度。移动清单见[手机任务](../mcp/browser_task/benchmarks/mobile-web-tasks.json)。
+
+- 先用 `--validate-only` 查看 rotation、seed、selectedIds 和覆盖率。按报告的 `--regular rolling --seed 2971` 可回放该期。显式 `--ids F01,M08,R06` 默认在全量题库选题，指定轮换模式时按当期限制。可用 `--category mobile-web` 只验移动场景。专用 `--tasks`、`--suite-track` 和 `--suite-tier` 不拼接常规题库。
+- 加 `--report <path>` 保存每次尝试、首试和含重试 P95、模型请求、分组与移动证据目录。移动任务串行占用一个执行槽，避免触摸争抢，仍遵循统一的 2/3 早停。严格策略题与整页截图题直接验证 AAP 对应真实入口，其余按需调用浏览器任务、批次与模型。组合报告中的新题计入通过率和首试可靠性，缺少历史耗时的新题列入 pendingBaseline。historical 只比较有参考的原题及已建基线的新题，不用新题冲淡旧题门禁。无参考并不等于性能已验证。
+- 在 Windows 隔离任务中，若 SDK 清理时 taskkill 返回 255，只接受本次启动的 Chrome 进程实际退出作为对账依据。没有进程退出证据或其他清理异常不会回报成功。检查 tabCleanup 的 processExited 和 reconciled 字段。关闭失败时先检查任务窗口、原进程及临时目录，再决定如何处理。
+
+- 原始固定任务清单维护在 [benchmarks/tasks.json](../mcp/browser_task/benchmarks/tasks.json)，运行器与维度去重守卫在 [benchmarks/run.mjs](../mcp/browser_task/benchmarks/run.mjs)。
 - **新增用例准入规则**：
   1. 每条用例必须声明 `id`、`difficulty`（`L1`–`L5`）、`mode`（`readonly` / `mutating`）、`dimensions`（覆盖的能力维度标签）与 `startUrl`；
   2. 禁止新增与已有用例维度集合完全相同或 Jaccard 重叠度 ≥ 80%（且同 `mode`）的重复用例；
   3. 优先收录免登录、公开稳定、能代表一类通用前端交互或视觉走查场景的用例。
-  4. **三层正交分层结构**：`tasks.json` 按 **9 大类 (`category`) → 16 子类 (`subcategory`) → 低/中/高三档复杂度 (`complexity`: `low` / `medium` / `high`)** 组织（涵盖「浏览器宿主事件、媒体与设备仿真」「现代前端框架、组件库浮窗与动效」「长程多维复合任务」「插件与网络代理能力」等，当前已 **65 条 Case / 48/48 全槽位满格覆盖 / 175 个能力维度**，含页面内整屏/区域动态录屏（`recordVideo` + `recording(start/stop)` + `clip`/`clipSelector` + 虚拟鼠标与点击波纹 + 自动起止与最大时长上限）、长截图与元素/自定义坐标区域截图、浏览器窗口级 Alert/Confirm/Prompt、DevTools/CDP 全套调试面板、WebSocket 双向帧调试、多文件上传、跨标签页 `BroadcastChannel` 实时通信、访问门禁负面用例、组合快捷键、SSE 流式推送与 Canvas/SVG 图表交互），支持按分类与复杂度过滤运行，并默认以 **无上限并行 + Pass@K (2/3) + 80% 效率底线** 验收。
+  4. **三层正交分层结构**：`tasks.json` 按 **9 大类 (`category`) → 16 子类 (`subcategory`) → 低/中/高三档复杂度 (`complexity`: `low` / `medium` / `high`)** 组织（涵盖「浏览器宿主事件、媒体与设备仿真」「现代前端框架、组件库浮窗与动效」「长程多维复合任务」「插件与网络代理能力」等，当前已 **65 条 Case / 48/48 全槽位满格覆盖 / 175 个能力维度**，含页面内整屏/区域动态录屏（`recordVideo` + `recording(start/stop)` + `clip`/`clipSelector` + 虚拟鼠标与点击波纹 + 自动起止与最大时长上限）、长截图与元素/自定义坐标区域截图、浏览器窗口级 Alert/Confirm/Prompt、DevTools/CDP 全套调试面板、WebSocket 双向帧调试、多文件上传、跨标签页 `BroadcastChannel` 实时通信、访问门禁负面用例、组合快捷键、SSE 流式推送与 Canvas/SVG 图表交互），支持按分类与复杂度过滤运行，并默认以 **受控并行 + Pass@K (2/3) + 80% 效率底线** 验收。
   5. **通过 65 条回归实测补齐的通用三端同构核心能力**：
      - **现代前端生态与浮窗动效适配**：针对 React/Vue 受控状态与乐观回滚、SPA 路由与 AJAX 并发竞态、AntD/Radix/Shadcn Portal 非原生控件（Combobox/Popover/DatePicker）、HoverCard 交互浮窗、Drawer→Modal 多层嵌套栈、Tailwind Sticky/Fixed 与 `group-hover`/`peer`/`sr-only`、动效过渡稳定性、虚拟滚动长列表与 `contenteditable` 富文本完成全链路适配；底层新增 `scroll` 祖先/唯一子滚动容器自动穿透与同步 `scroll` 事件触发、`fill` 对 `contenteditable` 的原生兼容，以及 `click` 对 `sticky`/`fixed` 遮挡层的自动微调避让。
      - **泳道请求头、扩展 Header Profile 面板与接口 Mock**：`browser_task` / `browser_batch` / `browser_extract` / `browser_inspect` 均支持 `laneHeaders` / `lanePreset` 和 `mockRoutes`。Chrome 扩展面板内置按 Chrome Profile 独立维护的多套 Header Profile（落盘 `stagehand-native-<provider>.headers.json`，切到哪个 Profile 即激活哪套配置，支持一键启停总开关、单条 Header 独立开关、切「空配置」、导入时自动识别 K-V、cURL 和 JSON，导出时可选格式并复制或下载，默认脱敏），并通过 `browser_headers` 与 MCP 双向同步；手动注头使用 DNR Session Rules（`excludedTabIds` 排除全部 MCP 任务 Tab 与子 Tab），保证非 MCP 普通标签页按用户配置生效，MCP 任务 Tab 始终完全忽略插件手动配置与开关状态。配对 Chrome 的 `laneUrlPrefixes` 使用高优先级 DNR 会话规则按任务标签页和 URL 选择注头，任务结束时清理。Mock 使用 CDP `Fetch`（DNR 无法读请求体、执行代码或改写响应体），支持 URL + 方法 + 请求头（`requestHeaders`）+ 请求体（`requestBodyContains`/`requestBodyRegex`/`requestBodyJson`）组合匹配，以及 `stage: "request" | "response" | "both"` 与宿主 Node.js `vm` 沙箱编码 `handler`（绕过 Chrome MV3 / 页面 CSP 限制；默认开启 `autoCors` 自动放行跨域 `OPTIONS` 预检并按请求 `Origin` 补齐 `Access-Control-Allow-Origin` / `Access-Control-Allow-Credentials`，支持任意拦截、请求改写、静态/动态 Mock、`delayMs` 慢接口、`failReason` 断网模拟、真实响应体改写与 `capturedRequests` 载荷回传）。
      - **浏览器宿主事件、媒体与设备仿真**：支持原生弹窗自动/预设处理（`dialogPolicy` + `run({dialog})`）、无系统弹窗本地文件上传（`upload`）、受控目录文件下载观测（`downloadDir` + `diagnostics.downloads`）、`target="_blank"` 多标签页列表与切换（`run({tab})`）、前端运行时异常与 4xx/5xx 失败请求诊断（`diagnostics()`）、视口/移动端/暗黑主题仿真（`viewport` / `colorScheme`）、整页长截图与局部元素截图（`fullPage` / `clipSelector`）、显式等待原语（`run({wait})`）及可控前台执行模式（`foreground: true`，自动恢复原活跃标签页）。
-     - **可选拟人演示录屏模式（`humanize`）、有效窗口压缩（`trimIdle`）与可调画质录屏（`recordVideo.quality`）**：`browser_task`（含 `advanced.humanize`）与 `browser_batch`（含 Hub 配方快路径）均支持可选 `humanize`（`true` / `"demo"` / `"natural"` / `"slow"` / 细粒度对象，默认关闭零额外开销），由零依赖引擎 [humanize.mjs](../mcp/browser_task/humanize.mjs) 驱动三次贝塞尔曲线鼠标移动、真实 CDP `mouseMoved` 与虚拟光标按压缩放/水波纹光环双通道同步、逐字自然敲击（密码框 HUD 自动脱敏）、`easeOutCubic` 平滑分段滚动（保留 `overflow: hidden` 祖先防裁剪保护锁）与动作间自然停顿，同时与 `recordVideo` 自动协同默认 1x 原速输出；`recordVideo` 默认开启 `trimIdle: true` 与 `maxIdleGapMs: 1500`（`0` 关闭或 `300..15000`），为每个动作保留前后边界缓冲（前 1.0s / 后 1.5s / 末尾 2.0s）与全片显著画面变化，同时把超长模型思考静帧段保留过程检查点并平滑压缩至 ~1.5s（不粗暴删光过程画面，压缩后 `<18s` 保持 1x 自然原速），并输出 `rawDurationMs` / `trimmedIdleMs` 诊断字段（设 `trimIdle: false` 可保留原始全时长）；`recordVideo.quality` 支持 `"standard"`（720p 轻量）、`"high"`（默认 1080p 2× HiDPI + JPEG 92 + H.264 CRF 17 + BT.709）与 `"ultra"`（2K 1440p + JPEG 96 + H.264 CRF 14），单源同分辨率编码无闪帧抖动；遇到访问门禁或高危写拦截时仍严格遵守安全停机与人工接管红线。
+     - **可选拟人演示录屏模式（`humanize`）、有效窗口压缩（`trimIdle`）与可调画质录屏（`recordVideo.quality`）**：`browser_task`（含 `advanced.humanize`）与 `browser_batch`（含 Hub 配方快路径）均支持可选 `humanize`（`true` / `"demo"` / `"natural"` / `"slow"` / 细粒度对象，默认关闭零额外开销），由零依赖引擎 [humanize.mjs](../mcp/browser_task/humanize.mjs) 驱动三次贝塞尔曲线鼠标移动、真实 CDP `mouseMoved` 与虚拟光标按压缩放与光圈同步（松开即消失）、逐字自然敲击（折翼指针随状态变化，HUD 只显示动作，不显示输入内容和具体按键）、`easeOutCubic` 平滑分段滚动（保留 `overflow: hidden` 祖先防裁剪保护锁）与动作间自然停顿，同时与 `recordVideo` 自动协同默认 1x 原速输出；`recordVideo` 默认开启 `trimIdle: true` 与 `maxIdleGapMs: 1500`（`0` 关闭或 `300..15000`），为每个动作保留前后边界缓冲（前 1.0s / 后 1.5s / 末尾 2.0s）与全片显著画面变化，同时把超长模型思考静帧段保留过程检查点并平滑压缩至 ~1.5s（不粗暴删光过程画面，压缩后 `<18s` 保持 1x 自然原速），并输出 `rawDurationMs` / `trimmedIdleMs` 诊断字段（设 `trimIdle: false` 可保留原始全时长）；`recordVideo.quality` 支持 `"standard"`（720p 轻量）、`"high"`（默认 1080p 2× HiDPI + JPEG 92 + H.264 CRF 17 + BT.709）与 `"ultra"`（2K 1440p + JPEG 96 + H.264 CRF 14），单源同分辨率编码无闪帧抖动；遇到访问门禁或高危写拦截时仍严格遵守安全停机与人工接管红线。
      - **跨端验收状态**：Core/MCP/扩展/Native Host 全链保持三端同构；Windows 已完成全量能力单测与 65 条端到端 Case 实机验收；macOS 与 Linux 已通过 POSIX 路径/启动器/清单单测校验，待在对应实机运行同一回归命令签收。
      - **Shadow DOM & Iframe 跨文档穿透**：`page.snapshot({ includeIframes: true })`、多层 `//` Shadow DOM 与 `iframe[n]/html...` XPath 穿透、`deepElementFromPoint`、`composedPath()` 事件反重定向、`ownerDocument`/`defaultView` 跨 Realm 兼容。
      - **后台无干扰按键兜底**：保持原 Chrome 窗口层级不变的后台 Tab 中，若 CDP `Input.dispatchKeyEvent` 未送达目标元素，自动以标准 DOM `KeyboardEvent` 兜底派发。

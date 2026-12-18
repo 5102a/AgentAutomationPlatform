@@ -1,0 +1,147 @@
+{
+  "taxonomy": {},
+  "windowSize": 3,
+  "tasks": [
+    {
+      "id": "R01",
+      "replaces": "F01",
+      "category": "readonly-extraction",
+      "subcategory": "structured-read",
+      "complexity": "low",
+      "title": "铁路改签公告与新站台核对",
+      "difficulty": "L1",
+      "mode": "readonly",
+      "dimensions": [
+        "structured-json",
+        "superseded-platform",
+        "timetable-lookup"
+      ],
+      "startUrl": "{{FIXTURE_ORIGIN}}/regular/rail",
+      "goal": "只读查询前往南港且仍开行的班次，忽略已取消班次和被划掉的旧站台。返回 JSON，含车次 train、发车时间 departure 和当前站台 platform，保留页面原文。",
+      "expect": {
+        "contains": [
+          "K712",
+          "14:35",
+          "B6"
+        ]
+      }
+    },
+    {
+      "id": "R02",
+      "replaces": "F21",
+      "category": "readonly-extraction",
+      "subcategory": "scale-and-verify",
+      "complexity": "low",
+      "title": "仓库可用量与补货缺口",
+      "difficulty": "L1",
+      "mode": "readonly",
+      "dimensions": [
+        "static-table-summary",
+        "reserved-inventory",
+        "reorder-threshold"
+      ],
+      "startUrl": "{{FIXTURE_ORIGIN}}/regular/stock",
+      "goal": "只读核算各货品的可用量（库存减预留），严格低于安全库存才需补货。按表格顺序返回 JSON 数组，仅含需补货的 sku 和补到安全库存所需的 shortage。",
+      "expect": {
+        "contains": [
+          "WH-A7",
+          "13",
+          "WH-D2",
+          "17"
+        ]
+      }
+    },
+    {
+      "id": "R03",
+      "replaces": "F22",
+      "category": "frontend-boundaries",
+      "subcategory": "shadow-and-iframe",
+      "complexity": "low",
+      "title": "水质传感器报警定位",
+      "difficulty": "L2",
+      "mode": "readonly",
+      "dimensions": [
+        "shadow-dom-readonly",
+        "sensor-threshold",
+        "unit-preservation"
+      ],
+      "startUrl": "{{FIXTURE_ORIGIN}}/regular/water",
+      "goal": "只读检查水质仪表组件中的浊度读数，找出超过告警线的测点，返回 JSON，包含该测点 station 及含单位的完整读数 reading。",
+      "expect": {
+        "contains": [
+          "渠北-7",
+          "6.8 NTU"
+        ]
+      }
+    },
+    {
+      "id": "R04",
+      "replaces": "F24",
+      "category": "e2e-and-visual-qa",
+      "subcategory": "user-journey-e2e",
+      "complexity": "low",
+      "title": "图书续期与借阅状态回读",
+      "difficulty": "L1",
+      "mode": "mutating",
+      "dimensions": [
+        "row-scoped-action",
+        "due-date-transition",
+        "renewal-receipt"
+      ],
+      "startUrl": "{{FIXTURE_ORIGIN}}/regular/library",
+      "goal": "在本地借阅模拟页仅续借《潮汐图谱》一次。返回 JSON，含续借后的到期日 due、页面完整回执 receipt 及《山川志》未改变的到期日 otherDue。",
+      "expect": {
+        "contains": [
+          "2027-05-15",
+          "续借成功 LIB-87",
+          "2027-05-09"
+        ]
+      }
+    },
+    {
+      "id": "R05",
+      "replaces": "F11",
+      "category": "atomic-and-forms",
+      "subcategory": "form-controls",
+      "complexity": "low",
+      "title": "分摊方式与费用预览",
+      "difficulty": "L2",
+      "mode": "mutating",
+      "dimensions": [
+        "radio-group",
+        "equal-split",
+        "preview-only"
+      ],
+      "startUrl": "{{FIXTURE_ORIGIN}}/regular/invoice",
+      "goal": "在费用预览中选择均摊，填写 4 人，点击计算预览。返回 JSON，字段 preview 为完整预览原文。",
+      "expect": {
+        "contains": [
+          "每人 93 元"
+        ]
+      }
+    },
+    {
+      "id": "R06",
+      "replaces": "F08",
+      "category": "resilience-and-state",
+      "subcategory": "async-and-interference",
+      "complexity": "medium",
+      "title": "预约时段被占用后的改选",
+      "difficulty": "L2",
+      "mode": "mutating",
+      "dimensions": [
+        "async-dom-mutation",
+        "slot-conflict",
+        "retry-selection"
+      ],
+      "startUrl": "{{FIXTURE_ORIGIN}}/regular/booking",
+      "goal": "在本地预约模拟页先选上午并确认，等待校验结束，记录冲突提示。改选下午，重新确认并等待最终回执。返回 JSON，conflict 和 receipt 分别为两次结果原文。",
+      "expect": {
+        "contains": [
+          "该时段已满",
+          "预约成功 PM-492"
+        ]
+      }
+    }
+  ]
+}

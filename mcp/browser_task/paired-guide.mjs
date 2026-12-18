@@ -12,12 +12,16 @@ import { resolveXPathGeometryInPage } from './safe-scroll.mjs';
 
 export async function narratePairedAction(page, xpath, action, stepSeq) {
   const rect = await page.evaluate(resolveXPathGeometryInPage, { xpath, mode: 'rect' }).catch(() => null);
-  if (!rect) return;
-  const stepTitle = `${action.op}${action.value ? `: ${String(action.value).slice(0, 24)}` : ''}`;
+  if (!rect) {
+    await page.evaluate(clearGuideInPage, GUIDE_CONTAINER_ID).catch(() => {});
+    return;
+  }
+  const stepTitle = action.op;
   await page.evaluate(renderGuideInPage, {
     containerId: GUIDE_CONTAINER_ID,
     themes: GUIDE_STYLE_THEME,
-    markers: [{ box: rect, step: String(stepSeq), title: stepTitle, style: 'action' }],
+    narrate: true,
+    markers: [{ xpath, box: rect, step: String(stepSeq), title: stepTitle, style: 'action' }],
     banner: `步骤 ${stepSeq} · ${stepTitle}`,
     interactiveNext: false,
   }).catch(() => {});
@@ -62,16 +66,19 @@ export function registerPairedGuideTool({
     const resolved = [];
     for (const m of markers) {
       let box = m.box;
+      let xpath;
       if (!box && m.id && latest?.ids) {
         const nid = normalizeSnapshotId(m.id);
         const xp = Object.hasOwn(latest.ids, nid) ? targetXPath(latest.ids[nid]) : null;
         if (xp) {
+          xpath = xp;
           box = await page.evaluate(resolveXPathGeometryInPage, { xpath: xp, mode: 'rect' }).catch(() => null);
         }
       }
       resolved.push({
         ...(m.selector ? { selector: m.selector } : {}),
         ...(box ? { box } : {}),
+        ...(xpath ? { xpath } : {}),
         ...(m.step ? { step: m.step } : {}),
         ...(m.title ? { title: m.title } : {}),
         ...(m.instruction ? { instruction: m.instruction } : {}),
@@ -83,7 +90,7 @@ export function registerPairedGuideTool({
       containerId: GUIDE_CONTAINER_ID,
       themes: GUIDE_STYLE_THEME,
       markers: resolved,
-      banner: banner || (interactiveNext ? '请按高亮指引操作，完成后自动继续或点击「已完成，下一步」' : ''),
+      banner: banner || (interactiveNext ? '完成操作后可点击「已完成，下一步」' : ''),
       interactiveNext,
     });
     if (recording.isActive()) {
@@ -114,18 +121,22 @@ export function registerPairedGuideTool({
     const totalWaitMs = Math.max(500, Math.min(60_000, timeoutMs));
     const waitDeadline = Date.now() + totalWaitMs;
     let waited = { reason: 'timeout', url: page.url() };
-    while (Date.now() < waitDeadline) {
-      const slice = Math.max(500, Math.min(8_000, waitDeadline - Date.now()));
-      waited = await page.evaluate(waitForUserActionInPage, {
-        containerId: GUIDE_CONTAINER_ID,
-        waitMode: waitMode || 'auto',
-        timeoutMs: slice,
-      });
-      if (waited.reason !== 'timeout') break;
+    try {
+      while (Date.now() < waitDeadline) {
+        const slice = Math.max(500, Math.min(8_000, waitDeadline - Date.now()));
+        waited = await page.evaluate(waitForUserActionInPage, {
+          containerId: GUIDE_CONTAINER_ID,
+          waitMode: waitMode || 'auto',
+          timeoutMs: slice,
+        });
+        if (waited.reason !== 'timeout') break;
+      }
+    } finally {
+      await page.evaluate(clearGuideInPage, GUIDE_CONTAINER_ID).catch(() => {});
     }
-    await page.evaluate(clearGuideInPage, GUIDE_CONTAINER_ID).catch(() => {});
     const snap = await takeSnapshot(page);
     toolTimings.push({ tool: 'guide', action: 'step', advanceReason: waited.reason, totalMs: Math.round(performance.now() - t0) });
-    return text(`Guide step advanced (${waited.reason}).\nURL: ${snap.url}\n\n${snap.formattedTree}`);
+    const status = waited.reason === 'timeout' ? 'timed out' : 'advanced';
+    return text(`Guide step ${status} (${waited.reason}).\nURL: ${snap.url}\n\n${snap.formattedTree}`);
   }, 'guide'));
 }

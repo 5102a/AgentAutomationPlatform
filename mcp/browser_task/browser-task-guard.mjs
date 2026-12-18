@@ -202,8 +202,8 @@ export function guardBrowserTools(trace, ledger, operation, signal, laneHeaders,
     if (batch) {
       const activations = batch.success
         ? batch.data
-            .filter(step => step.op === 'click')
-            .map(step => JSON.stringify([step.frame ?? '', step.selector ?? '', step.target ?? null]))
+            .filter(step => step.op === 'click' || step.op === 'tap')
+            .map(step => JSON.stringify([step.frame ?? '', step.selector ?? '', step.target ?? null, step.x, step.y]))
         : [];
       if (!batch.success || operation || readOnlyMode || new Set(activations).size !== activations.length) {
         return { isError: true, content: [{ type: 'text', text: 'PRE_DISPATCH_REJECTED (0 actions dispatched): Batch unavailable for this task or activates the same target twice.' }] };

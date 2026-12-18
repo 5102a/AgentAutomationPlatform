@@ -72,8 +72,9 @@ test('screenshot nudges a compositor frame and restores the layout metrics after
   });
   await respond(h.port, { id: 4, task: 'shot', op: 'command', method: 'Page.captureScreenshot', params: { format: 'png' } });
   const overridesAfter = h.sent.filter(item => item.method === 'Emulation.setDeviceMetricsOverride');
-  assert.equal(overridesAfter.at(-2).params.width, 391);
-  assert.equal(overridesAfter.at(-2).params.mobile, true);
+  assert.equal(overridesAfter.length, overrides.length + 1, 'phone screenshots must never mutate responsive breakpoints');
+  assert.equal(h.replies.at(-1)?.error, undefined);
+  assert.equal(h.sent.at(-1).method, 'Page.captureScreenshot');
   assert.deepEqual({ ...overridesAfter.at(-1).params }, { width: 390, height: 844, deviceScaleFactor: 3, mobile: true });
 });
 
@@ -217,4 +218,25 @@ test('active screencast recording skips device metrics nudge on background tabs 
   assert.equal(overridesAfterStop.length, overridesBeforeShot + 2, 'stopped background tab resumes +1px nudge and exact restore');
   assert.equal(overridesAfterStop.at(-2).params.width, 1281);
   assert.deepEqual({ ...overridesAfterStop.at(-1).params }, { width: 1280, height: 720, deviceScaleFactor: 1, mobile: false });
+});
+
+test('task tab phone identity uses fixed presets and keeps arbitrary UA overrides blocked', async () => {
+  const h = harness({ sendCommand: () => ({}) });
+  const respond = await boot(h);
+  await respond(h.port, { id: 1, task: 'phone', op: 'open' });
+  const send = (id, preset, method = 'Emulation.setAAPMobilePlatform') =>
+    respond(h.port, { id, task: 'phone', op: 'command', method, params: { preset, userAgent: 'untrusted' } });
+  await send(2, 'android');
+  await send(3, 'ios');
+  await send(4, 'reset');
+  await send(5, 'custom');
+  await send(6, 'android', 'Emulation.setUserAgentOverride');
+  const uas = h.sent.filter(s => s.method === 'Emulation.setUserAgentOverride').map(s => s.params);
+  assert.equal(uas.length, 3);
+  assert.match(uas[0].userAgent, /Android.+Mobile/);
+  assert.equal(uas[0].userAgentMetadata.mobile, true);
+  assert.match(uas[1].userAgent, /iPhone/);
+  assert.equal(uas[2].userAgent, '');
+  assert.match(h.replies[4].error, /Unknown mobile/);
+  assert.match(h.replies[5].error, /Command unavailable/);
 });

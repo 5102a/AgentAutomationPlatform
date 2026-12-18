@@ -368,6 +368,7 @@ function mcpContentToAnthropicToolResult(content) {
  */
 export async function runInProcessBrowserAgent({
   mcpServer,
+  control,
   gatewayUrl,
   authToken,
   model,
@@ -391,6 +392,7 @@ export async function runInProcessBrowserAgent({
   onModelTurn,
   progressCheck,
 }) {
+  if (control?.stopSignal) signal = signal ? AbortSignal.any([signal, control.stopSignal]) : control.stopSignal;
   const client = new Client({ name: 'aap-browser-inprocess-loop', version: '1.0.0' });
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
   await mcpServer.connect(serverTransport);
@@ -473,8 +475,24 @@ export async function runInProcessBrowserAgent({
     let thinkingCfg = resolveThinkingRequestConfig(process.env, thinking);
     let escalatedRecovery = false;
 
+    async function reconcileTakeover() {
+      if (!control) return false;
+      const snapshot = await control.recover(control.reobserve);
+      if (!snapshot) return false;
+      snapshotStreak = consecutiveErrorTurns = 0;
+      previousSnapshot = undefined;
+      recentCallSigs.length = recentStateHashes.length = 0;
+      lastObservedUrl = extractUrlFromToolResultText(snapshot);
+      messages.push({ role: 'user', content:
+        'A human intervened. Discard all earlier action plans and element IDs. Reconcile the current page against the original goal. '
+        + 'Skip every step already completed by the user or agent. Never replay a write with an uncertain outcome. '
+        + 'If identity, authentication, consent or a receipt is unclear, stop for human review. Fresh snapshot:\n' + snapshot });
+      return true;
+    }
+
     for (let turn = 0; turn < maxTurns; turn += 1) {
       signal?.throwIfAborted();
+      await reconcileTakeover();
       // 按 stride=3 分批折叠历史快照，保持连续 3 轮 LLM KV 前缀缓存热命中，避免每轮改写前缀导致全量重算
       const compacted = compactBrowserMessages(messages, {
         maxSnapshots: 3,
@@ -615,6 +633,7 @@ export async function runInProcessBrowserAgent({
         toolUses = contentBlocks.filter(block => block.type === 'tool_use');
       }
 
+      if (await reconcileTakeover()) continue;
       messages.push({ role: 'assistant', content: contentBlocks });
 
       if (toolUses.length === 0) {
@@ -690,6 +709,10 @@ export async function runInProcessBrowserAgent({
         const localName = resolveAllowedToolName(call.name);
         const canonicalCall = localName ? { ...call, name: TOOL_PREFIX + localName } : call;
         turnSigs.push(`${localName || call.name}:${JSON.stringify(call.input ?? {})}`);
+        if (control && control.status().state !== 'active') {
+          toolResults.push({ type: 'tool_result', tool_use_id: call.id, is_error: true, content: 'SKIPPED_AFTER_HUMAN_TAKEOVER' });
+          continue;
+        }
         await onToolUse?.(canonicalCall);
         if (!localName) {
           const validNames = [...wireToLocal.keys()].join(', ');
@@ -729,7 +752,7 @@ export async function runInProcessBrowserAgent({
         const localFinish = !isError && toolUses.length === 1 ? callRes?.structuredContent?.localFinish : null;
         await onToolResult?.(canonicalCall, isError);
         onProgress?.(true);
-        if (localFinish?.completed === true) {
+        if (localFinish?.completed === true && (!control || control.status().state === 'active')) {
           return {
             subtype: 'success',
             result: JSON.stringify(localFinish),

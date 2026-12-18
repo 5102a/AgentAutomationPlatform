@@ -56,7 +56,7 @@ export const HUB_TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {
-        topic: { type: 'string', enum: ['recipes', 'policies', 'profiles', 'tabs', 'windows', 'browser.session', 'browser.mock', 'browser.lane', 'browser.video', 'browser.visual', 'browser.dry_run', 'browser.recipe', 'browser.fast_path', 'desktop.advanced', 'pulse.speed', 'input.voice'] },
+        topic: { type: 'string', enum: ['recipes', 'policies', 'profiles', 'tabs', 'windows', 'browser.session', 'browser.review', 'browser.mock', 'browser.lane', 'browser.video', 'browser.visual', 'browser.dry_run', 'browser.recipe', 'browser.fast_path', 'desktop.advanced', 'pulse.speed', 'input.voice'] },
         domain: { type: 'string', enum: ['browser', 'desktop'] },
         provider: { type: 'string' },
         origin: { type: 'string' },
@@ -506,6 +506,9 @@ export function createAapHub({
     if (name === 'browser_task' || name === 'desktop_task') {
       const domain = name === 'browser_task' ? 'browser' : 'desktop';
       const { goal, startUrl, attachTab, sessionId, keepSession, sessionTtlMs, provider, mode, targetApp, readOnly, operationId, approvalId, dryRun, advanced } = args;
+      if (domain === 'browser' && advanced?.review && (advanced.steps || advanced.inspect || advanced.extract || advanced.screenshotOnly || advanced.recipe || advanced.useRecipe)) {
+        return errJson('INVALID_EXECUTION_SCOPE', 'Run review on the resulting session separately from direct steps or a recipe.');
+      }
       let recipeFallback = null;
       if (domain === 'browser' && advanced) {
         const directFastPath = await tryBrowserDirectFastPath({

@@ -1,334 +1,203 @@
 import { resolveXPathGeometryInPage } from '../../safe-scroll.mjs';
 
-function opLabelMeta(op = 'click', options = {}) {
-    const isLeftClick = op === 'click' || op === 'dblclick';
-    const isRightClick = op === 'right_click';
-    const isDrag = op === 'drag';
-    const isKeyOp = op === 'press' || op === 'type' || op === 'fill';
-    const mouseLabel = op === 'click' ? 'LEFT CLICK'
-        : op === 'dblclick' ? 'DOUBLE CLICK'
-        : op === 'right_click' ? 'RIGHT CLICK'
-        : op === 'hover' ? 'HOVER'
-        : op === 'drag' ? 'DRAG'
-        : op === 'scroll' ? 'SCROLL'
-        : op === 'fill' ? 'INPUT'
-        : op === 'type' ? 'TYPE'
-        : op === 'select' ? 'SELECT'
-        : op === 'press' ? (options.key ? `KEY: ${options.key}` : 'KEY PRESS')
-        : String(op || 'CLICK').toUpperCase();
-    const keyHudText = op === 'press'
-        ? `Key: ${options.key || 'Key'}`
-        : op === 'type' || op === 'fill'
-            ? (op === 'fill' ? 'Fill Input' : 'Type')
-            : isRightClick
-                ? 'Right Click'
-                : isLeftClick
-                    ? (op === 'dblclick' ? 'Double Click' : 'Left Click')
-                    : isDrag
-                        ? 'Drag & Drop'
-                        : op === 'select'
-                            ? 'Select Option'
-                            : null;
-    const hudKind = isKeyOp ? 'keyboard' : 'mouse';
-    return { isLeftClick, isRightClick, isDrag, isKeyOp, mouseLabel, keyHudText, hudKind };
-}
-
-/**
- * 在页面内瞬时或平滑更新虚拟光标位置（拟人模式下每帧传 instant: true 关闭 CSS transition，
- * 让虚拟指针与真实 CDP mouseMoved 轨迹 100% 同步跟手）。
- */
-export async function moveVirtualCursor(page, {
-    x,
-    y,
-    label,
-    showCursor = true,
-    showActionHud = true,
-    instant = true,
-} = {}) {
+export async function moveVirtualCursor(page, { x, y, label, showCursor = true, showActionHud = true, instant = true } = {}) {
     if (!showCursor || !Number.isFinite(x) || !Number.isFinite(y)) return;
-    try {
-        await page.evaluate(({ x, y, label, showActionHud, instant }) => {
-            let cursor = document.getElementById('__browser_task_virtual_pointer');
-            if (!cursor) {
-                cursor = document.createElement('aap-visual');
-                cursor.id = '__browser_task_virtual_pointer';
-                cursor.setAttribute('aria-hidden', 'true');
-                Object.assign(cursor.style, {
-                    all: 'initial', display: 'block', position: 'fixed', pointerEvents: 'none', zIndex: '2147483647',
-                    left: '0', top: '0', width: '0', height: '0',
-                    transition: instant ? 'none' : 'transform 110ms ease-out',
-                    willChange: 'transform',
-                });
-                cursor.innerHTML =
-                    '<svg id="__aap_ptr_svg" width="28" height="28" viewBox="0 0 28 28" style="display:block;transform-origin:4px 2px;transition:transform 75ms ease-out;filter:drop-shadow(0 2px 5px rgba(15,23,42,0.45));">' +
-                    '<path d="M4 2 L4 22 L9.5 17 L13.5 25 L16.8 23.4 L12.8 15.5 L20 15.5 Z" fill="#155eef" stroke="#ffffff" stroke-width="2" stroke-linejoin="round"/>' +
-                    '</svg>' +
-                    '<div id="__aap_ptr_badge" style="position:absolute;left:22px;top:18px;background:rgba(21,94,239,0.94);color:#fff;font:700 10px/1.2 system-ui,sans-serif;padding:2px 6px;border-radius:4px;white-space:nowrap;box-shadow:0 2px 6px rgba(0,0,0,0.35);display:none;"></div>';
-                (document.documentElement || document.body).append(cursor);
-            } else {
-                cursor.style.transition = instant ? 'none' : 'transform 110ms ease-out';
-            }
-            const badge = cursor.querySelector('#__aap_ptr_badge');
-            if (badge) {
-                if (showActionHud && label) {
-                    badge.style.display = 'block';
-                    badge.textContent = label;
-                } else if (label === '') {
-                    badge.style.display = 'none';
-                }
-            }
-            clearTimeout(cursor.__browserTaskTimeout);
-            cursor.__browserTaskTimeout = setTimeout(() => cursor.remove(), 5000);
-            cursor.style.transform = 'translate(' + Math.round(x - 4) + 'px,' + Math.round(y - 2) + 'px)';
-        }, { x, y, label, showActionHud, instant });
-    } catch {}
+    const op = label === 'DRAGGING' ? 'drag' : label === 'HOVER' ? 'hover' : 'move';
+    await showBrowserAction(page, { x, y }, op, null, { phase: 'move', instant, showActionHud });
 }
 
-/**
- * 在页面内触发指针按压缩放态 + 扩散水波纹点击光环 + 底部动作 HUD。
- */
-export async function triggerVirtualCursorPress(page, {
-    x,
-    y,
-    op = 'click',
-    key,
-    showCursor = true,
-    showActionHud = true,
-    pressed = true,
-} = {}) {
-    if (!showCursor && !showActionHud) return;
-    const { isLeftClick, isRightClick, isDrag, isKeyOp, mouseLabel, keyHudText, hudKind } = opLabelMeta(op, { key });
-    const hasPoint = Number.isFinite(x) && Number.isFinite(y);
-    try {
-        await page.evaluate(({ hasPoint, x, y, showCursor, showActionHud, pressed, isLeftClick, isRightClick, isDrag, isKeyOp, mouseLabel, keyHudText, hudKind }) => {
-            const cursor = document.getElementById('__browser_task_virtual_pointer');
-            if (cursor && showCursor) {
-                const svg = cursor.querySelector('#__aap_ptr_svg');
-                if (svg) {
-                    svg.style.transform = pressed ? 'scale(0.84)' : 'scale(1)';
-                }
-                const badge = cursor.querySelector('#__aap_ptr_badge');
-                if (badge && pressed) {
-                    badge.style.display = showActionHud ? 'block' : 'none';
-                    badge.textContent = mouseLabel;
-                }
-                clearTimeout(cursor.__browserTaskTimeout);
-                cursor.__browserTaskTimeout = setTimeout(() => cursor.remove(), 5000);
-            }
-            if (pressed && showCursor && hasPoint && (isLeftClick || isRightClick || isDrag || isKeyOp)) {
-                let ring = document.getElementById('__browser_task_click_ring');
-                if (ring) ring.remove();
-                ring = document.createElement('aap-visual');
-                ring.id = '__browser_task_click_ring';
-                ring.setAttribute('aria-hidden', 'true');
-                const color = isRightClick ? '#f97316' : isDrag ? '#8b5cf6' : isLeftClick ? '#ef4444' : '#155eef';
-                const bg = isRightClick ? 'rgba(249,115,22,0.22)' : isDrag ? 'rgba(139,92,246,0.22)' : isLeftClick ? 'rgba(239,68,68,0.18)' : 'rgba(21,94,239,0.16)';
-                Object.assign(ring.style, {
-                    all: 'initial', display: 'block', position: 'fixed', pointerEvents: 'none', zIndex: '2147483646', boxSizing: 'border-box',
-                    left: Math.round(x - 22) + 'px', top: Math.round(y - 22) + 'px', width: '44px', height: '44px',
-                    border: '3px solid ' + color, borderRadius: '50%',
-                    background: bg,
-                    boxShadow: '0 0 0 4px ' + bg,
-                    animation: 'aapClickRipple 560ms cubic-bezier(0.16, 1, 0.3, 1) forwards',
-                });
-                ring.innerHTML =
-                    '<style>' +
-                    '@keyframes aapClickRipple{0%{transform:scale(0.38);opacity:0.98;}65%{transform:scale(1.12);opacity:0.65;}100%{transform:scale(1.48);opacity:0;}}' +
-                    '@keyframes aapClickPulseDot{0%{transform:translate(-50%,-50%) scale(1);opacity:0.95;}100%{transform:translate(-50%,-50%) scale(0.2);opacity:0;}}' +
-                    '</style>' +
-                    '<span style="position:absolute;left:50%;top:50%;width:10px;height:10px;border-radius:50%;background:' + color + ';animation:aapClickPulseDot 420ms ease-out forwards;"></span>';
-                (document.documentElement || document.body).append(ring);
-                setTimeout(() => { if (ring.isConnected) ring.remove(); }, 650);
-            }
-            if (pressed && showActionHud && keyHudText) {
-                let hud = document.getElementById('__browser_task_action_hud');
-                if (!hud) {
-                    hud = document.createElement('aap-visual');
-                    hud.id = '__browser_task_action_hud';
-                    hud.setAttribute('aria-hidden', 'true');
-                    Object.assign(hud.style, {
-                        all: 'initial', display: 'inline-flex', alignItems: 'center', gap: '7px',
-                        position: 'fixed', left: '50%', bottom: '18px', transform: 'translateX(-50%)',
-                        zIndex: '2147483647', pointerEvents: 'none',
-                        background: 'rgba(15, 23, 42, 0.90)', color: '#f8fafc',
-                        border: '1px solid rgba(148, 163, 184, 0.45)', borderRadius: '999px',
-                        padding: '6px 16px', font: '600 13px/1.3 system-ui, -apple-system, sans-serif',
-                        boxShadow: '0 6px 20px rgba(0,0,0,0.35)', whiteSpace: 'nowrap',
-                        backdropFilter: 'blur(6px)',
-                    });
-                    (document.documentElement || document.body).append(hud);
-                }
-                const iconSvg = hudKind === 'keyboard'
-                    ? '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#38bdf8" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" style="flex:none;"><rect x="2" y="5" width="20" height="14" rx="2"/><path d="M6 9h.01M10 9h.01M14 9h.01M18 9h.01M8 13h8"/></svg>'
-                    : '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#38bdf8" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" style="flex:none;"><rect x="6" y="2" width="12" height="20" rx="6"/><path d="M12 6v4"/></svg>';
-                const esc = s => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-                hud.innerHTML = iconSvg + '<span>' + esc(keyHudText) + '</span>';
-                clearTimeout(hud.__browserTaskTimeout);
-                hud.__browserTaskTimeout = setTimeout(() => hud.remove(), 1800);
-            }
-        }, { hasPoint, x: x ?? 0, y: y ?? 0, showCursor, showActionHud, pressed, isLeftClick, isRightClick, isDrag, isKeyOp, mouseLabel, keyHudText, hudKind });
-    } catch {}
+export async function triggerVirtualCursorPress(page, { x, y, op = 'click', pressed = true, button, showCursor, showActionHud } = {}) {
+    await showBrowserAction(page, { x, y }, op, null, { phase: pressed ? 'down' : 'up', button, showCursor, showActionHud });
 }
 
-/**
- * 更新底部操作提示 HUD（打字预览、快捷键、滚动方向等）。
- */
-export async function updateActionHud(page, { text, kind, showActionHud = true } = {}) {
-    if (!showActionHud || !text) return;
-    try {
-        await page.evaluate(({ text, kind }) => {
-            let hud = document.getElementById('__browser_task_action_hud');
-            if (!hud) {
-                hud = document.createElement('aap-visual');
-                hud.id = '__browser_task_action_hud';
-                hud.setAttribute('aria-hidden', 'true');
-                Object.assign(hud.style, {
-                    all: 'initial', display: 'inline-flex', alignItems: 'center', gap: '7px',
-                    position: 'fixed', left: '50%', bottom: '18px', transform: 'translateX(-50%)',
-                    zIndex: '2147483647', pointerEvents: 'none',
-                    background: 'rgba(15, 23, 42, 0.90)', color: '#f8fafc',
-                    border: '1px solid rgba(148, 163, 184, 0.45)', borderRadius: '999px',
-                    padding: '6px 16px', font: '600 13px/1.3 system-ui, -apple-system, sans-serif',
-                    boxShadow: '0 6px 20px rgba(0,0,0,0.35)', whiteSpace: 'nowrap',
-                    backdropFilter: 'blur(6px)',
-                });
-                (document.documentElement || document.body).append(hud);
-            }
-            const cleanText = String(text).replace(/^(?:⌨|🖱|▾)\s*/u, '');
-            const isKey = kind === 'keyboard' || /^⌨/u.test(String(text));
-            const iconSvg = isKey
-                ? '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#38bdf8" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" style="flex:none;"><rect x="2" y="5" width="20" height="14" rx="2"/><path d="M6 9h.01M10 9h.01M14 9h.01M18 9h.01M8 13h8"/></svg>'
-                : '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#38bdf8" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" style="flex:none;"><rect x="6" y="2" width="12" height="20" rx="6"/><path d="M12 6v4"/></svg>';
-            const esc = s => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-            hud.innerHTML = iconSvg + '<span>' + esc(cleanText) + '</span>';
-            clearTimeout(hud.__browserTaskTimeout);
-            hud.__browserTaskTimeout = setTimeout(() => hud.remove(), 1800);
-        }, { text, kind });
-    } catch {}
+export async function updateActionHud(page, { op = 'scroll', showActionHud, showCursor = false } = {}) {
+    await showBrowserAction(page, null, op, null, { phase: 'hud', showActionHud, showCursor });
 }
 
+// batch-sources.js serializes this function alone. Keep the page renderer and
+// the fixed vocabulary here so neither keys nor input previews enter the DOM.
 export async function showBrowserAction(page, target, op = 'click', xpath = null, options = {}) {
-    // 须保持函数体自包含（会被 batch-sources.js 通过 .toString() 注入隔离执行器，不得强依赖外部闭包变量）
     const showCursor = options.showCursor !== false;
     const showActionHud = options.showActionHud !== false;
-    if (!showCursor && !showActionHud) return;
+    if (!showCursor && !showActionHud && options.phase !== 'up') return;
+    const actions = {
+        move: ['idle', ''], hover: ['hover', '悬停'], wait: ['wait', '等待'],
+        click: ['press', '点击'], dblclick: ['press', '双击'], right_click: ['press', '右键'],
+        check: ['idle', '勾选'], select: ['idle', '选择'], drag: ['drag', '拖动'],
+        type: ['type', '输入'], fill: ['type', '填写'], press: ['idle', '按键'],
+        scroll: ['idle', '滚动'],
+    };
+    const [state, hint] = Object.hasOwn(actions, op) ? actions[op] : actions.move;
     let point = null;
     if (xpath && typeof resolveXPathGeometryInPage === 'function') {
         point = await page.evaluate(resolveXPathGeometryInPage, { xpath, mode: 'center' }).catch(() => null);
     }
-    if (!point) {
-        point = typeof target?.centroid === 'function' ? await target.centroid({ timeout: 600 }).catch(() => null) : target;
-    }
-    const hasPoint = Boolean(point && Number.isFinite(point.x) && Number.isFinite(point.y));
-    const isLeftClick = op === 'click' || op === 'dblclick';
-    const isRightClick = op === 'right_click';
-    const isDrag = op === 'drag';
-    const isKeyOp = op === 'press' || op === 'type' || op === 'fill';
-    const mouseLabel = op === 'click' ? 'LEFT CLICK'
-        : op === 'dblclick' ? 'DOUBLE CLICK'
-        : op === 'right_click' ? 'RIGHT CLICK'
-        : op === 'hover' ? 'HOVER'
-        : op === 'drag' ? 'DRAG'
-        : op === 'scroll' ? 'SCROLL'
-        : op === 'fill' ? 'INPUT'
-        : op === 'type' ? 'TYPE'
-        : op === 'select' ? 'SELECT'
-        : op === 'press' ? (options.key ? `KEY: ${options.key}` : 'KEY PRESS')
-        : String(op || 'CLICK').toUpperCase();
-    const keyHudText = op === 'press'
-        ? `Key: ${options.key || 'Key'}`
-        : op === 'type' || op === 'fill'
-            ? (op === 'fill' ? 'Fill Input' : 'Type')
-            : isRightClick
-                ? 'Right Click'
-                : isLeftClick
-                    ? (op === 'dblclick' ? 'Double Click' : 'Left Click')
-                    : isDrag
-                        ? 'Drag & Drop'
-                        : op === 'select'
-                            ? 'Select Option'
-                            : null;
+    if (!point) point = typeof target?.centroid === 'function' ? await target.centroid({ timeout: 600 }).catch(() => null) : target;
+    const hasPoint = Number.isFinite(point?.x) && Number.isFinite(point?.y);
 
-    try {
-        // 第 1 步：先移动虚拟鼠标到目标点（不提前出光环，避免光环先出、鼠标后到）
-        if (showCursor && hasPoint) {
-            await page.evaluate(({ x, y, showActionHud, mouseLabel }) => {
-                let ring = document.getElementById('__browser_task_click_ring');
-                if (ring) ring.remove();
-                let cursor = document.getElementById('__browser_task_virtual_pointer');
-                if (!cursor) {
-                    cursor = document.createElement('aap-visual');
-                    cursor.id = '__browser_task_virtual_pointer';
-                    cursor.setAttribute('aria-hidden', 'true');
-                    Object.assign(cursor.style, {
-                        all: 'initial', display: 'block', position: 'fixed', pointerEvents: 'none', zIndex: '2147483647',
-                        left: '0', top: '0', width: '0', height: '0',
-                        transition: 'transform 110ms ease-out',
-                    });
-                    cursor.innerHTML =
-                        '<svg id="__aap_ptr_svg" width="28" height="28" viewBox="0 0 28 28" style="display:block;transform-origin:4px 2px;transition:transform 75ms ease-out;filter:drop-shadow(0 2px 4px rgba(0,0,0,0.45));">' +
-                        '<path d="M4 2 L4 22 L9.5 17 L13.5 25 L16.8 23.4 L12.8 15.5 L20 15.5 Z" fill="#155eef" stroke="#ffffff" stroke-width="2" stroke-linejoin="round"/>' +
-                        '</svg>' +
-                        '<div id="__aap_ptr_badge" style="position:absolute;left:22px;top:18px;background:#155eef;color:#fff;font:700 10px/1.2 system-ui,sans-serif;padding:2px 6px;border-radius:4px;white-space:nowrap;box-shadow:0 2px 6px rgba(0,0,0,0.35);"></div>';
-                    (document.documentElement || document.body).append(cursor);
-                }
-                const badge = cursor.querySelector('#__aap_ptr_badge');
-                if (badge) {
-                    badge.style.display = showActionHud ? 'block' : 'none';
-                    badge.textContent = mouseLabel;
-                }
-                clearTimeout(cursor.__browserTaskTimeout);
-                cursor.__browserTaskTimeout = setTimeout(() => cursor.remove(), 4000);
-                cursor.style.transform = 'translate(' + Math.round(x - 4) + 'px,' + Math.round(y - 2) + 'px)';
-            }, { x: point.x, y: point.y, showActionHud, mouseLabel });
-            // 等待鼠标滑动动画到达目标坐标，再同步点亮光环
-            await new Promise(r => setTimeout(r, 120));
+    function render({ x, y, state, hint, showCursor, showActionHud, instant, phase, button }) {
+        const overlay = (id, styles) => {
+            const node = document.createElement('aap-visual');
+            node.id = id;
+            node.setAttribute('aria-hidden', 'true');
+            Object.assign(node.style, {
+                all: 'initial', position: 'fixed', display: 'block', pointerEvents: 'none',
+                zIndex: '2147483647', ...styles,
+            });
+            (document.documentElement || document.body).append(node);
+            return node;
+        };
+        const expire = (node, delay) => {
+            clearTimeout(node.__browserTaskTimeout);
+            node.__browserTaskTimeout = setTimeout(() => { node.__aapRelease?.(); node.remove(); }, delay);
+        };
+        const cursorId = '__browser_task_virtual_pointer';
+        const ringId = '__browser_task_click_ring';
+        const hudId = '__browser_task_action_hud';
+        const atPoint = Number.isFinite(x) && Number.isFinite(y);
+        let cursor = document.getElementById(cursorId);
+        const oldHud = document.getElementById(hudId);
+        const movingDrag = phase === 'move' && state === 'drag';
+        if (!movingDrag) {
+            cursor?.__aapRelease?.();
+            oldHud?.__aapRelease?.();
+            document.getElementById(ringId)?.remove();
+            oldHud?.remove();
         }
+        if (phase === 'up') return;
+        if (!showCursor && phase !== 'hud') cursor?.remove();
 
-        // 第 2 步：鼠标到达瞬间，在尖端同步点亮扩散水波纹光环与底部按键/操作 HUD
-        await page.evaluate(({ hasPoint, x, y, showCursor, showActionHud, isLeftClick, isRightClick, isDrag, isKeyOp, keyHudText }) => {
-            if (showCursor && hasPoint && (isLeftClick || isRightClick || isDrag || isKeyOp)) {
-                let ring = document.getElementById('__browser_task_click_ring');
-                if (ring) ring.remove();
-                ring = document.createElement('aap-visual');
-                ring.id = '__browser_task_click_ring';
-                ring.setAttribute('aria-hidden', 'true');
-                const color = isRightClick ? '#f97316' : isDrag ? '#8b5cf6' : isLeftClick ? '#ef4444' : '#155eef';
-                const bg = isRightClick ? 'rgba(249,115,22,0.20)' : isDrag ? 'rgba(139,92,246,0.20)' : isLeftClick ? 'rgba(239,68,68,0.18)' : 'rgba(21,94,239,0.14)';
-                Object.assign(ring.style, {
-                    all: 'initial', display: 'block', position: 'fixed', pointerEvents: 'none', zIndex: '2147483646', boxSizing: 'border-box',
-                    left: Math.round(x - 20) + 'px', top: Math.round(y - 20) + 'px', width: '40px', height: '40px',
-                    border: '3px solid ' + color, borderRadius: '50%',
-                    background: bg,
-                    boxShadow: '0 0 0 4px ' + bg,
-                    animation: 'aapClickRipple 560ms cubic-bezier(0.16, 1, 0.3, 1) forwards',
+        function showHint(deferred = false) {
+            if (!showActionHud || !hint) return;
+            const hud = overlay(hudId, {
+                bottom: '18px', left: '50%', transform: 'translateX(-50%)', color: '#fff',
+                background: '#202538e6', padding: '4px 12px', borderRadius: '99px',
+                font: '500 12px/1.4 system-ui,sans-serif', whiteSpace: 'nowrap',
+            });
+            hud.textContent = hint;
+            hud.style.display = deferred ? 'none' : 'block';
+            expire(hud, deferred ? 5000 : 1250);
+            return hud;
+        }
+        let setState = () => {};
+        if (showCursor && (atPoint || cursor)) {
+            if (!cursor) {
+                cursor = overlay(cursorId, { left: '0', top: '0', width: '0', height: '0', willChange: 'transform' });
+                // SVG nodes avoid HTML sinks on pages enforcing Trusted Types.
+                const svgNode = (parent, tag, attrs) => {
+                    const el = document.createElementNS('http://www.w3.org/2000/svg', tag);
+                    for (const [key, value] of Object.entries(attrs)) el.setAttribute(key, value);
+                    parent.append(el);
+                    return el;
+                };
+                const svg = svgNode(cursor, 'svg', { id: '__aap_ptr_svg', viewBox: '0 0 40 40' });
+                Object.assign(svg.style, {
+                    position: 'absolute', width: '34px', height: '34px', left: '0.6px', top: '-1.06px',
+                    overflow: 'visible', pointerEvents: 'none', filter: 'drop-shadow(0 1px 1px #0e133c3b) drop-shadow(0 4px 5px #131d461e)',
                 });
-                ring.innerHTML =
-                    '<style>@keyframes aapClickRipple{0%{transform:scale(0.4);opacity:0.95;}65%{transform:scale(1.1);opacity:0.65;}100%{transform:scale(1.45);opacity:0;}}</style>' +
-                    '<span style="position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);width:8px;height:8px;border-radius:50%;background:' + color + ';"></span>';
-                (document.documentElement || document.body).append(ring);
-                setTimeout(() => { if (ring.isConnected) ring.remove(); }, 850);
+                const wing = svgNode(svg, 'g', { id: '__aap_wing' });
+                Object.assign(wing.style, { transformOrigin: '4px 3.6px', transition: 'transform 120ms ease-out' });
+                svgNode(wing, 'path', { d: 'M4 3.6 37.3 17.9 22.1 22.1 16.6 37.1Z', fill: '#6756f1', stroke: '#fff', 'stroke-width': 4.4, 'stroke-linejoin': 'round', 'paint-order': 'stroke' });
+                svgNode(wing, 'path', { d: 'M4 3.6 37.3 17.9 22.1 22.1Z', fill: '#fff', opacity: .27 });
+                svgNode(wing, 'path', { d: 'M4 3.6 22.1 22.1 16.6 37.1Z', fill: '#16125c', opacity: .19 });
+                svgNode(wing, 'path', { d: 'M5.9 5.5 22.1 22.1', stroke: '#fff', opacity: .38 });
+                const badge = svgNode(svg, 'g', { id: '__aap_ptr_badge', transform: 'translate(33 32)' });
+                svgNode(badge, 'circle', { r: 9, stroke: '#fff', 'stroke-width': 1.8 });
+                svgNode(badge, 'path', { fill: 'none', stroke: '#fff', 'stroke-width': 1.5, 'stroke-linecap': 'round' });
             }
-            if (showActionHud && keyHudText) {
-                let hud = document.getElementById('__browser_task_action_hud');
-                if (!hud) {
-                    hud = document.createElement('aap-visual');
-                    hud.id = '__browser_task_action_hud';
-                    hud.setAttribute('aria-hidden', 'true');
-                    Object.assign(hud.style, {
-                        all: 'initial', display: 'block', position: 'fixed', left: '50%', bottom: '18px', transform: 'translateX(-50%)',
-                        zIndex: '2147483647', pointerEvents: 'none',
-                        background: 'rgba(15, 23, 42, 0.88)', color: '#f8fafc',
-                        border: '1px solid rgba(148, 163, 184, 0.45)', borderRadius: '999px',
-                        padding: '6px 14px', font: '600 13px/1.3 system-ui, -apple-system, sans-serif',
-                        boxShadow: '0 6px 20px rgba(0,0,0,0.35)', whiteSpace: 'nowrap',
-                    });
-                    (document.documentElement || document.body).append(hud);
-                }
-                hud.textContent = keyHudText;
-                clearTimeout(hud.__browserTaskTimeout);
-                hud.__browserTaskTimeout = setTimeout(() => hud.remove(), 1600);
+            if (atPoint) {
+                cursor.style.transition = instant ? 'none' : 'transform 110ms ease-out';
+                cursor.style.transform = 'translate(' + Math.round(x - 4) + 'px,' + Math.round(y - 2) + 'px)';
             }
-        }, { hasPoint, x: point?.x ?? 0, y: point?.y ?? 0, showCursor, showActionHud, isLeftClick, isRightClick, isDrag, isKeyOp, keyHudText });
-    } catch {}
+            setState = next => {
+                cursor.setAttribute('data-state', next);
+                const wing = cursor.querySelector('#__aap_wing');
+                const badge = cursor.querySelector('#__aap_ptr_badge');
+                wing.style.transition = next === 'press' || next === 'idle' ? 'none' : 'transform 120ms ease-out';
+                wing.style.transform = next === 'press' ? 'scale(.84)' : next === 'hover' ? 'rotate(9deg) scale(1.06)' : next === 'drag' ? 'rotate(-12deg)' : 'none';
+                const icons = {
+                    type: 'M-3 -5H3M0 -5V5M-3 5H3',
+                    drag: 'M-5 0H5M0 -5V5M-2 -3L0 -5 2 -3M-2 3L0 5 2 3M-3 -2L-5 0 -3 2M3 -2L5 0 3 2',
+                    wait: 'M0 -5A5 5 0 1 1 -5 0',
+                };
+                badge.style.display = icons[next] ? 'inline' : 'none';
+                badge.setAttribute('fill', next === 'wait' ? '#6756f1' : '#202538');
+                const glyph = badge.querySelector('path');
+                glyph.setAttribute('d', icons[next] || 'M0 0');
+                glyph.getAnimations?.().forEach(a => a.cancel());
+                if (next === 'wait') glyph.animate?.([{ transform: 'rotate(0deg)' }, { transform: 'rotate(360deg)' }], { duration: 1000, iterations: Infinity });
+            };
+            if (phase !== 'down' && !movingDrag) setState(state === 'press' ? 'idle' : state);
+            expire(cursor, state === 'wait' || state === 'type' ? 180000 : 5000);
+        }
+        if (phase === 'hud') showHint();
+        if (phase !== 'down' || !atPoint) return;
+        const hiddenHud = showCursor ? null : showHint(true);
+        const owner = showCursor ? cursor : hiddenHud;
+        if (!owner) return;
+
+        // A preview is only a destination. No button is held until the page
+        // receives the matching native down. Clear in the release event itself,
+        // before the next paint or the next host round trip.
+        setState('idle');
+        const scope = new AbortController();
+        const listen = { capture: true, passive: true, signal: scope.signal };
+        let pointerId, ring, hud;
+        const finish = () => {
+            scope.abort();
+            ring?.remove();
+            hud?.remove();
+            hiddenHud?.remove();
+            delete owner.__aapRelease;
+            setState('idle');
+        };
+        owner.__aapRelease = finish;
+        const start = event => {
+            if (!event.isTrusted || pointerId !== undefined || event.pointerType !== 'mouse'
+                || event.button !== button || Math.abs(event.clientX-x) > 1 || Math.abs(event.clientY-y) > 1) return;
+            pointerId = event.pointerId;
+            setState(state);
+            hud = hiddenHud || showHint();
+            if (hud) hud.style.display = 'block';
+            if (!showCursor || state !== 'press') return;
+            ring = overlay(ringId, {
+                left: Math.round(x - 16) + 'px', top: Math.round(y - 16) + 'px',
+                width: '32px', height: '32px', border: '2px solid #6756f1',
+                borderRadius: '50%', boxSizing: 'border-box', background: '#6756f125', zIndex: '2147483646',
+            });
+        };
+        window.addEventListener('pointerdown', start, listen);
+        for (const type of ['pointerup', 'pointercancel']) {
+            window.addEventListener(type, e => {
+                if (e.isTrusted && e.pointerId === pointerId) finish();
+            }, listen);
+        }
+        window.addEventListener('mouseup', e => {
+            if (e.isTrusted && e.button === button) finish();
+        }, listen);
+        for (const type of ['blur', 'pagehide', 'dragend', 'drop']) {
+            window.addEventListener(type, e => {
+                if (e.isTrusted && (type !== 'blur' || e.target === window)) finish();
+            }, listen);
+        }
+        document.addEventListener('visibilitychange', () => { if (document.hidden) finish(); }, listen);
+    }
+
+    const args = {
+        x: hasPoint ? point.x : null, y: hasPoint ? point.y : null, showCursor, showActionHud, state, hint,
+        button: options.button === 'right' || op === 'right_click' ? 2 : options.button === 'middle' ? 1 : 0,
+    };
+    try {
+        if (!options.phase) {
+            // The caller may still reject this target. Do not imply dispatch.
+            if (showCursor && hasPoint) {
+                await page.evaluate(render, { ...args, state: 'idle', phase: 'move', instant: false });
+                await new Promise(resolve => setTimeout(resolve, 120));
+            }
+            return;
+        }
+        await page.evaluate(render, { ...args, phase: options.phase, instant: options.instant !== false });
+    } catch {
+        // Detached documents must never prevent the underlying operation.
+    }
 }

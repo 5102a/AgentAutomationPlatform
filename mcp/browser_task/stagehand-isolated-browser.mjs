@@ -39,16 +39,21 @@ export function createIsolatedStagehandBrowser(launch, { cwd, env, startUrl, sig
   server.server.setRequestHandler(ListToolsRequestSchema, async () => {
     await connect();
     const list = await client.listTools(undefined, { signal });
-    return readOnly ? { ...list, tools: list.tools.filter(tool => tool.name !== 'aap_close_browser') } : list;
+    return { ...list, tools: list.tools.filter(tool => !['aap_close_browser', 'aap_web_review'].includes(tool.name)) };
   });
   server.server.setRequestHandler(CallToolRequestSchema, request => {
-    if (request.params.name === 'aap_close_browser') throw new Error('This browser command is internal.');
+    if (['aap_close_browser', 'aap_web_review'].includes(request.params.name)) throw new Error('This browser command is internal.');
     const { name, arguments: input = {} } = request.params;
     return guard ? guard.callTool(name, input, () => call(request.params), signal) : call(request.params);
   });
 
   return {
     server,
+    async review(input) {
+      const result = await call({ name: 'aap_web_review', arguments: input });
+      if (result.isError) throw new Error(result.content[0].text);
+      return JSON.parse(result.content[0].text);
+    },
     async bootstrap() {
       const open = () => call({ name: 'run', arguments: { url: startUrl } });
       const response = await (guard ? guard.callTool('run', { url: startUrl }, open, signal) : open());
@@ -69,7 +74,11 @@ export function createIsolatedStagehandBrowser(launch, { cwd, env, startUrl, sig
           name: 'aap_close_browser', arguments: {},
         }, undefined, { timeout: 12_000 })).catch(() => undefined);
         await transport.close().catch(() => {});
-        return { status: receipt && !receipt.isError ? 'closed' : 'unverified' };
+        if (!receipt || receipt.isError) return { status: 'unverified' };
+        if (receipt.structuredContent) return receipt.structuredContent.status === 'closed'
+          ? receipt.structuredContent : { status: 'unverified' };
+        // Read-only and older workers use the original text receipt.
+        return { status: receipt.content?.[0]?.text === 'Browser closed.' ? 'closed' : 'unverified' };
       })();
     },
   };

@@ -776,6 +776,7 @@ function reconcileExternalState({
         if (owned) {
           await chrome.debugger.sendCommand({ tabId: target.tabId }, 'Page.stopScreencast').catch(() => {});
           await chrome.debugger.sendCommand({ tabId: target.tabId }, 'Fetch.disable').catch(() => {});
+          await resetPhone(target.tabId);
           await chrome.debugger.sendCommand({ tabId: target.tabId }, 'Emulation.clearDeviceMetricsOverride').catch(() => {});
           await chrome.debugger.sendCommand({ tabId: target.tabId }, 'Emulation.setEmulatedMedia', { features: [] }).catch(() => {});
           orphanDebuggerTabs.add(target.tabId);
@@ -1389,6 +1390,7 @@ function closeTab(task, keepOpen = false) {
         if (tab.deviceMetricsOverrides?.size > 0) {
           for (const tid of attachedList) {
             if (tab.deviceMetricsOverrides.has(tid)) {
+              if (tab.deviceMetricsOverrides.get(tid)?.mobile) await resetPhone(tid);
               await chrome.debugger.sendCommand({ tabId: tid }, 'Emulation.clearDeviceMetricsOverride').catch(() => {});
               tab.deviceMetricsOverrides.delete(tid);
             }
@@ -1445,6 +1447,7 @@ function closeTab(task, keepOpen = false) {
           if (tab.deviceMetricsOverrides?.size > 0) {
             for (const tid of detachTargets) {
               if (tab.deviceMetricsOverrides.has(tid)) {
+                if (tab.deviceMetricsOverrides.get(tid)?.mobile) await resetPhone(tid);
                 await chrome.debugger.sendCommand({ tabId: tid }, 'Emulation.clearDeviceMetricsOverride').catch(() => {});
                 tab.deviceMetricsOverrides.delete(tid);
               }
@@ -1734,6 +1737,34 @@ const allowedNetworkMethods = new Set([
 ]);
 const denied = new Set(['Page.setDownloadBehavior', 'Emulation.setUserAgentOverride']);
 
+// Only expose fixed DevTools phone presets to task tabs. Arbitrary UA strings stay blocked.
+async function applyPhoneIdentity(tabId, preset) {
+  const target = { tabId };
+  if (preset === 'reset') {
+    await chrome.debugger.sendCommand(target, 'Emulation.setUserAgentOverride', { userAgent: '' });
+    return;
+  }
+  if (!['android', 'ios'].includes(preset)) throw new Error('Unknown mobile platform');
+  const ios = preset === 'ios';
+  const major = globalThis.navigator?.userAgent?.match(/Chrome\/(\d+)/)?.[1] || '125';
+  const userAgent = ios
+    ? 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1'
+    : 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/' + major + '.0.0.0 Mobile Safari/537.36';
+  await chrome.debugger.sendCommand(target, 'Emulation.setUserAgentOverride', {
+    userAgent, platform: ios ? 'iPhone' : 'Linux armv8l',
+    userAgentMetadata: {
+      platform: ios ? 'iOS' : 'Android', platformVersion: ios ? '17.5.0' : '14.0.0',
+      architecture: 'arm', model: ios ? 'iPhone' : 'Pixel 8', mobile: true,
+      brands: ios ? [] : [{ brand: 'Chromium', version: major }],
+    },
+  });
+}
+
+async function resetPhone(tabId) {
+  await chrome.debugger.sendCommand({ tabId }, 'Emulation.setTouchEmulationEnabled', { enabled: false }).catch(() => {});
+  await applyPhoneIdentity(tabId, 'reset').catch(() => {});
+}
+
 /**
  * 截图专属的"主动出帧"。
  *
@@ -1746,6 +1777,8 @@ const denied = new Set(['Page.setDownloadBehavior', 'Emulation.setUserAgentOverr
  */
 async function nudgeFrameForCapture(target, method, params, tab, targetTabId) {
   if (method !== 'Page.captureScreenshot') return null;
+  // A one-pixel nudge changes responsive breakpoints and adds DPR pixels to mobile evidence.
+  if (tab?.deviceMetricsOverrides?.get(targetTabId)?.mobile) return null;
   // 录屏期间 Page.startScreencast 已在持续拉取合成器帧；此时再改设备度量 (+1px) 会触发页面水平重排抖动，
   // 并在 screencast 流中混入分辨率突变帧（如 1920x1080 -> 1280x720 -> 1920x1080），必须跳过。
   if (tab?.recording && (tab.recordingTabId === undefined || tab.recordingTabId === targetTabId)) return null;
@@ -2069,7 +2102,11 @@ async function respond(port, { id, op, task, method, params, sessionId, keepOpen
         throw new Error('Command unavailable in this task tab: ' + method);
       }
       const targetTabId = tab.activeTabId ?? tab.id;
-      if ((method !== 'Page.bringToFront' || tab.foreground)
+      if (method === 'Emulation.setAAPMobilePlatform') {
+        if (sessionId) throw new Error('Mobile mode requires a top-level task tab');
+        await applyPhoneIdentity(targetTabId, params?.preset);
+        result = {};
+      } else if ((method !== 'Page.bringToFront' || tab.foreground)
           && !(tab.laneHeaders && !tab.laneUrlPrefixes && (method === 'Target.setAutoAttach' || method === 'Network.disable'))) {
         let cmdParams = params ? { ...params } : {};
         if (method === 'Page.captureScreenshot' && Number.isInteger(tab.windowId)

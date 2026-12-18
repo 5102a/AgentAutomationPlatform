@@ -478,6 +478,7 @@ test('paired snapshot surfaces ACCESS_GATE_DETECTED banner and observedAccessGat
     url: () => origin + '/secure',
     goto: async () => ({ status: 200 }),
     evaluate: async fn => {
+      if (fn.name === 'controlInPage') return { seq: 0 };
       if (typeof fn === 'string') return { currentUrl: origin + '/secure', readyState: 'complete', hasMainContent: true };
       if (fn.name === 'capturePageStateTelemetryInPage') {
         return {
@@ -804,6 +805,7 @@ test('Top-10 #2/#3/#4/#8: refreshAccessGate clears stale gate, evaluateWithConte
     waitForLoadState: async () => {},
     screenshot: async () => Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex'),
     evaluate: async (fn, arg) => {
+      if (fn.name === 'controlInPage') return { seq: 0 };
       if (typeof fn === 'string') return { currentUrl: origin + '/dashboard', readyState: 'complete', hasMainContent: true };
       if (fn.name === 'capturePageStateTelemetryInPage') {
         return {

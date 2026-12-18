@@ -1,3 +1,4 @@
+import { applyViewport, currentViewport } from './mobile-device.mjs';
 import { z } from 'zod';
 import { markSyntheticClsWindow } from './frontend-audit.mjs';
 import { assertAllowedPage } from './session-routing.mjs';
@@ -27,6 +28,7 @@ export function registerPairedDevtoolsTool({ server, handle, config, currentUrl,
         height: z.number().int().min(320).max(2160),
         deviceScaleFactor: z.number().min(1).max(4).optional(),
         mobile: z.boolean().optional(),
+        mobilePlatform: z.enum(['android', 'ios']).optional(),
       }).optional(),
       resetViewport: z.boolean().optional(),
       geolocation: z.strictObject({
@@ -127,22 +129,12 @@ export function registerPairedDevtoolsTool({ server, handle, config, currentUrl,
       }
       if (input.resetViewport) {
         await markSyntheticClsWindow(page, 900);
-        await page.sendCDP('Emulation.clearDeviceMetricsOverride', {});
+        await applyViewport(page, null);
         applied.viewport = 'reset';
       } else if (input.viewport) {
         await markSyntheticClsWindow(page, 900);
-        await page.sendCDP('Emulation.setDeviceMetricsOverride', {
-          width: input.viewport.width,
-          height: input.viewport.height,
-          deviceScaleFactor: input.viewport.deviceScaleFactor ?? 1,
-          mobile: Boolean(input.viewport.mobile),
-        });
-        applied.viewport = {
-          width: input.viewport.width,
-          height: input.viewport.height,
-          deviceScaleFactor: input.viewport.deviceScaleFactor ?? 1,
-          mobile: Boolean(input.viewport.mobile),
-        };
+        await applyViewport(page, input.viewport);
+        applied.viewport = currentViewport(page);
       }
       if (input.media || input.reducedMotion || input.colorScheme) {
         const features = [];

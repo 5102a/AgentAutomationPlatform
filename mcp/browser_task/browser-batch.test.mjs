@@ -1,3 +1,4 @@
+import { applyViewport } from './mobile-device.mjs';
 import assert from 'node:assert/strict';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -464,4 +465,80 @@ test('Top-10 #4/#6/#10: context-not-ready heals on read-only step, optional extr
     err => err.code === 'BATCH_TARGET_MISSING' && err.batch.failedStep === 2,
   );
   assert.ok(performance.now() - tMissing < 2_000, 'non-first step must fail fast with BATCH_TARGET_MISSING instead of stalling full 5s');
+});
+
+test('tap and swipe require unambiguous, bounded input and count as writes', () => {
+  const from = { x: 15, y: 500 }, to = { x: 15, y: 100 };
+  for (const step of [{ op: 'tap', selector: '#go' }, { op: 'tap', ...from }, { op: 'swipe', from, to }]) {
+    assert.deepEqual(browserBatchSteps.parse([step]), [step]);
+    assert.equal(isMutatingBrowserBatchSteps([step]), true);
+  }
+  for (const step of [{ op: 'tap' }, { op: 'tap', selector: '#go', ...from }, { op: 'tap', x: 1 },
+    { op: 'swipe', from, to: from }, { op:'swipe', from, to:{...from, y:499} }, { op: 'swipe', from, to, durationMs: 3001 }]) {
+    assert.equal(browserBatchSteps.safeParse([step]).success, false);
+  }
+});
+
+async function touchFixture({ mobile = true, points = 1, hitSelf = true, failMove = false } = {}) {
+  const inputs = [];
+  const page = {
+    url: () => start,
+    async evaluate(fn, args) {
+      if (args?.probe === 'tap') {
+        assert.deepEqual(args.step, { op: 'click', selector: '#go' });
+        return { status: 'ok', geo: { x: 50, y: 25, hitSelf } };
+      }
+      return { points, url: start };
+    },
+    async sendCDP(method, params) {
+      if (!method.startsWith('Input.')) return;
+      assert.equal(method, 'Input.dispatchTouchEvent');
+      inputs.push(params);
+      if (failMove && params.type === 'touchMove') throw new Error('lost acknowledgement');
+    },
+  };
+  if (mobile) await applyViewport(page, { width: 390, height: 844, mobile: true });
+  return { page, inputs };
+}
+
+test('natural tap and swipe use touchscreen events and reach their CSS pixel endpoints', async () => {
+  const { page, inputs } = await touchFixture();
+  const from = { x: 100, y: 600 }, to = { x: 100, y: 200 };
+  let pauses = 0;
+  const humanize = { config: { enabled: true }, async postActionPause() { pauses++; } };
+  const result = await runBrowserBatch(page, [
+    { op: 'tap', selector: '#go' }, { op: 'tap', ...from }, { op: 'swipe', from, to, durationMs: 60 },
+  ], start, signal(), { humanize });
+  assert.deepEqual(result.steps.map(s => s.op), ['tap', 'tap', 'swipe']);
+  assert.equal(pauses, 3);
+  assert.deepEqual(inputs.map(p => p.type), ['touchStart', 'touchEnd', 'touchStart', 'touchEnd',
+    'touchStart', 'touchMove', 'touchMove', 'touchMove', 'touchEnd']);
+  assert.deepEqual(inputs[0].touchPoints, [{ x: 50, y: 25, id: 0 }]);
+  assert.deepEqual(inputs[2].touchPoints, [{ ...from, id: 0 }]);
+  assert.deepEqual(inputs.at(-2).touchPoints, [{ ...to, id: 0 }]);
+  assert.deepEqual(inputs.at(-1).touchPoints, []);
+});
+
+test('touch rejects unsupported devices, occlusion and invalid endpoints before contact', async () => {
+  for (const [options, step, reason] of [
+    [{ mobile: false }, { op: 'tap', x: 1, y: 1 }, /TOUCH_ACTION_UNSUPPORTED/],
+    [{ points: 0 }, { op: 'tap', x: 1, y: 1 }, /TOUCH_ACTION_UNSUPPORTED/],
+    [{ hitSelf: false }, { op: 'tap', selector: '#go' }, /BATCH_TARGET_BLOCKED/],
+    [{}, { op: 'swipe', from: { x: 2, y: 3 }, to: { x: 390, y: 4 } }, /TOUCH_OUT_OF_VIEWPORT/],
+  ]) {
+    const { page, inputs } = await touchFixture(options);
+    await assert.rejects(runBrowserBatch(page, [step], start, signal()),
+      error => reason.test(error.message) && !error.dispatchUncertain && error.batch.effect === 'not_dispatched');
+    assert.deepEqual(inputs, []);
+  }
+});
+
+test('failed swipe cancels contact and reports an uncertain write without replay', async () => {
+  const { page, inputs } = await touchFixture({ failMove: true });
+  await assert.rejects(runBrowserBatch(page, [
+    { op: 'swipe', from: { x: 10, y: 300 }, to: { x: 10, y: 50 }, durationMs: 50 },
+    { op: 'tap', x: 20, y: 15 },
+  ], start, signal()), error => error.dispatchUncertain && error.batch.effect === 'unknown');
+  assert.deepEqual(inputs.map(p => p.type), ['touchStart', 'touchMove', 'touchCancel']);
+  assert.deepEqual(inputs.at(-1).touchPoints, []);
 });
