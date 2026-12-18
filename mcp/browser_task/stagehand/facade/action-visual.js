@@ -90,24 +90,25 @@ export async function showBrowserAction(page, target, op = 'click', xpath = null
                     parent.append(el);
                     return el;
                 };
-                const svg = svgNode(cursor, 'svg', { id: '__aap_ptr_svg', viewBox: '0 0 40 40' });
+                const svg = svgNode(cursor, 'svg', { id: '__aap_ptr_svg', viewBox: '0 0 18 18' });
                 Object.assign(svg.style, {
-                    position: 'absolute', width: '34px', height: '34px', left: '0.6px', top: '-1.06px',
-                    overflow: 'visible', pointerEvents: 'none', filter: 'drop-shadow(0 1px 1px #0e133c3b) drop-shadow(0 4px 5px #131d461e)',
+                    position: 'absolute', width: '18px', height: '18px', left: '0', top: '0',
+                    overflow: 'visible', pointerEvents: 'none',
                 });
                 const wing = svgNode(svg, 'g', { id: '__aap_wing' });
-                Object.assign(wing.style, { transformOrigin: '4px 3.6px', transition: 'transform 120ms ease-out' });
-                svgNode(wing, 'path', { d: 'M4 3.6 37.3 17.9 22.1 22.1 16.6 37.1Z', fill: '#6756f1', stroke: '#fff', 'stroke-width': 4.4, 'stroke-linejoin': 'round', 'paint-order': 'stroke' });
-                svgNode(wing, 'path', { d: 'M4 3.6 37.3 17.9 22.1 22.1Z', fill: '#fff', opacity: .27 });
-                svgNode(wing, 'path', { d: 'M4 3.6 22.1 22.1 16.6 37.1Z', fill: '#16125c', opacity: .19 });
-                svgNode(wing, 'path', { d: 'M5.9 5.5 22.1 22.1', stroke: '#fff', opacity: .38 });
-                const badge = svgNode(svg, 'g', { id: '__aap_ptr_badge', transform: 'translate(33 32)' });
+                Object.assign(wing.style, { transformOrigin: '2px 2px', transition: 'transform 120ms ease-out' });
+                svgNode(wing, 'path', {
+                    d: 'M1.86,3.12Q1.15,1.15 3.12,1.86L15.58,6.35Q17.76,7.14 15.62,8.05L10.92,10.05Q10.31,10.31 10.05,10.92L8.05,15.62Q7.14,17.76 6.35,15.58Z',
+                    fill: '#111111', stroke: 'white', 'stroke-width': 2,
+                    'stroke-linejoin': 'round', 'paint-order': 'stroke fill',
+                });
+                const badge = svgNode(svg, 'g', { id: '__aap_ptr_badge', transform: 'translate(19 19) scale(.7)' });
                 svgNode(badge, 'circle', { r: 9, stroke: '#fff', 'stroke-width': 1.8 });
                 svgNode(badge, 'path', { fill: 'none', stroke: '#fff', 'stroke-width': 1.5, 'stroke-linecap': 'round' });
             }
             if (atPoint) {
                 cursor.style.transition = instant ? 'none' : 'transform 110ms ease-out';
-                cursor.style.transform = 'translate(' + Math.round(x - 4) + 'px,' + Math.round(y - 2) + 'px)';
+                cursor.style.transform = 'translate(' + (x - 2) + 'px,' + (y - 2) + 'px)';
             }
             setState = next => {
                 cursor.setAttribute('data-state', next);

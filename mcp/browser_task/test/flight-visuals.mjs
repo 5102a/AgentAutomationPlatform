@@ -220,14 +220,14 @@ export async function exerciseVisuals(page,output) {
       const result=await page.evaluate(()=>{
         const c=document.querySelector('#__browser_task_virtual_pointer');
         const path=c.querySelector('#__aap_wing path');
-        const p=new DOMPoint(4,3.6).matrixTransform(path.getScreenCTM());
+        const p=new DOMPoint(2,2).matrixTransform(path.getScreenCTM());
         return {state:c.dataset.state,x:p.x,y:p.y,outline:path.getAttribute('d'),ring:!!document.querySelector('#__browser_task_click_ring'),
           hint:document.querySelector('#__browser_task_action_hud')?.textContent||'',transparent:getComputedStyle(c).pointerEvents==='none'};
       });
       assert.equal(result.state,state);
       assert.ok(result.transparent && Math.abs(result.x-target.x)<1 && Math.abs(result.y-target.y)<1,JSON.stringify(result));
       assert.equal(result.ring, state==='press');
-      assert.equal(result.outline,'M4 3.6 37.3 17.9 22.1 22.1 16.6 37.1Z');
+      assert.equal(result.outline,'M1.86,3.12Q1.15,1.15 3.12,1.86L15.58,6.35Q17.76,7.14 15.62,8.05L10.92,10.05Q10.31,10.31 10.05,10.92L8.05,15.62Q7.14,17.76 6.35,15.58Z');
       evidence[op]=result;
       if (['move','hover','click','drag','type','wait'].includes(op)) {
         await delay(135);
