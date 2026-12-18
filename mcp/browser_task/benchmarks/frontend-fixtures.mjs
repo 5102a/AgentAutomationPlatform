@@ -1,3 +1,4 @@
+import { regularPages } from './regular-fixtures.mjs';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { WebSocketServer } from 'ws';
@@ -27,6 +28,7 @@ ${body}
 }
 
 const PAGES = {
+  ...regularPages(htmlPage),
   '/kanban': htmlPage(
     'Frontend QA - Kanban Drag & Drop',
     `<h1>研发看板</h1>

@@ -28,10 +28,11 @@ for (const action of input.actions) {
 }
 const startUrl = input.stopOnNavigation ? await stagehand.page.url() : undefined;
 let completed = 0;
+const visual = input.showActions ? (${showBrowserAction.toString()}) : null;
 for (const [index, action] of input.actions.entries()) {
   const selector = selectors[index];
   const locator = stagehand.page.locator(selector);
-  if (input.showActions) await (${showBrowserAction.toString()})(stagehand.page, locator);
+  if (visual) await visual(stagehand.page, locator, action.op);
   const xpath = selector.slice(6);
   const outcome = await (${guardedSnapshotAction.toString()})(
     stagehand.page,
@@ -39,7 +40,8 @@ for (const [index, action] of input.actions.entries()) {
     { xpath, ...(targetXPaths[index] !== undefined ? { targetXpath: targetXPaths[index] } : {}), expected: input.identities[xpath] },
     action,
     input.marker + "-" + index,
-    sel => stagehand.page.locator(sel)
+    sel => stagehand.page.locator(sel),
+    visual ? { pointerPhase: (point, phase) => visual(stagehand.page, point, action.op, null, { phase }) } : {}
   );
   if (outcome === "stale" || outcome === "partial") return { staleId: action.id, completed: completed + Number(outcome === "partial") };
   if (outcome !== "ok") return { blockedId: action.id, completed };

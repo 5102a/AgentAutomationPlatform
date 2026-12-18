@@ -1,3 +1,4 @@
+import { applyViewport, currentViewport } from './mobile-device.mjs';
 import { setTimeout } from 'node:timers/promises';
 import { hasAdvancedMockRoutes } from './mock-routes.mjs';
 import { createStagehandRuntime } from './stagehand-profile.mjs';
@@ -315,8 +316,8 @@ async function openFreshNativeSession(config, { signal = AbortSignal.timeout(30_
   const isUserOwned = Boolean(config.attachTab);
   const finish = (keepOpen = false) => cleanup ??= (async () => {
     try {
-      if ((keepOpen || isUserOwned) && activePage && (config.viewport || config.colorScheme)) {
-        if (config.viewport) await activePage.sendCDP('Emulation.clearDeviceMetricsOverride', {}).catch(() => {});
+      if ((keepOpen || isUserOwned) && activePage && (currentViewport(activePage) || config.colorScheme)) {
+        if (currentViewport(activePage)) await applyViewport(activePage, null).catch(() => {});
         if (config.colorScheme) await activePage.sendCDP('Emulation.setEmulatedMedia', { features: [] }).catch(() => {});
       }
       const result = await fetch(origin + '/tasks/' + task.id + '/finish', {
@@ -347,6 +348,7 @@ async function openFreshNativeSession(config, { signal = AbortSignal.timeout(30_
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data.error || 'Could not switch task tab.');
+    if (currentViewport(activePage)) await applyViewport(activePage, currentViewport(activePage));
     return data;
   };
   const openTab = async url => {
@@ -416,14 +418,7 @@ async function openFreshNativeSession(config, { signal = AbortSignal.timeout(30_
       throw new Error(isUserOwned ? 'Stagehand did not attach to the requested existing tab.' : 'Stagehand did not receive a fresh task tab.');
     }
     activePage = pages[0];
-    if (config.viewport) {
-      await activePage.sendCDP('Emulation.setDeviceMetricsOverride', {
-        width: config.viewport.width,
-        height: config.viewport.height,
-        deviceScaleFactor: config.viewport.deviceScaleFactor ?? 1,
-        mobile: Boolean(config.viewport.mobile),
-      });
-    }
+    if (config.viewport) await applyViewport(activePage, config.viewport);
     if (config.colorScheme) {
       await activePage.sendCDP('Emulation.setEmulatedMedia', {
         features: [{ name: 'prefers-color-scheme', value: config.colorScheme }],

@@ -16,7 +16,9 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { resolveBrowserConfigPath } from '../../shared/aap-paths.mjs';
 import { resolveSharedGatewayAuthToken } from '../../shared/gateway-auth.mjs';
-import { DEFAULT_MODEL, resolveGatewayConfig } from '../platform.mjs';
+import { selectRegularSuite } from './regular-rotation.mjs';
+import { runMobileAttempt } from './mobile-web.mjs';
+import { DEFAULT_MODEL, resolveGatewayConfig, resolveSubprocessCommand } from '../platform.mjs';
 import { probeNativeProvider } from '../stagehand-native-client.mjs';
 import { nativeFiles, readState } from '../stagehand-native-state.mjs';
 import {
@@ -176,6 +178,34 @@ export function evaluateAttemptGate(results, baseline, config, policy = {}) {
   return { passed: reasons.length === 0, reasons, legacy, minFirstAttemptRate, firstAttemptRate, firstAttemptP95Ms, endToEndP95Ms };
 }
 
+// Keep historical speed checks on matched IDs only. New cases still count
+// for correctness, first-attempt reliability and their own published latency.
+export function evaluateRegularGate(results, baseline, config, policy = {}, rotation) {
+  const newIds = new Set([...rotation.mobile, ...rotation.added]);
+  const pending = results.filter(r => newIds.has(r.id) && !baseline.tasks?.[r.id]);
+  if (!pending.length) return evaluateAttemptGate(results, baseline, config, policy);
+  const matched = results.filter(r => !pending.includes(r));
+  const overall = evaluateAttemptGate(results, baseline, config, policy);
+  const historical = matched.length ? evaluateAttemptGate(matched, baseline, config, policy) : null;
+  const reasons = [...new Set([...overall.reasons.filter(r => r !== 'missing_baseline'), ...(historical?.reasons || [])])];
+  return { ...overall, passed: !reasons.length, reasons, historical,
+    baselineCompared: matched.length, pendingBaseline: pending.map(t => t.id) };
+}
+
+export function summarizeGroups(results, rotation) {
+  const mobile = new Set(rotation.mobile), added = new Set(rotation.added);
+  const groups = { original: [], mobile: [], newWeb: [] };
+  for (const r of results) groups[mobile.has(r.id) ? 'mobile' : added.has(r.id) ? 'newWeb' : 'original'].push(r);
+  return Object.fromEntries(Object.entries(groups).map(([name, tasks]) => [name, {
+    total: tasks.length, passed: tasks.filter(t => t.ok).length,
+    firstAttemptPassed: tasks.filter(t => t.attempts[0]?.ok).length,
+    firstAttemptP95Ms: percentile(tasks.map(t => t.attempts[0]?.elapsedMs).filter(Number.isFinite)),
+    endToEndP95Ms: percentile(tasks.map(t => t.endToEndMs).filter(Number.isFinite)),
+    modelRequests: tasks.flatMap(t => t.attempts).reduce((n, a) => n + (a.modelRequests ?? 0), 0),
+    failedIds: tasks.filter(t => !t.ok).map(t => t.id),
+  }]));
+}
+
 function createSemaphore(limit) {
   if (!limit || limit <= 0) return async fn => fn();
   let active = 0;
@@ -195,9 +225,17 @@ function createSemaphore(limit) {
   };
 }
 
-function parseCliArgs(argv) {
+// Monday 00:00 UTC is the boundary. The seed printed in the report replays
+// a period even when runs cross time zones or are inspected months later.
+export function regularSeed(timestamp = Date.now()) {
+  return String(Math.floor((timestamp - Date.UTC(1970, 0, 5)) / 604800000));
+}
+
+export function parseCliArgs(argv) {
   const opts = {
     validateOnly: false,
+    regular: null,
+    seed: null,
     ids: null,
     category: null,
     subcategory: null,
@@ -227,7 +265,12 @@ function parseCliArgs(argv) {
   };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
-    if (arg === '--validate-only') opts.validateOnly = true;
+    if (arg === '--regular' || arg === '--seed') {
+      const value = argv[++i]?.trim();
+      if (!value || value.startsWith('--')) throw Error('Missing value for ' + arg);
+      if (arg === '--seed') opts.seed = value;
+      else opts.regular = value;
+    } else if (arg === '--validate-only') opts.validateOnly = true;
     else if (arg === '--update-baseline') opts.updateBaseline = true;
     else if (arg === '--reset-baseline') opts.resetBaseline = true;
     else if (arg === '--check-baseline') opts.checkBaseline = true;
@@ -329,7 +372,7 @@ async function runSingleAttempt(executor, task, fixtureServer, opts, baselineEnt
       .replaceAll('{{UPLOAD_SAMPLE_JSON}}', uploadSamples.json || '')
     : task.goal;
   const toolName = task.tool || 'browser_task';
-  const useIsolated = Boolean(task.parallel) || opts.session === 'isolated';
+  const useIsolated = Boolean(task.parallel) || opts.session === 'isolated' || Boolean(task.mobileScenario && !task.requiresPaired);
   const effectiveVisualFidelity = task.visualFidelity || candidate?.visualFidelity || opts.visualFidelity || undefined;
   const resolvedRefImages = Array.isArray(task.referenceImages)
     ? task.referenceImages.map(raw => {
@@ -355,6 +398,7 @@ async function runSingleAttempt(executor, task, fixtureServer, opts, baselineEnt
         session: useIsolated ? 'isolated' : 'existing',
         startUrl,
         goal: goalText,
+        ...(!useIsolated && task.mode !== 'readonly' && {humanize: 'natural'}),
         timeoutMs: Math.min(opts.timeoutMs, 150_000),
         ...(task.mode === 'readonly' && !task.parallel ? { mode: 'readonly' } : {}),
         ...(task.guideMode ? { guideMode: task.guideMode } : {}),
@@ -389,18 +433,26 @@ async function runSingleAttempt(executor, task, fixtureServer, opts, baselineEnt
       };
   try {
     let res;
-    for (let retry = 0; retry < 4; retry++) {
-      res = await executor.client.callTool({ name: toolName, arguments: args }, undefined, { timeout: opts.timeoutMs });
-      const errMsg = res.isError ? JSON.stringify(res.structuredContent ?? res.content ?? '') : '';
-      if (!res.isError || !errMsg.includes('Too many browser tasks')) break;
-      await new Promise(r => setTimeout(r, 1500 + retry * 1000));
+    if (task.mobileScenario) {
+      // Each scenario checks terminal UI state and server evidence before scoring.
+      // It owns its session: never replay the entire sequence on a transport error.
+      res = { structuredContent: await runMobileAttempt({
+        client: executor.client, task, provider: chosenProvider, timeoutMs: opts.timeoutMs, runNonce, attemptIndex,
+      }) };
+    } else {
+      for (let retry = 0; retry < 4; retry++) {
+        res = await executor.client.callTool({ name: toolName, arguments: args }, undefined, { timeout: opts.timeoutMs });
+        const errMsg = res.isError ? JSON.stringify(res.structuredContent ?? res.content ?? '') : '';
+        if (!res.isError || !errMsg.includes('Too many browser tasks')) break;
+        await new Promise(r => setTimeout(r, 1500 + retry * 1000));
+      }
     }
     const sc = res.structuredContent ?? {};
     const elapsedMs = Date.now() - t0;
     const evalRes = evaluateTaskExpectations(task, sc, toolName, { isError: Boolean(res.isError) });
     let ok = evalRes.ok;
     let assertError = evalRes.assertError;
-    const metrics = { ...evalRes.metrics };
+    const metrics = { ...evalRes.metrics, ...(task.mobileScenario && { mobile: sc.evidence }) };
     let judgeResult = null;
     if (ok && task.expect?.rubric && judgeConfig) {
       judgeResult = await evaluateWithMultimodalJudge({
@@ -453,13 +505,13 @@ async function runSingleAttempt(executor, task, fixtureServer, opts, baselineEnt
       ok: false,
       elapsedMs: Date.now() - t0,
       model: candidate?.model ?? null,
-      modelRequests: null,
+      modelRequests: err?.modelRequests ?? null,
       browserActions: null,
       toolCounts: null,
       toolErrors: null,
-      usage: null,
-      costUsd: null,
-      metrics: null,
+      usage: err?.usage ?? null,
+      costUsd: estimateUsageCostUsd(err?.usage, candidate?.pricing),
+      metrics: err?.evidence ? {mobile: err.evidence} : null,
       efficiency: { ratio: null, withinFloor: false, maxAllowedMs: null },
       qualified: false,
       answer: null,
@@ -664,7 +716,16 @@ async function syncNativeHostHeavyConcurrency(localConfigPath, providerNames, ma
   return updated;
 }
 
-async function loadRegistryForCli(opts) {
+export async function loadRegistryForCli(opts) {
+  if ((opts.regular || opts.seed) && (opts.tasksFile || opts.suiteTrack || opts.suiteTier)) {
+    throw Error('--regular/--seed cannot be combined with --tasks or suite selection');
+  }
+  if (!opts.tasksFile && !opts.suiteTrack && !opts.suiteTier) {
+    const [base, mobile, reserve] = await Promise.all(['tasks.json', 'mobile-web-tasks.json', 'regular-reserve.json']
+      .map(async file => JSON.parse(await readFile(path.join(BENCH_DIR, file), 'utf8'))));
+    const mode = opts.regular || (opts.ids ? 'all' : 'rolling');
+    return selectRegularSuite({base, mobile, reserve, mode, seed: opts.seed ?? regularSeed()});
+  }
   if (opts.suiteTrack && !opts.tasksFile) {
     const suiteReg = JSON.parse(await readFile(opts.suiteRegistryFile, 'utf8'));
     const tier = opts.suiteTier || 'active-eval';
@@ -717,10 +778,7 @@ if (isCli) {
     console.error(JSON.stringify(check, null, 2));
     process.exit(1);
   }
-  if (opts.validateOnly) {
-    console.log(JSON.stringify(check, null, 2));
-    process.exit(0);
-  }
+
 
   let baseline = { version: 1, policy: registry.efficiencyPolicy ?? { minEfficiencyRatio: 0.8, minJitterAllowanceMs: 1500 }, tasks: {}, milestones: [] };
   try {
@@ -735,6 +793,23 @@ if (isCli) {
     return true;
   });
 
+  if (!selected.length) throw Error('The requested benchmark selection is empty.');
+  if (opts.ids) {
+    const missing = opts.ids.filter(id => !selected.some(t => t.id.toUpperCase() === id));
+    if (missing.length) throw Error('Tasks outside selection: ' + missing.join(', '));
+  }
+  const selection = {
+    ...(registry.rotation && { rotation: registry.rotation }),
+    selectedIds: selected.map(t => t.id),
+  };
+  if (opts.validateOnly) {
+    console.log(JSON.stringify({ ...check, ...selection, selectedCount: selected.length }, null, 2));
+    process.exit(0);
+  }
+  if (opts.session === 'isolated' && selected.some(t => t.requiresPaired)) {
+    throw Error('Selection includes paired touch scenarios. Supply a paired profile or select isolated case IDs.');
+  }
+
   if (opts.clearLocks) {
     const { readdir } = await import('node:fs/promises');
     const { resolveAapLeasesDir } = await import('../../shared/aap-paths.mjs');
@@ -747,7 +822,7 @@ if (isCli) {
   }
 
   const needsFixtures = selected.some(t =>
-    String(t.startUrl || '').includes('{{FIXTURE_ORIGIN}}')
+    !t.mobileScenario && String(t.startUrl || '').includes('{{FIXTURE_ORIGIN}}')
     || (Array.isArray(t.referenceImages) && t.referenceImages.some(p => /\{\{(?:DESIGN_)?MOCKUP_[A-Z0-9_]+\}\}/.test(String(p))))
   );
   const hasFwRoute = selected.some(t => String(t.startUrl || '').includes('/fw/'));
@@ -848,8 +923,7 @@ if (isCli) {
       let activeProviders = [...discoveredProviders];
       const client = new Client({ name: 'aap-browser-benchmarks', version: '2.2.0' });
       await client.connect(new StdioClientTransport({
-        command: process.execPath,
-        args: [ENTRY],
+        ...resolveSubprocessCommand(process.execPath, [ENTRY], {bridge: path.join(ROOT, '..', 'stdio.pyw')}),
         env: childEnv,
       }));
       if (activeProviders.length === 0 && opts.session !== 'isolated' && opts.providers === 'auto') {
@@ -861,11 +935,13 @@ if (isCli) {
 
       const providerPool = createProviderPool(activeProviders);
       const withSlot = createSemaphore(effectiveConcurrency);
+      const mobileSlot = createSemaphore(1);
+      const withDeviceSlot = fn => mobileSlot(() => withSlot(fn));
       let results = [];
       try {
         results = await Promise.all(
           selected.map(task =>
-            runTaskPassK(executor, task, fixtureServer, opts, baseline.tasks[task.id], registry.efficiencyPolicy, withSlot, uploadSamples, providerPool, candidate, judgeConfig, protocolSpec)
+            runTaskPassK(executor, task, fixtureServer, opts, baseline.tasks[task.id], registry.efficiencyPolicy, task.mobileScenario ? withDeviceSlot : withSlot, uploadSamples, providerPool, candidate, judgeConfig, protocolSpec)
           )
         );
         const order = new Map(selected.map((t, idx) => [t.id, idx]));
@@ -942,12 +1018,15 @@ if (isCli) {
         passK: `${opts.minPasses}/${opts.attempts}`,
         earlyStop: opts.earlyStop,
       };
-      const attemptGate = evaluateAttemptGate(results, baseline, experimentConfig, registry.efficiencyPolicy);
+      const attemptGate = registry.rotation
+        ? evaluateRegularGate(results, baseline, experimentConfig, registry.efficiencyPolicy, registry.rotation)
+        : evaluateAttemptGate(results, baseline, experimentConfig, registry.efficiencyPolicy);
       const summary = {
         candidate: candidate.name,
         driver: candidate.driver,
         ...(candidate.model ? { model: candidate.model } : {}),
         experimentConfig,
+        ...(registry.rotation && { ...selection, groups: summarizeGroups(results, registry.rotation) }),
         attemptGate: { ...attemptGate, enforced: opts.checkBaseline },
         passed,
         firstAttemptPassed,
@@ -984,7 +1063,8 @@ if (isCli) {
             ...experimentConfig, activeProviders,
             updatedAt: new Date().toISOString(),
           };
-          baseline.tasks = {};
+          // Do not erase inactive/archived case timings during a filtered or rolling reset.
+          if (!registry.rotation || (opts.regular === 'all' && selected.length === registry.tasks.length)) baseline.tasks = {};
           for (const r of results) {
             baseline.tasks[r.id] = {
               bestElapsedMs: r.elapsedMs,
@@ -1099,6 +1179,7 @@ if (isCli) {
       ...(registry.suiteTier || opts.suiteTier ? { suiteTier: opts.suiteTier || registry.suiteTier } : {}),
       ...(opts.suiteTier === 'holdout' ? { blindHoldout: true } : {}),
       tasksFile: opts.tasksFile ?? (opts.suiteTrack ? opts.suiteRegistryFile : TASKS_FILE),
+      ...selection,
       taskCount: selected.length,
       earlyStop: opts.earlyStop,
       awards,

@@ -1,3 +1,4 @@
+import { observeBrowserSpawn } from './browser-exit.mjs';
 import childProcess from 'node:child_process';
 import { syncBuiltinESMExports } from 'node:module';
 import path from 'node:path';
@@ -12,7 +13,9 @@ childProcess.spawn = (command, args, options) => {
       ...args,
     ], { ...options, windowsHide: true });
   }
-  return spawn(command, args, { ...options, windowsHide: true });
+  const child = spawn(command, args, { ...options, windowsHide: true });
+  if (process.platform === 'win32') observeBrowserSpawn(command, args, child);
+  return child;
 };
 syncBuiltinESMExports();
 await (process.argv.includes('--aap-read-only')

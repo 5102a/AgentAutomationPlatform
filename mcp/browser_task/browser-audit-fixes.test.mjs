@@ -1203,6 +1203,7 @@ test('Group 5B: direct-tools browser_batch({ dryRun: true }) returns approval_re
           evaluate: async (fn, arg) => {
             if (typeof fn === 'string') return { currentUrl, readyState: 'complete', hasMainContent: true };
             if (fn.name === 'capturePageStateTelemetryInPage') return { alerts: [], dialogs: [], accessGate: null };
+            if (fn.name === 'controlInPage') return { seq: 0, stamp: 1, busy: false };
             if (mockMode === 'dryrun' || mockMode === 'authorized_write') {
               // 模拟点击提交触发 428 后，紧接着的 wait 步骤超时失败；authorized_write 批准放行后 wait 成功
               if (arg?.op === 'click') return 'ok';

@@ -1,3 +1,4 @@
+import { currentViewport } from './mobile-device.mjs';
 import { runInProcessBrowserAgent } from './browser-agent-loop.mjs';
 import { browserActionEvidenceRule, browserTaskSystemPrompt } from './browser-task-prompt.mjs';
 import { readReplicaConflicts, resolveEffectiveParallel, runReadReplicas } from './browser-task-parallel.mjs';
@@ -21,7 +22,8 @@ import {
   resolveGatewayConfig,
   resolveSubprocessCommand,
 } from './platform.mjs';
-import { createStagehandPairedBrowser } from './stagehand-paired-browser.mjs';
+import { reviewSchema, runReview, priorReviewEnvironment } from './review-service.mjs';
+import { createStagehandPairedBrowser, capturePairedScreenshot } from './stagehand-paired-browser.mjs';
 import { createIsolatedStagehandBrowser } from './stagehand-isolated-browser.mjs';
 import { readState } from './stagehand-native-state.mjs';
 import * as stagehandNativeClient from './stagehand-native-client.mjs';
@@ -195,12 +197,13 @@ const mockRouteSchema = z.strictObject({
   body: z.union([z.string(), z.record(z.string(), z.any()), z.array(z.any())]).optional().describe('Mock response body (string or JSON object/array matching real backend contract).'),
 });
 
-const viewportSchema = z.strictObject({
+const viewportSchema = z.union([z.strictObject({ reset: z.literal(true) }), z.strictObject({
   width: z.number().int().min(320).max(3840),
   height: z.number().int().min(320).max(2160),
   deviceScaleFactor: z.number().min(1).max(4).optional(),
   mobile: z.boolean().optional(),
-});
+  mobilePlatform: z.enum(['android', 'ios']).optional(),
+}).refine(v => !v.mobilePlatform || v.mobile, 'mobilePlatform requires mobile:true')]);
 
 const clipRectSchema = z.strictObject({
   x: z.number().min(0),
@@ -310,7 +313,7 @@ server.registerTool('browser_task', {
     guideMode: z.enum(['off', 'narrate', 'copilot']).optional().describe('Real-time in-tab onboarding guide overlay mode: off (default), narrate (highlight each automated step so screenshots/videos include onboarding callouts), or copilot (human-in-the-loop: highlight target and wait for human click/Next before advancing).'),
     foreground: z.boolean().optional().describe('Explicitly activate the task tab in the foreground (restores original active tab on close). Defaults to false (zero-interference background execution).'),
     dialogPolicy: z.enum(['accept', 'dismiss']).optional().describe('Default action for native alert/confirm/prompt/beforeunload dialogs (default "accept").'),
-    viewport: viewportSchema.optional().describe('Optional emulated viewport size & mobile flag (e.g. {width:390,height:844,mobile:true}).'),
+    viewport: viewportSchema.optional().describe('Device mode {width:390,height:844,deviceScaleFactor:3,mobile:true,mobilePlatform:"android"|"ios"} or {reset:true}.'),
     colorScheme: colorSchemeSchema.optional().describe('Optional emulated prefers-color-scheme ("light" or "dark").'),
     downloadDir: z.string().max(512).optional().describe('Optional absolute directory for browser downloads. For paired Chrome, AAP verifies observed downloads in this directory before reporting delivery.'),
     session: z.enum(['auto', 'isolated', 'existing']).optional().describe('Reuse the registered login session for this site, or request an isolated browser.'),
@@ -329,6 +332,7 @@ server.registerTool('browser_task', {
     speedTier: z.enum(['auto', 'fast', 'accurate']).optional().describe('Pulse speed/accuracy tier: auto (default), fast (prefers AAP_FAST_MODEL, thinking off, snapshot delta), or accurate (prefers AAP_ACCURATE_MODEL).'),
     model: z.string().trim().min(1).max(160).optional().describe('Optional explicit L2 model ID override for this task.'),
     thinking: z.string().trim().min(1).max(40).optional().describe('Optional explicit thinking effort override.'),
+    review: reviewSchema.optional().describe('Capture, mark, audit and verify a web page. Default deterministic, set afterTask for post-action audit.'),
     voice: voiceInputSchema,
     timeoutMs: z.number().int().min(15_000).max(300_000).optional().describe('Optional total timeout budget in milliseconds. Includes every phase.'),
     operation: z.strictObject({
@@ -431,6 +435,15 @@ async function runBrowserTaskRequest({ parallel, lanePreset, laneHeaders, laneUr
     ));
   }
   const args = { ...rawArgs, goal: normalizedInput.resolvedGoal };
+  if (args.review) {
+    if (parallel && (parallel.instances !== 1 || parallel.readOnlyGoal) || args.operation || args.approvalId || args.dryRun) {
+      return failedBrowserTask(browserFailure('INVALID_EXECUTION_SCOPE', 'input', 'Review uses one page, separate from protected writes.', 'agent', 'Review the resulting page in a separate call.'));
+    }
+    parallel = { instances: 1 };
+    if (['open', 'preview'].includes(args.review.op) && !args.attachTab && !args.sessionId && !args.keepOpen && !args.keepSession) {
+      args.keepSession = true;
+    }
+  }
   const inputMeta = normalizedInput.inputSource === 'voice'
     ? {
         inputSource: 'voice',
@@ -799,7 +812,7 @@ function profileUnavailable(traceId) {
     'agent', 'Call browser_profiles; choose an authorized paired profile, or use an isolated session if login is unnecessary.'), traceId);
 }
 
-async function runBrowserTask({ goal, startUrl, sessionId, keepSession, sessionTtlMs, mode = 'auto', guideMode = 'off', operation, recoveryHint, foreground = false, dialogPolicy, viewport, colorScheme, downloadDir, recordVideo, humanize, session = 'auto', provider, keepOpen = false, screenshotDir, returnImages = true, visualFidelity, referenceImages, speedTier, model: explicitModel, thinking: explicitThinking, dryRun = false, timeoutMs }, extra, { readOnly = false, preparation, progress, trace, guard, traceMeta = {}, authContext = null, laneHeaders, lanePreset, laneUrlPrefixes, mockRoutes, selected, failoverFrom, explicitStartUrl, attachTab, attachedTabMeta, inputMeta, sessionRecovery } = {}) {
+async function runBrowserTask({ goal, review, startUrl, sessionId, keepSession, sessionTtlMs, mode = 'auto', guideMode = 'off', operation, recoveryHint, foreground = false, dialogPolicy, viewport, colorScheme, downloadDir, recordVideo, humanize, session = 'auto', provider, keepOpen = false, screenshotDir, returnImages = true, visualFidelity, referenceImages, speedTier, model: explicitModel, thinking: explicitThinking, dryRun = false, timeoutMs }, extra, { readOnly = false, preparation, progress, trace, guard, traceMeta = {}, authContext = null, laneHeaders, lanePreset, laneUrlPrefixes, mockRoutes, selected, failoverFrom, explicitStartUrl, attachTab, attachedTabMeta, inputMeta, sessionRecovery } = {}) {
   const started = performance.now();
   const startedAt = Date.now();
   const incomingSessionId = sessionId?.trim() || null;
@@ -989,7 +1002,9 @@ async function runBrowserTask({ goal, startUrl, sessionId, keepSession, sessionT
     resolvedRecordVideo = { ...resolvedRecordVideo, speed: 1 };
   }
 
-  const allowBatch = Boolean(selected && !operation && !readOnly && mode !== 'readonly' && guideMode === 'off');
+  // Strict point authorization requires the snapshot identity/approval path.
+  const allowBatch = Boolean(selected && !operation && !readOnly && mode !== 'readonly' && guideMode === 'off'
+    && process.env.AAP_STRICT_POINT_POLICY !== '1');
   const fullAllowedTools = allowBatch ? [...tools, 'mcp__stagehand__batch'] : readOnly ? readTools : tools;
   const baseBudget = estimateTaskBudget({
     goal,
@@ -1056,6 +1071,7 @@ async function runBrowserTask({ goal, startUrl, sessionId, keepSession, sessionT
   const firstTurnGraceMs = Math.min(budget.budgetMs - 2000, Math.max(budget.idleTimeoutMs, 40_000));
   const idleWatchdog = setInterval(() => {
     const threshold = hadFirstToolOrResponse ? budget.idleTimeoutMs : firstTurnGraceMs;
+    if (['paused', 'locked'].includes(browser?.control?.status().state)) return;
     if (performance.now() - lastProgressAt >= threshold) {
       idleController.abort(new Error(`Browser task stalled (no progress for ${Math.round(threshold / 1000)}s; estimated budget ${Math.round(budget.budgetMs / 1000)}s)`));
     }
@@ -1180,6 +1196,12 @@ async function runBrowserTask({ goal, startUrl, sessionId, keepSession, sessionT
       ? explicitDownloadDir
       : (workspace ? path.join(workspace, 'downloads') : undefined);
     if (resolvedDownloadDir) await mkdir(resolvedDownloadDir, { recursive: true });
+    // Only a fresh automation tab may adopt the original verification environment.
+    if (review?.op === 'verify' && !incomingSessionId && !attachTab) {
+      const prior = await priorReviewEnvironment(resolvedScreenshotDir, review.reportId);
+      viewport ??= viewportSchema.parse(prior.viewport);
+      colorScheme ??= prior.colorScheme;
+    }
     const effectiveViewport = applyRecordingViewportDpr(viewport || resolvedRecordVideo?.targetViewport, resolvedRecordVideo);
     const effectiveForeground = foreground || guideMode === 'copilot';
     const grantScope = authContext?.grantScope ?? null;
@@ -1225,6 +1247,8 @@ async function runBrowserTask({ goal, startUrl, sessionId, keepSession, sessionT
       : hasWriteGate
         ? buildAuthorizedWriteGateRoutes({ grantScope, existingMockRoutes: mockRoutes })
         : mockRoutes;
+    const directReview = review && !review.afterTask;
+    const useReadBrowser = readOnly || Boolean(directReview);
     const existing = selected ? {
       name: selected.name, profileDirectoryName: selected.profileDirectoryName, startUrl,
       configFile, keepOpen, guard, trace, allowBatch,
@@ -1261,7 +1285,7 @@ async function runBrowserTask({ goal, startUrl, sessionId, keepSession, sessionT
     } else {
       const effectivePythonw = latestConfig.pythonw || config.pythonw || resolveDefaultPythonw(process.env);
       const launch = resolveSubprocessCommand(
-        process.execPath, [path.join(root, 'stagehand-win.mjs'), ...(readOnly ? ['--aap-read-only'] : [])],
+        process.execPath, [path.join(root, 'stagehand-win.mjs'), ...(useReadBrowser ? ['--aap-read-only'] : [])],
         { pythonw: effectivePythonw, bridge },
       );
       browser = createIsolatedStagehandBrowser(launch, {
@@ -1271,10 +1295,43 @@ async function runBrowserTask({ goal, startUrl, sessionId, keepSession, sessionT
           BENCH_CHROME: isolatedChromeExecutable,
           ...(effectivePythonw ? { BROWSER_TASK_PYTHONW: effectivePythonw, BROWSER_TASK_BRIDGE: bridge } : {}),
           BENCH_CHROME_DATA: path.join(workspace, 'chrome'),
-          ...(readOnly && { AAP_BROWSER_READ_START_URL: startUrl }),
+          ...(useReadBrowser && { AAP_BROWSER_READ_START_URL: startUrl }),
+          ...(effectiveViewport && !effectiveViewport.reset && { AAP_DEVICE_VIEWPORT: JSON.stringify(effectiveViewport) }),
+          ...(review && { AAP_WEB_REVIEW: JSON.stringify({ directory: resolvedScreenshotDir, profile: 'isolated', traceId: trace?.id, viewport: effectiveViewport, colorScheme }) }),
           ...(laneHeaders && { [laneHeadersEnv]: JSON.stringify(laneHeaders) }),
         },
       });
+    }
+    const reviewPage = async () => {
+      let report;
+      if (existing) {
+        const session = browser.reviewSession();
+        const page = session.page;
+        report = await runReview(page, review, {
+          directory: resolvedScreenshotDir, traceId: trace?.id, profile: existing.name, signal, viewport: currentViewport(page),
+          diagnostics: await session.getDiagnostics?.().catch(() => null),
+          capture: async () => Buffer.from((await capturePairedScreenshot(page, { format: 'png' })).data, 'base64'),
+        });
+      } else {
+        report = await browser.review(review);
+      }
+      await trace?.record('web_review', { op: review.op, reportId: report.reportId,
+        marks: report.marks?.length, issues: report.issues?.length, previous: review.reportId });
+      return report;
+    };
+    if (directReview) {
+      await browser.bootstrap();
+      const report = await reviewPage();
+      const tabCleanup = await browser.finish();
+      const output = { review: report, answer: 'Web review: ' + review.op, modelRequests: 0,
+        ...buildSessionFields(tabCleanup), tabCleanup, traceId: trace?.id, elapsedMs: Math.round(performance.now() - started) };
+      const content = [{ type: 'text', text: JSON.stringify(output) }];
+      if (returnImages && ['capture', 'render', 'audit', 'measure', 'verify'].includes(review.op)) {
+        const key = z.string().uuid().parse(report.reportId);
+        const bytes = await readFile(path.join(resolvedScreenshotDir, 'review-' + key + '-annotated.png'));
+        if (bytes.length <= 1_100_000) content.push({ type: 'image', mimeType: 'image/png', data: bytes.toString('base64') });
+      }
+      return { content, structuredContent: output };
     }
     const effectiveGatewayUrl = modelProfile.gatewayUrl || activeGateway.gatewayUrl || gateway;
     const tierAuthConfig = {
@@ -1318,7 +1375,9 @@ async function runBrowserTask({ goal, startUrl, sessionId, keepSession, sessionT
       progress?.();
       touchProgress();
     }
+    const taskDevice = existing ? currentViewport(browser.reviewSession?.()?.page) : effectiveViewport;
     const taskInput = JSON.stringify({ startUrl: preflight?.url ?? startUrl, goal,
+      ...(taskDevice?.mobile && { device: taskDevice, ...(allowBatch && { touch: 'Use tap or swipe in batch for touch-only controls. Swipe uses from/to {x,y} in CSS pixels. Snapshot click dispatches touch.' }) }),
       ...(recoveryHint && { recoveryHint }), ...(preparation && { readOnlyPreparation: preparation }) });
     const initialPrompt = preflight
       ? taskInput + `\n\n[INITIAL PAGE SNAPSHOT ALREADY LOADED AT ${preflight.url}]\n${preflight.formattedTree}`
@@ -1391,6 +1450,7 @@ async function runBrowserTask({ goal, startUrl, sessionId, keepSession, sessionT
       : null;
     const runLoop = runInProcessBrowserAgent({
       mcpServer: browser.server,
+      control: browser.control,
       gatewayUrl: effectiveGatewayUrl,
       authToken,
       model: modelProfile.route || route,
@@ -1565,6 +1625,7 @@ async function runBrowserTask({ goal, startUrl, sessionId, keepSession, sessionT
         code: 'DOWNLOAD_ARTIFACT_UNVERIFIED',
       });
     }
+    const postReview = review ? await reviewPage() : null;
     const browserTimings = browser.timings?.();
     const modelTimings = result.timings;
     const tCleanup = performance.now();
@@ -1582,6 +1643,7 @@ async function runBrowserTask({ goal, startUrl, sessionId, keepSession, sessionT
     const attachedTabInfo = browser.attachedTab?.() ?? attachedTabMeta ?? null;
     const output = {
       ...(tabCleanup && { tabCleanup }),
+      ...(postReview && { review: postReview }),
       ...buildSessionFields(tabCleanup),
       ...(sessionRecovery && { sessionRecovery }),
       ...(attachedTabInfo ? { attachedTab: attachedTabInfo } : {}),
@@ -1614,6 +1676,11 @@ async function runBrowserTask({ goal, startUrl, sessionId, keepSession, sessionT
       modelRequests: result.requests ?? 0, usage: result.usage,
     };
     const content = [{ type: 'text', text: JSON.stringify(output) }];
+    if (returnImages && postReview && ['capture', 'render', 'audit', 'measure', 'verify'].includes(review.op)) {
+      const key = z.string().uuid().parse(postReview.reportId);
+      const image = await readFile(path.join(resolvedScreenshotDir, 'review-' + key + '-annotated.png'));
+      if (image.length <= 1_100_000) content.push({ type: 'image', mimeType: 'image/png', data: image.toString('base64') });
+    }
     if (returnImages && screenshots.length > 0) {
       for (const shot of screenshots.slice(-3)) {
         const bytes = await readFile(shot.path).catch(() => null);

@@ -1,3 +1,4 @@
+import { pageControl } from './control.mjs';
 import { setTimeout as delay } from 'node:timers/promises';
 import {
   moveVirtualCursor,
@@ -349,7 +350,7 @@ export function generateSmoothScrollSteps(deltaX, deltaY, config = HUMANIZE_PRES
  * 在页面上下文内按分段缓动平滑滚动（支持窗口与目标滚动容器，并保持 overflow:hidden 祖先锁保护）。
  * 供 page.evaluate 序列化执行。
  */
-export async function smoothScrollInPage({ xpath, selector, frame, deltaX = 0, deltaY = 0, steps = [] }) {
+export async function smoothScrollInPage({ xpath, selector, frame, deltaX = 0, deltaY = 0, steps = [], controlId }) {
   const nextAncestor = node => {
     if (!node) return null;
     if (node.parentElement) return node.parentElement;
@@ -494,6 +495,7 @@ export async function smoothScrollInPage({ xpath, selector, frame, deltaX = 0, d
   const runSteps = Array.isArray(steps) && steps.length > 0 ? steps : [{ dx: deltaX, dy: deltaY, delayMs: 0 }];
   try {
     for (const s of runSteps) {
+      if (controlId && window[controlId]?.interrupted()) throw new Error('BROWSER_CONTROL_TAKEOVER');
       if (scroller) {
         const bTop = scroller.scrollTop;
         const bLeft = scroller.scrollLeft;
@@ -783,6 +785,27 @@ export function createHumanizeController(page, rawConfig, { signal, getVisualOpt
     cursorPos = { x, y };
   };
 
+  const followPath = async (points, options, onPoint, adaptive = false) => {
+    const control = pageControl(page);
+    const dispatch = async () => {
+      // CDP round trips count towards the natural movement duration. Under
+      // contention keep the curve's waypoints instead of replaying every
+      // overdue hover frame. Drag paths and explicit step counts stay exact.
+      const stride = Math.max(1, Math.floor(points.length / 4));
+      let due = performance.now();
+      for (const [i, pt] of points.entries()) {
+        signal?.throwIfAborted();
+        due += pt.delayMs;
+        if (adaptive && i % stride && i < points.length - 1 && performance.now() > due) continue;
+        await dispatchMouseMove(pt.x, pt.y, options.label === 'HOVER' && i < points.length - 1
+          ? { ...options, label: undefined } : options);
+        onPoint?.(pt);
+        if (pt.delayMs > 0) await sleep(Math.min(pt.delayMs, due - performance.now()));
+      }
+    };
+    return control ? control.moveAlong(points, options.buttons ?? 0, dispatch) : dispatch();
+  };
+
   const moveTo = async (x, y, {
     label,
     button = 'none',
@@ -812,11 +835,7 @@ export function createHumanizeController(page, rawConfig, { signal, getVisualOpt
       minMs,
       maxMs,
     });
-    for (const pt of pathPts) {
-      signal?.throwIfAborted();
-      await dispatchMouseMove(pt.x, pt.y, { button, buttons, label });
-      if (pt.delayMs > 0) await sleep(pt.delayMs);
-    }
+    await followPath(pathPts, { button, buttons, label }, null, !buttons && steps == null);
     if (pauseBeforeClick && config.pacing && scale >= 0.3) {
       const [lo, hi] = config.preClickPauseMs;
       await sleep((randRange(lo, hi, rand) / config.speed) * scale);
@@ -835,33 +854,23 @@ export function createHumanizeController(page, rawConfig, { signal, getVisualOpt
 
     for (let c = 1; c <= clicks; c += 1) {
       signal?.throwIfAborted();
-      const visualOp = op || (button === 'right' ? 'right_click' : clicks >= 2 ? 'dblclick' : 'click');
-      if (vOpts.showCursor || vOpts.showActionHud) {
-        await triggerVirtualCursorPress(page, {
-          x: tx,
-          y: ty,
-          op: visualOp,
-          showCursor: vOpts.showCursor,
-          showActionHud: vOpts.showActionHud,
-          pressed: true,
-        }).catch(() => {});
-      }
-      if (typeof page?.sendCDP === 'function') {
-        await page.sendCDP('Input.dispatchMouseEvent', { type: 'mousePressed', x: tx, y: ty, button, buttons, clickCount: c });
-      }
-      await sleep((randRange(holdLo, holdHi, rand) / config.speed) * scale);
-      if (typeof page?.sendCDP === 'function') {
-        await page.sendCDP('Input.dispatchMouseEvent', { type: 'mouseReleased', x: tx, y: ty, button, buttons: 0, clickCount: c });
-      }
-      if (vOpts.showCursor) {
-        await triggerVirtualCursorPress(page, {
-          x: tx,
-          y: ty,
-          op: visualOp,
-          showCursor: vOpts.showCursor,
-          showActionHud: false,
-          pressed: false,
-        }).catch(() => {});
+      const visualOp = button === 'right' ? 'right_click' : clicks >= 2 ? 'dblclick' : 'click';
+      const show = vOpts.showCursor || vOpts.showActionHud;
+      const press = pressed => triggerVirtualCursorPress(page, {
+        x: tx, y: ty, op: visualOp, button, pressed, ...vOpts,
+      }).catch(() => {});
+      try {
+        if (show) await press(true);
+        if (typeof page?.sendCDP === 'function') {
+          await page.sendCDP('Input.dispatchMouseEvent', { type: 'mousePressed', x: tx, y: ty, button, buttons, clickCount: c });
+        }
+        await sleep((randRange(holdLo, holdHi, rand) / config.speed) * scale);
+        if (typeof page?.sendCDP === 'function') {
+          await page.sendCDP('Input.dispatchMouseEvent', { type: 'mouseReleased', x: tx, y: ty, button, buttons: 0, clickCount: c });
+        }
+      } finally {
+        // Only clear visual state. The input controller owns physical release.
+        if (show) await press(false);
       }
       if (c < clicks) {
         await sleep((randRange(gapLo, gapHi, rand) / config.speed) * scale);
@@ -870,34 +879,9 @@ export function createHumanizeController(page, rawConfig, { signal, getVisualOpt
     cursorPos = { x: tx, y: ty };
   };
 
-  const pulseAt = async (x, y, { op = 'click' } = {}) => {
-    const tx = Math.round(Number(x));
-    const ty = Math.round(Number(y));
-    const scale = budgetScale();
-    const vOpts = visualOpts();
-    const [holdLo, holdHi] = config.pressHoldMs;
-    if (vOpts.showCursor || vOpts.showActionHud) {
-      await triggerVirtualCursorPress(page, {
-        x: tx,
-        y: ty,
-        op,
-        showCursor: vOpts.showCursor,
-        showActionHud: vOpts.showActionHud,
-        pressed: true,
-      }).catch(() => {});
-    }
-    await sleep((randRange(holdLo, holdHi, rand) / config.speed) * scale);
-    if (vOpts.showCursor) {
-      await triggerVirtualCursorPress(page, {
-        x: tx,
-        y: ty,
-        op,
-        showCursor: vOpts.showCursor,
-        showActionHud: false,
-        pressed: false,
-      }).catch(() => {});
-    }
-    cursorPos = { x: tx, y: ty };
+  // Semantic select/check operations do not depress the mouse.
+  const pulseAt = async (x, y, { op } = {}) => {
+    await updateActionHud(page, { op, ...visualOpts() }).catch(() => {});
   };
 
   const clickAt = async (x, y, { op = 'click', button = 'left', clickCount = 1, skipMove = false } = {}) => {
@@ -928,7 +912,7 @@ export function createHumanizeController(page, rawConfig, { signal, getVisualOpt
         await triggerVirtualCursorPress(page, {
           x: fx,
           y: fy,
-          op: 'drag',
+          op: 'drag', button,
           showCursor: vOpts.showCursor,
           showActionHud: vOpts.showActionHud,
           pressed: true,
@@ -950,13 +934,10 @@ export function createHumanizeController(page, rawConfig, { signal, getVisualOpt
         maxMs: dMax,
         allowOvershoot: false,
       });
-      for (const pt of dragPts) {
-        signal?.throwIfAborted();
-        await dispatchMouseMove(pt.x, pt.y, { button, buttons, label: 'DRAGGING' });
+      await followPath(dragPts, { button, buttons, label: 'DRAGGING' }, pt => {
         lastX = pt.x;
         lastY = pt.y;
-        if (pt.delayMs > 0) await sleep(pt.delayMs);
-      }
+      });
       await sleep((randRange(45, 90, rand) / config.speed) * scale);
       if (typeof page?.sendCDP === 'function') {
         await page.sendCDP('Input.dispatchMouseEvent', { type: 'mouseReleased', x: tx, y: ty, button, buttons: 0, clickCount: 1 });
@@ -966,13 +947,13 @@ export function createHumanizeController(page, rawConfig, { signal, getVisualOpt
       if (!released && typeof page?.sendCDP === 'function') {
         await page.sendCDP('Input.dispatchMouseEvent', { type: 'mouseReleased', x: lastX, y: lastY, button, buttons: 0, clickCount: 1 }).catch(() => {});
       }
-      if (vOpts.showCursor) {
+      if (vOpts.showCursor || vOpts.showActionHud) {
         await triggerVirtualCursorPress(page, {
           x: released ? tx : lastX,
           y: released ? ty : lastY,
           op: 'drag',
           showCursor: vOpts.showCursor,
-          showActionHud: false,
+          showActionHud: vOpts.showActionHud,
           pressed: false,
         }).catch(() => {});
       }
@@ -990,8 +971,7 @@ export function createHumanizeController(page, rawConfig, { signal, getVisualOpt
       await dispatchMouseMove(tx, ty, { label: 'SCROLL' });
     }
     if (vOpts.showActionHud) {
-      const arrow = deltaY > 0 ? '↓' : deltaY < 0 ? '↑' : deltaX > 0 ? '→' : '←';
-      await updateActionHud(page, { text: `🖱 Scroll ${arrow}`, showActionHud: true }).catch(() => {});
+      await updateActionHud(page, { op: 'scroll', ...vOpts }).catch(() => {});
     }
     const scale = budgetScale();
     const wheelSteps = config.scrolling
@@ -1009,15 +989,16 @@ export function createHumanizeController(page, rawConfig, { signal, getVisualOpt
   const smoothScroll = async ({ xpath, selector, frame, deltaX = 0, deltaY = 0 } = {}) => {
     const vOpts = visualOpts();
     if (vOpts.showActionHud) {
-      const arrow = deltaY > 0 ? '↓' : deltaY < 0 ? '↑' : deltaX > 0 ? '→' : '←';
-      await updateActionHud(page, { text: `🖱 Scroll ${arrow}`, showActionHud: true }).catch(() => {});
+      await updateActionHud(page, { op: 'scroll', ...vOpts }).catch(() => {});
     }
     const scale = budgetScale();
     const steps = config.scrolling
       ? generateSmoothScrollSteps(deltaX, deltaY, config, { rand, speed: config.speed, timeScale: scale })
       : [{ dx: Math.round(deltaX), dy: Math.round(deltaY), delayMs: 0 }];
     if (typeof page?.evaluate === 'function') {
-      await page.evaluate(smoothScrollInPage, { xpath, selector, frame, deltaX, deltaY, steps });
+      const control = pageControl(page);
+      await control?.check();
+      await page.evaluate(smoothScrollInPage, { xpath, selector, frame, deltaX, deltaY, steps, controlId: control?.id });
     }
   };
 
@@ -1032,46 +1013,49 @@ export function createHumanizeController(page, rawConfig, { signal, getVisualOpt
     return info;
   };
 
-  const typeViaCdp = async (text, { isSecret = false, op = 'type' } = {}) => {
+  const typeViaCdp = async (text, { op = 'type' } = {}) => {
     const str = String(text ?? '');
     if (!str) return;
     const vOpts = visualOpts();
-    if (vOpts.showActionHud) {
-      const preview = isSecret
-        ? '••••••'
-        : (str.length > 26 ? `${str.slice(0, 26)}…` : str);
-      await updateActionHud(page, {
-        text: `⌨ ${op === 'fill' ? 'Input' : 'Type'}: ${preview}`,
-        showActionHud: true,
-      }).catch(() => {});
+    if (vOpts.showActionHud || vOpts.showCursor) {
+      await updateActionHud(page, { op, ...vOpts }).catch(() => {});
     }
     const scale = budgetScale();
     const plan = config.typing
       ? generateTypingPlan(str, config, { rand, speed: config.speed, timeScale: scale })
       : [{ chunk: str, delayMs: 0 }];
-    for (const item of plan) {
-      signal?.throwIfAborted();
-      if (typeof page?.sendCDP === 'function') {
-        const ch = item.chunk;
-        if (ch === '\n' || ch === '\r') {
-          await page.sendCDP('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, text: '\r' });
-          await page.sendCDP('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 });
-        } else if (ch.length === 1 && ch.charCodeAt(0) >= 0x20 && ch.charCodeAt(0) <= 0x7e) {
-          await page.sendCDP('Input.dispatchKeyEvent', { type: 'keyDown', key: ch, text: ch });
-          await page.sendCDP('Input.dispatchKeyEvent', { type: 'keyUp', key: ch });
-        } else {
-          await page.sendCDP('Input.insertText', { text: ch });
+    try {
+      for (const item of plan) {
+        signal?.throwIfAborted();
+        if (typeof page?.sendCDP === 'function') {
+          const ch = item.chunk;
+          if (ch === '\n' || ch === '\r') {
+            await page.sendCDP('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, text: '\r' });
+            await page.sendCDP('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 });
+          } else if (ch.length === 1 && ch.charCodeAt(0) >= 0x20 && ch.charCodeAt(0) <= 0x7e) {
+            await page.sendCDP('Input.dispatchKeyEvent', { type: 'keyDown', key: ch, text: ch });
+            await page.sendCDP('Input.dispatchKeyEvent', { type: 'keyUp', key: ch });
+          } else {
+            await page.sendCDP('Input.insertText', { text: ch });
+          }
         }
+        if (item.delayMs > 0) await sleep(item.delayMs);
       }
-      if (item.delayMs > 0) await sleep(item.delayMs);
+      await pageControl(page)?.check();
+    } finally {
+      if (vOpts.showActionHud || vOpts.showCursor) {
+        await updateActionHud(page, { op: 'move', ...vOpts }).catch(() => {});
+      }
     }
   };
 
-  const showKeyPress = async key => {
-    const vOpts = visualOpts();
-    if (vOpts.showActionHud) {
-      await updateActionHud(page, { text: `⌨ Key: ${key}`, showActionHud: true }).catch(() => {});
-    }
+  const showKeyPress = async () => {
+    await updateActionHud(page, { op: 'press', ...visualOpts() }).catch(() => {});
+  };
+
+  const showWait = async waiting => {
+    if (!cursorPos || !config.cursor) return;
+    await updateActionHud(page, { op: waiting ? 'wait' : 'move', ...visualOpts() }).catch(() => {});
   };
 
   const postActionPause = async (multiplier = 1) => {
@@ -1095,6 +1079,7 @@ export function createHumanizeController(page, rawConfig, { signal, getVisualOpt
     ensureTargetInViewAndInspect,
     typeViaCdp,
     showKeyPress,
+    showWait,
     postActionPause,
   };
 }

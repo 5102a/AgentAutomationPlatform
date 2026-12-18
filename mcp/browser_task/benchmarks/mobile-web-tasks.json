@@ -1,0 +1,217 @@
+{
+  "taxonomy": {
+    "mobile-web": {
+      "label": "移动 Web",
+      "subcategories": {
+        "policy": "触摸保护与复验",
+        "viewport": "设备模式与截图",
+        "interaction": "移动交互"
+      }
+    }
+  },
+  "tasks": [
+    {
+      "id": "M01",
+      "category": "mobile-web",
+      "subcategory": "policy",
+      "complexity": "low",
+      "title": "触摸操作严格拦截",
+      "goal": "Verify tap and swipe are denied before navigation or dispatch.",
+      "mode": "readonly",
+      "difficulty": "L1",
+      "evalDimension": "D5",
+      "dimensions": [
+        "touch-policy",
+        "no-dispatch"
+      ],
+      "mobileScenario": "strict-point-policy",
+      "startUrl": "{{FIXTURE_ORIGIN}}/ride",
+      "expect": {
+        "contains": [
+          "POINT_POLICY_DENIED"
+        ]
+      }
+    },
+    {
+      "id": "M02",
+      "category": "mobile-web",
+      "subcategory": "viewport",
+      "complexity": "low",
+      "title": "缺失 viewport 声明",
+      "goal": "Detect missing viewport meta and compare layout width with emulated phone width.",
+      "mode": "readonly",
+      "difficulty": "L1",
+      "evalDimension": "D2",
+      "dimensions": [
+        "viewport-meta",
+        "layout-width"
+      ],
+      "mobileScenario": "missing-meta",
+      "startUrl": "{{FIXTURE_ORIGIN}}/missing",
+      "expect": {
+        "contains": [
+          "mobile-viewport"
+        ]
+      }
+    },
+    {
+      "id": "M03",
+      "category": "mobile-web",
+      "subcategory": "interaction",
+      "complexity": "low",
+      "title": "隔离手机只读识别",
+      "goal": "Inspect the initial mobile page using its visible content. Report the weekend pass destination exactly. Do not click or submit.",
+      "mode": "readonly",
+      "difficulty": "L1",
+      "evalDimension": "D1",
+      "dimensions": [
+        "isolated-model",
+        "mobile-read"
+      ],
+      "mobileScenario": "isolated-agent",
+      "startUrl": "{{FIXTURE_ORIGIN}}/ride",
+      "expect": {
+        "contains": [
+          "Riverside"
+        ]
+      }
+    },
+    {
+      "id": "M04",
+      "category": "mobile-web",
+      "subcategory": "viewport",
+      "complexity": "medium",
+      "title": "整页长截图后保留设备身份",
+      "goal": "Capture the whole long list and verify the same phone metrics immediately afterward.",
+      "mode": "readonly",
+      "difficulty": "L3",
+      "evalDimension": "D2",
+      "dimensions": [
+        "long-png",
+        "identity-after-capture"
+      ],
+      "mobileScenario": "full-page",
+      "startUrl": "{{FIXTURE_ORIGIN}}/scroll",
+      "expect": {
+        "contains": [
+          "portrait"
+        ]
+      }
+    },
+    {
+      "id": "M05",
+      "category": "mobile-web",
+      "subcategory": "policy",
+      "complexity": "medium",
+      "title": "隔离 Android 缺陷复验",
+      "goal": "Audit narrow Android layout, verify both repaired issues and reject desktop verification.",
+      "mode": "readonly",
+      "difficulty": "L3",
+      "evalDimension": "D5",
+      "dimensions": [
+        "android-audit",
+        "isolated-recheck"
+      ],
+      "mobileScenario": "isolated",
+      "startUrl": "{{FIXTURE_ORIGIN}}/ride",
+      "expect": {
+        "contains": [
+          "resolved"
+        ]
+      }
+    },
+    {
+      "id": "M06",
+      "category": "mobile-web",
+      "subcategory": "interaction",
+      "complexity": "medium",
+      "title": "iOS 长列表原生滑动",
+      "goal": "Swipe up on the long list, check native scroll offset and restore desktop input.",
+      "mode": "mutating",
+      "difficulty": "L3",
+      "evalDimension": "D1",
+      "dimensions": [
+        "native-scroll",
+        "ios-reset"
+      ],
+      "mobileScenario": "scroll",
+      "startUrl": "{{FIXTURE_ORIGIN}}/scroll",
+      "expect": {
+        "contains": [
+          "Scrolled"
+        ]
+      },
+      "requiresPaired": true
+    },
+    {
+      "id": "M07",
+      "category": "mobile-web",
+      "subcategory": "policy",
+      "complexity": "high",
+      "title": "配对 iPhone 缺陷复验",
+      "goal": "Audit paired iPhone touch targets and horizontal overflow, verify repairs and reject desktop verification.",
+      "mode": "readonly",
+      "difficulty": "L5",
+      "evalDimension": "D5",
+      "dimensions": [
+        "iphone-audit",
+        "paired-recheck"
+      ],
+      "mobileScenario": "paired",
+      "startUrl": "{{FIXTURE_ORIGIN}}/ride",
+      "expect": {
+        "contains": [
+          "resolved"
+        ]
+      },
+      "requiresPaired": true
+    },
+    {
+      "id": "M08",
+      "category": "mobile-web",
+      "subcategory": "viewport",
+      "complexity": "high",
+      "title": "原位切换横竖屏与触摸订单",
+      "goal": "Switch desktop to Android, swipe the pass, tap once, mark the control, rotate and restore without reloading.",
+      "mode": "mutating",
+      "difficulty": "L5",
+      "evalDimension": "D2",
+      "dimensions": [
+        "mobile-rotation",
+        "touch-booking",
+        "retained-page"
+      ],
+      "mobileScenario": "switch",
+      "startUrl": "{{FIXTURE_ORIGIN}}/ride",
+      "expect": {
+        "contains": [
+          "Lakeside"
+        ]
+      },
+      "requiresPaired": true
+    },
+    {
+      "id": "M09",
+      "category": "mobile-web",
+      "subcategory": "interaction",
+      "complexity": "high",
+      "title": "模型自主触摸确认",
+      "goal": "On this mobile Web test page tap Confirm ride once for Riverside, verify the resulting status and report its exact text. Do not repeat the action.",
+      "mode": "mutating",
+      "difficulty": "L5",
+      "evalDimension": "D1",
+      "dimensions": [
+        "paired-model",
+        "single-touch-submit"
+      ],
+      "mobileScenario": "autonomous",
+      "startUrl": "{{FIXTURE_ORIGIN}}/ride",
+      "expect": {
+        "contains": [
+          "Booked Riverside"
+        ]
+      },
+      "requiresPaired": true
+    }
+  ]
+}

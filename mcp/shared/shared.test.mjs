@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, readdir, rm, utimes, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
+import { channel } from 'node:diagnostics_channel';
 import { once } from 'node:events';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -9,7 +10,7 @@ import { clearAapRuntimeVersionCache, getCachedAapRuntimeVersion, resolveAapRunt
 import { resolveSharedGatewayAuthToken } from './gateway-auth.mjs';
 import { readTailJsonlEntries } from './trace-index.mjs';
 import { buildFrameDurations, compactFrameTimeline, resolveUniformSpeed } from './video-encoder.mjs';
-import { callAnthropicMessages, destroySharedMessageAgents } from './messages-client.mjs';
+import { callAnthropicMessages, callOpenAiChatMessages, destroySharedMessageAgents } from './messages-client.mjs';
 import { pruneExpiredArtifacts } from './artifact-gc.mjs';
 
 test('readTailJsonlEntries reads tail window in reverse order and skips truncated first line', async t => {
@@ -270,6 +271,39 @@ test('resolveAapRuntimeVersion resolves env > state.json > package.json and cach
   const fromUpdateHome = resolveAapRuntimeVersion({ component: 'aap_browser_use', env: { AAP_UPDATE_HOME: updatesDir } });
   assert.equal(fromUpdateHome.aapVersion, 'v0.1.77');
   assert.equal(fromUpdateHome.gitSha, 'fedcba987654');
+});
+
+
+test('gateway SSE error frames reject only their own request without injecting a socket error', async t => {
+  const server = createServer((req, res) => {
+    req.resume();
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.end('data: {"type":"error","error":{"type":"api_error","message":"upstream stream interrupted"}}\n\n');
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => { server.close(); destroySharedMessageAgents(); });
+  const port = server.address().port;
+  const errors = [];
+  let observed = 0;
+  const requests = channel('http.client.request.start');
+  const observe = ({ request }) => {
+    if (request.host === '127.0.0.1' && request.getHeader('host') === '127.0.0.1:' + port) {
+      observed++;
+      request.socket.once('error', err => errors.push(err.message));
+    }
+  };
+  requests.subscribe(observe);
+  t.after(() => requests.unsubscribe(observe));
+  await Promise.all([callAnthropicMessages, callOpenAiChatMessages].map(call =>
+    assert.rejects(call({
+      url: 'http://127.0.0.1:' + port + '/v1/messages',
+      model: 'demo', messages: [{ role: 'user', content: 'hi' }],
+      stream: true, maxRetries: 0, signal: AbortSignal.timeout(3000),
+    }), /Model stream error: upstream stream interrupted/)));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(observed, 2);
+  assert.deepEqual(errors, []);
 });
 
 test('callAnthropicMessages parses SSE streams and retries transient 429 responses', async t => {

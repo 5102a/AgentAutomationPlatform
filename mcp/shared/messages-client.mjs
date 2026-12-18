@@ -591,8 +591,9 @@ export async function callAnthropicMessages({
             acc.processLine(line);
           }
         } catch (err) {
-          req.destroy(err);
+          // Report the SSE failure once. Passing it to destroy also emits it on the pooled socket.
           finishErr(err);
+          res.destroy();
         }
       });
       res.on('end', () => {
@@ -1159,8 +1160,9 @@ export async function callOpenAiChatMessages({
               acc.processLine(line);
             }
           } catch (err) {
-            req.destroy(err);
+            // Report the SSE failure once. Passing it to destroy also emits it on the pooled socket.
             finishErr(err);
+            res.destroy();
           }
         });
         res.on('end', () => {

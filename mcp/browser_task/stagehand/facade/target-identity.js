@@ -936,7 +936,7 @@ export async function guardedSnapshotAction(page, identity, target, action, mark
   let preTargetInfo = null;
   if (humanize && target?.xpath && action.op !== 'scroll' && action.op !== 'drag') {
     preTargetInfo = await humanize.ensureTargetInViewAndInspect({ xpath: target.xpath }).catch(() => null);
-    if (preTargetInfo && humanize.config.cursor) {
+    if (preTargetInfo && humanize.config.cursor && !options.tap) {
       const moveLabel = action.op === 'right_click' ? 'RIGHT CLICK'
         : action.op === 'dblclick' ? 'DOUBLE CLICK'
         : action.op === 'click' ? 'LEFT CLICK'
@@ -996,7 +996,10 @@ export async function guardedSnapshotAction(page, identity, target, action, mark
       const button = action.op === 'right_click' ? 'right' : 'left';
       const buttons = action.op === 'right_click' ? 2 : 1;
       const clicks = action.op === 'dblclick' ? 2 : 1;
-      if (humanize) {
+      if (options.tap && action.op === 'click') {
+        pointerSent = true;
+        await options.tap(result.x, result.y);
+      } else if (humanize) {
         const cur = humanize.getCursorPos?.();
         if (!cur || Math.hypot(result.x - cur.x, result.y - cur.y) > 4) {
           await humanize.moveTo(result.x, result.y, {
@@ -1010,10 +1013,16 @@ export async function guardedSnapshotAction(page, identity, target, action, mark
         await humanize.pressAndReleaseAt(result.x, result.y, { op: action.op, button, clickCount: clicks });
       } else {
         for (let c = 1; c <= clicks; c += 1) {
-          pointerSent = true;
-          await page.sendCDP('Input.dispatchMouseEvent', { type: 'mousePressed', x: result.x, y: result.y, button, buttons, clickCount: c });
-          await new Promise(r => setTimeout(r, 15));
-          await page.sendCDP('Input.dispatchMouseEvent', { type: 'mouseReleased', x: result.x, y: result.y, button, buttons: 0, clickCount: c });
+          const point = { x: result.x, y: result.y };
+          try {
+            if (options.pointerPhase) await options.pointerPhase(point, 'down');
+            pointerSent = true;
+            await page.sendCDP('Input.dispatchMouseEvent', { type: 'mousePressed', ...point, button, buttons, clickCount: c });
+            await new Promise(r => setTimeout(r, 15));
+            await page.sendCDP('Input.dispatchMouseEvent', { type: 'mouseReleased', ...point, button, buttons: 0, clickCount: c });
+          } finally {
+            if (options.pointerPhase) await options.pointerPhase(point, 'up');
+          }
           if (c < clicks) await new Promise(r => setTimeout(r, 25));
         }
       }
@@ -1023,7 +1032,7 @@ export async function guardedSnapshotAction(page, identity, target, action, mark
     const outcome = await page.evaluate(identity, {
       op: 'finish',
       marker,
-      fallbackClickIfUndelivered: !failure,
+      fallbackClickIfUndelivered: !failure && !options.tap,
       pointerDispatched: pointerSent,
     }).catch(() => undefined);
     if (outcome === 'stale' || outcome === 'partial') return outcome;

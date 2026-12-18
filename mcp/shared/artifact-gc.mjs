@@ -41,6 +41,7 @@ export function buildDefaultGcTargets({
     targets.push(
       { dir: path.join(effectiveBrowserRoot, 'screenshots'), extensions: ['.png', '.jpg', '.jpeg'], maxAgeMs: 7 * 24 * 3600 * 1000, maxBytes: 300 * 1024 * 1024 },
       { dir: path.join(effectiveBrowserRoot, 'recordings'), prefixes: ['.frames-'], maxAgeMs: 6 * 3600 * 1000 },
+      { dir: path.join(effectiveBrowserRoot, 'screenshots'), prefixes: ['review-'], extensions: ['.json', '.md'], maxAgeMs: 7 * 24 * 3600 * 1000, maxBytes: 64 * 1024 * 1024 },
       { dir: path.join(effectiveBrowserRoot, 'recordings'), extensions: ['.mp4', '.webm', '.html'], maxAgeMs: 14 * 24 * 3600 * 1000, maxBytes: 1024 * 1024 * 1024 },
       { dir: effectiveBrowserTracesDir, extensions: ['.jsonl'], excludeNames: ['index.jsonl'], prioritizeFailures: true, maxAgeMs: 14 * 24 * 3600 * 1000, maxFiles: 500, maxBytes: 200 * 1024 * 1024 },
     );

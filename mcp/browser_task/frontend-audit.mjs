@@ -1,3 +1,4 @@
+import { applyViewport, currentViewport } from './mobile-device.mjs';
 export const COORD_GRID_CONTAINER_ID = '__aap_coord_grid_overlay';
 
 /**
@@ -1265,6 +1266,7 @@ export async function runMultiEnvFrontendAudit(page, {
     return { ...baseReport, matrixUnsupported: true };
   }
 
+  restoreViewport = currentViewport(page) ?? restoreViewport;
   const matrixResults = [];
   const entries = matrix.slice(0, 6);
   let touchedViewport = false;
@@ -1281,24 +1283,10 @@ export async function runMultiEnvFrontendAudit(page, {
       if (env.viewport) {
         touchedViewport = true;
         await markSyntheticClsWindow(page, 900);
-        await page.sendCDP('Emulation.setDeviceMetricsOverride', {
-          width: env.viewport.width,
-          height: env.viewport.height,
-          deviceScaleFactor: env.viewport.deviceScaleFactor ?? 1,
-          mobile: Boolean(env.viewport.mobile),
-        });
+        await applyViewport(page, env.viewport);
       } else if (touchedViewport) {
         await markSyntheticClsWindow(page, 900);
-        if (restoreViewport) {
-          await page.sendCDP('Emulation.setDeviceMetricsOverride', {
-            width: restoreViewport.width,
-            height: restoreViewport.height,
-            deviceScaleFactor: restoreViewport.deviceScaleFactor ?? 1,
-            mobile: Boolean(restoreViewport.mobile),
-          });
-        } else {
-          await page.sendCDP('Emulation.clearDeviceMetricsOverride', {});
-        }
+        await applyViewport(page, restoreViewport);
         touchedViewport = false;
       }
 
@@ -1343,16 +1331,7 @@ export async function runMultiEnvFrontendAudit(page, {
   } finally {
     if (touchedViewport) {
       await markSyntheticClsWindow(page, 900);
-      if (restoreViewport) {
-        await page.sendCDP('Emulation.setDeviceMetricsOverride', {
-          width: restoreViewport.width,
-          height: restoreViewport.height,
-          deviceScaleFactor: restoreViewport.deviceScaleFactor ?? 1,
-          mobile: Boolean(restoreViewport.mobile),
-        }).catch(() => {});
-      } else {
-        await page.sendCDP('Emulation.clearDeviceMetricsOverride', {}).catch(() => {});
-      }
+      await applyViewport(page, restoreViewport);
     }
     if (touchedMedia) {
       await page.sendCDP('Emulation.setEmulatedMedia', {

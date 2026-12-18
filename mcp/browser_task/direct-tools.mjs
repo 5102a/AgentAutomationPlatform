@@ -1,3 +1,5 @@
+import { applyViewport, currentViewport } from './mobile-device.mjs';
+import { attachControl } from './control.mjs';
 import { randomUUID } from 'node:crypto';
 import { mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
@@ -402,6 +404,7 @@ export function registerDirectBrowserTools({
             throw leaseErr;
           }
         }
+        if (viewport) await applyViewport(session.page, viewport);
         // 复用已有 Tab：仅当显式传入了与当前页面不同的 startUrl 时才重新导航，否则 0ms 跳过重命令！
         if (targetUrl && targetUrl !== currentPageUrl) {
           const tGoto = performance.now();
@@ -1302,6 +1305,11 @@ export function registerDirectBrowserTools({
     },
   }, async ({ startUrl: targetUrl, attachTab, sessionId, keepSession, sessionTtlMs, provider, lanePreset, laneHeaders, laneUrlPrefixes, steps, operationId, approvalId, dryRun = false, allowReadOnlyQueries = true, readOnlyUrlPatterns, clearOriginStorage = false, viewport, colorScheme, foreground = false, keepOpen = false, recordVideo, humanize, timeoutMs }, extra) => {
     const tool = 'browser_batch';
+    if (process.env.AAP_STRICT_POINT_POLICY === '1' && steps.some(s => s.op === 'tap' || s.op === 'swipe')) {
+      const message = 'Strict point policy requires a guarded snapshot action. Use browser_task without direct steps.';
+      return { isError: true, content: [{type:'text',text:message}],
+        structuredContent: {ok:false, code:'POINT_POLICY_DENIED', message, completedSteps:0, effect:'not_dispatched'} };
+    }
     const effectiveKeepSession = keepSession !== undefined ? Boolean(keepSession) : sessionTtlMs !== undefined;
     let normalizedAttachTab = null;
     try {
@@ -1614,6 +1622,7 @@ export function registerDirectBrowserTools({
         }
         let savedRecording = null;
         let result;
+        const control = await attachControl(session.page, { signal, trace, protectedTask: Boolean(operationId || hasWriteGate || dryRun) });
         try {
           result = await runBrowserBatch(session.page, steps, runStartUrl, signal, {
             session,
@@ -1702,6 +1711,8 @@ export function registerDirectBrowserTools({
             await recordingCtrl.finalize().catch(() => {});
           }
           throw batchErr;
+        } finally {
+          await control.close();
         }
         if (recordingCtrl) {
           savedRecording = await recordingCtrl.finalize().catch(() => null);
@@ -1986,7 +1997,7 @@ export function registerDirectBrowserTools({
                 includeShadow: true,
                 includeIframes: true,
                 ...(Array.isArray(auditMatrix) && auditMatrix.length > 0 ? { matrix: auditMatrix } : {}),
-                restoreViewport: viewport ?? null,
+                restoreViewport: currentViewport(session.page) ?? null,
                 restoreColorScheme: colorScheme ?? null,
               });
               if (auditReport?.error) {

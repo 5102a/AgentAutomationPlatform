@@ -1,3 +1,6 @@
+import { applyViewport, currentViewport } from './mobile-device.mjs';
+import { dispatchTouchAction } from './touch-input.mjs';
+import { attachControl } from './control.mjs';
 import { randomUUID } from 'node:crypto';
 import { access, mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
@@ -268,6 +271,14 @@ export function createStagehandPairedBrowser(config, signal) {
   const connectTimings = { nativeConnectMs: 0, gotoMs: 0, totalMs: 0 };
   let connection;
   let activeSession;
+  let control;
+  async function reobserve() {
+    latest = undefined;
+    snapshotDelta.reset();
+    const snap = await takeSnapshot(activeSession.page, false, null, { forceFull: true });
+    if (observedAccessGate || pendingPointApproval) throw new Error('BROWSER_CONTROL_RECONCILE_REQUIRED');
+    return 'URL: ' + snap.url + '\n' + snap.formattedTree;
+  }
   let latest;
   let observedAccessGate = null;
   let pendingPointApproval = null;
@@ -459,14 +470,7 @@ export function createStagehandPairedBrowser(config, signal) {
           }
         }
         const effectiveConnectViewport = applyRecordingViewportDpr(config.viewport, config.recordVideo);
-        if (effectiveConnectViewport) {
-          await session.page.sendCDP('Emulation.setDeviceMetricsOverride', {
-            width: effectiveConnectViewport.width,
-            height: effectiveConnectViewport.height,
-            deviceScaleFactor: effectiveConnectViewport.deviceScaleFactor ?? 1,
-            mobile: Boolean(effectiveConnectViewport.mobile),
-          }).catch(() => {});
-        }
+        if (effectiveConnectViewport) await applyViewport(session.page, effectiveConnectViewport);
         if (config.colorScheme) {
           await session.page.sendCDP('Emulation.setEmulatedMedia', {
             features: [{ name: 'prefers-color-scheme', value: config.colorScheme }],
@@ -630,6 +634,7 @@ export function createStagehandPairedBrowser(config, signal) {
           if (closing) throw new Error('Browser session closed.');
           signal.throwIfAborted();
           const page = await ensureConnected();
+          await control?.check();
           const preUrl = await currentUrl(page);
           assertAllowedPage(preUrl);
           let postUrl;
@@ -641,6 +646,7 @@ export function createStagehandPairedBrowser(config, signal) {
           }
           return attachDispatchReceiptToResult(result, dispatch);
         } catch (error) {
+          if (dispatch.wasDispatched()) control?.uncertain();
           if (!dispatch.wasDispatched()) {
             dispatch.markRejectedBeforeDispatch(String(error?.message || error || 'error').slice(0, 120));
           }
@@ -664,7 +670,7 @@ export function createStagehandPairedBrowser(config, signal) {
     return text(`${budgetWarningPrefix()}URL: ${snap.url}\n\n${snap.formattedTree}`);
   }, 'snapshot'));
 
-  if (config.allowBatch) {
+  if (config.allowBatch && !config.enforcePointPolicy) {
     server.registerTool('batch', {
       description: 'Execute ordered HTTP(S) steps in one call, using unique CSS selectors grounded in the current task. Supports click, fill, select and verified text reads. Stops at the first error.',
       inputSchema: { steps: browserBatchSteps },
@@ -705,6 +711,7 @@ export function createStagehandPairedBrowser(config, signal) {
         if (cleanPost) await config.trace?.record('page_navigated', { url: cleanPost }).catch(() => {});
         return text(JSON.stringify(result));
       } catch (error) {
+        if (error.dispatchUncertain || error.batch?.effect === 'unknown') control?.uncertain();
         if (!error.batch) throw error;
         // 仅当至少派发过写动作且跨文档变化时作废旧快照；同文档保留 latest，由下次 run 的目标身份守卫精准核验
         if (hasWriteSteps && error.batch.effect !== 'not_dispatched' && !isSameDocumentUrl(preUrl, await currentUrl(page).catch(() => preUrl))) {
@@ -866,6 +873,7 @@ export function createStagehandPairedBrowser(config, signal) {
       height: z.number().int().min(320).max(2160),
       deviceScaleFactor: z.number().min(1).max(4).optional(),
       mobile: z.boolean().optional(),
+      mobilePlatform: z.enum(['android', 'ios']).optional(),
     }).optional(),
     colorScheme: z.enum(['light', 'dark', 'no-preference']).optional(),
   });
@@ -889,7 +897,7 @@ export function createStagehandPairedBrowser(config, signal) {
       includeIframes,
       maxIssuesPerCategory,
       ...(Array.isArray(matrix) && matrix.length > 0 ? { matrix } : {}),
-      restoreViewport: config.viewport ?? null,
+      restoreViewport: currentViewport(page) ?? null,
       restoreColorScheme: config.colorScheme ?? null,
     });
     if (report?.error) throw new Error(report.error);
@@ -1424,7 +1432,8 @@ export function createStagehandPairedBrowser(config, signal) {
         if (!tab.url) throw new Error('tab.url is required when tab.action is "open".');
         assertAllowedPage(tab.url);
         if (recording.isActive()) await recording.captureKeyframe(page, 'pre', { op: 'tab:open' });
-        const created = await activeSession.openTab(tab.url);
+        const open = () => activeSession.openTab(tab.url);
+        const created = await (control ? control.switchTarget(open) : open());
         await waitForAdaptiveSettle(page, { activeSession, signal, maxMs: 350, quietMs: 40 });
         if (recording.isActive()) await recording.captureKeyframe(page, 'post', { op: 'tab:open' });
         toolTimings.push({ tool: 'run', mode: 'tab:open', totalMs: Math.round(performance.now() - t0) });
@@ -1434,7 +1443,8 @@ export function createStagehandPairedBrowser(config, signal) {
       latest = undefined;
       snapshotDelta.reset();
       if (recording.isActive()) await recording.captureKeyframe(page, 'pre', { op: 'tab:switch' });
-      const switched = await activeSession.switchTab(tab.tabId);
+      const switchTab = () => activeSession.switchTab(tab.tabId);
+      const switched = await (control ? control.switchTarget(switchTab) : switchTab());
       await waitForAdaptiveSettle(page, { activeSession, signal, maxMs: 250, quietMs: 40 });
       if (recording.isActive()) await recording.captureKeyframe(page, 'post', { op: 'tab:switch' });
       const newUrl = await currentUrl(page);
@@ -1454,6 +1464,7 @@ export function createStagehandPairedBrowser(config, signal) {
       latest = undefined;
       snapshotDelta.reset();
       if (recording.isActive()) await recording.captureKeyframe(page, 'pre', { op: `history:${history}` });
+      await control?.check();
       dispatch.beginWrite(`history:${history}`);
       if (history === 'back') await page.evaluate(() => window.history.back());
       else if (history === 'forward') await page.evaluate(() => window.history.forward());
@@ -1487,6 +1498,7 @@ export function createStagehandPairedBrowser(config, signal) {
       latest = undefined;
       snapshotDelta.reset();
       if (recording.isActive()) await recording.captureKeyframe(page, 'pre', { op: 'goto' });
+      await control?.check();
       await navigateWithHealing(page, url, {
         timeoutMs: 35_000,
         readState: () => page.evaluate(STANDARD_PROBE),
@@ -1527,6 +1539,7 @@ export function createStagehandPairedBrowser(config, signal) {
         for (const key of action.keys) {
           if (activeHumanize) await activeHumanize.showKeyPress(key);
           const mutates = isMutatingAction({ op: 'press', key });
+          await control?.check();
           if (mutates) dispatch.beginWrite('keys');
           await page.keyPress(key);
           if (mutates) {
@@ -1644,6 +1657,7 @@ export function createStagehandPairedBrowser(config, signal) {
     const beforeDialogSeq = Number(batchBaselineDiag?.dialogState?.dialogSeq) || 0;
     const beforeFailedSeq = Number(batchBaselineDiag?.eventSeq) || 0;
     for (let i = 0; i < actions.length; i++) {
+      await control?.check();
       if (i > 0 && activeSession?.getDiagnostics) {
         const liveDiag = await activeSession.getDiagnostics().catch(() => null);
         if (liveDiag?.dialogState?.dialogSeq > beforeDialogSeq) {
@@ -1668,6 +1682,7 @@ export function createStagehandPairedBrowser(config, signal) {
         for (const key of action.keys) {
           if (activeHumanize) await activeHumanize.showKeyPress(key);
           const mutates = isMutatingAction({ op: 'press', key });
+          await control?.check();
           if (mutates) dispatch.beginWrite('keys');
           await page.keyPress(key);
           if (mutates) {
@@ -1767,13 +1782,11 @@ export function createStagehandPairedBrowser(config, signal) {
       }
       const recState = recording.getState();
       const activeHumanize = getHumanize(page);
-      if (!activeHumanize && (recState || config.foreground || config.guideMode !== 'off')) {
-        await showBrowserAction(page, target, action.op, xpath, {
-          showCursor: recState ? recState.showCursor : (config.recordVideo?.showCursor !== false),
-          showActionHud: recState ? recState.showActionHud : (config.recordVideo?.showActionHud !== false),
-          ...(action.key ? { key: action.key } : {}),
-        });
-      }
+      const visual = !activeHumanize && (recState || config.foreground || config.guideMode !== 'off') ? {
+        showCursor: recState ? recState.showCursor : (config.recordVideo?.showCursor !== false),
+        showActionHud: recState ? recState.showActionHud : (config.recordVideo?.showActionHud !== false),
+      } : null;
+      if (visual) await showBrowserAction(page, target, action.op, xpath, visual);
       if (recState) {
         await new Promise(r => setTimeout(r, 40));
         await recording.captureKeyframe(page, 'pre', { op: action.op });
@@ -1880,11 +1893,18 @@ export function createStagehandPairedBrowser(config, signal) {
         }
       }
       const mutates = isMutatingAction(action);
+      await control?.check();
       if (mutates) dispatch.beginWrite(action.op);
       let outcome;
       try {
         outcome = await guardedSnapshotAction(page, browserTargetIdentity, { xpath, ...(targetXpath !== undefined ? { targetXpath } : {}), expected: identity }, action,
-          randomUUID(), selector => page.deepLocator(selector), activeHumanize ? { humanize: activeHumanize } : undefined);
+          randomUUID(), selector => page.deepLocator(selector), {
+            humanize: activeHumanize,
+            pointerPhase: visual ? (point, phase) => showBrowserAction(page, point, action.op, null, { ...visual, phase }) : undefined,
+            ...(currentViewport(page)?.mobile && action.op === 'click' && {
+              tap: (x, y) => dispatchTouchAction(page, {op: 'tap', x, y}, {signal, humanize: activeHumanize}),
+            }),
+          });
       } catch (actionErr) {
         if (mutates) dispatch.markUncertain(actionErr?.message || 'action_dispatch_failed', action.op);
         throw actionErr;
@@ -1893,6 +1913,7 @@ export function createStagehandPairedBrowser(config, signal) {
         const dispatchedCount = executed + Number(outcome === 'partial');
         if (mutates) {
           if (outcome === 'partial') {
+            control?.uncertain();
             dispatch.confirmWrite(1, action.op);
             mutatingExecuted += 1;
           } else {
@@ -1920,10 +1941,13 @@ export function createStagehandPairedBrowser(config, signal) {
         if (afterTabs.tabs.length <= beforeTabsCount) {
           try {
             assertAllowedPage(blankHref);
-            await activeSession.openTab(blankHref);
+            const openLink = () => activeSession.openTab(blankHref);
+            await (control ? control.switchTarget(openLink) : openLink());
             await waitForAdaptiveSettle(page, { activeSession, signal, maxMs: 250, quietMs: 40 });
             afterTabs = await activeSession.listTabs().catch(() => afterTabs);
-          } catch {}
+          } catch (error) {
+            if (signal.aborted || String(error.message).includes('BROWSER_CONTROL_')) throw error;
+          }
         }
         const newlyOpened = (afterTabs.tabs || []).filter(t => beforeTabIds && !beforeTabIds.has(t.tabId));
         const newest = newlyOpened[newlyOpened.length - 1];
@@ -2058,6 +2082,19 @@ export function createStagehandPairedBrowser(config, signal) {
           ? (verifyOutcome.perCheck || []).filter((ok, idx) => ok && preFlags[idx] === false).length
           : 0;
         if (verifyOutcome.passed && transitionedCount >= 1) {
+          // The transition proves the action, but the caller may still need an artifact
+          // or the complete receipt. Give the agent the new state, without replaying.
+          const wantsCapture = /截图|截屏|屏幕快照|screenshot|screen[ -]capture|clipSelector/i.test(config.goal || '');
+          const answer = JSON.stringify(finishAnswer);
+          const partialReceipt = snap.formattedTree.split('\n').some(line =>
+            verify.some((check, i) => !preFlags[i] && check.text && line.includes(check.text))
+            && line.match(/\b[\w.-]+=[\w.@%+-]+/g)?.some(field => !answer.includes(field)));
+          const pending = wantsCapture && !savedScreenshots.length
+            ? 'Check the capture requirement and save the requested screenshot with save:true.'
+            : partialReceipt ? 'Check the visible receipt and report the complete requested result, preserving non-sensitive key=value fields.' : '';
+          if (pending) {
+            return text(`[ACTION VERIFIED] Do not repeat the completed actions. ${pending}\nURL: ${snap.url}\n\n${snap.formattedTree}`);
+          }
           const localFinish = { completed: true, answer: finishAnswer, sources: [snap.url] };
           return {
             content: [{ type: 'text', text: `[LOCAL VERIFY PASSED] Executed ${executed}/${actions.length} action(s) and verified ${transitionedCount} transitioned check(s) on ${snap.url}.` }],
@@ -2090,6 +2127,7 @@ export function createStagehandPairedBrowser(config, signal) {
   function finish(forceClose = false) {
     closing = true;
     return cleanup ??= (async () => {
+      await control?.close();
       if (activeSession?.page) {
         await activeSession.page.evaluate(clearGuideInPage, GUIDE_CONTAINER_ID).catch(() => {});
       }
@@ -2105,6 +2143,10 @@ export function createStagehandPairedBrowser(config, signal) {
   async function bootstrap() {
     signal.throwIfAborted();
     const page = await ensureConnected();
+    control ??= await attachControl(page, {
+      signal, trace: config.trace, protectedTask: Boolean(config.operationId || config.hasWriteGate),
+    });
+    signal = AbortSignal.any([signal, control.stopSignal]);
     const initialUrl = await currentUrl(page);
     assertAllowedPage(initialUrl);
     if (config.recordVideo?.enabled && config.recordVideo.mode !== 'manual') {
@@ -2151,6 +2193,8 @@ export function createStagehandPairedBrowser(config, signal) {
     server,
     bootstrap,
     finish,
+    reviewSession: () => activeSession,
+    get control() { return control && { ...control, reobserve }; },
     visited: () => visited,
     attachedTab: () => activeSession?.attachedTab ?? config.attachedTabMeta ?? null,
     observedAccessGate: () => observedAccessGate,

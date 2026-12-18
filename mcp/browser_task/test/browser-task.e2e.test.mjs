@@ -160,6 +160,9 @@ test('AAP Browser Use anonymous browser MCP end to end', { timeout: 240_000 }, a
       const result = checkSuccess(results[i], name);
       assert.equal(result.answer, 184);
       assert.equal(result.tabCleanup.status, 'closed', name + ' did not return a close receipt');
+      if (process.platform === 'win32' && !result.parallel) {
+        assert.equal(result.tabCleanup.processExited, true, name + ' missing owned Chrome exit evidence');
+      }
       const { events } = fixture.route(name);
       for (const action of ['entry', 'redirect', 'frame', 'resource', 'worker-script', 'worker-fetch']) {
         assert.ok(events.some(event => event.action === action), name + ' missing request: ' + action);

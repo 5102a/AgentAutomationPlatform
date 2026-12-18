@@ -27,6 +27,8 @@ aap mcp serve <名称>
 - 所有注册默认经 [mcp/supervisor.mjs](../mcp/supervisor.mjs) 挂载，支持零断连热重载与坏版本自动回滚。
 - macOS 桌面权限从实际使用的 MCP 客户端发起引导并回验。操作步骤见 [macOS 桌面权限](computer-use-spec.md#macos-桌面权限)。
 
+- 通过 Hub 的 `aap_discover` 查询 `browser.review`，在 `browser_task` 使用 `advanced.review`。手机验收传 `advanced.viewport.mobile=true`，核对 `review.context.mobileVerified`。详见[网页走查与接管](web-review.md)。
+
 ## 2. `aap doctor` — 全链路体检、僵死锁自愈与滚动 GC
 
 ```text

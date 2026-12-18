@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { closeLaunchedBrowser } from '../../browser-exit.mjs';
 import { z } from "zod/v4";
 import { compactSnapshot } from "../../platform.mjs";
 import { takeLaneHeadersFromEnv } from "../../lane-headers.mjs";
@@ -46,9 +47,26 @@ server.server.setRequestHandler(CallToolRequestSchema, async request => {
   try {
     const args = request.params.arguments ?? {};
     switch (request.params.name) {
+      case "aap_web_review": {
+        if (!process.env.AAP_WEB_REVIEW) throw Error('Review not enabled for this task');
+        const { isolatedReview } = await import('../../review-service.mjs');
+        const { tools, deviceTab } = await ensureResources();
+        const page = await tools.activePage();
+        if (deviceTab && deviceTab.id !== page.pageId) throw Error('Device tab changed before capture');
+        // Stagehand RPC requires plain JSON, including nested optional fields.
+        const reviewPage = {
+          evaluate: deviceTab ? (fn, input) => deviceTab.page.evaluate(fn, input)
+            : (fn, input) => input === undefined ? page.evaluate(fn) : page.evaluate(fn, JSON.parse(JSON.stringify(input))),
+          // The RPC screenshot follows CSS pixels on some mobile surfaces.
+          // Read the raw frame on the same session that owns the metrics.
+          screenshot: deviceTab ? async () => Buffer.from((await deviceTab.cdp.send('Page.captureScreenshot', {
+            format: 'png', optimizeForSpeed: true,
+          })).data, 'base64') : options => page.screenshot(options),
+        };
+        return textResult(JSON.stringify(await isolatedReview(reviewPage, args, JSON.parse(process.env.AAP_WEB_REVIEW))));
+      }
       case "aap_close_browser":
-        await closeTaskBrowser();
-        return textResult("Browser closed.");
+        return { ...textResult('Browser closed.'), structuredContent: await closeTaskBrowser() };
       case "run": {
         if (Object.hasOwn(args, "url")) {
           const { url } = navigationInput.parse(args);
@@ -69,7 +87,8 @@ server.server.setRequestHandler(CallToolRequestSchema, async request => {
       }
       case "screenshot": {
         const input = ScreenshotInputSchema.parse(args);
-        const image = await (await ensureResources()).tools.screenshot(input);
+        const { tools, deviceTab } = await ensureResources();
+        const image = deviceTab ? await captureDevice(tools, deviceTab, input) : await tools.screenshot(input);
         return {
           content: [
             { type: "text", text: SCREENSHOT_CAPTURED_MESSAGE },
@@ -85,14 +104,31 @@ server.server.setRequestHandler(CallToolRequestSchema, async request => {
   }
 });
 
+// A full-page RPC screenshot resizes the layout and clears the viewport
+// override. Capture the document bounds directly without changing device mode.
+async function captureDevice(tools, deviceTab, { type = 'png', quality, fullPage }) {
+  if ((await tools.activePage()).pageId !== deviceTab.id) throw Error('Device tab changed before screenshot');
+  const cdp = deviceTab.cdp;
+  const params = { format: type, ...(type === 'jpeg' && quality != null && { quality: Math.round(quality) }) };
+  if (fullPage) {
+    const { cssContentSize: size } = await cdp.send('Page.getLayoutMetrics');
+    const width = Math.ceil(size.width), height = Math.ceil(size.height);
+    const dpr = await deviceTab.page.evaluate(() => devicePixelRatio);
+    if (!(width > 0 && height > 0 && width * height * dpr * dpr <= 64_000_000)) {
+      throw Error('Full mobile screenshot exceeds the image budget. Capture the viewport instead.');
+    }
+    params.clip = { x: 0, y: 0, width, height, scale: 1 };
+    params.captureBeyondViewport = true;
+  }
+  const { data } = await cdp.send('Page.captureScreenshot', params);
+  return { data, mimeType: type === 'jpeg' ? 'image/jpeg' : 'image/png' };
+}
+
 function closeTaskBrowser() {
   return browserClosing ??= (async () => {
     const resources = await resourcesPromise;
     try {
-      await resources?.browser.close();
-    } catch (error) {
-      if (!resources?.laneRelay) throw error;
-      await resources.laneRelay.closeBrowser();
+      return resources ? await closeLaunchedBrowser(resources) : { status: 'not-opened' };
     } finally {
       resources?.laneRelay?.close();
     }
@@ -139,7 +175,22 @@ async function createResources() {
         sessionAgeMs: Date.now() - launchedAt,
       })}\n`),
     });
-    return { browser, stagehand, tools, laneRelay };
+    let deviceTab;
+    if (process.env.AAP_DEVICE_VIEWPORT) {
+      const { applyViewport } = await import('../../mobile-device.mjs');
+      // Stagehand v4's RPC page has no CDP methods. Bind to the initial
+      // blank page of this task's own disposable Chromium before its first GET.
+      const { chromium } = await import('playwright-core');
+      const page = await tools.activePage();
+      const deviceBrowser = await chromium.connectOverCDP(browser.cdpUrl, { noDefaults: true, timeout: 8000 });
+      const pages = deviceBrowser.contexts().flatMap(ctx => ctx.pages()).filter(p => p.url() === 'about:blank');
+      if (pages.length !== 1 || await page.url() !== 'about:blank') throw Error('Cannot identify the isolated device tab.');
+      const cdp = await pages[0].context().newCDPSession(pages[0]);
+      deviceTab = { id: page.pageId, cdp, page: pages[0] };
+      await applyViewport({ sendCDP: (method, params) => cdp.send(method, params), evaluate: fn => page.evaluate(fn) },
+        JSON.parse(process.env.AAP_DEVICE_VIEWPORT), { isolated: true });
+    }
+    return { browser, stagehand, tools, laneRelay, deviceTab };
   } catch (error) {
     await browser.close().catch(() => laneRelay?.closeBrowser().catch(() => undefined));
     laneRelay?.close();
@@ -174,7 +225,7 @@ async function shutdown(code) {
     new Promise(resolve => setTimeout(resolve, 5_000)),
   ]);
   const clean = await closeCodeModeStdio([
-    ...(laneHeaders ? [{ close: closeTaskBrowser }] : resources ? [{ close: () => resources.tools.close() }] : []),
+    ...(laneHeaders || browserClosing ? [{ close: closeTaskBrowser }] : resources ? [{ close: () => resources.tools.close() }] : []),
     server,
   ]);
   if (!clean) process.stderr.write("Failed to close Stagehand facade cleanly.\n");

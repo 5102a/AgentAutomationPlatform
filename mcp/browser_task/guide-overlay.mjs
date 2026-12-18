@@ -1,26 +1,27 @@
 export const GUIDE_CONTAINER_ID = '__aap_live_guide_root';
 
 export const GUIDE_STYLE_THEME = {
-  action: { border: '#38bdf8', glow: 'rgba(56,189,248,0.28)', badge: '#0284c7' },
+  action: { border: '#6756f1', glow: 'rgba(103,86,241,0.28)', badge: '#6756f1' },
   focus: { border: '#a855f7', glow: 'rgba(168,85,247,0.28)', badge: '#7e22ce' },
   warning: { border: '#f59e0b', glow: 'rgba(245,158,11,0.28)', badge: '#d97706' },
   ok: { border: '#10b981', glow: 'rgba(16,185,129,0.28)', badge: '#059669' },
 };
 
 /**
- * 在当前浏览器标签页内渲染实时 Onboarding 引导叠加层（严格 Tab 隔离、鼠标 100% 穿透）。
+ * 在当前浏览器标签页内渲染实时 Onboarding 引导叠加层（严格 Tab 隔离、仅下一步按钮接收点击）。
  * - markers: [{ selector?, box?: {x,y,width,height}, step?, title?, instruction?, style? }]
  * - banner: 底部居中步骤横幅
- * - interactiveNext: copilot 模式下在横幅右侧显示可点击的「已完成，下一步」按钮
+ * - interactiveNext: copilot 模式下在引导卡内显示可点击的「已完成，下一步」按钮
  */
-export function renderGuideInPage({ containerId, themes, markers, banner, interactiveNext }) {
+export function renderGuideInPage({ containerId, themes, markers, banner, interactiveNext, narrate = false }) {
   const existing = document.getElementById(containerId);
-  if (existing) existing.remove();
+  existing?.__aapDispose?.();
+  existing?.remove();
   window.__aapGuideNextClicked = false;
 
   const root = document.createElement('div');
   root.id = containerId;
-  root.setAttribute('aria-hidden', 'true');
+  if (!interactiveNext) root.setAttribute('aria-hidden', 'true');
   Object.assign(root.style, {
     all: 'initial',
     position: 'fixed',
@@ -30,20 +31,13 @@ export function renderGuideInPage({ containerId, themes, markers, banner, intera
     fontFamily: 'system-ui, -apple-system, Segoe UI, Roboto, sans-serif',
   });
 
-  const styleEl = document.createElement('style');
-  styleEl.textContent = `
-    @keyframes aapGuidePulse {
-      0%, 100% { box-shadow: 0 0 0 3px var(--aap-glow, rgba(56,189,248,0.35)); }
-      50% { box-shadow: 0 0 0 9px var(--aap-glow, rgba(56,189,248,0.12)); }
-    }
-  `;
-  root.appendChild(styleEl);
-
+  const anchors = [];
   const placed = [];
   let idx = 0;
   for (const m of markers || []) {
     idx += 1;
     let rect = null;
+    let anchor;
     if (m.selector) {
       try {
         const el = document.querySelector(m.selector);
@@ -87,6 +81,7 @@ export function renderGuideInPage({ containerId, themes, markers, banner, intera
               }
             }
           }
+          anchor = el;
           const r = el.getBoundingClientRect();
           if (r.width > 0 && r.height > 0) {
             rect = { x: r.left, y: r.top, width: r.width, height: r.height };
@@ -94,83 +89,19 @@ export function renderGuideInPage({ containerId, themes, markers, banner, intera
         }
       } catch {}
     }
-    if (!rect && m.box) {
+    if (!rect && m.box && !m.selector) {
+      if (m.xpath && !m.xpath.includes('//', 1)) {
+        try {
+          const found = document.evaluate(m.xpath, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue;
+          anchor = found?.nodeType === 3 ? found.parentElement : found;
+        } catch {}
+        if (!anchor) continue;
+      }
       rect = { x: m.box.x, y: m.box.y, width: m.box.width, height: m.box.height };
     }
     if (!rect) continue;
 
-    const theme = themes[m.style || 'action'] || themes.action;
-    const boxEl = document.createElement('div');
-    Object.assign(boxEl.style, {
-      position: 'fixed',
-      left: `${Math.round(rect.x - 4)}px`,
-      top: `${Math.round(rect.y - 4)}px`,
-      width: `${Math.round(Math.max(18, rect.width + 8))}px`,
-      height: `${Math.round(Math.max(18, rect.height + 8))}px`,
-      border: `2.5px solid ${theme.border}`,
-      borderRadius: '8px',
-      background: theme.glow.replace('0.28', '0.10'),
-      pointerEvents: 'none',
-      boxSizing: 'border-box',
-      animation: 'aapGuidePulse 1.6s ease-in-out infinite',
-    });
-    boxEl.style.setProperty('--aap-glow', theme.glow);
-    root.appendChild(boxEl);
-
-    const badge = document.createElement('div');
-    badge.textContent = m.step || String(idx);
-    Object.assign(badge.style, {
-      position: 'fixed',
-      left: `${Math.max(6, Math.round(rect.x - 10))}px`,
-      top: `${Math.max(6, Math.round(rect.y - 30))}px`,
-      minWidth: '24px',
-      height: '24px',
-      padding: '0 7px',
-      borderRadius: '12px',
-      background: theme.badge,
-      color: '#ffffff',
-      fontSize: '12px',
-      fontWeight: '700',
-      lineHeight: '24px',
-      textAlign: 'center',
-      boxShadow: '0 2px 8px rgba(0,0,0,0.35)',
-      pointerEvents: 'none',
-    });
-    root.appendChild(badge);
-
-    if (m.title || m.instruction) {
-      const card = document.createElement('div');
-      const cardTop = rect.y + rect.height + 12 + 70 < window.innerHeight
-        ? Math.round(rect.y + rect.height + 12)
-        : Math.max(8, Math.round(rect.y - 78));
-      const cardLeft = Math.max(8, Math.min(window.innerWidth - 320, Math.round(rect.x)));
-      Object.assign(card.style, {
-        position: 'fixed',
-        left: `${cardLeft}px`,
-        top: `${cardTop}px`,
-        maxWidth: '300px',
-        padding: '8px 12px',
-        borderRadius: '8px',
-        background: 'rgba(15, 23, 42, 0.94)',
-        border: `1.5px solid ${theme.border}`,
-        color: '#f8fafc',
-        boxShadow: '0 6px 20px rgba(0,0,0,0.35)',
-        pointerEvents: 'none',
-      });
-      if (m.title) {
-        const t = document.createElement('div');
-        t.textContent = m.title;
-        Object.assign(t.style, { fontSize: '13px', fontWeight: '700', marginBottom: m.instruction ? '3px' : '0' });
-        card.appendChild(t);
-      }
-      if (m.instruction) {
-        const d = document.createElement('div');
-        d.textContent = m.instruction;
-        Object.assign(d.style, { fontSize: '12px', color: '#cbd5e1', lineHeight: '1.35' });
-        card.appendChild(d);
-      }
-      root.appendChild(card);
-    }
+    anchors.push({ anchor, selector: m.selector });
     placed.push({
       step: m.step || String(idx),
       title: m.title || '',
@@ -185,60 +116,174 @@ export function renderGuideInPage({ containerId, themes, markers, banner, intera
     });
   }
 
-  if (banner || interactiveNext) {
-    const bar = document.createElement('div');
-    Object.assign(bar.style, {
-      position: 'fixed',
-      left: '50%',
-      bottom: '18px',
-      transform: 'translateX(-50%)',
-      display: 'flex',
-      alignItems: 'center',
-      gap: '12px',
-      padding: '9px 16px',
-      borderRadius: '999px',
-      background: 'rgba(15, 23, 42, 0.94)',
-      border: '1.5px solid #38bdf8',
-      color: '#f8fafc',
-      fontSize: '13px',
-      fontWeight: '600',
-      boxShadow: '0 8px 24px rgba(0,0,0,0.4)',
-      pointerEvents: interactiveNext ? 'auto' : 'none',
-    });
-    const span = document.createElement('span');
-    span.textContent = banner || '请按高亮指引操作';
-    bar.appendChild(span);
+  const element = (parent, kind, css, text, tag = 'div') => {
+    const node = document.createElement(tag);
+    node.setAttribute('data-aap-guide', kind);
+    node.style.cssText = 'all:unset;box-sizing:border-box;display:block;' + css;
+    if (text) node.textContent = text;
+    parent.appendChild(node);
+    return node;
+  };
+  let width, height;
+  const shade = placed.length && element(root, 'spotlight', 'position:absolute;inset:0;background:#07152e8c');
+  const frames = placed.map(() => element(root, 'frame', 'position:absolute;border:2px solid white;border-radius:11px;box-shadow:0 0 0 3px #ffffff3d;background:#ffffff14'));
+  (document.body || document.documentElement).appendChild(root);
 
-    if (interactiveNext) {
-      const btn = document.createElement('button');
+  // Prefer the space immediately below the target. Measure wrapped text before
+  // choosing another edge, and account for earlier cards on multi-marker steps.
+  const occupied = [];
+  const position = (node, r) => {
+    const w = node.offsetWidth, h = node.offsetHeight;
+    const candidates = [
+      [r.x, r.y + r.height + 16], [r.x, r.y - h - 16],
+      [r.x - w - 16, r.y + (r.height - h) / 2], [r.x + r.width + 16, r.y + (r.height - h) / 2],
+      [10, 10], [width - w - 10, 10], [10, height - h - 10], [width - w - 10, height - h - 10],
+    ];
+    let best, score = Infinity;
+    for (const [left, top] of candidates) {
+      const x = Math.max(10, Math.min(width - w - 10, Math.round(left)));
+      const y = Math.max(10, Math.min(height - h - 10, Math.round(top)));
+      const overlap = occupied.reduce((sum, b) =>
+        sum + Math.max(0, Math.min(x + w, b.x + b.width + 6) - Math.max(x, b.x - 6))
+          * Math.max(0, Math.min(y + h, b.y + b.height + 6) - Math.max(y, b.y - 6)), 0);
+      if (overlap < score) {
+        best = { x, y, width: w, height: h };
+        score = overlap;
+        if (!score) break;
+      }
+    }
+    node.style.left = best.x + 'px';
+    node.style.top = best.y + 'px';
+    occupied.push(best);
+  };
+  const cardStyle = 'position:absolute;max-width:calc(100% - 20px);max-height:calc(100% - 20px);background:white;color:#1e2433;box-shadow:0 8px 32px #17233b3b;border-radius:14px;overflow-wrap:anywhere;font:13px/1.45 system-ui,sans-serif';
+  const bar = banner && element(root, 'banner', cardStyle + ';width:max-content;padding:9px 16px;text-align:center;overflow:hidden', banner);
+  const missing = '未定位到目标，请核对当前页面';
+  const cards = placed.length ? placed : interactiveNext ? [{ title: missing, style: 'action' }] : [];
+  const panels = cards.map(({ step, title, instruction, style }, i) => {
+    const next = interactiveNext && i === 0;
+    const compact = !title && !instruction && !next;
+    const card = element(root, 'card', cardStyle + ';display:flex;flex-direction:column;overflow:hidden;' +
+      (compact ? 'padding:3px;width:max-content' : 'padding:14px;width:239px;gap:6px'));
+    const header = element(card, 'header', 'display:flex;align-items:center;gap:8px;overflow:hidden;font-weight:650');
+    if (step) {
+      const badge = element(header, 'step', 'display:inline-flex;align-items:center;justify-content:center;min-width:23px;min-height:23px;padding:5px;flex:none;max-width:50%;border-radius:14px;color:white;font:600 12px/1 system-ui,sans-serif', step);
+      badge.style.background = (themes[style] || themes.action).badge;
+    }
+    if (title) element(header, 'title', 'min-width:0', title);
+    const detail = instruction && element(card, 'instruction', 'color:#586477;font-size:12px;line-height:1.6;overflow:hidden', instruction);
+    if (next) {
+      const btn = element(card, 'next', 'align-self:flex-end;flex:none;margin-top:4px;display:inline-flex;align-items:center;justify-content:center;gap:6px;pointer-events:auto;cursor:pointer;background:#5748da;color:white;border-radius:7px;padding:7px 11px;font:550 12px/1.4 system-ui,sans-serif;outline:revert', '已完成，下一步', 'button');
       btn.type = 'button';
-      btn.textContent = '已完成，下一步';
-      Object.assign(btn.style, {
-        all: 'unset',
-        padding: '4px 12px',
-        borderRadius: '999px',
-        background: '#0284c7',
-        color: '#ffffff',
-        fontSize: '12px',
-        fontWeight: '700',
-        cursor: 'pointer',
-      });
       btn.addEventListener('click', e => {
         e.stopPropagation();
         window.__aapGuideNextClicked = true;
       });
-      bar.appendChild(btn);
     }
-    root.appendChild(bar);
-  }
+    const fallback = next && placed.length && element(card, 'missing', 'font-weight:650', missing);
+    return { card, header, detail, fallback, next };
+  });
 
-  (document.body || document.documentElement).appendChild(root);
-  return { count: placed.length, placed };
+  // Bind each selector to the original node. Never scroll again or silently
+  // retarget a replacement. Re-read after all initial scrolls, including the
+  // last marker's scroll, and only touch overlay styles when geometry changes.
+  const clipped = new Set();
+  const observer = typeof IntersectionObserver === 'function' && anchors.some(a => a.anchor)
+    ? new IntersectionObserver(entries => {
+      for (const entry of entries) {
+        if (entry.isIntersecting) clipped.delete(entry.target);
+        else clipped.add(entry.target);
+      }
+    }) : null;
+  for (const { anchor } of anchors) if (anchor) observer?.observe(anchor);
+  let previous = [];
+  let boxesValid = true;
+  const layout = () => {
+    const vw = window.visualViewport?.width || window.innerWidth;
+    const vh = window.visualViewport?.height || window.innerHeight;
+    const rects = anchors.map(({ anchor, selector }, i) => {
+      if (!anchor) return boxesValid ? placed[i].rect : null;
+      if (!anchor.isConnected || clipped.has(anchor) || (selector && !anchor.matches(selector))) return null;
+      if (anchor.checkVisibility && !anchor.checkVisibility({ checkVisibilityCSS: true, checkOpacity: true })) return null;
+      const r = anchor.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0 || r.right <= 0 || r.bottom <= 0 || r.left >= vw || r.top >= vh) return null;
+      return { x: Math.round(r.left), y: Math.round(r.top), width: Math.round(r.width), height: Math.round(r.height) };
+    });
+    if (width === vw && height === vh && rects.every((r, i) =>
+      r === previous[i] || (r && previous[i] && r.x === previous[i].x && r.y === previous[i].y &&
+        r.width === previous[i].width && r.height === previous[i].height))) return;
+    previous = rects;
+    width = vw;
+    height = vh;
+    root.style.width = width + 'px';
+    root.style.height = height + 'px';
+    const targets = rects.filter(Boolean);
+    occupied.length = 0;
+    occupied.push(...targets);
+    if (shade) {
+      shade.style.display = targets.length ? 'block' : 'none';
+      const holes = targets.map(r => 'linear-gradient(black 0 0) ' + (r.x - 4) + 'px ' + (r.y - 4)
+        + 'px / ' + (r.width + 8) + 'px ' + (r.height + 8) + 'px no-repeat');
+      shade.style.mask = ['linear-gradient(black 0 0)', ...holes].join(',');
+      shade.style.maskComposite = ['subtract', ...holes.map(() => 'add')].join(',');
+    }
+    frames.forEach((frame, i) => {
+      const r = rects[i];
+      frame.style.display = r ? 'block' : 'none';
+      if (r) Object.assign(frame.style, { left: r.x - 4 + 'px', top: r.y - 4 + 'px', width: r.width + 8 + 'px', height: r.height + 8 + 'px' });
+    });
+    const center = node => ({ x: (width - node.offsetWidth) / 2, y: 0, width: 0, height: 0 });
+    if (bar) {
+      bar.style.display = !targets.length && markers?.length ? 'none' : 'block';
+      if (bar.style.display !== 'none') position(bar, { ...center(bar), y: height });
+    }
+    panels.forEach(({ card, header, detail, fallback, next }, i) => {
+      const r = rects[i];
+      card.style.display = r || next ? 'flex' : 'none';
+      if (!r && !next) return;
+      if (fallback) {
+        header.style.display = r ? 'flex' : 'none';
+        if (detail) detail.style.display = r ? 'block' : 'none';
+        fallback.style.display = r ? 'none' : 'block';
+      }
+      position(card, r || center(card));
+    });
+  };
+  layout();
+  let frameId, timer;
+  const refresh = () => {
+    if (!root.isConnected) return root.__aapDispose();
+    layout();
+    frameId = window.requestAnimationFrame(refresh);
+  };
+  const invalidateBoxes = () => {
+    boxesValid = false;
+    layout();
+  };
+  root.__aapDispose = () => {
+    observer?.disconnect();
+    if (frameId != null) window.cancelAnimationFrame(frameId);
+    if (timer != null) window.clearTimeout(timer);
+    window.removeEventListener?.('scroll', invalidateBoxes, true);
+    window.removeEventListener?.('resize', invalidateBoxes);
+  };
+  if (anchors.some(a => a.anchor) && window.requestAnimationFrame) frameId = window.requestAnimationFrame(refresh);
+  if (anchors.some(a => !a.anchor)) {
+    window.addEventListener?.('scroll', invalidateBoxes, true);
+    window.addEventListener?.('resize', invalidateBoxes);
+  }
+  if (narrate) timer = window.setTimeout(() => {
+    root.__aapDispose();
+    root.remove();
+  }, 3000);
+  const visible = placed.flatMap((item, i) => previous[i] ? [{ ...item, rect: previous[i] }] : []);
+  return { count: visible.length, placed: visible };
 }
 
 export function clearGuideInPage(containerId) {
   const existing = document.getElementById(containerId);
-  if (existing) existing.remove();
+  existing?.__aapDispose?.();
+  existing?.remove();
   window.__aapGuideNextClicked = false;
   return { cleared: true };
 }

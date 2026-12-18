@@ -328,6 +328,7 @@ export async function connectStagehandNative(config) {
       return {};
     },
     evaluate: async (fn, arg) => {
+      if (fn.name === 'controlInPage') return { seq: 0 };
       if (typeof fn === 'string') {
         return { currentUrl, readyState: 'complete', hasMainContent: true };
       }

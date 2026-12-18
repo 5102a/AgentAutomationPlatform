@@ -1,10 +1,10 @@
 export const ANNOTATE_CONTAINER_ID = '__aap_ui_annotations';
 
 export const SEVERITY_STYLES = {
-  bug: { border: '#d92d20', fill: 'rgba(217, 45, 32, 0.12)', badge: '#d92d20', text: '#ffffff' },
-  warning: { border: '#dc6803', fill: 'rgba(220, 104, 3, 0.12)', badge: '#dc6803', text: '#ffffff' },
-  ok: { border: '#067647', fill: 'rgba(6, 118, 71, 0.12)', badge: '#067647', text: '#ffffff' },
-  info: { border: '#155eef', fill: 'rgba(21, 94, 239, 0.12)', badge: '#155eef', text: '#ffffff' },
+  bug: { border: '#dd4858', fill: '#dd485814', badge: '#dd4858', text: '#ffffff' },
+  warning: { border: '#d97706', fill: '#d9770614', badge: '#d97706', text: '#ffffff' },
+  ok: { border: '#028569', fill: '#02856914', badge: '#028569', text: '#ffffff' },
+  info: { border: '#7054dc', fill: '#7054dc14', badge: '#7054dc', text: '#ffffff' },
 };
 
 /**
@@ -22,8 +22,8 @@ export function renderAnnotationsInPage(payload) {
   root.id = containerId;
   root.setAttribute('aria-hidden', 'true');
 
-  const vw = window.innerWidth;
-  const vh = window.innerHeight;
+  const vw = window.visualViewport?.width || window.innerWidth;
+  const vh = window.visualViewport?.height || window.innerHeight;
   const sx = fullPage ? (window.scrollX || 0) : 0;
   const sy = fullPage ? (window.scrollY || 0) : 0;
   const canvasW = fullPage ? Math.max(vw, document.documentElement?.scrollWidth || vw) : vw;
@@ -190,7 +190,7 @@ export function renderAnnotationsInPage(payload) {
       hole.setAttribute('y', String(Math.max(0, Math.round(rect.y - 4))));
       hole.setAttribute('width', String(Math.round(rect.width + 8)));
       hole.setAttribute('height', String(Math.round(rect.height + 8)));
-      hole.setAttribute('rx', '6');
+      hole.setAttribute('rx', '11');
       hole.setAttribute('fill', 'black');
       mask.appendChild(hole);
     }
@@ -218,6 +218,7 @@ export function renderAnnotationsInPage(payload) {
     width: Math.round(w),
     height: Math.round(h),
   });
+  if (resolvedTargets.length) (document.body || document.documentElement).append(root);
   const placedLabelRects = [];
   const allTargetRects = resolvedTargets.map(t => t.rect);
 
@@ -227,21 +228,70 @@ export function renderAnnotationsInPage(payload) {
     const palette = styles[item.severity] || styles.bug;
 
     const boxEl = document.createElement('div');
+    boxEl.setAttribute('data-aap-severity', item.severity);
     Object.assign(boxEl.style, {
+      all: 'unset',
       position: posMode,
       left: `${Math.max(0, rect.x - 2)}px`,
       top: `${Math.max(0, rect.y - 2)}px`,
       width: `${Math.max(8, rect.width + 4)}px`,
       height: `${Math.max(8, rect.height + 4)}px`,
-      border: `2.5px solid ${palette.border}`,
+      border: `2px solid ${palette.border}`,
       background: palette.fill,
-      borderRadius: '4px',
+      borderRadius: '11px',
       boxSizing: 'border-box',
       boxShadow: '0 0 0 1px rgba(255,255,255,0.85)',
     });
 
-    const estLabelW = Math.min(280, Math.max(88, 38 + String(item.label || '').length * 10));
-    const estLabelH = 26;
+    const labelEl = document.createElement('div');
+    labelEl.setAttribute('data-aap-label', String(index));
+    Object.assign(labelEl.style, {
+      all: 'unset', boxSizing: 'border-box',
+      position: posMode,
+      left: '0',
+      top: '0',
+      display: 'inline-flex',
+      alignItems: 'center',
+      gap: '6px',
+      padding: '4px 10px 4px 4px',
+      borderRadius: '999px',
+      background: '#fff',
+      color: '#1b2331',
+      fontSize: '12px',
+      fontWeight: '600',
+      lineHeight: '1.2',
+      maxWidth: Math.min(280, canvasW - 8) + 'px',
+      whiteSpace: 'nowrap',
+      overflow: 'hidden',
+      textOverflow: 'ellipsis',
+      boxShadow: '0 4px 15px #15182730',
+    });
+
+    const numEl = document.createElement('span');
+    Object.assign(numEl.style, {
+      all: 'unset', color: palette.text, lineHeight: '1',
+      display: 'inline-flex',
+      alignItems: 'center',
+      justifyContent: 'center',
+      width: '23px',
+      height: '23px',
+      borderRadius: '50%',
+      background: palette.badge,
+      fontSize: '12px',
+      fontWeight: '700',
+      flexShrink: '0',
+    });
+    numEl.textContent = String(index);
+
+    const textEl = document.createElement('span');
+    Object.assign(textEl.style, { all: 'unset', overflow: 'hidden', textOverflow: 'ellipsis' });
+    textEl.textContent = item.label;
+    labelEl.append(numEl, textEl);
+    root.append(boxEl, labelEl);
+
+    // Measure actual glyph widths (including CJK), keeping collision receipts in CSS pixels.
+    const estLabelW = labelEl.offsetWidth || Math.min(canvasW - 8, 280, 43 + String(item.label || '').length * 12);
+    const estLabelH = labelEl.offsetHeight || 31;
     const candidates = [
       clampBox(rect.x, rect.y - estLabelH - 6, estLabelW, estLabelH),
       clampBox(rect.x, rect.y + rect.height + 6, estLabelW, estLabelH),
@@ -267,47 +317,8 @@ export function renderAnnotationsInPage(payload) {
     const labelOverlapped = placedLabelRects.some(prev => intersectArea(bestLabel, prev) > 0);
     placedLabelRects.push(bestLabel);
 
-    const labelEl = document.createElement('div');
-    Object.assign(labelEl.style, {
-      position: posMode,
-      left: `${bestLabel.x}px`,
-      top: `${bestLabel.y}px`,
-      display: 'inline-flex',
-      alignItems: 'center',
-      gap: '6px',
-      padding: '3px 8px 3px 4px',
-      borderRadius: '999px',
-      background: palette.badge,
-      color: palette.text,
-      fontSize: '12px',
-      fontWeight: '600',
-      lineHeight: '1.2',
-      maxWidth: '280px',
-      whiteSpace: 'nowrap',
-      overflow: 'hidden',
-      textOverflow: 'ellipsis',
-      boxShadow: '0 2px 8px rgba(0,0,0,0.28)',
-    });
-
-    const numEl = document.createElement('span');
-    Object.assign(numEl.style, {
-      display: 'inline-flex',
-      alignItems: 'center',
-      justifyContent: 'center',
-      width: '18px',
-      height: '18px',
-      borderRadius: '50%',
-      background: 'rgba(255,255,255,0.22)',
-      fontSize: '11px',
-      fontWeight: '700',
-      flexShrink: '0',
-    });
-    numEl.textContent = String(index);
-
-    const textEl = document.createElement('span');
-    textEl.textContent = item.label;
-    labelEl.append(numEl, textEl);
-    root.append(boxEl, labelEl);
+    labelEl.style.left = bestLabel.x + 'px';
+    labelEl.style.top = bestLabel.y + 'px';
 
     placed.push({
       index,
@@ -324,9 +335,6 @@ export function renderAnnotationsInPage(payload) {
     });
   }
 
-  if (placed.length > 0) {
-    (document.body || document.documentElement).append(root);
-  }
   return placed;
 }
 

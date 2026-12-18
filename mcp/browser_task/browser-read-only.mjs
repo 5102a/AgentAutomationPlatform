@@ -1,3 +1,4 @@
+import { applyViewport } from './mobile-device.mjs';
 import { chromium } from 'playwright-core';
 import { z } from 'zod';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
@@ -16,6 +17,8 @@ const urlSchema = z.url({ protocol: /^https?$/ }).max(2048).refine(value => {
 });
 const startUrl = urlSchema.parse(process.env.AAP_BROWSER_READ_START_URL);
 const laneHeaders = takeLaneHeadersFromEnv();
+const reviewConfig = process.env.AAP_WEB_REVIEW && JSON.parse(process.env.AAP_WEB_REVIEW);
+const device = process.env.AAP_DEVICE_VIEWPORT && JSON.parse(process.env.AAP_DEVICE_VIEWPORT);
 const destinations = new Set([startUrl]);
 let launch;
 let resources;
@@ -33,6 +36,9 @@ async function start() {
   }));
   const context = await browser.newContext({
     serviceWorkers: 'block', acceptDownloads: false,
+    ...(device && { viewport: { width: device.width, height: device.height },
+      deviceScaleFactor: device.deviceScaleFactor, isMobile: device.mobile, hasTouch: !!device.mobile }),
+    ...(reviewConfig?.colorScheme && { colorScheme: reviewConfig.colorScheme }),
     ...(laneHeaders && { extraHTTPHeaders: laneHeaders }),
   });
   await context.route('**/*', route => {
@@ -42,7 +48,12 @@ async function start() {
     return !overridden && ['GET', 'HEAD'].includes(request.method()) ? route.continue() : route.abort();
   });
   await context.routeWebSocket('**/*', socket => socket.close());
-  return context.newPage();
+  const page = await context.newPage();
+  if (device?.mobile) {
+    const cdp = await context.newCDPSession(page);
+    await applyViewport({ sendCDP: (method, params) => cdp.send(method, params), evaluate: fn => page.evaluate(fn) }, device, { isolated: true });
+  }
+  return page;
 }
 
 const handle = action => input => {
@@ -146,6 +157,11 @@ function closeBrowser() {
   })();
 }
 
+if (reviewConfig) {
+  const { isolatedReview, reviewSchema } = await import('./review-service.mjs');
+  server.registerTool('aap_web_review', { inputSchema: reviewSchema },
+    handle(async (page, request) => text(await isolatedReview(page, request, reviewConfig))));
+}
 server.registerTool('aap_close_browser', { inputSchema: {} }, async () => {
   await closeBrowser();
   return text('Browser closed.');

@@ -120,7 +120,7 @@ node mcp/browser_task/benchmarks/run.mjs --tasks ./suite.json --trials 3 --visua
 
 | 题库 / 组件 | 入口路径 | 定位与覆盖维度 |
 | --- | --- | --- |
-| **执行层 65 题回归集（保留原样）** | [tasks.json](../mcp/browser_task/benchmarks/tasks.json) | 日常开发回归与 80% 效率底线守门（`--pass-k 2/3 --check-baseline`） |
+| **执行层常规回归（74 题）** | [常规 Benchmark](browser-use-spec.md#常规-browser-use-benchmark)、[原始 65 题](../mcp/browser_task/benchmarks/tasks.json) | 默认 62 道原题、3 道轮换题和 9 道手机题。用 `--regular fixed` 回放全部原题与手机题，`--regular all` 跑 80 题。用 `--check-baseline` 检查首试表现和历史效率底线。 |
 | **内轨 1：前端专精回归守门集（24 题）** | [frontend-work-tasks.json](../mcp/browser_task/benchmarks/frontend-work-tasks.json) + [frontend-work-fixtures.mjs](../mcp/browser_task/benchmarks/frontend-work-fixtures.mjs) | 原 24 题已毕业守门基线，纳入 `frontendQa.regression` 统一汰换托管，全覆盖 `D1–D5` 与双硬门禁 |
 | **内轨 2：高难前端验收主考场（36 题）** | [frontend-qa-hard-tasks.json](../mcp/browser_task/benchmarks/frontend-qa-hard-tasks.json) + [frontend-qa-hard-fixtures.mjs](../mcp/browser_task/benchmarks/frontend-qa-hard-fixtures.mjs) | 无工具/选择器剧透，重点深测交互态隐藏缺陷、Shadow DOM/Iframe 穿透、多断点+暗黑模式、隐性业务逻辑+静默 500/422、设计稿找茬、虚拟列表、嵌套 Portal 与高密度洁净页门禁 |
 | **内轨 3：工程多页 SPA 前端 QA 竞技场（36 题）** | [frontend-qa-spa-tasks.json](../mcp/browser_task/benchmarks/frontend-qa-spa-tasks.json) + [frontend-qa-spa-fixtures.mjs](../mcp/browser_task/benchmarks/frontend-qa-spa-fixtures.mjs) | 乐观更新 409 回滚、240 行虚拟滚动表+跨路由持久化、三路由状态向导、三路由隐藏故障与 CLS/静默 422 契约、多组件 L3 实时重构、Shadow/Dialog MFA 与跨源 SSO 流程中安全门禁 |

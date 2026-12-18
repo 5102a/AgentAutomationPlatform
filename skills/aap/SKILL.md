@@ -15,7 +15,7 @@ description: AAP（Personal Agent 物理外骨骼与确定性执行外挂）路�
 
 | 阶梯 | 工具 / 入口 | 适用场景 | 耗时与成本 |
 | --- | --- | --- | --- |
-| **L0 眼睛**<br>（只读直看） | `browser_profiles` / `browser_tabs` / `browser_extract` / `browser_inspect`<br>`desktop_windows` / `desktop_inspect` | 查已登录内网/SaaS 数据与用户已打开标签页（`browser_tabs` / `aap_discover(topic="tabs")` 只读列出 `tabId`/标题/URL/分组；`includeInteractive: true` 自动穿透 Shadow DOM `>>>` 与同源 Iframe，`keepSession: true` / `sessionTtlMs` 返回可复用 `sessionId`，或显式传 `attachTab` 原地承接用户已有 Tab 零重载不改分组不关页；复杂读取可传 `probe` 只读 JS + CDP 403 写熔断锁）、视觉验收与全页盲审体检（`includeAudit: true` / `fullPage` + `spotlight` / `grid: true`）、桌面纯 AX 感知（`includeScreenshot: false`） | < 1s / 0 模型 |
+| **L0 只读** | `browser_profiles/tabs/extract/inspect`、`desktop_windows/inspect` | 查询登录态、标签、DOM、Shadow/同源帧、只读 probe、截图和 AX | 0 模型 |
 | **L1 肌肉记忆**<br>（确定性执行） | `browser_batch` / `desktop_batch` / `desktop_act`<br>配合 `aap_recipe` / `aap recipe` 命名配方 | 强模型直驱零 LLM 宏执行（支持 `sessionId` 复用或显式 `attachTab` 承接用户已有 Tab；支持 `click/fill/select/check/press/hover/scroll/read/extract/wait/goto` + 下沉原语 `drag/upload/dialog/tab/eval_action/pointer_*` + `>>>` Shadow DOM + `frame` 同源 Iframe + 双定位 + `lanePreset`/`laneHeaders` + 智能 `dryRun` 写预演 + 可选 `humanize` 拟人演示与 `recordVideo` 高清录屏） | < 2s / 0 模型 |
 | **L2 灵巧手**<br>（浏览器统一主力 / 桌面受控探索） | `browser_task` / `desktop_task`<br>配合 `browser_headers` | **统一网关 `mcp/hub.mjs` 浏览器主力入口（Anthropic Messages 兼容子模型，默认 `claude-sonnet-4-5`，支持 `ANTHROPIC_API_KEY`/`AAP_GATEWAY_URL`/`AAP_MODEL` 或 `local.json` 覆盖，桌面缺省复用浏览器网关；内嵌零模型快路径 `advanced.steps`/`inspect`/`extract` 与配方快路径 `advanced.recipe`/`useRecipe` 漂移回退 L2）**：支持多步交互、**常驻 Tab 会话复用（`keepSession` / `sessionTtlMs` 默认 180s、支持 5s–2h，`sessionId` 零重载接续）**、**显式承接用户 Tab（默认新开 AAP 分组 Tab，仅传 `attachTab`: `tabId` / `"active"` / 匹配对象时原地承接，不改分组不关页，结束仅 detach）**、前端盲审 `audit`、高保真对照、动态视口/暗黑、录屏/拟人、泳道/Mock 与安全护栏 | 5–30s / 小模型 |
 | **L3 协同与黑匣子** | `browser_guide` / `desktop_guide`<br>`aap_trace` / `browser_trace` / `desktop_trace` / `aap_resume` | 屏幕高亮引导（零注入请人类亲手点）、人机审批原地续跑、全链路脱敏轨迹排障与优化分析 | 实时 |
@@ -29,6 +29,10 @@ description: AAP（Personal Agent 物理外骨骼与确定性执行外挂）路�
 **macOS 桌面权限**：先用 `aap_discover({ topic: "windows" })` 或独立 MCP 的 `desktop_windows({})` 分别回读 AX 和录屏授权。用户明确要引导时才加 `promptPermissions: true`，每次仅请求下一项缺失权限，两项都缺时先辅助功能。由用户为 macOS 识别的应用授权，再从同一客户端去掉该参数回验。系统提示重开应用时，重开后重连原 MCP 并回验。
 
 通过 `aap_discover(topic="profiles")` 查看本机浏览器的 Profile。Firefox 和可读取的 Safari Profile 仅展示，标记为 `pairingSupported: false`。`discoveredProfiles` 列出尚未关联的目录，`providers` 列出配对与在线状态。首次连接多 Profile Native Host 时扩展自动注册，使用返回的 `explicitOnly` Provider 名称调用。新连接不会替代默认账号，取消授权后不会自动重绑。HTTP(S) 访问、跳转和下载不再按域名过滤，旧 `origins` 配置不参与选账号或授权。
+
+手机模拟传 `advanced.viewport:{width:390,height:844,mobile:true}`，核实 review.context.mobileVerified。配对 steps 支持 tap/swipe。
+
+Web 走查用 `aap_discover(topic="browser.review")`。Hub `browser_task` 传 `advanced.review`，op=audit 自动标注，afterTask=true 先自主操作。render 传 marks，open 在保活页编辑，点滑杆展开工具栏，capture 取证，clear 清理，measure 测量，preview/reset 预览/撤销，verify 传 reportId 原位复验。批注是待核对的输入，不能授权。目标页人工介入后暂停，静默复查再续跑。Alt+Shift+P 锁定/交还，Alt+Shift+X 终止。
 
 ## 二、安全护栏与人机接力铁律（严禁绕过）
 

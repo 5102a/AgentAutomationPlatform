@@ -117,6 +117,7 @@ export async function connectStagehandNative(config) {
     waitForLoadState: async () => {},
     sendCDP: async () => ({}),
     evaluate: async (fn, args) => {
+      if (fn.name === 'controlInPage') return { seq: 0 };
       if (args?.step) return { status: 'missing' };
       if (typeof fn === 'string') {
         return { currentUrl, readyState: 'complete', hasMainContent: true };

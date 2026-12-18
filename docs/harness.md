@@ -31,7 +31,7 @@
 
 | Skill | 路径 | 职责 |
 | --- | --- | --- |
-| `mcp-and-benchmark` | [.agents/skills/mcp-and-benchmark/SKILL.md](../.agents/skills/mcp-and-benchmark/SKILL.md) | MCP 开发、热重载、无黑框隐藏链与 65+65 Benchmark |
+| `mcp-and-benchmark` | [.agents/skills/mcp-and-benchmark/SKILL.md](../.agents/skills/mcp-and-benchmark/SKILL.md) | MCP 开发、热重载、无黑框隐藏链与 浏览器和桌面 Benchmark |
 | `release-and-rollback` | [.agents/skills/release-and-rollback/SKILL.md](../.agents/skills/release-and-rollback/SKILL.md) | 统一打包、GitHub Releases 发版、本机热切与回滚 |
 
 ## 五、标准交付验收命令
