@@ -61,7 +61,7 @@ test('browser actions render the cursor alone without highlighting the target', 
     });
     assert.equal(highlighted, false);
     assert.deepEqual(elements.map(e => e.id), ['__browser_task_virtual_pointer']);
-    assert.equal(elements[0].style.transform, 'translate(96px,118px)');
+    assert.equal(elements[0].style.transform, 'translate(98px,118px)');
 });
 
 test('showBrowserAction remains self-contained when serialized via Function.toString into isolated runner', async () => {
@@ -72,19 +72,54 @@ test('showBrowserAction remains self-contained when serialized via Function.toSt
     assert.equal(elements.length, 1, 'preflight must never imply a click');
 });
 
-test('folded wing tracks the six action states without exposing key or input text', async () => {
+test('18px cursor draws one rounded triangle with its tip at the action point', async () => {
+    const { page, elements } = visualPage();
+    await moveVirtualCursor(page, { x: 10.25, y: 20.5 });
+    const [cursor] = elements;
+    assert.equal(cursor.style.transform, 'translate(8.25px,18.5px)');
+    const svg = cursor.querySelector('#__aap_ptr_svg');
+    assert.equal(svg.attrs.viewBox, '0 0 18 18');
+    assert.equal(svg.style.width, '18px');
+    assert.equal(svg.style.height, '18px');
+    assert.equal(svg.style.left, '0');
+    assert.equal(svg.style.top, '0');
+    assert.equal(svg.style.filter, undefined);
+    assert.equal(svg.style.overflow, 'visible');
+    const wing = svg.querySelector('#__aap_wing');
+    assert.equal(wing.style.transformOrigin, '2px 2px');
+    assert.equal(wing.children.length, 1);
+    assert.equal(wing.children[0].tag, 'path');
+    assert.deepEqual(wing.children[0].attrs, {
+        d: 'M1.86,3.12Q1.15,1.15 3.12,1.86L15.58,6.35Q17.76,7.14 15.62,8.05L10.92,10.05Q10.31,10.31 10.05,10.92L8.05,15.62Q7.14,17.76 6.35,15.58Z',
+        fill: '#111111', stroke: 'white', 'stroke-width': 2,
+        'stroke-linejoin': 'round', 'paint-order': 'stroke fill',
+    });
+    assert.equal(svg.querySelector('#__aap_ptr_badge').attrs.transform, 'translate(19 19) scale(.7)');
+});
+
+test('cursor tracks the six action states without exposing key or input text', async () => {
     const { page, elements, argsLog, timers, fire } = visualPage();
     const point = { x: 100, y: 120 };
     await moveVirtualCursor(page, point);
     const [cursor] = elements;
     assert.equal(cursor.attrs['data-state'], 'idle');
-    assert.equal(cursor.querySelector('#__aap_wing').children[0].attrs.d, 'M4 3.6 37.3 17.9 22.1 22.1 16.6 37.1Z');
+    const wing = cursor.querySelector('#__aap_wing');
+    const badge = cursor.querySelector('#__aap_ptr_badge');
+    const checkTransform = transform => {
+        assert.equal(cursor.style.transform, 'translate(98px,118px)');
+        assert.equal(wing.style.transformOrigin, '2px 2px');
+        assert.equal(wing.style.transform, transform);
+    };
     await moveVirtualCursor(page, { ...point, label: 'HOVER' });
     assert.equal(cursor.attrs['data-state'], 'hover');
+    checkTransform('rotate(9deg) scale(1.06)');
+    assert.equal(badge.style.display, 'none');
     await triggerVirtualCursorPress(page, point);
     assert.equal(cursor.attrs['data-state'], 'idle');
     fire('pointerdown');
     assert.equal(cursor.attrs['data-state'], 'press');
+    checkTransform('scale(.84)');
+    assert.equal(badge.style.display, 'none');
     assert.equal(elements[2].style.left, '84px');
     fire('pointerup');
     assert.equal(elements.length, 1);
@@ -92,6 +127,8 @@ test('folded wing tracks the six action states without exposing key or input tex
     fire('pointerdown');
     await moveVirtualCursor(page, { ...point, label: 'DRAGGING' });
     assert.equal(cursor.attrs['data-state'], 'drag');
+    checkTransform('rotate(-12deg)');
+    assert.equal(badge.style.display, 'inline');
     await updateActionHud(page, { op: 'fill', showCursor: true, text: 'private-input' });
     assert.equal(cursor.attrs['data-state'], 'type');
     await triggerVirtualCursorPress(page, { ...point, op: 'press', key: 'private-key' });
