@@ -732,6 +732,8 @@ async function checkTestInventory(root, report) {
   const files = new Set((await walk(root, name => testFile.test(name), [], true)).map(file => shownPath(root, file)));
   const manual = new Map([
     ['mcp/browser_task/test/browser-task.e2e.test.mjs', 'test:browser-mcp'],
+    ['mcp/browser_task/test/web-review.e2e.test.mjs', 'test:browser-mcp'],
+    ['mcp/browser_task/test/mobile-web.e2e.test.mjs', 'test:browser-mcp'],
     ['mcp/computer_use/test/computer-task.e2e.test.mjs', 'test:computer-mcp'],
     ['mcp/computer_use/test/video-recorder.test.mjs', 'test:computer-mcp'],
     ['mcp/computer_use/test/windows-helper.test.mjs', 'test:computer-mcp'],
