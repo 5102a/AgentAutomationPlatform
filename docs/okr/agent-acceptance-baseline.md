@@ -14,6 +14,17 @@
 - **Q3 目标阈值**：固定集 ≥ `max(0.80, 0.20 + 0.10) = 0.80 (80%)`，盲测 ≥ `0.75 (75%)`
 - **年末目标阈值**：固定集 ≥ `max(0.90, 0.20 + 0.15) = 0.90 (90%)`，盲测 ≥ `0.85 (85%)`
 
+## 结论派生与 fail-closed 声明
+
+本基线的**全部任务家族、首轮结果、复核结论与 5 项证据布尔值均由源快照按公开确定性规则派生**，脚本内不含任何按任务 ID 写死的结论表（历史版本的 `TASK_FAMILY_MAP` / `FROZEN_TASK_FACTS` 已整体删除）。规则集合以 `RULES` 导出（标签字典 + 正则），可被独立复算：
+
+- **家族派生**：任务代码取自 `links[].title` / `work[].title`（完整 `AAP-OKR-*` 优先，其次裸代码补前缀并按已知代码集合唯一前缀解析）；标题无代码时按标题中的被复核提交短哈希回溯引用同一提交的复核派单；无法唯一解析即 fail-closed。复核类按「任务代码 + 标题被复核提交哈希」分组，同一 base key 出现多个复核家族时追加短哈希后缀。
+- **首轮结果**：取家族最早 dispatch 的 `state` 映射；`state=completed` 但报告标题自述失败/中止/红线，或正文声明基线无效时判 `failed`（不采信 Orca 回填的后期成功报告）。
+- **重试 / 返工**：重试 = 家族内 `state ∈ {failed,stopped,timeout,timed_out}` 的 dispatch 数；返工 = 家族内可在 `work` 快照验证且标题非复核类的 `latest` 续作数（无法验证的续作按无返工证据处理）。
+- **复核结论**：候选来自「同任务代码且已完工的复核 dispatch 报告」与「事件评论中同时提及该任务代码、含复核标记且可抽取结论的语句」（语句级切分，复核 dispatch id 必须位于复核标记之后，排除 `->` 映射汇总句）；按时间取最早为 `reviewVerdict/reviewDispatchId`，按 dispatch id 去重后取下一个为 `followUpReviewDispatchId`；复核类任务需 meta-review，否则计 `not_independently_reviewed`。
+- **证据布尔值**：`modelReceiptConsistent` 取首轮自身报告与指向首轮 dispatch 的评论语句；`evidencePathOrHash` 的哈希正则排除 `worker_`/`task_`/`ctx_`/UUID 片段；无法验证的字段一律取保守值（未通过/缺证），并在 `derivationNotes` / `missingEvidenceNotes` 写明原因。
+- **fail-closed 校验**：`ok=true` 信封、`item.uid`/`lastEventId`、事件非空 + id 唯一 + 时间单调 + 末条 id 与 `nextCursor` 一致、link 形态（`^ctx_[0-9a-f]{12}$` / title / agent / settledAt）、`work.result.items` 非空且字段完整、事件引用的 dispatch 必须存在于源快照、每条 link 必须被事件或 `work`（自身或 `latest`）佐证且 `state`/`startedAt` 一致、至少一条 link 有事件覆盖。任何缺失/畸形/空/合成输入均非零退出、stdout 为空且不产出证据文件。
+
 ## 冻结输入来源（仓库外只读快照）
 
 - `C:\Users\lc5102a\.orca\bots\aap\okr-evidence\agent-acceptance-source-item34.json`（120,921 字节，SHA-256：`9ec7b147dfafb083dcd539c2ce506c7d03c9ac1ffe3523298fbfa7d58718dc7e`）
@@ -24,34 +35,34 @@
 ## 固定 20 任务纳入规则（可复现、禁按结果挑选）
 
 1. 排除仅处于 `working` 状态的在制派单：`ctx_2ab00fdd7e9e`（`AAP-OKR-PERF-60M-01`），剩余 **42 条已结算 links**。
-2. 按逻辑任务家族归并重试链、provider 失败熔断重试、同会话续作与复核返工 dispatch，每个任务锚定其**最早一次尝试的 `dispatchId`**（使用 `events` 中最早 `linked` 时间戳与 `link.startedAt` 的较小值，避免同会话多轮复用覆盖早期时间戳）。
+2. 按源快照派生的逻辑任务家族归并重试链、provider 失败熔断重试、同会话续作与复核返工 dispatch，每个任务锚定其**最早一次尝试的 `dispatchId`**（使用 `events` 中最早 `linked` 时间戳与 `link.startedAt` 的较小值，避免同会话多轮复用覆盖早期时间戳）。
 3. 纳入**全部已结算的非复核类逻辑任务**（共 **15 个**，涵盖执行/修复类 5、工具脚本类 6、设计/QA/审计/映射类 4）。
 4. 剩余 **5 个名额**按 `(firstStartedAt, firstDispatchId)` 升序从 **15 个独立复核类逻辑任务**中补齐至固定分母 `N = 20`，**绝不依据验收结果好坏挑选**。其余 10 个较晚的复核类任务（`ctx_8a293fa0427d` 起）因超出时间序配额排除。
 
 ## 固定 20 任务清单与分类依据
 
-| # | 任务 | 类别 | 首试 Dispatch | 首轮结果 | 独立复核结论 | 返工 | 重试 | A0 | 证据 | 主要依据 / 锚点 |
+| # | 任务 | 类别 | 首试 Dispatch | 首轮结果 | 独立复核结论 | 返工 | 重试 | A0 | 证据 | 主要依据 / 锚点（派生自源快照） |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| 1 | `AAP-OKR-DS-01` | 设计/QA/审计 | `ctx_1020263f2cc3` | `succeeded` | `conditional_pass` | 1 | 0 | 0 | 4/5 | `e263/e293/e411/e428/e443`；首轮 `78417b6` 有条件通过含 5 项整改，返工 `c6b99b8` |
-| 2 | `AAP-OKR-RECIPE-01` | 工具脚本 | `ctx_87015dd8b2cd` | `failed` | `conditional_pass` | 1 | 3 | 0 | 2/5 | `e269/e340/e352/e381/e790/e805/e806`；3 次 `providerResponseFailed` + 口径返工 `76ad5ab` |
-| 3 | `REV-DS-01` | 独立复核 | `ctx_32994ef9f7cc` | `failed` | `not_independently_reviewed` | 0 | 3 | 0 | 0/5 | `e294/e316/e360/e381`；Codex 复核 3 次 `providerResponseFailed` |
-| 4 | `AAP-OKR-PERF-01` | 工具脚本 | `ctx_8646cd365a82` | `failed` | `conditional_pass` | 1 | 3 | 0 | 2/5 | `e295/e329/e391/e444/e446/e812/e849/e859`；3 次失败熔断 + 口径返工 `46c1486` |
-| 5 | `REV-DS-QA-01-9660e52` | 独立复核 | `ctx_fe1231dd60ff` | `stopped` | `not_independently_reviewed` | 0 | 1 | 0 | 1/5 | `e383/e613/e620/e654`；`ctx_58d442a5094e` usage limit 停止后改派 Codex |
-| 6 | `AAP-OKR-DS-QA-01` | 设计/QA/审计 | `ctx_e3b9b7d264d0` | `stopped` | `passed` | 0 | 1 | 0 | 2/5 | `e450/e505/e515/e606/e654`；首试 usage limit / restartFailed 中断，续作 `9660e52` |
-| 7 | `AAP-OKR-BENCH-AUDIT-01` | 设计/QA/审计 | `ctx_27ec11694a13` | `succeeded` | `not_reviewed` | 0 | 0 | 0 | 3/5 | `e506/e606`；首试完工但无独立复核回执 |
-| 8 | `AAP-OKR-BENCH-GATE-01` | 执行/修复 | `ctx_eebbe0d2b344` | `succeeded` | `passed` | 0 | 0 | **1** | **5/5** | `e657/e868`；`6b8f668` 经 `ctx_8a293fa0427d` 无阻塞通过且 `admitted` 回执完整 |
-| 9 | `REV-RECIPE-01` | 独立复核 | `ctx_0c17b862e281` | `succeeded` | `not_independently_reviewed` | 0 | 0 | 0 | 3/5 | `e779/e790/e806`；复核任务无二次独立复核回执 |
-| 10 | `REV-PERF-01-40ee476` | 独立复核 | `ctx_e24e73dd67e7` | `succeeded` | `not_independently_reviewed` | 0 | 0 | 0 | 3/5 | `e789/e812`；复核任务无二次独立复核回执 |
-| 11 | `REV-PERF-01-46c1486` | 独立复核 | `ctx_a32b43b101a2` | `succeeded` | `not_independently_reviewed` | 0 | 0 | 0 | 4/5 | `e850/e859`；有 `admitted` 回执，但无二次独立复核回执 |
-| 12 | `AAP-OKR-PERF-120M-01` | 执行/修复 | `ctx_db7ed91b04ec` | `failed` | `not_reviewed` | 0 | 0 | 0 | 3/5 | `e860`；运行 77.27 分钟内存不足退出码 `1`，非有效基线 |
-| 13 | `AAP-OKR-PANEL-PERF-01` | 工具脚本 | `ctx_83793949ad13` | `succeeded` | `passed` | 0 | 0 | **1** | 4/5 | `3e55640` 经 `ctx_fa3bf874d52a` 通过；缺独立模型回执文件 |
-| 14 | `AAP-OKR-CI-BASELINE-01` | 工具脚本 | `ctx_f96ffa7ef8ea` | `succeeded` | `passed` | 0 | 0 | **1** | 4/5 | `b615bf2` 经 `ctx_d573cdcf0c50` 通过（非阻塞 `timed_out` 口径瑕疵）；缺模型回执 |
-| 15 | `AAP-OKR-RECIPE-LATENCY-01` | 工具脚本 | `ctx_9033ab2d389d` | `failed` | `passed` | 0 | 1 | 0 | 2/5 | 首试 `providerResponseFailed`；重试 `ctx_766c60ed535b` 交付 `bca7199` |
-| 16 | `AAP-OKR-LEDGER-TRACE-01` | 工具脚本 | `ctx_9d773adb4ed1` | `succeeded` | `passed` | 0 | 0 | **1** | 4/5 | `bc192ee` 经 `ctx_1ab87650dc1b` 通过；缺模型回执 |
-| 17 | `AAP-OKR-BENCH-DEPS-01` | 执行/修复 | `ctx_27a04f89ec5c` | `succeeded` | `rejected` | 1 | 0 | 0 | 4/5 | 首轮 `f261a66` 被 `ctx_e76b942b1074` 判定不通过（fail-closed 缺陷），返工 `5225c18` |
-| 18 | `AAP-OKR-PERF-CPU-FIX-01` | 执行/修复 | `ctx_c4449178b318` | `failed` | `passed` | 0 | 1 | 0 | 2/5 | 首试 `providerResponseFailed`；重试 `ctx_69b294ab5174` 交付 `e8122bf` |
-| 19 | `AAP-OKR-CU-MAP-01` | 设计/QA/审计 | `ctx_09b119bb4114` | `succeeded` | `rejected` | 1 | 0 | 0 | 4/5 | 首轮 `da7f324` 被 `ctx_8bc685af50c1` 判定不通过（硬编码 64），返工 `37869bb` |
-| 20 | `AAP-OKR-PERF-120M-02` | 执行/修复 | `ctx_2a9ce458cb3d` | `failed` | `not_reviewed` | 0 | 0 | 0 | 3/5 | `4716.188s` 内存红线中止，退出码 `124`，stdout JSON 为 0 字节 |
+| 1 | `AAP-OKR-DS-01` | 设计/QA/审计 | `ctx_1020263f2cc3` | `succeeded` | `conditional_pass` | 1 | 0 | 0 | 4/5 | 事件 `e411`（`ctx_fe1231dd60ff` 有条件通过）与 `e443`（`ctx_2f0096d5e795` 整改复核通过）；最早可见 dispatch 本身即整改派单 |
+| 2 | `AAP-OKR-RECIPE-01` | 工具脚本 | `ctx_87015dd8b2cd` | `failed` | `conditional_pass` | 1 | 3 | 0 | 2/5 | 事件 `e790`（`ctx_0c17b862e281` 通过但有非阻塞口径遗留）与 `e806`（`ctx_dc715cfccda1` 增量复核通过） |
+| 3 | `REV-DS-01` | 独立复核 | `ctx_32994ef9f7cc` | `failed` | `not_independently_reviewed` | 0 | 3 | 0 | 0/5 | 无 meta-review 锚点；3 次 Codex 复核尝试均失败且报告为通用失败模板 |
+| 4 | `AAP-OKR-PERF-01` | 工具脚本 | `ctx_8646cd365a82` | `failed` | `conditional_pass` | 1 | 3 | 0 | 2/5 | 复核派单报告 `ctx_e24e73dd67e7`（有条件通过）与 `ctx_a32b43b101a2`（46c1486 增量复核通过） |
+| 5 | `REV-DS-QA-01` | 独立复核 | `ctx_fe1231dd60ff` | `stopped` | `not_independently_reviewed` | 0 | 1 | 0 | 1/5 | 无 meta-review 锚点；续作 `ctx_58d442a5094e` 不在 work 快照，按无返工证据处理 |
+| 6 | `AAP-OKR-DS-QA-01` | 设计/QA/审计 | `ctx_e3b9b7d264d0` | `stopped` | `passed` | 0 | 1 | 0 | 2/5 | 复核派单报告 `ctx_3019204b4d65`（9660e52 独立只读复核通过） |
+| 7 | `AAP-OKR-BENCH-AUDIT-01` | 设计/QA/审计 | `ctx_27ec11694a13` | `succeeded` | `not_reviewed` | 0 | 0 | 0 | 3/5 | 源快照中无该任务的独立复核结论（fail-closed） |
+| 8 | `AAP-OKR-BENCH-GATE-01` | 执行/修复 | `ctx_eebbe0d2b344` | `succeeded` | `passed` | 0 | 0 | **1** | **5/5** | 复核派单报告 `ctx_8a293fa0427d`（6b8f668 只读复核通过）；`e868` 完工语句含 `回执 admitted` |
+| 9 | `REV-RECIPE-01` | 独立复核 | `ctx_0c17b862e281` | `succeeded` | `not_independently_reviewed` | 0 | 0 | 0 | 3/5 | 无 meta-review 锚点；复核类续作 `ctx_dc715cfccda1` 不计返工 |
+| 10 | `REV-PERF-01-40ee476` | 独立复核 | `ctx_e24e73dd67e7` | `succeeded` | `not_independently_reviewed` | 0 | 0 | 0 | 3/5 | 无 meta-review 锚点；自身报告结论为「有条件通过」 |
+| 11 | `REV-PERF-01-46c1486` | 独立复核 | `ctx_a32b43b101a2` | `succeeded` | `not_independently_reviewed` | 0 | 0 | 0 | 4/5 | 无 meta-review 锚点；`e859` 含 `回执 admitted` |
+| 12 | `AAP-OKR-PERF-120M-01` | 执行/修复 | `ctx_db7ed91b04ec` | `failed` | `not_reviewed` | 0 | 0 | 0 | 3/5 | 首轮报告标题自述「77 分钟失败，退出码 1（非有效基线）」→ `failed`；无复核锚点 |
+| 13 | `AAP-OKR-PANEL-PERF-01` | 工具脚本 | `ctx_83793949ad13` | `succeeded` | `passed` | 0 | 0 | **1** | 4/5 | 复核派单报告 `ctx_fa3bf874d52a`（3e55640 复核通过） |
+| 14 | `AAP-OKR-CI-BASELINE-01` | 工具脚本 | `ctx_f96ffa7ef8ea` | `succeeded` | `passed` | 0 | 0 | **1** | 4/5 | 复核派单报告 `ctx_d573cdcf0c50`（b615bf2 只读复核通过） |
+| 15 | `AAP-OKR-RECIPE-LATENCY-01` | 工具脚本 | `ctx_9033ab2d389d` | `failed` | `passed` | 0 | 1 | 0 | 2/5 | 复核派单报告 `ctx_ea3ee0e02ae6`（bca7199 只读复核通过） |
+| 16 | `AAP-OKR-LEDGER-TRACE-01` | 工具脚本 | `ctx_9d773adb4ed1` | `succeeded` | `passed` | 0 | 0 | **1** | 4/5 | 复核派单报告 `ctx_1ab87650dc1b`（bc192ee 独立复核通过） |
+| 17 | `AAP-OKR-BENCH-DEPS-01` | 执行/修复 | `ctx_27a04f89ec5c` | `succeeded` | `rejected` | 1 | 0 | 0 | 4/5 | 复核派单报告 `ctx_e76b942b1074`（f261a66 不通过）与 `ctx_2ef4e1c5e110`（5225c18 通过） |
+| 18 | `AAP-OKR-PERF-CPU-FIX-01` | 执行/修复 | `ctx_c4449178b318` | `failed` | `passed` | 0 | 1 | 0 | 2/5 | 复核派单报告 `ctx_297ae3b4cb55`（e8122bf 复核通过） |
+| 19 | `AAP-OKR-CU-MAP-01` | 设计/QA/审计 | `ctx_09b119bb4114` | `succeeded` | `rejected` | 1 | 0 | 0 | 4/5 | 复核派单报告 `ctx_8bc685af50c1`（da7f324 不通过）与 `ctx_8b0f5b114470`（37869bb 通过） |
+| 20 | `AAP-OKR-PERF-120M-02` | 执行/修复 | `ctx_2a9ce458cb3d` | `failed` | `not_reviewed` | 0 | 0 | 0 | 3/5 | 首轮报告标题自述「物理内存红线提前终止」→ `failed`；无复核锚点 |
 
 ### 敏感性参考（不替代正式 A0）
 
@@ -99,12 +110,16 @@
 node --check scripts/okr-agent-acceptance-baseline.mjs
 node scripts/okr-agent-acceptance-baseline.mjs --self-test
 node scripts/okr-agent-acceptance-baseline.mjs --json
-node scripts/okr-agent-acceptance-baseline.mjs --out C:\Users\lc5102a\.orca\bots\aap\okr-evidence\agent-acceptance-baseline.json
-node scripts/run-node-test.mjs tests/okr-agent-acceptance-baseline.test.ts
+node scripts/okr-agent-acceptance-baseline.mjs --json --out C:\Users\lc5102a\.orca\bots\aap\okr-evidence\agent-acceptance-baseline.json
+node --test tests/okr-agent-acceptance-baseline.test.ts
 node scripts/check-node.mjs
 node scripts/check-docs.mjs
 node scripts/check-harness.mjs
 ```
+
+产出证据（仓库外）：`agent-acceptance-baseline.json`，`schemaVersion: 2`，69,699 字节，SHA-256：`213fd1df591258ba4de37b19c729f32fa79ebbe6f7940d576aefff639834cb3a`（由提交 `111b9b5` 在干净工作区生成）。`schemaVersion 2` 相对 1 增加了 `derivationPolicy`、每任务的 `outcomeRule` / `derivationNotes` / `classificationReason` / `eventCoverage` 与 `sources` 哈希，指标口径与数值不变。
+
+负向回归（`tests/okr-agent-acceptance-baseline.test.ts`）：`events=[]`、`work.result.items=[]`、`links=[]`、合成未知 links、缺失文件、畸形 JSON 六类输入均断言 CLI 非零退出、stdout 为空、stderr 给出诊断且不产出证据文件。
 
 ## 统计局限与残余风险
 
@@ -112,3 +127,5 @@ node scripts/check-harness.mjs
 - `agent-acceptance-source-item34.json` 仅导出了前 50 条事件（`e247..e868`），`e869..e1307` 未导出，导致后段任务（索引 12–20）无法从该快照直接核验评论锚点与 `admitted` 模型回执。
 - 独立复核类任务在当前工作流中无二次复核（meta-review），严格口径将其计为 `not_independently_reviewed`，已通过敏感性参考显式说明影响范围。
 - `ctx_e3b9b7d264d0` 与 `ctx_fe1231dd60ff` 未出现在 `agent-acceptance-source-work.json` 中；`ctx_0e507e33f812` 未关联到 item 34。
+- 复核类任务 ID 由「任务代码 + 标题被复核提交哈希」派生：仅当同一 base key 存在多个复核家族时才追加短哈希后缀，因此 `REV-DS-QA-01` 不带 `-9660e52` 后缀（历史版本的命名不可由源快照唯一派生，按 `firstDispatchId` 对齐比较）；任务集合、顺序与全部指标与历史基线一致。
+- `AAP-OKR-BENCH-DEPS-01`、`AAP-OKR-CU-MAP-01`、`AAP-OKR-DS-01`、`AAP-OKR-BENCH-GATE-01`、`AAP-OKR-PERF-CPU-FIX-01` 在快照中最早可见的 dispatch 本身即整改/修复派单，原始首轮交付 dispatch 不在 `item34.links` 内；首轮结论按可见最早 dispatch 派生，并已在各任务 `derivationNotes` 标注。
