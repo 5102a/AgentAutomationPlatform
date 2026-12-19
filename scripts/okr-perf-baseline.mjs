@@ -1,0 +1,1419 @@
+#!/usr/bin/env node
+/**
+ * Offline, reproducible cold-start and idle-resource baseline for mcp/hub.mjs.
+ *
+ * Uses only Node built-in modules plus OS process inspection (PowerShell/CIM on
+ * Windows, /proc on Linux, ps on macOS). No model, browser, desktop, or network
+ * calls are made. State and temp directories are created outside the repository
+ * and removed before exit.
+ */
+import { spawn } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
+import { existsSync } from 'node:fs';
+import { mkdir, mkdtemp, readdir, readFile, rm, stat } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import readline from 'node:readline';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
+import { performance } from 'node:perf_hooks';
+
+const SCRIPT_VERSION = '1.0.0';
+const SCHEMA = 'aap.okr.perf-baseline';
+const SCHEMA_VERSION = 1;
+const REPO_ROOT = path.resolve(fileURLToPath(new URL('../', import.meta.url)));
+const DEFAULT_HUB_PATH = path.join(REPO_ROOT, 'mcp', 'hub.mjs');
+const HUB_SERVER_NAME = 'aap_exoskeleton';
+const MAX_CAPTURE_BYTES = 64 * 1024;
+
+function round(value, digits = 3) {
+  if (!Number.isFinite(value)) return null;
+  const factor = 10 ** digits;
+  return Math.round(value * factor) / factor;
+}
+
+function percentile(sorted, p) {
+  if (!sorted.length) return null;
+  if (sorted.length === 1) return sorted[0];
+  const position = (sorted.length - 1) * p;
+  const lower = Math.floor(position);
+  const upper = Math.ceil(position);
+  if (lower === upper) return sorted[lower];
+  return sorted[lower] + (sorted[upper] - sorted[lower]) * (position - lower);
+}
+
+function median(values) {
+  if (!values.length) return null;
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+}
+
+function isInside(parent, child) {
+  const rel = path.relative(parent, child);
+  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+}
+
+function usage() {
+  return `AAP OKR perf baseline (${SCHEMA}/v${SCHEMA_VERSION})
+
+Usage:
+  node scripts/okr-perf-baseline.mjs [options]
+
+Options:
+  --json                         Print only machine-readable JSON to stdout.
+  --runs <n>                     Cold-start samples (default: 15, minimum: 1).
+  --idle-seconds <seconds>       Idle sampling window (default: 60; 7200 for formal Q1; 0 skips idle).
+  --sample-interval-ms <ms>      Idle sample interval (default: 1000, minimum: 50).
+  --startup-timeout-ms <ms>      Per-run handshake timeout (default: 10000).
+  --shutdown-timeout-ms <ms>     Graceful stdin-close timeout (default: 5000).
+  --hub-path <path>              Hub entry to measure (default: mcp/hub.mjs).
+  --help, -h                     Show this help.
+
+Examples:
+  node scripts/okr-perf-baseline.mjs --json --runs 15 --idle-seconds 30
+  node scripts/okr-perf-baseline.mjs --json --runs 15 --idle-seconds 7200
+`;
+}
+
+function parsePositiveNumber(name, raw, { integer = false, min = 0 } = {}) {
+  const value = Number(raw);
+  if (!Number.isFinite(value) || value < min || (integer && !Number.isInteger(value))) {
+    throw new Error(`${name} must be ${integer ? 'an integer' : 'a number'} >= ${min}, got "${raw}"`);
+  }
+  return value;
+}
+
+function parseArgs(argv) {
+  const config = {
+    json: false,
+    help: false,
+    runs: 15,
+    idleSeconds: 60,
+    sampleIntervalMs: 1000,
+    startupTimeoutMs: 10000,
+    shutdownTimeoutMs: 5000,
+    hubPath: DEFAULT_HUB_PATH,
+  };
+  const valueFlags = new Set([
+    '--runs',
+    '--idle-seconds',
+    '--sample-interval-ms',
+    '--startup-timeout-ms',
+    '--shutdown-timeout-ms',
+    '--hub-path',
+  ]);
+  for (let index = 0; index < argv.length; index += 1) {
+    const arg = argv[index];
+    if (arg === '--help' || arg === '-h') {
+      config.help = true;
+      continue;
+    }
+    if (arg === '--json') {
+      config.json = true;
+      continue;
+    }
+    const eq = arg.indexOf('=');
+    const flag = eq >= 0 ? arg.slice(0, eq) : arg;
+    if (!valueFlags.has(flag)) throw new Error(`Unknown argument: ${arg}`);
+    let value = eq >= 0 ? arg.slice(eq + 1) : argv[++index];
+    if (value === undefined || value === '') throw new Error(`Missing value for ${flag}`);
+    if (flag === '--hub-path') {
+      config.hubPath = path.resolve(process.cwd(), value);
+      continue;
+    }
+    if (flag === '--runs') config.runs = parsePositiveNumber(flag, value, { integer: true, min: 1 });
+    if (flag === '--idle-seconds') config.idleSeconds = parsePositiveNumber(flag, value, { min: 0 });
+    if (flag === '--sample-interval-ms') config.sampleIntervalMs = parsePositiveNumber(flag, value, { integer: true, min: 50 });
+    if (flag === '--startup-timeout-ms') config.startupTimeoutMs = parsePositiveNumber(flag, value, { integer: true, min: 1 });
+    if (flag === '--shutdown-timeout-ms') config.shutdownTimeoutMs = parsePositiveNumber(flag, value, { integer: true, min: 100 });
+  }
+  return config;
+}
+
+function runCapture(command, args, { cwd, env, timeoutMs = 10000 } = {}) {
+  return new Promise(resolve => {
+    let stdout = '';
+    let stderr = '';
+    let settled = false;
+    let timer = null;
+    let child;
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      resolve(result);
+    };
+    try {
+      child = spawn(command, args, {
+        cwd,
+        env: env ?? process.env,
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+    } catch (error) {
+      finish({ stdout: '', stderr: '', exitCode: null, signal: null, error: String(error?.message || error) });
+      return;
+    }
+    child.stdout.on('data', chunk => {
+      if (stdout.length < MAX_CAPTURE_BYTES) stdout += chunk.toString('utf8');
+    });
+    child.stderr.on('data', chunk => {
+      if (stderr.length < MAX_CAPTURE_BYTES) stderr += chunk.toString('utf8');
+    });
+    child.on('error', error => {
+      finish({ stdout, stderr, exitCode: null, signal: null, error: String(error?.message || error) });
+    });
+    child.on('close', (code, signal) => {
+      finish({ stdout, stderr, exitCode: code, signal, error: null });
+    });
+    timer = setTimeout(() => {
+      try { child.kill('SIGKILL'); } catch { /* ignore */ }
+      finish({ stdout, stderr, exitCode: null, signal: null, error: `timeout after ${timeoutMs}ms` });
+    }, timeoutMs);
+  });
+}
+
+async function captureCommit(repoRoot) {
+  const env = { ...process.env, GIT_OPTIONAL_LOCKS: '0' };
+  const result = await runCapture('git', ['rev-parse', 'HEAD'], { cwd: repoRoot, env, timeoutMs: 10000 });
+  return {
+    command: 'GIT_OPTIONAL_LOCKS=0 git rev-parse HEAD',
+    environment: { GIT_OPTIONAL_LOCKS: '0' },
+    value: result.exitCode === 0 ? (result.stdout.trim() || null) : null,
+    exitCode: result.exitCode,
+    signal: result.signal,
+    stderr: result.stderr.trim() || null,
+    error: result.error,
+  };
+}
+
+function captureEnvironment() {
+  const cpus = os.cpus();
+  const logicalCpuCount = typeof os.availableParallelism === 'function'
+    ? os.availableParallelism()
+    : cpus.length;
+  return {
+    nodeVersion: process.version,
+    nodeVersions: {
+      node: process.versions.node,
+      v8: process.versions.v8,
+      sqlite: process.versions.sqlite ?? null,
+    },
+    platform: process.platform,
+    arch: process.arch,
+    os: {
+      type: os.type(),
+      release: os.release(),
+      version: os.version(),
+      machine: typeof os.machine === 'function' ? os.machine() : null,
+      cpuModel: cpus[0]?.model ?? null,
+      logicalCpuCount,
+      totalMemoryBytes: os.totalmem(),
+    },
+    gitCommit: null,
+  };
+}
+
+function displayPath(filePath, repoRoot) {
+  if (isInside(repoRoot, filePath)) return path.relative(repoRoot, filePath).split(path.sep).join('/');
+  return filePath;
+}
+
+function platformSamplingInfo() {
+  if (process.platform === 'win32') {
+    return {
+      method: 'persistent hidden PowerShell Win32_Process CIM snapshots',
+      cpuTimeSource: 'KernelModeTime + UserModeTime (100ns ticks, summed over measured process tree)',
+      rssSource: 'WorkingSetSize (bytes, summed over measured process tree)',
+      excludedProcessNames: ['conhost.exe', 'OpenConsole.exe'],
+      notes: 'Sampler runs outside the measured tree. Windows console hosts are excluded from RSS/CPU sums and processCount; CPU is cumulative kernel+user time; one core = 100%.',
+    };
+  }
+  if (process.platform === 'linux') {
+    return {
+      method: '/proc/<pid>/stat + /proc/<pid>/schedstat + /proc/<pid>/status',
+      cpuTimeSource: 'schedstat runtime ns (fallback: utime+stime at assumed 100 Hz)',
+      rssSource: 'VmRSS kB converted to bytes',
+      excludedProcessNames: [],
+      notes: 'Sampler runs in the parent process and is excluded from the measured tree. One core = 100%.',
+    };
+  }
+  if (process.platform === 'darwin') {
+    return {
+      method: '/bin/ps -axo pid=,ppid=,rss=,time=,command=',
+      cpuTimeSource: 'ps cumulative CPU time (rounded by ps)',
+      rssSource: 'ps RSS KiB converted to bytes',
+      excludedProcessNames: [],
+      notes: 'Sampler is a sibling process and excluded from the measured tree. One core = 100%.',
+    };
+  }
+  return {
+    method: 'unsupported',
+    cpuTimeSource: null,
+    rssSource: null,
+    excludedProcessNames: [],
+    notes: `Unsupported platform: ${process.platform}`,
+  };
+}
+
+async function terminateProcessTree(child) {
+  if (!child || child.exitCode !== null || child.signalCode !== null) return;
+  if (process.platform === 'win32' && Number.isInteger(child.pid)) {
+    const systemRoot = process.env.SystemRoot || 'C:\\Windows';
+    const taskkill = path.join(systemRoot, 'System32', 'taskkill.exe');
+    await runCapture(taskkill, ['/PID', String(child.pid), '/T', '/F'], { timeoutMs: 5000 });
+  }
+  try { child.kill('SIGKILL'); } catch { /* ignore */ }
+  await waitForChildClose(child, 3000);
+}
+
+function waitForChildClose(child, timeoutMs) {
+  return new Promise(resolve => {
+    if (!child || child.exitCode !== null || child.signalCode !== null) {
+      resolve({ code: child?.exitCode ?? null, signal: child?.signalCode ?? null, timedOut: false });
+      return;
+    }
+    let settled = false;
+    const finish = result => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      child.off('close', onClose);
+      resolve(result);
+    };
+    const onClose = (code, signal) => finish({ code, signal, timedOut: false });
+    const timer = setTimeout(() => finish({
+      code: child.exitCode,
+      signal: child.signalCode,
+      timedOut: true,
+    }), timeoutMs);
+    child.once('close', onClose);
+  });
+}
+
+async function shutdownHub(child, timeoutMs) {
+  if (!child) return { requested: false, cleanExit: false, exitCode: null, signal: null, timedOut: false, shutdownMs: null };
+  const startedAt = performance.now();
+  if (child.exitCode !== null || child.signalCode !== null) {
+    return {
+      requested: true,
+      cleanExit: child.exitCode === 0,
+      exitCode: child.exitCode,
+      signal: child.signalCode,
+      timedOut: false,
+      shutdownMs: round(performance.now() - startedAt),
+    };
+  }
+  const closePromise = waitForChildClose(child, timeoutMs);
+  try { child.stdin.end(); } catch { /* ignore */ }
+  let result = await closePromise;
+  if (result.timedOut) {
+    await terminateProcessTree(child);
+    result = await waitForChildClose(child, 1000);
+  }
+  return {
+    requested: true,
+    cleanExit: !result.timedOut && result.code === 0,
+    exitCode: result.code ?? child.exitCode,
+    signal: result.signal ?? child.signalCode,
+    timedOut: Boolean(result.timedOut),
+    shutdownMs: round(performance.now() - startedAt),
+  };
+}
+
+function isolatedChildEnv({ stateDir, tmpDir }) {
+  const env = {
+    ...process.env,
+    AAP_DATA_DIR: stateDir,
+    AAP_STATE_DB: path.join(stateDir, 'state', 'aap.db'),
+    AAP_UPDATE_HOME: path.join(stateDir, 'updates'),
+    AAP_UPDATE_STATE_FILE: path.join(stateDir, 'updates', 'state.json'),
+    AAP_BROWSER_TASK_CONFIG: path.join(stateDir, 'mcp', 'browser_task', 'local.json'),
+    AAP_COMPUTER_USE_CONFIG: path.join(stateDir, 'mcp', 'computer_use', 'local.json'),
+    TEMP: tmpDir,
+    TMP: tmpDir,
+    TMPDIR: tmpDir,
+  };
+  // Do not let a parent release override mask the checked-out repository version.
+  delete env.AAP_RELEASE;
+  delete env.AAP_RELEASE_SHA;
+  return env;
+}
+
+async function prepareIsolation(tempRoot, label) {
+  const root = path.join(tempRoot, label);
+  const stateDir = path.join(root, 'state');
+  const tmpDir = path.join(root, 'tmp');
+  await mkdir(stateDir, { recursive: true });
+  await mkdir(tmpDir, { recursive: true });
+  return {
+    label,
+    root,
+    stateDir,
+    tmpDir,
+    env: isolatedChildEnv({ stateDir, tmpDir }),
+  };
+}
+
+function hubCommandLineError(stderr, fallback) {
+  const text = String(stderr || '').trim();
+  if (!text) return fallback;
+  const lines = text.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+  return `${fallback}: ${lines.slice(-3).join(' | ').slice(0, 1200)}`;
+}
+
+async function startHubAndHandshake({ hubPath, repoRoot, env, token, startupTimeoutMs }) {
+  const startedAt = performance.now();
+  let child;
+  let rl;
+  let stderr = '';
+  try {
+    child = spawn(process.execPath, [hubPath, `--okr-perf-run=${token}`], {
+      cwd: repoRoot,
+      env,
+      windowsHide: true,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    child.on('error', () => { /* captured by request/exit handlers */ });
+    child.stdin.on('error', () => { /* avoid EPIPE crash after early exit */ });
+    child.stderr.on('data', chunk => {
+      if (stderr.length < 8192) stderr += chunk.toString('utf8');
+    });
+    rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
+    const pending = new Map();
+    rl.on('line', line => {
+      const trimmed = line.trim();
+      if (!trimmed) return;
+      let message;
+      try {
+        message = JSON.parse(trimmed);
+      } catch (error) {
+        for (const waiter of pending.values()) {
+          waiter.reject(new Error(`invalid JSON from hub stdout: ${trimmed.slice(0, 200)}`));
+        }
+        pending.clear();
+        return;
+      }
+      if (message?.id !== undefined && pending.has(message.id)) {
+        const waiter = pending.get(message.id);
+        if (message.error) {
+          waiter.reject(new Error(`JSON-RPC error ${message.error.code ?? 'unknown'}: ${message.error.message ?? 'unknown'}`));
+        } else {
+          waiter.resolve(message);
+        }
+      }
+    });
+
+    const request = (id, method, params, timeoutMs) => new Promise((resolve, reject) => {
+      let settled = false;
+      const finish = (fn, value) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        pending.delete(id);
+        child.off('exit', onExit);
+        child.off('error', onError);
+        fn(value);
+      };
+      const onExit = (code, signal) => finish(reject, new Error(hubCommandLineError(
+        stderr,
+        `hub exited before ${method} reply (code=${code}, signal=${signal})`,
+      )));
+      const onError = error => finish(reject, error);
+      const timer = setTimeout(() => {
+        const error = new Error(`timeout waiting for ${method} after ${timeoutMs}ms`);
+        error.code = 'AAP_PERF_TIMEOUT';
+        finish(reject, error);
+      }, Math.max(1, timeoutMs));
+      pending.set(id, {
+        resolve: value => finish(resolve, value),
+        reject: error => finish(reject, error),
+      });
+      child.once('exit', onExit);
+      child.once('error', onError);
+      try {
+        child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
+      } catch (error) {
+        finish(reject, error);
+      }
+    });
+
+    const initReply = await request(1, 'initialize', {
+      protocolVersion: '2024-11-05',
+      capabilities: {},
+      clientInfo: { name: 'aap-okr-perf-baseline', version: SCRIPT_VERSION },
+    }, startupTimeoutMs);
+    const initializeMs = round(performance.now() - startedAt);
+    if (initReply?.result?.serverInfo?.name !== HUB_SERVER_NAME) {
+      throw new Error(`unexpected initialize serverInfo: ${JSON.stringify(initReply?.result?.serverInfo ?? null)}`);
+    }
+    const protocolVersion = initReply.result.protocolVersion ?? null;
+    child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized', params: {} })}\n`);
+    const remainingMs = startupTimeoutMs - (performance.now() - startedAt);
+    if (remainingMs <= 0) {
+      const error = new Error(`timeout before tools/list after ${startupTimeoutMs}ms`);
+      error.code = 'AAP_PERF_TIMEOUT';
+      throw error;
+    }
+    const toolsReply = await request(2, 'tools/list', {}, remainingMs);
+    const coldStartMs = round(performance.now() - startedAt);
+    const tools = toolsReply?.result?.tools;
+    if (!Array.isArray(tools) || tools.length === 0) {
+      throw new Error('tools/list returned no tools');
+    }
+    rl.close();
+    child.stdout.resume();
+    return {
+      ok: true,
+      child,
+      startedAt,
+      initializeMs,
+      coldStartMs,
+      toolsCount: tools.length,
+      protocolVersion,
+      error: null,
+      timedOut: false,
+      stderr: stderr.trim() || null,
+    };
+  } catch (error) {
+    if (rl) rl.close();
+    if (child) await terminateProcessTree(child);
+    return {
+      ok: false,
+      child: null,
+      startedAt,
+      initializeMs: null,
+      coldStartMs: null,
+      toolsCount: null,
+      protocolVersion: null,
+      error: String(error?.message || error),
+      timedOut: error?.code === 'AAP_PERF_TIMEOUT' || /timeout/i.test(String(error?.message || error)),
+      exitCode: child?.exitCode ?? null,
+      signal: child?.signalCode ?? null,
+      stderr: stderr.trim() || null,
+    };
+  }
+}
+
+function buildWindowsSamplerScript() {
+  return `
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+while ($true) {
+  $line = [Console]::In.ReadLine()
+  if ($null -eq $line) { break }
+  if ($line -eq 'quit') { break }
+  try {
+    $req = $line | ConvertFrom-Json
+    if ($req.op -eq 'snapshot') {
+      $all = @(Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,Name,WorkingSetSize,KernelModeTime,UserModeTime)
+      $set = New-Object 'System.Collections.Generic.HashSet[int]'
+      [void]$set.Add([int]$req.rootPid)
+      $changed = $true
+      while ($changed) {
+        $changed = $false
+        foreach ($p in $all) {
+          $procId = [int]$p.ProcessId
+          $parentId = [int]$p.ParentProcessId
+          if ($set.Contains($parentId) -and -not $set.Contains($procId)) {
+            [void]$set.Add($procId)
+            $changed = $true
+          }
+        }
+      }
+      [int64]$rss = 0
+      [double]$cpu = 0
+      $pids = New-Object 'System.Collections.Generic.List[int]'
+      [int]$excludedCount = 0
+      $excludedNames = @('conhost.exe', 'OpenConsole.exe')
+      foreach ($p in $all) {
+        if ($set.Contains([int]$p.ProcessId)) {
+          if ($excludedNames -contains [string]$p.Name) {
+            $excludedCount++
+            continue
+          }
+          $rss += [int64]$p.WorkingSetSize
+          $cpu += ([double]$p.KernelModeTime + [double]$p.UserModeTime) / 10000.0
+          $pids.Add([int]$p.ProcessId)
+        }
+      }
+      $treePids = @($set | Sort-Object)
+      $resp = [ordered]@{ ok = $true; rssBytes = $rss; cpuTimeMs = $cpu; processCount = $pids.Count; pids = @($pids.ToArray()); treePids = @($treePids); excludedProcessCount = $excludedCount }
+    } elseif ($req.op -eq 'findToken') {
+      $all = @(Get-CimInstance Win32_Process | Select-Object ProcessId,Name,CommandLine)
+      $token = [string]$req.token
+      $matches = New-Object 'System.Collections.Generic.List[object]'
+      foreach ($p in $all) {
+        if ($p.CommandLine -and ([string]$p.CommandLine).Contains($token)) {
+          $matches.Add([ordered]@{ pid = [int]$p.ProcessId; name = [string]$p.Name; commandLine = [string]$p.CommandLine })
+        }
+      }
+      $resp = [ordered]@{ ok = $true; processes = @($matches.ToArray()) }
+    } else {
+      $resp = [ordered]@{ ok = $false; error = 'unknown op' }
+    }
+  } catch {
+    $resp = [ordered]@{ ok = $false; error = [string]$_.Exception.Message }
+  }
+  [Console]::Out.WriteLine(($resp | ConvertTo-Json -Depth 6 -Compress))
+  [Console]::Out.Flush()
+}
+`;
+}
+
+class LineRpcSampler {
+  constructor(child, platform) {
+    this.child = child;
+    this.platform = platform;
+    this.pending = null;
+    this.closed = false;
+    this.stderr = '';
+    this.rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
+    this.rl.on('line', line => {
+      if (!this.pending) return;
+      const waiter = this.pending;
+      this.pending = null;
+      clearTimeout(waiter.timer);
+      try {
+        waiter.resolve(JSON.parse(line));
+      } catch (error) {
+        waiter.reject(new Error(`invalid sampler output: ${line.slice(0, 200)}`));
+      }
+    });
+    child.stderr.on('data', chunk => {
+      if (this.stderr.length < 8192) this.stderr += chunk.toString('utf8');
+    });
+    child.on('error', error => this.failPending(error));
+    child.on('exit', (code, signal) => {
+      this.closed = true;
+      this.failPending(new Error(`sampler exited (code=${code}, signal=${signal}) ${this.stderr.trim().slice(0, 500)}`));
+    });
+  }
+
+  failPending(error) {
+    if (!this.pending) return;
+    const waiter = this.pending;
+    this.pending = null;
+    clearTimeout(waiter.timer);
+    waiter.reject(error);
+  }
+
+  request(payload, timeoutMs = 15000) {
+    if (this.closed) return Promise.reject(new Error('sampler is closed'));
+    if (this.pending) return Promise.reject(new Error('sampler request already pending'));
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        if (this.pending?.timer === timer) this.pending = null;
+        reject(new Error(`sampler timeout after ${timeoutMs}ms`));
+      }, timeoutMs);
+      this.pending = { resolve, reject, timer };
+      try {
+        this.child.stdin.write(`${JSON.stringify(payload)}\n`);
+      } catch (error) {
+        clearTimeout(timer);
+        this.pending = null;
+        reject(error);
+      }
+    });
+  }
+
+  async snapshot(rootPid) {
+    const response = await this.request({ op: 'snapshot', rootPid });
+    if (!response?.ok) throw new Error(response?.error || 'sampler snapshot failed');
+    const pids = Array.isArray(response.pids) ? response.pids.map(Number) : [];
+    return {
+      rssBytes: Number(response.rssBytes) || 0,
+      cpuTimeMs: Number(response.cpuTimeMs) || 0,
+      processCount: Number(response.processCount) || 0,
+      pids,
+      treePids: Array.isArray(response.treePids) ? response.treePids.map(Number) : pids,
+      excludedProcessCount: Number(response.excludedProcessCount) || 0,
+    };
+  }
+
+  async findToken(token) {
+    const response = await this.request({ op: 'findToken', token });
+    if (!response?.ok) throw new Error(response?.error || 'sampler token scan failed');
+    return Array.isArray(response.processes) ? response.processes : [];
+  }
+
+  async close() {
+    if (this.closed) return;
+    try { this.child.stdin.write('quit\n'); } catch { /* ignore */ }
+    try { this.child.stdin.end(); } catch { /* ignore */ }
+    const result = await waitForChildClose(this.child, 1000);
+    if (result.timedOut) await terminateProcessTree(this.child);
+    this.rl.close();
+    this.closed = true;
+  }
+}
+
+async function createWindowsSampler() {
+  const script = buildWindowsSamplerScript();
+  const encoded = Buffer.from(script, 'utf16le').toString('base64');
+  const systemRoot = process.env.SystemRoot || 'C:\\Windows';
+  const candidates = [
+    path.join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
+    'powershell.exe',
+    'pwsh.exe',
+  ];
+  let lastError = null;
+  for (const executable of candidates) {
+    if (path.isAbsolute(executable) && !existsSync(executable)) continue;
+    try {
+      const child = spawn(executable, [
+        '-NoLogo',
+        '-NoProfile',
+        '-NonInteractive',
+        '-WindowStyle', 'Hidden',
+        '-EncodedCommand', encoded,
+      ], {
+        windowsHide: true,
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+      child.on('error', () => { /* handled by spawn wait */ });
+      child.stdin.on('error', () => { /* avoid EPIPE crash */ });
+      await new Promise((resolve, reject) => {
+        const onSpawn = () => { child.off('error', onError); resolve(); };
+        const onError = error => { child.off('spawn', onSpawn); reject(error); };
+        child.once('spawn', onSpawn);
+        child.once('error', onError);
+      });
+      return new LineRpcSampler(child, 'win32');
+    } catch (error) {
+      lastError = error;
+    }
+  }
+  throw new Error(`unable to start Windows process sampler: ${lastError?.message || lastError}`);
+}
+
+function parseLinuxProcStat(text) {
+  const closeParen = text.lastIndexOf(')');
+  if (closeParen < 0) return null;
+  const rest = text.slice(closeParen + 2).trim().split(/\s+/);
+  if (rest.length < 13) return null;
+  return {
+    state: rest[0],
+    ppid: Number(rest[1]),
+    utime: Number(rest[11]),
+    stime: Number(rest[12]),
+  };
+}
+
+function selectTreePids(processes, rootPid) {
+  const set = new Set([Number(rootPid)]);
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const proc of processes) {
+      if (set.has(proc.ppid) && !set.has(proc.pid)) {
+        set.add(proc.pid);
+        changed = true;
+      }
+    }
+  }
+  return set;
+}
+
+async function snapshotLinux(rootPid) {
+  const entries = await readdir('/proc', { withFileTypes: true }).catch(() => []);
+  const pids = entries.filter(entry => entry.isDirectory() && /^\d+$/.test(entry.name)).map(entry => Number(entry.name));
+  const statResults = await Promise.all(pids.map(async pid => {
+    try {
+      const parsed = parseLinuxProcStat(await readFile(`/proc/${pid}/stat`, 'utf8'));
+      return parsed ? { pid, ...parsed } : null;
+    } catch {
+      return null;
+    }
+  }));
+  const processes = statResults.filter(Boolean);
+  const tree = selectTreePids(processes, rootPid);
+  const treePids = [...tree];
+  const details = await Promise.all(treePids.map(async pid => {
+    let rssBytes = 0;
+    let cpuTimeMs = null;
+    try {
+      const status = await readFile(`/proc/${pid}/status`, 'utf8');
+      const match = /^VmRSS:\s+(\d+)\s+kB/m.exec(status);
+      if (match) rssBytes = Number(match[1]) * 1024;
+    } catch { /* process may exit */ }
+    try {
+      const sched = await readFile(`/proc/${pid}/schedstat`, 'utf8');
+      const runtimeNs = Number(sched.trim().split(/\s+/)[0]);
+      if (Number.isFinite(runtimeNs)) cpuTimeMs = runtimeNs / 1e6;
+    } catch { /* fallback below */ }
+    if (cpuTimeMs === null) {
+      const proc = processes.find(item => item.pid === pid);
+      if (proc) cpuTimeMs = (proc.utime + proc.stime) * 10; // Linux USER_HZ assumption: 100 ticks/s
+    }
+    return { pid, rssBytes, cpuTimeMs: cpuTimeMs ?? 0 };
+  }));
+  return {
+    rssBytes: details.reduce((sum, item) => sum + item.rssBytes, 0),
+    cpuTimeMs: details.reduce((sum, item) => sum + item.cpuTimeMs, 0),
+    processCount: details.length,
+    pids: details.map(item => item.pid),
+    treePids: details.map(item => item.pid),
+    excludedProcessCount: 0,
+  };
+}
+
+async function findTokenLinux(token) {
+  const entries = await readdir('/proc', { withFileTypes: true }).catch(() => []);
+  const pids = entries.filter(entry => entry.isDirectory() && /^\d+$/.test(entry.name)).map(entry => Number(entry.name));
+  const needle = Buffer.from(token);
+  const matches = await Promise.all(pids.map(async pid => {
+    try {
+      const raw = await readFile(`/proc/${pid}/cmdline`);
+      if (!raw.includes(needle)) return null;
+      let name = '';
+      try { name = (await readFile(`/proc/${pid}/comm`, 'utf8')).trim(); } catch { /* ignore */ }
+      return { pid, name, commandLine: raw.toString('utf8').replace(/\0/g, ' ').trim() };
+    } catch {
+      return null;
+    }
+  }));
+  return matches.filter(Boolean);
+}
+
+function parsePsTime(value) {
+  let days = 0;
+  let rest = value;
+  if (rest.includes('-')) {
+    const parts = rest.split('-', 2);
+    days = Number(parts[0]) || 0;
+    rest = parts[1];
+  }
+  const pieces = rest.split(':').map(Number);
+  let seconds = 0;
+  for (const piece of pieces) seconds = seconds * 60 + (Number.isFinite(piece) ? piece : 0);
+  return (days * 86400 + seconds) * 1000;
+}
+
+async function readPsTable() {
+  const result = await runCapture('/bin/ps', ['-axo', 'pid=,ppid=,rss=,time=,command='], { timeoutMs: 5000 });
+  if (result.exitCode !== 0) throw new Error(`ps failed: ${result.error || result.stderr.trim()}`);
+  return result.stdout.split(/\r?\n/).map(line => {
+    const match = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(.*)$/.exec(line);
+    if (!match) return null;
+    return {
+      pid: Number(match[1]),
+      ppid: Number(match[2]),
+      rssBytes: Number(match[3]) * 1024,
+      cpuTimeMs: parsePsTime(match[4]),
+      commandLine: match[5] || '',
+    };
+  }).filter(Boolean);
+}
+
+async function snapshotDarwin(rootPid) {
+  const processes = await readPsTable();
+  const tree = selectTreePids(processes, rootPid);
+  const details = processes.filter(proc => tree.has(proc.pid));
+  return {
+    rssBytes: details.reduce((sum, item) => sum + item.rssBytes, 0),
+    cpuTimeMs: details.reduce((sum, item) => sum + item.cpuTimeMs, 0),
+    processCount: details.length,
+    pids: details.map(item => item.pid),
+    treePids: details.map(item => item.pid),
+    excludedProcessCount: 0,
+  };
+}
+
+async function findTokenDarwin(token) {
+  const processes = await readPsTable();
+  return processes
+    .filter(proc => proc.commandLine.includes(token))
+    .map(proc => ({ pid: proc.pid, name: null, commandLine: proc.commandLine }));
+}
+
+async function createProcessSampler() {
+  if (process.platform === 'win32') return createWindowsSampler();
+  if (process.platform === 'linux') {
+    return {
+      snapshot: snapshotLinux,
+      findToken: findTokenLinux,
+      close: async () => {},
+    };
+  }
+  if (process.platform === 'darwin') {
+    return {
+      snapshot: snapshotDarwin,
+      findToken: findTokenDarwin,
+      close: async () => {},
+    };
+  }
+  throw new Error(`unsupported platform for process sampling: ${process.platform}`);
+}
+
+async function runColdStarts({ config, repoRoot, tempRoot, rootToken }) {
+  const samples = [];
+  let shutdownFailures = 0;
+  for (let run = 1; run <= config.runs; run += 1) {
+    const label = `cold-${String(run).padStart(3, '0')}`;
+    const isolation = await prepareIsolation(tempRoot, label);
+    const session = await startHubAndHandshake({
+      hubPath: config.hubPath,
+      repoRoot,
+      env: isolation.env,
+      token: rootToken,
+      startupTimeoutMs: config.startupTimeoutMs,
+    });
+    if (!session.ok) {
+      samples.push({
+        run,
+        ok: false,
+        coldStartMs: null,
+        initializeMs: null,
+        toolsCount: null,
+        protocolVersion: null,
+        elapsedMs: round(performance.now() - session.startedAt),
+        timedOut: session.timedOut,
+        exitCode: session.exitCode ?? null,
+        signal: session.signal ?? null,
+        shutdownClean: null,
+        error: session.error,
+      });
+      continue;
+    }
+    const shutdown = await shutdownHub(session.child, config.shutdownTimeoutMs);
+    if (!shutdown.cleanExit) shutdownFailures += 1;
+    samples.push({
+      run,
+      ok: true,
+      coldStartMs: session.coldStartMs,
+      initializeMs: session.initializeMs,
+      toolsCount: session.toolsCount,
+      protocolVersion: session.protocolVersion,
+      elapsedMs: session.coldStartMs,
+      timedOut: false,
+      exitCode: shutdown.exitCode,
+      signal: shutdown.signal,
+      shutdownClean: shutdown.cleanExit,
+      shutdownMs: shutdown.shutdownMs,
+      error: shutdown.cleanExit ? null : `shutdown failed (exitCode=${shutdown.exitCode}, signal=${shutdown.signal}, timedOut=${shutdown.timedOut})`,
+    });
+  }
+  const successful = samples.filter(sample => sample.ok);
+  const sorted = successful.map(sample => sample.coldStartMs).sort((a, b) => a - b);
+  const mean = sorted.length ? sorted.reduce((sum, value) => sum + value, 0) / sorted.length : null;
+  return {
+    metric: 'spawn-to-tools/list-response-ms (includes initialize + notifications/initialized + tools/list)',
+    denominator: config.runs,
+    runs: config.runs,
+    succeeded: successful.length,
+    failed: config.runs - successful.length,
+    shutdownFailures,
+    percentileMethod: 'linear-interpolation-r7',
+    percentileSampleCount: sorted.length,
+    minMs: sorted.length ? sorted[0] : null,
+    p50Ms: round(percentile(sorted, 0.50)),
+    p95Ms: round(percentile(sorted, 0.95)),
+    maxMs: sorted.length ? sorted[sorted.length - 1] : null,
+    meanMs: round(mean),
+    warmupRuns: 0,
+    cachePolicy: 'os-default-no-explicit-warmup',
+    samples,
+  };
+}
+
+function createIdleBase(config) {
+  return {
+    sampled: false,
+    skipped: config.idleSeconds === 0,
+    durationSeconds: config.idleSeconds,
+    actualSamplingDurationMs: 0,
+    sampleCount: 0,
+    sampleIntervalMs: config.sampleIntervalMs,
+    sampling: platformSamplingInfo(),
+    rss: { peakBytes: null, steadyBytes: null, steadyMethod: 'median-of-second-half-samples', minBytes: null, medianBytes: null, maxBytes: null },
+    cpu: {
+      timeDeltaMs: null,
+      elapsedMs: null,
+      percentSingleCore: null,
+      percentOfSystem: null,
+      logicalCpuCount: null,
+      definition: 'single-core = cpuTimeDelta / elapsed * 100; system = single-core / logicalCpuCount',
+      note: null,
+    },
+    tree: {
+      processCountMin: null,
+      processCountMax: null,
+      stableProcessCount: null,
+      excludedProcessCountMin: null,
+      excludedProcessCountMax: null,
+    },
+    samples: [],
+    handshake: null,
+    shutdown: null,
+    residual: null,
+    error: null,
+  };
+}
+
+async function runIdle({
+  config,
+  repoRoot,
+  tempRoot,
+  rootToken,
+  sampler,
+  logicalCpuCount,
+}) {
+  if (config.idleSeconds === 0) {
+    return {
+      ...createIdleBase(config),
+      reason: 'idle-seconds=0',
+    };
+  }
+  const isolation = await prepareIsolation(tempRoot, 'idle');
+  const session = await startHubAndHandshake({
+    hubPath: config.hubPath,
+    repoRoot,
+    env: isolation.env,
+    token: rootToken,
+    startupTimeoutMs: config.startupTimeoutMs,
+  });
+  if (!session.ok) {
+    return {
+      ...createIdleBase(config),
+      handshake: {
+        ok: false,
+        coldStartMs: null,
+        initializeMs: null,
+        toolsCount: null,
+        protocolVersion: null,
+        timedOut: session.timedOut,
+        error: session.error,
+      },
+      error: session.error,
+    };
+  }
+  const samples = [];
+  const startedAt = performance.now();
+  let loopError = null;
+  try {
+    while (true) {
+      const snapshotStartedAt = performance.now();
+      const snapshot = await sampler.snapshot(session.child.pid);
+      const elapsedMs = performance.now() - startedAt;
+      samples.push({
+        elapsedMs: round(elapsedMs),
+        rssBytes: snapshot.rssBytes,
+        cpuTimeMs: round(snapshot.cpuTimeMs),
+        processCount: snapshot.processCount,
+        pids: snapshot.pids,
+        treePids: snapshot.treePids ?? snapshot.pids,
+        excludedProcessCount: snapshot.excludedProcessCount ?? 0,
+      });
+      if (elapsedMs >= config.idleSeconds * 1000) break;
+      const waitMs = Math.min(
+        config.sampleIntervalMs - (performance.now() - snapshotStartedAt),
+        config.idleSeconds * 1000 - elapsedMs,
+      );
+      if (waitMs > 0) await sleep(waitMs);
+    }
+  } catch (error) {
+    loopError = String(error?.message || error);
+  }
+  const shutdown = await shutdownHub(session.child, config.shutdownTimeoutMs);
+  const rssValues = samples.map(sample => sample.rssBytes);
+  const steadyStart = Math.floor(samples.length / 2);
+  const steadyValues = samples.slice(steadyStart).map(sample => sample.rssBytes);
+  const first = samples[0] ?? null;
+  const last = samples[samples.length - 1] ?? null;
+  let cpuTimeDeltaMs = null;
+  let cpuElapsedMs = null;
+  let singleCorePercent = null;
+  let systemPercent = null;
+  let cpuNote = null;
+  if (first && last && last.elapsedMs > first.elapsedMs) {
+    cpuElapsedMs = last.elapsedMs - first.elapsedMs;
+    cpuTimeDeltaMs = last.cpuTimeMs - first.cpuTimeMs;
+    if (cpuTimeDeltaMs < 0) {
+      cpuNote = 'cumulative CPU time decreased across samples; CPU percent reported as null';
+      cpuTimeDeltaMs = null;
+    } else {
+      singleCorePercent = (cpuTimeDeltaMs / cpuElapsedMs) * 100;
+      systemPercent = singleCorePercent / logicalCpuCount;
+    }
+  } else {
+    cpuNote = 'at least two samples over positive elapsed time are required for CPU percent';
+  }
+  const processCounts = samples.map(sample => sample.processCount);
+  const treeProcessCountMin = processCounts.length ? Math.min(...processCounts) : null;
+  const treeProcessCountMax = processCounts.length ? Math.max(...processCounts) : null;
+  const excludedProcessCounts = samples.map(sample => sample.excludedProcessCount);
+  const excludedProcessCountMin = excludedProcessCounts.length ? Math.min(...excludedProcessCounts) : null;
+  const excludedProcessCountMax = excludedProcessCounts.length ? Math.max(...excludedProcessCounts) : null;
+  const error = loopError || (shutdown.cleanExit ? null : `idle hub shutdown failed (exitCode=${shutdown.exitCode}, signal=${shutdown.signal}, timedOut=${shutdown.timedOut})`);
+  return {
+    sampled: samples.length > 0,
+    skipped: false,
+    durationSeconds: config.idleSeconds,
+    actualSamplingDurationMs: round(last?.elapsedMs ?? 0),
+    sampleCount: samples.length,
+    sampleIntervalMs: config.sampleIntervalMs,
+    sampling: platformSamplingInfo(),
+    handshake: {
+      ok: true,
+      coldStartMs: session.coldStartMs,
+      initializeMs: session.initializeMs,
+      toolsCount: session.toolsCount,
+      protocolVersion: session.protocolVersion,
+      timedOut: false,
+      error: null,
+    },
+    rss: {
+      peakBytes: rssValues.length ? Math.max(...rssValues) : null,
+      steadyBytes: round(median(steadyValues), 0),
+      steadyMethod: 'median-of-second-half-samples',
+      minBytes: rssValues.length ? Math.min(...rssValues) : null,
+      medianBytes: round(median(rssValues), 0),
+      maxBytes: rssValues.length ? Math.max(...rssValues) : null,
+    },
+    cpu: {
+      timeDeltaMs: round(cpuTimeDeltaMs),
+      elapsedMs: round(cpuElapsedMs),
+      percentSingleCore: round(singleCorePercent),
+      percentOfSystem: round(systemPercent),
+      logicalCpuCount,
+      definition: 'single-core = cpuTimeDelta / elapsed * 100; system = single-core / logicalCpuCount',
+      note: cpuNote,
+    },
+    tree: {
+      processCountMin: treeProcessCountMin,
+      processCountMax: treeProcessCountMax,
+      stableProcessCount: treeProcessCountMin !== null && treeProcessCountMin === treeProcessCountMax,
+      excludedProcessCountMin,
+      excludedProcessCountMax,
+    },
+    samples,
+    shutdown,
+    residual: null,
+    error,
+  };
+}
+
+async function listLeaseFiles(root) {
+  const found = [];
+  async function walk(dir) {
+    let entries;
+    try {
+      entries = await readdir(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        await walk(full);
+      } else if (entry.isFile() && /\.lease\.json$/i.test(entry.name)) {
+        found.push(path.relative(root, full).split(path.sep).join('/'));
+      }
+    }
+  }
+  await walk(root);
+  found.sort();
+  return found;
+}
+
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error?.code === 'EPERM';
+  }
+}
+
+async function inspectResidual({ tempRoot, rootToken, sampler, lastIdlePids }) {
+  const result = {
+    checkedAt: new Date().toISOString(),
+    processCount: 0,
+    processes: [],
+    alivePidsFromLastIdleSnapshot: [],
+    leaseFilesRemaining: 0,
+    leaseFiles: [],
+    error: null,
+  };
+  try {
+    await sleep(100);
+    const processes = await sampler.findToken(rootToken);
+    result.processes = processes.map(item => ({
+      pid: item.pid ?? null,
+      name: item.name ?? null,
+      commandLine: item.commandLine ? String(item.commandLine).slice(0, 500) : null,
+    }));
+    result.processCount = result.processes.length;
+    result.alivePidsFromLastIdleSnapshot = [...new Set(lastIdlePids)].filter(isPidAlive);
+    result.leaseFiles = await listLeaseFiles(tempRoot);
+    result.leaseFilesRemaining = result.leaseFiles.length;
+  } catch (error) {
+    result.error = String(error?.message || error);
+  }
+  return result;
+}
+
+async function cleanupTempRoot(tempRoot) {
+  const result = {
+    attempted: false,
+    tempRoot,
+    removed: false,
+    remaining: true,
+    error: null,
+  };
+  if (!tempRoot) {
+    result.remaining = false;
+    return result;
+  }
+  result.attempted = true;
+  try {
+    await rm(tempRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    let exists = true;
+    try { await stat(tempRoot); } catch { exists = false; }
+    if (exists) {
+      await sleep(200);
+      await rm(tempRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+      try { await stat(tempRoot); } catch { exists = false; }
+    }
+    result.remaining = exists;
+    result.removed = !exists;
+  } catch (error) {
+    result.error = String(error?.message || error);
+    try {
+      await stat(tempRoot);
+      result.remaining = true;
+    } catch {
+      result.remaining = false;
+      result.removed = true;
+    }
+  }
+  return result;
+}
+
+function computeExitCode(result) {
+  if (result.fatalError) return 1;
+  if ((result.coldStart?.failed ?? 0) > 0) return 1;
+  if ((result.coldStart?.shutdownFailures ?? 0) > 0) return 1;
+  if (result.idle?.error) return 1;
+  if (result.idle?.shutdown && !result.idle.shutdown.cleanExit) return 1;
+  if (result.residual?.error) return 1;
+  if ((result.residual?.processCount ?? 0) > 0) return 1;
+  if ((result.residual?.alivePidsFromLastIdleSnapshot?.length ?? 0) > 0) return 1;
+  if ((result.residual?.leaseFilesRemaining ?? 0) > 0) return 1;
+  if (result.cleanup?.attempted && (!result.cleanup.removed || result.cleanup.remaining)) return 1;
+  return 0;
+}
+
+function formatMiB(bytes) {
+  if (!Number.isFinite(bytes)) return 'n/a';
+  return `${round(bytes / (1024 * 1024), 2)} MiB`;
+}
+
+function printHuman(result) {
+  const commit = result.target?.gitCommit?.value || 'unknown';
+  const cold = result.coldStart ?? {};
+  const idle = result.idle ?? {};
+  const rss = idle.rss ?? {};
+  const cpu = idle.cpu ?? {};
+  const residual = result.residual ?? {};
+  const lines = [
+    `AAP OKR perf baseline (${result.schema}/v${result.schemaVersion})`,
+    `Collected: ${result.collectedAt}`,
+    `Commit: ${commit} (git rev-parse exit=${result.target?.gitCommit?.exitCode ?? 'n/a'})`,
+    `Environment: Node ${result.target?.nodeVersion} on ${result.target?.platform}/${result.target?.arch}, ${result.target?.os?.logicalCpuCount ?? 'n/a'} logical CPUs`,
+    `Cold start: ${cold.succeeded ?? 0}/${cold.denominator ?? 0} succeeded, p50=${cold.p50Ms ?? 'n/a'}ms, p95=${cold.p95Ms ?? 'n/a'}ms, max=${cold.maxMs ?? 'n/a'}ms`,
+  ];
+  if (idle.skipped) {
+    lines.push('Idle: skipped (idle-seconds=0)');
+  } else {
+    const cpuSingle = Number.isFinite(cpu.percentSingleCore) ? `${cpu.percentSingleCore}%` : 'n/a';
+    const cpuSystem = Number.isFinite(cpu.percentOfSystem) ? `${cpu.percentOfSystem}%` : 'n/a';
+    lines.push(
+      `Idle: ${idle.durationSeconds ?? 'n/a'}s, samples=${idle.sampleCount ?? 0}, peak RSS=${formatMiB(rss.peakBytes)}, steady RSS=${formatMiB(rss.steadyBytes)}, measured processes=${idle.tree?.processCountMin ?? 'n/a'}-${idle.tree?.processCountMax ?? 'n/a'}, excluded console hosts=${idle.tree?.excludedProcessCountMin ?? 'n/a'}-${idle.tree?.excludedProcessCountMax ?? 'n/a'}`,
+      `Idle CPU: ${cpuSingle} of one core, ${cpuSystem} of system (${cpu.logicalCpuCount ?? 'n/a'} logical CPUs)`,
+    );
+  }
+  lines.push(
+    `Residual: processes=${residual.processCount ?? 'n/a'}, lease files=${residual.leaseFilesRemaining ?? 'n/a'}`,
+    `Cleanup: removed=${result.cleanup?.removed ?? false}, remaining=${result.cleanup?.remaining ?? 'n/a'}`,
+    `Exit code: ${result.exitCode}`,
+  );
+  process.stdout.write(`${lines.join('\n')}\n`);
+}
+
+function createBaseResult(config, startedAt) {
+  return {
+    schema: SCHEMA,
+    schemaVersion: SCHEMA_VERSION,
+    scriptVersion: SCRIPT_VERSION,
+    collectedAt: startedAt,
+    durationMs: null,
+    target: {
+      hubPath: displayPath(config.hubPath, REPO_ROOT),
+      repoRoot: REPO_ROOT,
+      nodeVersion: process.version,
+      nodeVersions: {},
+      platform: process.platform,
+      arch: process.arch,
+      os: {},
+      gitCommit: null,
+    },
+    config: {
+      runs: config.runs,
+      idleSeconds: config.idleSeconds,
+      sampleIntervalMs: config.sampleIntervalMs,
+      startupTimeoutMs: config.startupTimeoutMs,
+      shutdownTimeoutMs: config.shutdownTimeoutMs,
+      hubPath: displayPath(config.hubPath, REPO_ROOT),
+      warmupRuns: 0,
+      cachePolicy: 'os-default-no-explicit-warmup',
+      isolation: 'fresh-state-and-temp-outside-repo-per-process',
+      processSampling: platformSamplingInfo(),
+    },
+    coldStart: {
+      metric: null,
+      denominator: config.runs,
+      runs: config.runs,
+      succeeded: 0,
+      failed: config.runs,
+      shutdownFailures: 0,
+      percentileMethod: 'linear-interpolation-r7',
+      percentileSampleCount: 0,
+      minMs: null,
+      p50Ms: null,
+      p95Ms: null,
+      maxMs: null,
+      meanMs: null,
+      warmupRuns: 0,
+      cachePolicy: 'os-default-no-explicit-warmup',
+      samples: [],
+    },
+    idle: createIdleBase(config),
+    residual: {
+      checkedAt: null,
+      processCount: 0,
+      processes: [],
+      alivePidsFromLastIdleSnapshot: [],
+      leaseFilesRemaining: 0,
+      leaseFiles: [],
+      error: null,
+    },
+    failures: {
+      coldStartFailures: config.runs,
+      coldStartShutdownFailures: 0,
+      idleFailure: null,
+      residualProcesses: 0,
+      residualAlivePidsFromLastIdleSnapshot: 0,
+      leaseFilesRemaining: 0,
+      residualCheckError: null,
+      cleanupFailed: false,
+      denominators: { coldStart: config.runs, idleProcesses: config.idleSeconds === 0 ? 0 : 1 },
+    },
+    cleanup: { attempted: false, tempRoot: null, removed: false, remaining: false, error: null },
+    fatalError: null,
+    exitCode: 1,
+  };
+}
+
+async function main() {
+  const config = parseArgs(process.argv.slice(2));
+  if (config.help) {
+    process.stdout.write(usage());
+    return 0;
+  }
+  const startedAt = new Date().toISOString();
+  const wallStart = performance.now();
+  const result = createBaseResult(config, startedAt);
+  const environment = captureEnvironment();
+  result.target.nodeVersions = environment.nodeVersions;
+  result.target.platform = environment.platform;
+  result.target.arch = environment.arch;
+  result.target.os = environment.os;
+  result.target.gitCommit = await captureCommit(REPO_ROOT);
+
+  let tempRoot = null;
+  let sampler = null;
+  let lastIdlePids = [];
+  try {
+    const tempBase = os.tmpdir();
+    if (isInside(REPO_ROOT, path.resolve(tempBase))) {
+      throw new Error(`os.tmpdir() is inside the repository; refusing to isolate state there: ${tempBase}`);
+    }
+    tempRoot = await mkdtemp(path.join(tempBase, 'aap-okr-perf-'));
+    if (isInside(REPO_ROOT, path.resolve(tempRoot))) {
+      throw new Error(`refusing to use temp directory inside repository: ${tempRoot}`);
+    }
+    const rootToken = `aap-okr-perf-${process.pid}-${randomBytes(6).toString('hex')}`;
+
+    result.coldStart = await runColdStarts({ config, repoRoot: REPO_ROOT, tempRoot, rootToken });
+
+    // Start the OS sampler only after cold-start samples so its startup never perturbs them.
+    sampler = await createProcessSampler();
+    result.idle = await runIdle({
+      config,
+      repoRoot: REPO_ROOT,
+      tempRoot,
+      rootToken,
+      sampler,
+      logicalCpuCount: environment.os.logicalCpuCount,
+    });
+    lastIdlePids = result.idle.samples.at(-1)?.treePids ?? result.idle.samples.at(-1)?.pids ?? [];
+    result.residual = await inspectResidual({
+      tempRoot,
+      rootToken,
+      sampler,
+      lastIdlePids,
+    });
+    result.idle.residual = {
+      processCount: result.residual.processCount,
+      leaseFilesRemaining: result.residual.leaseFilesRemaining,
+      checkedAt: result.residual.checkedAt,
+      error: result.residual.error,
+    };
+    result.failures = {
+      coldStartFailures: result.coldStart.failed,
+      coldStartShutdownFailures: result.coldStart.shutdownFailures,
+      idleFailure: result.idle.error,
+      residualProcesses: result.residual.processCount,
+      residualAlivePidsFromLastIdleSnapshot: result.residual.alivePidsFromLastIdleSnapshot.length,
+      leaseFilesRemaining: result.residual.leaseFilesRemaining,
+      residualCheckError: result.residual.error,
+      cleanupFailed: false,
+      denominators: {
+        coldStart: config.runs,
+        idleProcesses: config.idleSeconds === 0 ? 0 : 1,
+      },
+    };
+  } catch (error) {
+    result.fatalError = String(error?.message || error);
+  } finally {
+    if (sampler) {
+      try { await sampler.close(); } catch (error) {
+        if (!result.fatalError) result.fatalError = `sampler close failed: ${String(error?.message || error)}`;
+      }
+    }
+    result.cleanup = await cleanupTempRoot(tempRoot);
+  }
+
+  result.durationMs = round(performance.now() - wallStart);
+  result.failures.cleanupFailed = Boolean(result.cleanup.attempted && (!result.cleanup.removed || result.cleanup.remaining));
+  result.exitCode = computeExitCode(result);
+  process.exitCode = result.exitCode;
+  if (config.json) {
+    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+  } else {
+    printHuman(result);
+  }
+  return result.exitCode;
+}
+
+try {
+  const code = await main();
+  if (typeof code === 'number') process.exitCode = code;
+} catch (error) {
+  process.stderr.write(`okr-perf-baseline fatal: ${String(error?.message || error)}\n`);
+  process.exitCode = 2;
+}
