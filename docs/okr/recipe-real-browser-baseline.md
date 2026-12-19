@@ -127,6 +127,10 @@
 `statistics.perRecipeP95Note`、`cleanup`、`validation` 均已写入证据。
 第一轮（并发负载窗口，sha256 `3f4833374aa86b1e949f178cb70d1de7aab152e0663675f98be684e7d6a7b2e0`，113,186 字节）
 证据保留为 `<evidence-dir>/recipe-real-browser-15x10.round1-superseded.json`。
+该第一轮修订前证据**不含** `attempts[].startedAt`/`finishedAt`、`zeroModel`、`statistics`、
+`perRecipe[].p95EqualsMax`、`reentry.interruptSemantics` 与 `environment.dependencySource`，仅作历史留档；
+上文与第 9 节对上述字段的引用均以本次新证据为准。`environment.gitDirty` 字段在两版证据中均未产出
+（原因与干净性佐证见第 9 节）。
 
 ### 干净窗口主机样本（L0 冻结依据）
 
