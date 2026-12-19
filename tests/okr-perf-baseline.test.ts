@@ -36,7 +36,15 @@ type PerfModule = {
   decodePowerShellStderr(input: Buffer | string): string;
   createProcessSampler(options?: { tempRoot?: string }): Promise<Sampler>;
   runIdle(args: {
-    config: { hubPath: string; idleSeconds: number; sampleIntervalMs: number; startupTimeoutMs: number; shutdownTimeoutMs: number };
+    config: {
+      hubPath: string;
+      idleSeconds: number;
+      sampleIntervalMs: number;
+      startupTimeoutMs: number;
+      shutdownTimeoutMs: number;
+      progressPath?: string | null;
+      progressIntervalMs?: number;
+    };
     repoRoot: string;
     tempRoot: string;
     rootToken: string;
@@ -112,12 +120,38 @@ test('parseSnapshotResponse validates fields and preserves sampler error details
   assert.deepEqual(parsed, {
     rssBytes: 1024,
     cpuTimeMs: 46.875,
+    commitBytes: null,
+    vmmemWslRssBytes: null,
+    physicalFreeBytes: null,
+    commitFreeBytes: null,
     processCount: 2,
     pids: [100, 101],
     treePids: [100, 101, 102],
     excludedProcessCount: 1,
     unavailableProcessCount: 0,
   });
+
+  const withResourceFields = perf.parseSnapshotResponse({
+    ok: true,
+    rssBytes: 2048,
+    cpuTimeMs: 5,
+    commitBytes: 4096,
+    vmmemWslRssBytes: 8192,
+    physicalFreeBytes: 16384,
+    commitFreeBytes: 32768,
+    processCount: 1,
+    pids: [9],
+  });
+  assert.equal(withResourceFields.commitBytes, 4096);
+  assert.equal(withResourceFields.vmmemWslRssBytes, 8192);
+  assert.equal(withResourceFields.physicalFreeBytes, 16384);
+  assert.equal(withResourceFields.commitFreeBytes, 32768);
+  assert.throws(
+    () => perf.parseSnapshotResponse({
+      ok: true, rssBytes: 1, cpuTimeMs: 1, processCount: 1, pids: [1], commitBytes: -1,
+    }),
+    (error: any) => error?.code === 'SAMPLER_INVALID_RESPONSE',
+  );
 
   const fallbackTree = perf.parseSnapshotResponse({
     ok: true,
@@ -326,6 +360,111 @@ test('runIdle preserves OUT_OF_MEMORY detail while still closing hub and cleanin
   assert.equal(closed, false, 'runIdle leaves sampler ownership to the caller');
   await fakeSampler.close();
   assert.equal(closed, true);
+});
+
+test('runIdle records tree commit/vmmem/system samples and writes atomic progress evidence', async () => {
+  const perf = await loadPerfModule();
+  const root = await mkdtemp(join(tmpdir(), 'aap-okr-progress-test-'));
+  const hub = join(root, 'fixture-hub.mjs');
+  const progressPath = join(root, 'progress.json');
+  await writeFile(hub, [
+    "import readline from 'node:readline';",
+    'const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });',
+    'const send = payload => process.stdout.write(`${JSON.stringify(payload)}\\n`);',
+    'rl.on("line", line => {',
+    '  const message = JSON.parse(line);',
+    '  if (message.method === "initialize") {',
+    '    send({ jsonrpc: "2.0", id: message.id, result: { protocolVersion: "2024-11-05", serverInfo: { name: "aap_exoskeleton", version: "fixture" }, capabilities: { tools: {} } } });',
+    '  } else if (message.method === "tools/list") {',
+    '    send({ jsonrpc: "2.0", id: message.id, result: { tools: [{ name: "fixture_tool", description: "fixture", inputSchema: { type: "object" } }] } });',
+    '  }',
+    '});',
+  ].join('\n'), 'utf8');
+  let tick = 0;
+  const fakeSampler: Sampler = {
+    snapshot: async (rootPid: number) => {
+      tick += 1;
+      return {
+        rssBytes: 1000 * tick,
+        cpuTimeMs: 10 * tick,
+        commitBytes: 2000 * tick,
+        vmmemWslRssBytes: 3000,
+        physicalFreeBytes: 4000,
+        commitFreeBytes: 5000,
+        processCount: 1,
+        pids: [rootPid],
+        treePids: [rootPid],
+        excludedProcessCount: 0,
+        unavailableProcessCount: 0,
+      } as Snapshot;
+    },
+    findToken: async () => [],
+    close: async () => {},
+  };
+  try {
+    const idle = await perf.runIdle({
+      config: {
+        hubPath: hub,
+        idleSeconds: 1,
+        sampleIntervalMs: 100,
+        startupTimeoutMs: 5000,
+        shutdownTimeoutMs: 2000,
+        progressPath,
+        progressIntervalMs: 1,
+      },
+      repoRoot: process.cwd(),
+      tempRoot: root,
+      rootToken: 'aap-okr-progress-fixture',
+      sampler: fakeSampler,
+      logicalCpuCount: 8,
+    });
+    assert.equal(idle.completed, true);
+    assert.ok(idle.sampleCount > 0);
+    assert.ok(idle.commit.sampleCount > 0, 'tree commit stats must be aggregated');
+    assert.equal(idle.commit.maxBytes, 2000 * tick);
+    assert.equal(idle.vmmemWsl.maxBytes, 3000);
+    assert.equal(idle.systemMemory.physicalFreeBytes.maxBytes, 4000);
+    assert.equal(idle.systemMemory.commitFreeBytes.maxBytes, 5000);
+    assert.equal(idle.samples[0].commitBytes, 2000);
+    assert.equal(idle.progressWriteError, null);
+    const progress = JSON.parse(await readFile(progressPath, 'utf8'));
+    assert.equal(progress.schema, 'aap.okr.perf-baseline');
+    assert.equal(progress.phase, 'idle-finished');
+    assert.equal(progress.completed, true);
+    assert.equal(progress.sampleCount, idle.sampleCount);
+    assert.ok(progress.commit.sampleCount > 0);
+    assert.equal(progress.lastSample.commitBytes, 2000 * tick);
+  } finally {
+    await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test('baseline writes its final result JSON atomically to --output-path', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'aap-okr-output-test-'));
+  const outputPath = join(root, 'result.json');
+  try {
+    const child = spawn(process.execPath, [
+      join(process.cwd(), 'scripts', 'okr-perf-baseline.mjs'),
+      '--json',
+      '--runs', '1',
+      '--idle-seconds', '0',
+      '--startup-timeout-ms', '30000',
+      '--shutdown-timeout-ms', '10000',
+      '--output-path', outputPath,
+    ], { cwd: process.cwd(), windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    let stderr = '';
+    child.stderr.on('data', chunk => { stderr += chunk.toString('utf8'); });
+    const code = await new Promise<number | null>(resolve => child.on('close', resolve));
+    assert.equal(code, 0, `stderr=${stderr}`);
+    const result = JSON.parse(await readFile(outputPath, 'utf8'));
+    assert.equal(result.schema, 'aap.okr.perf-baseline');
+    assert.equal(result.exitCode, 0);
+    assert.equal(result.coldStart.attempts, 1);
+    assert.equal(result.coldStart.success, 1);
+    assert.equal(result.cleanup.remaining, false);
+  } finally {
+    await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
 });
 
 test('computeExitCode rejects incomplete idle windows and cleanup failures', async () => {

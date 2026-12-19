@@ -11,7 +11,7 @@
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
@@ -166,6 +166,12 @@ function waitForDelayOrExit(delayMs, child, hasExited) {
   });
 }
 
+async function writeAtomicJsonFile(filePath, payload) {
+  const tmp = `${filePath}.tmp-${process.pid}`;
+  await writeFile(tmp, `${JSON.stringify(payload, null, 2)}\n`, 'utf8');
+  await rename(tmp, filePath);
+}
+
 function isInside(parent, child) {
   const rel = path.relative(parent, child);
   return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
@@ -185,6 +191,9 @@ Options:
   --startup-timeout-ms <ms>      Per-run handshake timeout (default: 10000).
   --shutdown-timeout-ms <ms>     Graceful stdin-close timeout (default: 5000).
   --hub-path <path>              Hub entry to measure (default: mcp/hub.mjs).
+  --progress-path <path>         Atomically write partial progress JSON (for external supervision).
+  --progress-interval-ms <ms>    Progress write interval (default: 10000, minimum: 500).
+  --output-path <path>           Atomically write the final result JSON (independent of stdout).
   --self-test                    Run offline fixture checks and print JSON.
   --help, -h                     Show this help.
 
@@ -213,6 +222,9 @@ function parseArgs(argv) {
     shutdownTimeoutMs: 5000,
     hubPath: DEFAULT_HUB_PATH,
     selfTest: false,
+    progressPath: null,
+    progressIntervalMs: 10000,
+    outputPath: null,
   };
   const valueFlags = new Set([
     '--runs',
@@ -221,6 +233,9 @@ function parseArgs(argv) {
     '--startup-timeout-ms',
     '--shutdown-timeout-ms',
     '--hub-path',
+    '--progress-path',
+    '--progress-interval-ms',
+    '--output-path',
   ]);
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index];
@@ -243,6 +258,18 @@ function parseArgs(argv) {
     if (value === undefined || value === '') throw new Error(`Missing value for ${flag}`);
     if (flag === '--hub-path') {
       config.hubPath = path.resolve(process.cwd(), value);
+      continue;
+    }
+    if (flag === '--progress-path') {
+      config.progressPath = path.resolve(process.cwd(), value);
+      continue;
+    }
+    if (flag === '--progress-interval-ms') {
+      config.progressIntervalMs = parsePositiveNumber(flag, value, { integer: true, min: 500 });
+      continue;
+    }
+    if (flag === '--output-path') {
+      config.outputPath = path.resolve(process.cwd(), value);
       continue;
     }
     if (flag === '--runs') config.runs = parsePositiveNumber(flag, value, { integer: true, min: 1 });
@@ -350,7 +377,10 @@ function platformSamplingInfo() {
       cpuTimeSource: 'Win32 GetProcessTimes KernelTime + UserTime (100ns ticks, live each snapshot, summed over measured process tree)',
       rssSource: 'Win32 GetProcessMemoryInfo WorkingSetSize (bytes, summed over measured process tree)',
       excludedProcessNames: ['conhost.exe', 'OpenConsole.exe'],
-      notes: 'Sampler runs outside the measured tree. Each snapshot enumerates the live process tree with Toolhelp32, opens only tree PIDs, and queries current kernel+user time and working set with Win32 APIs; no per-sample CIM query. Windows console hosts are excluded from RSS/CPU sums and processCount; one core = 100%.',
+      commitSource: 'Win32 GetProcessMemoryInfo PagefileUsage (bytes, summed over measured process tree)',
+      vmmemWslSource: 'WorkingSetSize of vmmemWSL/vmmem processes (bytes, 0 when WSL is not running)',
+      systemMemorySource: 'Win32 GlobalMemoryStatusEx ullAvailPhys (physicalFreeBytes) and ullAvailPageFile (commitFreeBytes)',
+      notes: 'Sampler runs outside the measured tree. Each snapshot enumerates the live process tree with Toolhelp32, opens only tree PIDs, and queries current kernel+user time, working set and pagefile usage with Win32 APIs; no per-sample CIM query. Windows console hosts are excluded from RSS/CPU sums and processCount; one core = 100%.',
     };
   }
   if (process.platform === 'linux') {
@@ -677,6 +707,20 @@ public static class AapOkrWin32Sampler
         public UIntPtr PeakPagefileUsage;
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MEMORYSTATUSEX
+    {
+        public uint dwLength;
+        public uint dwMemoryLoad;
+        public ulong ullTotalPhys;
+        public ulong ullAvailPhys;
+        public ulong ullTotalPageFile;
+        public ulong ullAvailPageFile;
+        public ulong ullTotalVirtual;
+        public ulong ullAvailVirtual;
+        public ulong ullAvailExtendedVirtual;
+    }
+
     private const uint TH32CS_SNAPPROCESS = 0x00000002;
     private const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
     private const uint PROCESS_VM_READ = 0x0010;
@@ -703,6 +747,9 @@ public static class AapOkrWin32Sampler
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool CloseHandle(IntPtr hObject);
 
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool GlobalMemoryStatusEx(out MEMORYSTATUSEX lpBuffer);
+
     public sealed class PidSnapshot
     {
         public bool ok;
@@ -710,6 +757,10 @@ public static class AapOkrWin32Sampler
         public string errorType;
         public string errorCode;
         public long rssBytes;
+        public long commitBytes;
+        public long vmmemWslRssBytes;
+        public long physicalFreeBytes;
+        public long commitFreeBytes;
         public double cpuTimeMs;
         public int processCount;
         public int[] pids;
@@ -733,6 +784,34 @@ public static class AapOkrWin32Sampler
             var all = ReadProcessTable();
             var byPid = new Dictionary<int, ProcRow>();
             foreach (var row in all) byPid[row.pid] = row;
+            MEMORYSTATUSEX sysMem = new MEMORYSTATUSEX();
+            sysMem.dwLength = (uint)Marshal.SizeOf(typeof(MEMORYSTATUSEX));
+            if (GlobalMemoryStatusEx(out sysMem))
+            {
+                result.physicalFreeBytes = (long)sysMem.ullAvailPhys;
+                result.commitFreeBytes = (long)sysMem.ullAvailPageFile;
+            }
+            foreach (var row in all)
+            {
+                if (!string.Equals(row.name, "vmmemWSL", StringComparison.OrdinalIgnoreCase) &&
+                    !string.Equals(row.name, "vmmem", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+                SafeProcessHandle vmHandle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, false, (uint)row.pid);
+                if (vmHandle == null || vmHandle.IsInvalid)
+                {
+                    if (vmHandle != null) vmHandle.Dispose();
+                    continue;
+                }
+                PROCESS_MEMORY_COUNTERS vmMem;
+                vmMem.cb = (uint)Marshal.SizeOf(typeof(PROCESS_MEMORY_COUNTERS));
+                if (GetProcessMemoryInfo(vmHandle, out vmMem, vmMem.cb))
+                {
+                    result.vmmemWslRssBytes += (long)vmMem.WorkingSetSize.ToUInt64();
+                }
+                vmHandle.Dispose();
+            }
             var rootExists = byPid.ContainsKey(rootPid);
             if (!rootExists)
             {
@@ -757,6 +836,7 @@ public static class AapOkrWin32Sampler
             tree.Sort();
             var pids = new List<int>();
             long rss = 0;
+            long commit = 0;
             double cpu = 0;
             int excluded = 0;
             int unavailable = 0;
@@ -816,9 +896,11 @@ public static class AapOkrWin32Sampler
                 PROCESS_MEMORY_COUNTERS mem;
                 mem.cb = (uint)Marshal.SizeOf(typeof(PROCESS_MEMORY_COUNTERS));
                 ulong workingSet = 0;
+                ulong pagefile = 0;
                 if (GetProcessMemoryInfo(handle, out mem, mem.cb))
                 {
                     workingSet = mem.WorkingSetSize.ToUInt64();
+                    pagefile = mem.PagefileUsage.ToUInt64();
                 }
                 else
                 {
@@ -840,11 +922,13 @@ public static class AapOkrWin32Sampler
                 }
                 handle.Dispose();
                 rss += (long)workingSet;
+                commit += (long)pagefile;
                 cpu += kernel.Value / 10000.0 + user.Value / 10000.0;
                 pids.Add(pid);
             }
             result.ok = true;
             result.rssBytes = rss;
+            result.commitBytes = commit;
             result.cpuTimeMs = cpu;
             result.processCount = pids.Count;
             result.pids = pids.ToArray();
@@ -947,7 +1031,7 @@ while ($true) {
       } else {
         $snap = [AapOkrWin32Sampler]::Snapshot([int]$req.rootPid)
         if ($snap.ok) {
-          $resp = [ordered]@{ ok = $true; rssBytes = [int64]$snap.rssBytes; cpuTimeMs = [double]$snap.cpuTimeMs; processCount = [int]$snap.processCount; pids = @($snap.pids); treePids = @($snap.treePids); excludedProcessCount = [int]$snap.excludedProcessCount; unavailableProcessCount = [int]$snap.unavailableProcessCount }
+          $resp = [ordered]@{ ok = $true; rssBytes = [int64]$snap.rssBytes; commitBytes = [int64]$snap.commitBytes; vmmemWslRssBytes = [int64]$snap.vmmemWslRssBytes; physicalFreeBytes = [int64]$snap.physicalFreeBytes; commitFreeBytes = [int64]$snap.commitFreeBytes; cpuTimeMs = [double]$snap.cpuTimeMs; processCount = [int]$snap.processCount; pids = @($snap.pids); treePids = @($snap.treePids); excludedProcessCount = [int]$snap.excludedProcessCount; unavailableProcessCount = [int]$snap.unavailableProcessCount }
         } else {
           $snapErrorType = if ($snap.errorType) { [string]$snap.errorType } else { 'Win32SamplerError' }
           $snapErrorCode = if ($snap.errorCode) { [string]$snap.errorCode } else { 'SAMPLER_SNAPSHOT_ERROR' }
@@ -1034,9 +1118,14 @@ export function parseSnapshotResponse(response) {
   const treePids = validatePids(response.treePids, 'treePids', pids);
   const excludedProcessCount = requireNonNegativeFinite(response.excludedProcessCount ?? 0, 'excludedProcessCount', response);
   const unavailableProcessCount = requireNonNegativeFinite(response.unavailableProcessCount ?? 0, 'unavailableProcessCount', response);
+  const optionalBytes = field => response[field] == null ? null : requireNonNegativeFinite(response[field], field, response);
   return {
     rssBytes,
     cpuTimeMs,
+    commitBytes: optionalBytes('commitBytes'),
+    vmmemWslRssBytes: optionalBytes('vmmemWslRssBytes'),
+    physicalFreeBytes: optionalBytes('physicalFreeBytes'),
+    commitFreeBytes: optionalBytes('commitFreeBytes'),
     processCount,
     pids,
     treePids,
@@ -1330,6 +1419,10 @@ async function snapshotLinux(rootPid) {
   return {
     rssBytes: details.reduce((sum, item) => sum + item.rssBytes, 0),
     cpuTimeMs: details.reduce((sum, item) => sum + item.cpuTimeMs, 0),
+    commitBytes: null,
+    vmmemWslRssBytes: null,
+    physicalFreeBytes: null,
+    commitFreeBytes: null,
     processCount: details.length,
     pids: details.map(item => item.pid),
     treePids: details.map(item => item.pid),
@@ -1392,6 +1485,10 @@ async function snapshotDarwin(rootPid) {
   return {
     rssBytes: details.reduce((sum, item) => sum + item.rssBytes, 0),
     cpuTimeMs: details.reduce((sum, item) => sum + item.cpuTimeMs, 0),
+    commitBytes: null,
+    vmmemWslRssBytes: null,
+    physicalFreeBytes: null,
+    commitFreeBytes: null,
     processCount: details.length,
     pids: details.map(item => item.pid),
     treePids: details.map(item => item.pid),
@@ -1591,6 +1688,8 @@ export async function runIdle({
   sampler,
   logicalCpuCount,
 }) {
+  const progressPath = config.progressPath ?? null;
+  const progressIntervalMs = config.progressIntervalMs ?? 10000;
   if (config.idleSeconds === 0) {
     return {
       ...createIdleBase(config),
@@ -1608,6 +1707,21 @@ export async function runIdle({
   if (!session.ok) {
     const errorCode = session.timedOut ? 'HUB_HANDSHAKE_TIMEOUT' : 'HUB_HANDSHAKE_FAILED';
     const errorType = session.timedOut ? 'HubHandshakeTimeout' : 'HubHandshakeFailure';
+    if (progressPath) {
+      try {
+        await writeAtomicJsonFile(progressPath, {
+          schema: SCHEMA,
+          schemaVersion: SCHEMA_VERSION,
+          scriptVersion: SCRIPT_VERSION,
+          partial: true,
+          phase: 'idle-handshake-failed',
+          updatedAt: new Date().toISOString(),
+          error: session.error,
+          errorCode,
+          errorType,
+        });
+      } catch { /* progress is best-effort; the final result still reports the failure */ }
+    }
     return {
       ...createIdleBase(config),
       attempts: 1,
@@ -1654,6 +1768,44 @@ export async function runIdle({
     session.child.once('exit', onExit);
   }
   let loopCompletedWindow = false;
+  let lastProgressAt = 0;
+  let progressWriteError = null;
+  const writeIdleProgress = async (phase, extra = {}) => {
+    if (!progressPath) return;
+    const stats = values => computeByteStats(values.filter(value => value != null));
+    const payload = {
+      schema: SCHEMA,
+      schemaVersion: SCHEMA_VERSION,
+      scriptVersion: SCRIPT_VERSION,
+      partial: true,
+      phase,
+      updatedAt: new Date().toISOString(),
+      elapsedMs: round(performance.now() - startedAt),
+      expectedDurationMs,
+      sampleCount: samples.length,
+      sampleIntervalMs: config.sampleIntervalMs,
+      handshake: {
+        ok: true,
+        coldStartMs: session.coldStartMs,
+        initializeMs: session.initializeMs,
+        toolsCount: session.toolsCount,
+      },
+      rss: stats(samples.map(sample => sample.rssBytes)),
+      commit: stats(samples.map(sample => sample.commitBytes)),
+      vmmemWsl: stats(samples.map(sample => sample.vmmemWslRssBytes)),
+      systemMemory: {
+        physicalFreeBytes: stats(samples.map(sample => sample.physicalFreeBytes)),
+        commitFreeBytes: stats(samples.map(sample => sample.commitFreeBytes)),
+      },
+      lastSample: samples.at(-1) ?? null,
+      ...extra,
+    };
+    try {
+      await writeAtomicJsonFile(progressPath, payload);
+    } catch (error) {
+      if (!progressWriteError) progressWriteError = String(error?.message || error);
+    }
+  };
   try {
     while (true) {
       if (exitInfo || session.child.exitCode !== null || session.child.signalCode !== null) {
@@ -1671,6 +1823,10 @@ export async function runIdle({
       samples.push({
         elapsedMs: round(elapsedMs),
         rssBytes: snapshot.rssBytes,
+        commitBytes: snapshot.commitBytes ?? null,
+        vmmemWslRssBytes: snapshot.vmmemWslRssBytes ?? null,
+        physicalFreeBytes: snapshot.physicalFreeBytes ?? null,
+        commitFreeBytes: snapshot.commitFreeBytes ?? null,
         cpuTimeMs: round(snapshot.cpuTimeMs),
         processCount: snapshot.processCount,
         pids: snapshot.pids,
@@ -1678,6 +1834,13 @@ export async function runIdle({
         excludedProcessCount: snapshot.excludedProcessCount ?? 0,
         unavailableProcessCount: snapshot.unavailableProcessCount ?? 0,
       });
+      if (progressPath) {
+        const nowProgress = performance.now();
+        if (nowProgress - lastProgressAt >= progressIntervalMs) {
+          lastProgressAt = nowProgress;
+          await writeIdleProgress('idle-sampling');
+        }
+      }
       if (elapsedMs >= expectedDurationMs) {
         loopCompletedWindow = true;
         break;
@@ -1730,6 +1893,7 @@ export async function runIdle({
   const excludedProcessCounts = samples.map(sample => sample.excludedProcessCount);
   const excludedProcessCountMin = excludedProcessCounts.length ? Math.min(...excludedProcessCounts) : null;
   const excludedProcessCountMax = excludedProcessCounts.length ? Math.max(...excludedProcessCounts) : null;
+  const metricStats = values => computeByteStats(values.filter(value => value != null));
   let error = null;
   let errorCode = null;
   let errorType = null;
@@ -1755,7 +1919,7 @@ export async function runIdle({
     errorType = 'IdleNoSamples';
   }
   const completed = Boolean(!error && loopCompletedWindow && samples.length > 0 && !earlyExit && shutdownClean);
-  return {
+  const idleResult = {
     sampled: samples.length > 0,
     skipped: false,
     attempts: 1,
@@ -1802,6 +1966,12 @@ export async function runIdle({
       percentileMethod: 'linear-interpolation-r7',
       percentileBasis: 'all recorded in-window snapshots; snapshots taken after an observed hub exit are discarded',
     },
+    commit: metricStats(samples.map(sample => sample.commitBytes)),
+    vmmemWsl: metricStats(samples.map(sample => sample.vmmemWslRssBytes)),
+    systemMemory: {
+      physicalFreeBytes: metricStats(samples.map(sample => sample.physicalFreeBytes)),
+      commitFreeBytes: metricStats(samples.map(sample => sample.commitFreeBytes)),
+    },
     cpu: {
       ...cpuComputation,
       definition: 'single-core = cpuTimeDelta / elapsed * 100; system = single-core / logicalCpuCount',
@@ -1819,7 +1989,16 @@ export async function runIdle({
     error,
     errorCode,
     errorType,
+    progressWriteError,
   };
+  await writeIdleProgress('idle-finished', {
+    completed,
+    error,
+    errorCode,
+    errorType,
+    progressWriteError,
+  });
+  return idleResult;
 }
 
 async function listLeaseFiles(root) {
@@ -2372,6 +2551,27 @@ async function main() {
     const rootToken = `aap-okr-perf-${process.pid}-${randomBytes(6).toString('hex')}`;
 
     result.coldStart = await runColdStarts({ config, repoRoot: REPO_ROOT, tempRoot, rootToken });
+    if (config.progressPath) {
+      try {
+        await writeAtomicJsonFile(config.progressPath, {
+          schema: SCHEMA,
+          schemaVersion: SCHEMA_VERSION,
+          scriptVersion: SCRIPT_VERSION,
+          partial: true,
+          phase: 'cold-start-complete',
+          updatedAt: new Date().toISOString(),
+          target: result.target,
+          coldStart: {
+            attempts: result.coldStart.attempts,
+            success: result.coldStart.success,
+            fail: result.coldStart.fail,
+            p50Ms: result.coldStart.p50Ms,
+            p95Ms: result.coldStart.p95Ms,
+            maxMs: result.coldStart.maxMs,
+          },
+        });
+      } catch { /* progress is best-effort */ }
+    }
 
     // Start the OS sampler only after cold-start samples so its startup never perturbs them.
     sampler = await createProcessSampler({ tempRoot });
@@ -2432,6 +2632,21 @@ async function main() {
     };
   } catch (error) {
     result.fatalError = String(error?.message || error);
+    if (config.progressPath) {
+      try {
+        await writeAtomicJsonFile(config.progressPath, {
+          schema: SCHEMA,
+          schemaVersion: SCHEMA_VERSION,
+          scriptVersion: SCRIPT_VERSION,
+          partial: true,
+          phase: 'fatal',
+          updatedAt: new Date().toISOString(),
+          fatalError: result.fatalError,
+          fatalErrorCode: error?.code || 'BASELINE_FATAL',
+          fatalErrorType: error?.name || 'Error',
+        });
+      } catch { /* progress is best-effort */ }
+    }
     result.fatalErrorCode = error?.code || 'BASELINE_FATAL';
     result.fatalErrorType = error?.name || 'Error';
     const message = result.fatalError;
@@ -2468,6 +2683,60 @@ async function main() {
   result.failures.cleanupFailed = Boolean(result.cleanup.attempted && (!result.cleanup.removed || result.cleanup.remaining));
   result.exitCode = computeExitCode(result);
   process.exitCode = result.exitCode;
+  if (config.outputPath) {
+    try {
+      await writeAtomicJsonFile(config.outputPath, result);
+    } catch (error) {
+      const message = String(error?.message || error);
+      result.fatalError = result.fatalError || message;
+      result.fatalErrorCode = result.fatalErrorCode || 'OUTPUT_WRITE_FAILED';
+      result.fatalErrorType = result.fatalErrorType || error?.name || 'Error';
+      result.exitCode = 2;
+      process.exitCode = 2;
+    }
+  }
+  if (config.progressPath) {
+    try {
+      await writeAtomicJsonFile(config.progressPath, {
+        schema: SCHEMA,
+        schemaVersion: SCHEMA_VERSION,
+        scriptVersion: SCRIPT_VERSION,
+        partial: false,
+        phase: 'finished',
+        updatedAt: new Date().toISOString(),
+        exitCode: result.exitCode,
+        durationMs: result.durationMs,
+        fatalError: result.fatalError,
+        fatalErrorCode: result.fatalErrorCode,
+        coldStart: {
+          attempts: result.coldStart.attempts,
+          success: result.coldStart.success,
+          fail: result.coldStart.fail,
+          p50Ms: result.coldStart.p50Ms,
+          p95Ms: result.coldStart.p95Ms,
+          maxMs: result.coldStart.maxMs,
+        },
+        idle: {
+          completed: result.idle.completed,
+          sampleCount: result.idle.sampleCount,
+          actualSamplingDurationMs: result.idle.actualSamplingDurationMs,
+          rss: result.idle.rss,
+          commit: result.idle.commit ?? null,
+          vmmemWsl: result.idle.vmmemWsl ?? null,
+          systemMemory: result.idle.systemMemory ?? null,
+          cpu: result.idle.cpu,
+          error: result.idle.error,
+          errorCode: result.idle.errorCode,
+        },
+        residual: {
+          processCount: result.residual.processCount,
+          leaseFilesRemaining: result.residual.leaseFilesRemaining,
+          error: result.residual.error,
+        },
+        cleanup: result.cleanup,
+      });
+    } catch { /* progress is best-effort */ }
+  }
   if (config.json) {
     process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
   } else {
