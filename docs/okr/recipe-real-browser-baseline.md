@@ -87,8 +87,8 @@
 ## 6. 本次实跑结果
 
 环境：Node `v24.19.0`（win32-x64）、Chrome `158.0.8127.108`、`playwright-core 1.65.2`、
-基线提交 `ad4b2069004659b3b8bb0b01d4518acd5f64a252`、分支 `5102a/aap-okr-recipe-real-01`。
-运行窗口 `2026-12-19T20:31:41Z` → `2026-12-19T20:33:40Z`（约 119 秒）。
+提交 `34481fc41cca84e38e0c6bb35627f76b7224a4af`、分支 `5102a/aap-okr-recipe-real-01`（在已提交工作树上实跑）。
+运行窗口 `2026-12-19T20:39:50Z` → `2026-12-19T20:42:36Z`（约 166 秒）。
 
 | 指标 | 值 |
 | --- | --- |
@@ -96,21 +96,24 @@
 | 成功 / 失败 | 150 / 0 |
 | 超时 / LLM 回退 / 漂移 | 0 / 0 / 0 |
 | **R0** | **1.0** |
-| **L0 P50 / P95 / max** | **731 ms / 1230 ms / 1685 ms**（mean 777 ms） |
+| **L0 P50 / P95 / max** | **927 ms / 1543 ms / 1971 ms**（mean 991 ms） |
 | 外部请求被拦截 | 0（未发生任何非 fixture 请求） |
 | profile 创建 / 删除 / 残留 | 152 / 152 / 0 |
-| 重入场景 | 已覆盖（中断 311 ms 后重入 16 ms 成功，提交计数 1） |
+| 重入场景 | 已覆盖（中断 741 ms 后重入 19 ms 成功，提交计数 1） |
 | 报告校验 | 通过 |
 
-各配方 P95（ms，10 次）：`search-and-read` 763、`login-two-fields` 797、`select-carrier-quote` 1450、
-`checkbox-consent` 924、`press-enter-submit` 919、`hover-reveal-menu` 995、`scroll-lazy-reveal` 1095、
-`extract-table-rows` 1029、`extract-order-attr` 990、`async-load-wait-text` 1685、`navigate-detail-page` 1405、
-`goto-second-page` 1015、`tab-open-and-list` 871、`dialog-confirm-delete` 1294、`drag-reorder` 1054。
+各配方 P95（ms，10 次）：`search-and-read` 1388、`login-two-fields` 1459、`select-carrier-quote` 1353、
+`checkbox-consent` 1386、`press-enter-submit` 1083、`hover-reveal-menu` 1172、`scroll-lazy-reveal` 1483、
+`extract-table-rows` 1971、`extract-order-attr` 1222、`async-load-wait-text` 1773、`navigate-detail-page` 1301、
+`goto-second-page` 1857、`tab-open-and-list` 1770、`dialog-confirm-delete` 1838、`drag-reorder` 1289。
 
 指纹：
 
 - fixture 指纹（稳定）：`sha256:24230f77a01037c01220be0f50728731a4f4cdca686f646b97a8f313ca3e6f59`
-- 配方集指纹（**含本次 fixture origin 的随机端口，跨次运行不同**）：`sha256:08e8be2de4df90c841adfcf2246fbbb70f7ead66af8d18699054085ac3a8e632`
+- 配方集指纹（**含本次 fixture origin 的随机端口，跨次运行不同**）：`sha256:c9d16c82fb96b9da04e79025b879e718762f4d8ac2a0dca5ee3b3f25a0fd4cdc`
+
+同口径的第二次实跑（提交前工作树，`ad4b206`）为 150/150、R0 1.0、L0 731 / 1230 / 1685 ms；
+两次差异来自 Chrome 进程启动与页面加载抖动，量级一致。
 
 ## 7. 复现
 
