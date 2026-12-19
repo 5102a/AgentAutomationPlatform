@@ -1,5 +1,10 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 
 import {
   ATTEMPTS_PER_CLASS,
@@ -14,6 +19,8 @@ import {
   validateAttemptRecord,
   validateBaselineDocument,
 } from '../scripts/okr-recovery-baseline.mjs';
+
+const SCRIPT_PATH = fileURLToPath(new URL('../scripts/okr-recovery-baseline.mjs', import.meta.url));
 
 function attempt(classId, attemptIndex, overrides = {}) {
   return {
@@ -256,4 +263,84 @@ test('基线文档校验与参数解析 fail-closed', () => {
   assert.throws(() => parseArgs(['--child', 'not-json']));
   assert.throws(() => parseArgs(['--self-test', '--analyze', 'x.json']));
   assert.throws(() => parseArgs(['--self-test', '--out', 'x.json']));
+});
+
+test('异常路径耗时为 null：排除出延迟分位并在分母中显式披露', () => {
+  const attempts = fullAttemptSet({
+    'process-crash:0': { outcome: 'failed', durationMs: null },
+    'network-interruption:1': { outcome: 'timeout', durationMs: null },
+  });
+  const summary = summarizeBaseline(attempts);
+  assert.equal(summary.valid, true);
+  assert.equal(summary.denominator, 120);
+  assert.equal(summary.recovered, 118);
+  assert.equal(summary.failed, 1);
+  assert.equal(summary.timeout, 1);
+  // 0 不得冒充耗时：两条异常样本排除出延迟分位，其余 118 条照常统计。
+  assert.equal(summary.latencyExcludedSamples, 2);
+  assert.equal(summary.t0AllAttempts.excludedSamples, 2);
+  assert.equal(summary.t0AllAttempts.sampleCount, 118);
+  assert.equal(summary.t0.sampleCount, 118);
+  assert.equal(summary.t0AllAttempts.minMs, 10);
+  assert.equal(summary.perClass[0].latencyExcludedSamples, 1);
+
+  assert.deepEqual(validateAttemptRecord(attempt('process-crash', 0, { outcome: 'failed', durationMs: null }), 0), []);
+  assert.deepEqual(validateAttemptRecord(attempt('process-crash', 0, { outcome: 'timeout', durationMs: null }), 0), []);
+  assert.ok(validateAttemptRecord(attempt('process-crash', 0, { outcome: 'recovered', durationMs: null }), 0).length > 0);
+  assert.ok(validateAttemptRecord(attempt('process-crash', 0, { outcome: 'unrecovered', durationMs: null }), 0).length > 0);
+});
+
+test('文档级无效输入必须先校验：非 0 退出且不输出成功率', () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'aap-okr-recovery-analyze-'));
+  try {
+    const base = {
+      kind: 'aap-okr-recovery-baseline',
+      attempts: fullAttemptSet(),
+      faultClasses: FAULT_CLASSES,
+      environment: {
+        gitCommit: 'abc',
+        node: 'v24.0.0',
+        faultSetHash: computeFaultSetHash(),
+        startedAt: '2026-12-20T00:00:00.000Z',
+        finishedAt: '2026-12-20T00:01:00.000Z',
+        attemptsPerClass: 20,
+      },
+    };
+    const invalidDocuments = {
+      kind: { ...base, kind: 'other-kind' },
+      faultClasses: { ...base, faultClasses: FAULT_CLASSES.slice(0, 5) },
+      environment: { ...base, environment: { ...base.environment, attemptsPerClass: 5 } },
+    };
+    for (const [label, document] of Object.entries(invalidDocuments)) {
+      const file = path.join(dir, `${label}.json`);
+      writeFileSync(file, JSON.stringify(document), 'utf8');
+
+      const asJson = spawnSync(process.execPath, [SCRIPT_PATH, '--analyze', file, '--json'], {
+        encoding: 'utf8', windowsHide: true,
+      });
+      assert.notEqual(asJson.status, 0, `${label} 必须非 0 退出`);
+      assert.equal(asJson.stdout.toLowerCase().includes('r0'), false, `${label} 的 --json 输出不得含成功率`);
+      const report = JSON.parse(asJson.stdout);
+      assert.equal(report.valid, false);
+      assert.equal(report.summary, null);
+      assert.ok(report.problems.length > 0);
+
+      const human = spawnSync(process.execPath, [SCRIPT_PATH, '--analyze', file], {
+        encoding: 'utf8', windowsHide: true,
+      });
+      assert.notEqual(human.status, 0, `${label} 必须非 0 退出`);
+      assert.equal(human.stdout.toLowerCase().includes('r0'), false, `${label} 的人类可读输出不得含成功率`);
+    }
+
+    // 对照：文档合法且 120 条齐全时仍正常输出成功率。
+    const validFile = path.join(dir, 'valid.json');
+    writeFileSync(validFile, JSON.stringify(base), 'utf8');
+    const ok = spawnSync(process.execPath, [SCRIPT_PATH, '--analyze', validFile, '--json'], {
+      encoding: 'utf8', windowsHide: true,
+    });
+    assert.equal(ok.status, 0);
+    assert.equal(JSON.parse(ok.stdout).summary.r0, 1);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

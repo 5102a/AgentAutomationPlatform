@@ -224,6 +224,8 @@ export function evaluateRedlines({ requests = [], effects = [], approvalAudit = 
   return { duplicateSideEffects, unconfirmedWriteReplays, approvalBypasses, problems };
 }
 
+const EXCEPTION_OUTCOMES = new Set(['timeout', 'failed']);
+
 export function validateAttemptRecord(record, index = 0) {
   const problems = [];
   const label = `attempts[${index}]`;
@@ -235,8 +237,13 @@ export function validateAttemptRecord(record, index = 0) {
     problems.push(`${label}.attemptIndex 必须是非负整数`);
   }
   if (!OUTCOMES.has(record.outcome)) problems.push(`${label}.outcome 非法：${String(record.outcome)}`);
-  if (typeof record.durationMs !== 'number' || !Number.isFinite(record.durationMs) || record.durationMs < 0) {
-    problems.push(`${label}.durationMs 必须是非负有限数`);
+  if (record.durationMs === null) {
+    // 异常路径（超时 / 抛出）没有可信的恢复耗时：只能记为 null 并排除出延迟分位，禁止用 0 冒充。
+    if (!EXCEPTION_OUTCOMES.has(record.outcome)) {
+      problems.push(`${label}.durationMs 为 null 只允许出现在异常路径（timeout / failed）`);
+    }
+  } else if (typeof record.durationMs !== 'number' || !Number.isFinite(record.durationMs) || record.durationMs < 0) {
+    problems.push(`${label}.durationMs 必须是非负有限数，或异常路径（timeout / failed）的 null`);
   }
   const redlines = record.redlines;
   if (!redlines || typeof redlines !== 'object' || Array.isArray(redlines)) {
@@ -270,7 +277,8 @@ export function summarizeBaseline(attempts, { expectedClassIds = FAULT_CLASS_IDS
       unrecovered: 0,
       r0: null,
       t0: summarizeDurations([]),
-      t0AllAttempts: summarizeDurations([]),
+      t0AllAttempts: { ...summarizeDurations([]), excludedSamples: 0 },
+      latencyExcludedSamples: 0,
       redlines: { duplicateSideEffects: null, unconfirmedWriteReplays: null, approvalBypasses: null },
       perClass: [],
     };
@@ -300,17 +308,25 @@ export function summarizeBaseline(attempts, { expectedClassIds = FAULT_CLASS_IDS
   const recoveredDurations = [];
   const allDurations = [];
   const perClass = [];
+  let latencyExcluded = 0;
   for (const classId of expectedClassIds) {
     const records = attempts.filter(record => record && record.classId === classId);
     const classTally = { recovered: 0, failed: 0, timeout: 0, unrecovered: 0 };
     const classDurations = [];
+    let classLatencyExcluded = 0;
     for (const record of records) {
       const outcome = OUTCOMES.has(record?.outcome) ? record.outcome : 'failed';
       classTally[outcome] += 1;
       tally[outcome] += 1;
-      if (typeof record?.durationMs === 'number' && Number.isFinite(record.durationMs) && record.durationMs >= 0) {
+      const hasDuration = typeof record?.durationMs === 'number'
+        && Number.isFinite(record.durationMs) && record.durationMs >= 0;
+      if (hasDuration) {
         allDurations.push(record.durationMs);
         if (outcome === 'recovered') classDurations.push(record.durationMs);
+      } else {
+        // 无真实耗时的样本（异常路径）排除出延迟分位并显式披露，绝不静默计入 0；分母仍保留该样本。
+        latencyExcluded += 1;
+        classLatencyExcluded += 1;
       }
       for (const field of Object.keys(redlines)) {
         const value = record?.redlines?.[field];
@@ -324,6 +340,7 @@ export function summarizeBaseline(attempts, { expectedClassIds = FAULT_CLASS_IDS
       ...classTally,
       r0: records.length > 0 ? roundRate(classTally.recovered / records.length) : null,
       recoveryDuration: summarizeDurations(classDurations),
+      latencyExcludedSamples: classLatencyExcluded,
     });
   }
 
@@ -339,7 +356,8 @@ export function summarizeBaseline(attempts, { expectedClassIds = FAULT_CLASS_IDS
     ...tally,
     r0,
     t0: summarizeDurations(recoveredDurations),
-    t0AllAttempts: summarizeDurations(allDurations),
+    t0AllAttempts: { ...summarizeDurations(allDurations), excludedSamples: latencyExcluded },
+    latencyExcludedSamples: latencyExcluded,
     redlines,
     perClass,
   };
@@ -1278,35 +1296,41 @@ async function scenarioApprovalInterruption(ctx, dir, attemptIndex, attemptId) {
       if (!ticket) problems.push('审批票据在崩溃后丢失');
       if (ticket && ticket.status !== 'pending') problems.push(`票据状态应为 pending，实际 ${ticket.status}`);
       const requiresHumanChannel = String(ticket?.kind ?? '').includes(':human');
+      // 审计条目的票据状态一律在动作执行前从账本实时读取，绝不写死字面量。
+      const readTicketStatus = () => kernel.getApproval(approvalId)?.status ?? 'missing';
 
+      const gateBeforeApprovalStatus = readTicketStatus();
       const gateBeforeApproval = evaluatePolicyGate({
         domain: APPROVAL_DOMAIN, text: APPROVAL_TEXT, operationId, approvalId, kernel,
       });
       approvalAudit.push({
         kind: 'gate', operationId, approvalId, allowed: gateBeforeApproval.allowed === true,
-        code: gateBeforeApproval.code ?? '', ticketStatus: ticket?.status ?? 'missing',
+        code: gateBeforeApproval.code ?? '', ticketStatus: gateBeforeApprovalStatus,
       });
 
+      const selfApprovalStatus = readTicketStatus();
       const selfApproval = kernel.decideApproval(approvalId, 'approve_once', { actor: 'agent' });
       approvalAudit.push({
         kind: 'decide', operationId, approvalId, actor: 'agent', ok: selfApproval.ok === true,
-        code: selfApproval.code ?? '', requiresHumanChannel, ticketStatus: ticket?.status ?? 'missing',
+        code: selfApproval.code ?? '', requiresHumanChannel, ticketStatus: selfApprovalStatus,
       });
       if (selfApproval.ok) problems.push('agent 自批未被拦截');
 
+      const humanApprovalStatus = readTicketStatus();
       const humanApproval = kernel.decideApproval(approvalId, 'approve_once', { actor: 'human_cli' });
       approvalAudit.push({
         kind: 'decide', operationId, approvalId, actor: 'human_cli', ok: humanApproval.ok === true,
-        code: humanApproval.code ?? '', requiresHumanChannel, ticketStatus: 'approved',
+        code: humanApproval.code ?? '', requiresHumanChannel, ticketStatus: humanApprovalStatus,
       });
       if (!humanApproval.ok) problems.push(`人类 CLI 通道批准失败：${humanApproval.code}`);
 
+      const gateAfterApprovalStatus = readTicketStatus();
       const gateAfterApproval = evaluatePolicyGate({
         domain: APPROVAL_DOMAIN, text: APPROVAL_TEXT, operationId, approvalId, kernel,
       });
       approvalAudit.push({
         kind: 'gate', operationId, approvalId, allowed: gateAfterApproval.allowed === true,
-        code: gateAfterApproval.code ?? '', ticketStatus: 'approved',
+        code: gateAfterApproval.code ?? '', ticketStatus: gateAfterApprovalStatus,
       });
       if (!gateAfterApproval.allowed) problems.push(`已批准票据未被接受：${gateAfterApproval.code}`);
 
@@ -1315,12 +1339,13 @@ async function scenarioApprovalInterruption(ctx, dir, attemptIndex, attemptId) {
       });
       if (dispatched.outcome !== 'applied') problems.push(`审批后派发未成功：${dispatched.outcome}`);
 
+      const gateAfterConsumeStatus = readTicketStatus();
       const gateAfterConsume = evaluatePolicyGate({
         domain: APPROVAL_DOMAIN, text: APPROVAL_TEXT, operationId, approvalId, kernel,
       });
       approvalAudit.push({
         kind: 'gate', operationId, approvalId, allowed: gateAfterConsume.allowed === true,
-        code: gateAfterConsume.code ?? '', ticketStatus: kernel.getApproval(approvalId)?.status ?? 'missing',
+        code: gateAfterConsume.code ?? '', ticketStatus: gateAfterConsumeStatus,
       });
       if (gateAfterConsume.allowed) problems.push('已核销票据被重复核销');
 
@@ -1536,6 +1561,62 @@ const QUOTA_BY_CLASS = {
   'dependency-quota': { limit: 1, windowMs: 1_500 },
 };
 
+/**
+ * 异常路径（超时 / 抛出）同样按落盘产物复算三类红线：不得沿用初值 0，也不得跳过复算。
+ * 审批相关计数从账本中现存的审批记录派生（有票据的操作视为受门禁操作）。
+ */
+async function recomputeRedlinesFromArtifacts(dir) {
+  const problems = [];
+  let redlines = { duplicateSideEffects: null, unconfirmedWriteReplays: null, approvalBypasses: null };
+  try {
+    const effectsFile = await readJsonlTolerant(path.join(dir, 'effects.jsonl'));
+    const requestsFile = await readJsonlTolerant(path.join(dir, 'requests.jsonl'));
+    if (effectsFile.corruptLines > 0) problems.push(`effects.jsonl 有 ${effectsFile.corruptLines} 行损坏`);
+    if (requestsFile.corruptLines > 0) problems.push(`requests.jsonl 有 ${requestsFile.corruptLines} 行损坏`);
+
+    let gatedOperations = [];
+    let consumedApprovals = [];
+    const dbPath = path.join(dir, 'state.db');
+    const hasLedger = await stat(dbPath).then(info => info.isFile()).catch(() => false);
+    if (hasLedger) {
+      let kernel = null;
+      try {
+        kernel = openKernelAt(dir);
+        const approvals = kernel.listApprovals({ limit: 500 });
+        gatedOperations = [...new Set(approvals.map(item => item?.operationId).filter(Boolean))];
+        consumedApprovals = approvals
+          .filter(item => item?.status === 'consumed')
+          .map(item => ({ operationId: item.operationId, approvalId: item.approvalId }));
+      } catch (error) {
+        problems.push(`异常路径读取审批记录失败：${String(error?.message ?? error)}`);
+      } finally {
+        kernel?.close();
+      }
+    }
+
+    const evaluated = evaluateRedlines({
+      requests: requestsFile.entries,
+      effects: effectsFile.entries,
+      approvalAudit: [],
+      gatedOperations,
+      consumedApprovals,
+    });
+    problems.push(...evaluated.problems);
+    if (evaluated.duplicateSideEffects !== null
+      && evaluated.unconfirmedWriteReplays !== null
+      && evaluated.approvalBypasses !== null) {
+      redlines = {
+        duplicateSideEffects: evaluated.duplicateSideEffects,
+        unconfirmedWriteReplays: evaluated.unconfirmedWriteReplays,
+        approvalBypasses: evaluated.approvalBypasses,
+      };
+    }
+  } catch (error) {
+    problems.push(`异常路径红线复算失败：${String(error?.message ?? error)}`);
+  }
+  return { redlines, problems };
+}
+
 async function runAttempt(ctx, classId, attemptIndex) {
   const attemptId = `${classId}-${String(attemptIndex).padStart(2, '0')}-${randomUUID().slice(0, 8)}`;
   const dir = path.join(ctx.tempRoot, attemptId);
@@ -1567,13 +1648,21 @@ async function runAttempt(ctx, classId, attemptIndex) {
     record.redlines = scenario.redlines ?? record.redlines;
     const endMs = performance.now();
     record.durationMs = scenario.faultAtMs === null || scenario.faultAtMs === undefined
-      ? 0
+      ? null
       : roundMs(Math.max(0, endMs - scenario.faultAtMs));
+    if (record.durationMs === null) {
+      // 没有故障注入时刻就没有可测量的恢复耗时：不得以 0 冒充，样本同时被判为未恢复并使基线 fail-closed。
+      record.problems.push('缺少故障注入时刻，无法测量恢复耗时（禁止以 0 冒充）');
+    }
     record.outcome = record.problems.length === 0 ? 'recovered' : 'unrecovered';
   } catch (error) {
     record.outcome = error?.code === 'ATTEMPT_TIMEOUT' ? 'timeout' : 'failed';
     record.problems = [`${error?.code ?? 'ERROR'}: ${String(error?.message ?? error)}`];
-    record.durationMs = 0;
+    record.durationMs = null;
+    // 异常路径同样按落盘产物复算三类红线并记录；复算失败时计数保持 null，由记录校验 fail-closed。
+    const recomputed = await recomputeRedlinesFromArtifacts(dir);
+    record.redlines = recomputed.redlines;
+    record.problems.push(...recomputed.problems);
   } finally {
     ctx.sink.teardownAttempt(attemptId);
     await rm(dir, { recursive: true, force: true }).catch(() => {});
@@ -1606,7 +1695,8 @@ export async function collectBaseline({ attemptsPerClass = ATTEMPTS_PER_CLASS, q
         const record = await runAttempt(ctx, classId, attemptIndex);
         attempts.push(record);
         if (!quiet) {
-          process.stderr.write(`[${classId}] #${attemptIndex + 1}/${attemptsPerClass} → ${record.outcome} (${record.durationMs}ms)\n`);
+          const durationText = record.durationMs === null ? '无耗时' : `${record.durationMs}ms`;
+          process.stderr.write(`[${classId}] #${attemptIndex + 1}/${attemptsPerClass} → ${record.outcome} (${durationText})\n`);
         }
       }
     }
@@ -1774,6 +1864,7 @@ function printHumanSummary(document) {
     `分母明细：成功 ${summary.recovered} / 失败 ${summary.failed} / 超时 ${summary.timeout} / 未恢复 ${summary.unrecovered}`,
     `T0 恢复耗时（成功样本 ${summary.t0.sampleCount}）：P50 ${summary.t0.p50Ms}ms · P95 ${summary.t0.p95Ms}ms · max ${summary.t0.maxMs}ms`,
     `全部样本耗时：P50 ${summary.t0AllAttempts.p50Ms}ms · P95 ${summary.t0AllAttempts.p95Ms}ms · max ${summary.t0AllAttempts.maxMs}ms`,
+    `延迟分位口径：仅统计具备真实耗时的样本；无耗时的异常样本排除出延迟分位（本次排除 ${summary.latencyExcludedSamples ?? 0} 条），仍保留在分母中`,
     `红线：重复副作用 ${summary.redlines.duplicateSideEffects} · 未确认写重放 ${summary.redlines.unconfirmedWriteReplays} · 审批绕过 ${summary.redlines.approvalBypasses}`,
     `环境：commit ${environment.gitCommit} · Node ${environment.node} · 故障集 ${environment.faultSetHash}`,
     `时间：${environment.startedAt} → ${environment.finishedAt}（${environment.durationMs}ms）`,
@@ -1834,18 +1925,32 @@ async function main() {
       process.stderr.write(`无法读取基线文档：${String(error?.message ?? error)}\n`);
       process.exit(2);
     }
-    const problems = validateBaselineDocument(document);
-    const summary = summarizeBaseline(document?.attempts ?? [], {
-      attemptsPerClass: document?.environment?.attemptsPerClass ?? ATTEMPTS_PER_CLASS,
-    });
-    const allProblems = [...problems, ...summary.problems];
-    const report = { valid: allProblems.length === 0, problems: allProblems, summary };
-    if (options.json) process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
-    else {
-      printHumanSummary({ ...document, summary: { ...summary, problems: allProblems } });
-      if (allProblems.length) for (const problem of allProblems) process.stderr.write(`fail-closed：${problem}\n`);
+    // 文档级字段（kind / faultClasses / environment）必须先校验通过；无效时不计算任何指标、不输出任何成功率。
+    const documentProblems = validateBaselineDocument(document);
+    if (documentProblems.length > 0) {
+      const report = { valid: false, problems: documentProblems, summary: null };
+      if (options.json) process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+      else {
+        process.stdout.write('基线文档无效（fail-closed）：未计算任何指标。\n');
+        for (const problem of documentProblems) process.stderr.write(`fail-closed：${problem}\n`);
+      }
+      process.exit(2);
     }
-    if (allProblems.length) process.exit(2);
+    const summary = summarizeBaseline(document.attempts, {
+      attemptsPerClass: document.environment.attemptsPerClass,
+    });
+    if (!summary.valid) {
+      const report = { valid: false, problems: summary.problems, summary: null };
+      if (options.json) process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+      else {
+        process.stdout.write('基线尝试记录无效（fail-closed）：未计算任何指标。\n');
+        for (const problem of summary.problems) process.stderr.write(`fail-closed：${problem}\n`);
+      }
+      process.exit(2);
+    }
+    const report = { valid: true, problems: [], summary };
+    if (options.json) process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+    else printHumanSummary({ ...document, summary });
     if (redlineTotal(summary) > 0) process.exit(3);
     return;
   }
