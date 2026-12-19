@@ -61,6 +61,67 @@ function parseTapSummary(output) {
   return summary;
 }
 
+function classifyTapResult(tap, exitCode) {
+  const failedCount = Number.isFinite(tap.fail) ? tap.fail : 0;
+  const skipped = Number.isFinite(tap.skipped) ? tap.skipped : 0;
+  const todo = Number.isFinite(tap.todo) ? tap.todo : 0;
+  const cancelled = Number.isFinite(tap.cancelled) ? tap.cancelled : 0;
+  const escaped = skipped + todo + cancelled;
+  const failed = exitCode !== 0 || failedCount > 0 || escaped > 0;
+  return { failed, escaped, skipped, todo, cancelled };
+}
+
+function summarizeTestResults(testResults) {
+  const sum = field => testResults.reduce((total, item) => total + (Number.isFinite(item[field]) ? item[field] : 0), 0);
+  const failedTests = sum('failed');
+  const skippedTests = sum('skipped');
+  const todoTests = sum('todo');
+  const cancelledTests = sum('cancelled');
+  const escapedTests = skippedTests + todoTests + cancelledTests;
+  return {
+    tests: sum('tests'),
+    passedTests: sum('passed'),
+    failedTests,
+    skippedTests,
+    todoTests,
+    cancelledTests,
+    escapedTests,
+    totalFailedTests: failedTests + escapedTests,
+    failedFiles: testResults.filter(item => !item.ok).length,
+  };
+}
+
+function selfTestTestSummaryPolicy() {
+  const tap = parseTapSummary([
+    '# tests 3',
+    '# pass 1',
+    '# fail 0',
+    '# skipped 1',
+    '# todo 1',
+    '# cancelled 1',
+    '# duration_ms 1.5',
+  ].join('\n'));
+  assert(tap.tests === 3 && tap.pass === 1 && tap.skipped === 1 && tap.todo === 1 && tap.cancelled === 1,
+    'TAP summary parsing lost skipped/todo/cancelled counts');
+  const escaped = classifyTapResult(tap, 0);
+  assert(escaped.failed === true && escaped.escaped === 3,
+    'skipped/todo/cancelled must fail the file and count as escaped');
+  const summary = summarizeTestResults([
+    { ok: false, tests: 3, passed: 1, failed: 0, skipped: 1, todo: 1, cancelled: 1 },
+  ]);
+  assert(summary.escapedTests === 3 && summary.totalFailedTests === 3 && summary.failedFiles === 1,
+    'escaped tests must be added to totalFailedTests and failedFiles');
+  const cleanTap = parseTapSummary('# tests 1\n# pass 1\n# fail 0\n# skipped 0\n# todo 0\n# cancelled 0\n');
+  const clean = classifyTapResult(cleanTap, 0);
+  assert(clean.failed === false && clean.escaped === 0,
+    'clean TAP summary must remain passing');
+  return {
+    ok: true,
+    checks: 4,
+    note: 'Offline pure-function self-test: skipped/todo/cancelled are counted as escaped, added to totalFailedTests, and force the baseline to fail.',
+  };
+}
+
 function runOfflineTests() {
   const major = Number.parseInt(process.versions.node.split('.')[0], 10) || 0;
   const results = [];
@@ -80,7 +141,8 @@ function runOfflineTests() {
     const combined = `${proc.stdout || ''}\n${proc.stderr || ''}`;
     const tap = parseTapSummary(combined);
     const exitCode = proc.error ? 1 : (proc.status ?? 1);
-    const failed = exitCode !== 0 || (Number.isFinite(tap.fail) && tap.fail > 0);
+    const classification = classifyTapResult(tap, exitCode);
+    const failed = classification.failed;
     results.push({
       file: relativeFile,
       command: `node ${args.join(' ')}`,
@@ -91,7 +153,9 @@ function runOfflineTests() {
       passed: tap.pass ?? null,
       failed: tap.fail ?? null,
       skipped: tap.skipped ?? null,
+      todo: tap.todo ?? null,
       cancelled: tap.cancelled ?? null,
+      escaped: classification.escaped,
       reportedDurationMs: Number.isFinite(tap.duration_ms) ? tap.duration_ms : null,
       ...(proc.error ? { spawnError: String(proc.error.message || proc.error) } : {}),
       ...(failed ? { outputTail: combined.trim().split(/\r?\n/).slice(-30) } : {}),
@@ -746,6 +810,7 @@ async function main() {
   const startedAt = new Date().toISOString();
   const totalStarted = performance.now();
   const tempRoot = await mkdtemp(path.join(tmpdir(), 'aap-okr-recipe-reentry-baseline-'));
+  const policySelfTest = selfTestTestSummaryPolicy();
   let testResults = [];
   const invariants = [];
   try {
@@ -800,9 +865,7 @@ async function main() {
     const totalCases = invariants.reduce((sum, group) => sum + group.caseCount, 0);
     const passedCases = invariants.reduce((sum, group) => sum + group.passed, 0);
     const failedCases = invariants.flatMap(group => group.cases.filter(item => !item.passed).map(item => ({ invariant: group.invariant, ...item })));
-    const totalTests = testResults.reduce((sum, item) => sum + (Number.isFinite(item.tests) ? item.tests : 0), 0);
-    const passedTests = testResults.reduce((sum, item) => sum + (Number.isFinite(item.passed) ? item.passed : 0), 0);
-    const failedTests = testResults.reduce((sum, item) => sum + (Number.isFinite(item.failed) ? item.failed : 0), 0);
+    const testSummary = summarizeTestResults(testResults);
     const testFailures = testResults.filter(item => !item.ok);
     const ok = testFailures.length === 0 && failedCases.length === 0;
 
@@ -829,9 +892,16 @@ async function main() {
         files: EXISTING_TEST_FILES.length,
         passedFiles: testResults.filter(item => item.ok).length,
         failedFiles: testFailures.length,
-        tests: totalTests,
-        passed: passedTests,
-        failed: failedTests,
+        tests: testSummary.tests,
+        passed: testSummary.passedTests,
+        failed: testSummary.failedTests,
+        skipped: testSummary.skippedTests,
+        todo: testSummary.todoTests,
+        cancelled: testSummary.cancelledTests,
+        escaped: testSummary.escapedTests,
+        totalFailed: testSummary.totalFailedTests,
+        policy: 'skipped/todo/cancelled are counted as escaped and added to totalFailed; any non-zero escape fails the baseline',
+        policySelfTest,
         failedFilesDetail: testFailures.map(item => ({ file: item.file, exitCode: item.exitCode, outputTail: item.outputTail || [] })),
       },
       invariants,
@@ -843,9 +913,14 @@ async function main() {
         failedCases: failedCases.length,
         passRate: totalCases > 0 ? roundMs((passedCases / totalCases) * 100) : 0,
         testFiles: testResults.length,
-        tests: totalTests,
-        passedTests,
-        failedTests,
+        tests: testSummary.tests,
+        passedTests: testSummary.passedTests,
+        failedTests: testSummary.failedTests,
+        skippedTests: testSummary.skippedTests,
+        todoTests: testSummary.todoTests,
+        cancelledTests: testSummary.cancelledTests,
+        escapedTests: testSummary.escapedTests,
+        totalFailedTests: testSummary.totalFailedTests,
         failedCasesDetail: failedCases,
       },
     };
