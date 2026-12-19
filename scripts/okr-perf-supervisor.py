@@ -108,6 +108,8 @@ class _StartupInfo(ctypes.Structure):
         ("dwY", ctypes.c_uint32),
         ("dwXSize", ctypes.c_uint32),
         ("dwYSize", ctypes.c_uint32),
+        ("dwXCountChars", ctypes.c_uint32),
+        ("dwYCountChars", ctypes.c_uint32),
         ("dwFillAttribute", ctypes.c_uint32),
         ("dwFlags", ctypes.c_uint32),
         ("wShowWindow", ctypes.c_uint16),
@@ -321,14 +323,20 @@ def process_snapshot(root_pid):
     tree_rss = tree_commit = tree_cpu = 0
     tree_pids = []
     unavailable = 0
-    measured = []
+    metric_cache = {}
+
+    def metrics_for(pid):
+        if pid not in metric_cache:
+            metric_cache[pid] = process_metrics(pid)
+        return metric_cache[pid]
+
     for pid in sorted(tree):
         row = by_pid.get(pid)
         if row is None:
             continue
         if row["name"].lower() in ("conhost.exe", "openconsole.exe"):
             continue
-        metrics = process_metrics(pid)
+        metrics = metrics_for(pid)
         if metrics is None:
             unavailable += 1
             continue
@@ -351,7 +359,7 @@ def process_snapshot(root_pid):
     all_consumers = []
     for row in rows:
         name = row["name"].lower()
-        metrics = process_metrics(row["pid"])
+        metrics = metrics_for(row["pid"])
         if metrics is None:
             continue
         all_consumers.append((metrics["commitBytes"], row["pid"], row["name"], metrics["rssBytes"]))
