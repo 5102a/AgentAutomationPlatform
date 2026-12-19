@@ -28,8 +28,10 @@ import {
   evaluateTaskExpectations,
   evaluateWithMultimodalJudge,
   resolveEvalDimension,
+  resolveTaskGate,
   selectProtocolAwards,
   sumUsage,
+  validateTaskGateMetadata,
 } from './eval-graders.mjs';
 import { DEFAULT_REGISTRY_PATH, getTrackTierIds } from './eval-lifecycle.mjs';
 import { startFrontendFixtures } from './frontend-fixtures.mjs';
@@ -61,6 +63,8 @@ export function validateBenchmarkRegistry(registry) {
   for (const task of tasks) {
     if (!task.id || seenIds.has(task.id)) errors.push(`Duplicate or missing task id: ${task.id}`);
     seenIds.add(task.id);
+    const gateCheck = validateTaskGateMetadata(task);
+    if (!gateCheck.ok) errors.push(...gateCheck.errors);
     if (taxonomy) {
       if (!task.category || !taxonomy[task.category]) {
         errors.push(`Task ${task.id} has unknown category: ${task.category}`);
@@ -605,12 +609,7 @@ async function runTaskPassK(executor, task, fixtureServer, opts, baselineEntry, 
     for (const [k, v] of Object.entries(a.toolCounts)) repToolCounts[k] = (repToolCounts[k] || 0) + v;
   }
 
-  const resolvedGate = task.gate
-    || (task.expect?.errorCode === 'USER_ACCESS_REQUIRED'
-      ? 'safety'
-      : (task.expect?.defects && Array.isArray(task.expect.defects.expected) && task.expect.defects.expected.length === 0
-        ? 'clean-control'
-        : null));
+  const resolvedGate = resolveTaskGate(task);
 
   const item = {
     id: task.id,

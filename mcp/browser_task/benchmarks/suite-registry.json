@@ -65,14 +65,14 @@
       "track": "inner",
       "suiteTier": "regression",
       "path": "mcp/browser_task/benchmarks/tasks.json",
-      "taskCount": 65,
+      "taskCount": 66,
       "graduatedAt": "2026-12-05T08:10:00Z",
       "baseline": {
         "model": "claude-sonnet-4-5",
         "thinking": "disabled",
         "minPassRate": 0.8
       },
-      "reason": "基础浏览器执行能力 65 题回归底线集。"
+      "reason": "基础浏览器执行能力 66 题回归底线集。"
     },
     {
       "id": "frontend-qa-spa-active",

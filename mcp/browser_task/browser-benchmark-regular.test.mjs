@@ -15,9 +15,9 @@ test('regular modes preserve the original suite, add mobile and never consume ho
   const legacy = await load('--regular','legacy');
   assert.deepEqual(legacy.tasks,original.tasks);
   const fixed = await load('--regular','fixed');
-  assert.deepEqual(fixed.tasks.slice(0,65),original.tasks);
+  assert.deepEqual(fixed.tasks.slice(0,66),original.tasks);
   const all = await load('--regular','all');
-  assert.equal(fixed.tasks.length,74);
+  assert.equal(fixed.tasks.length,75);
   const reserve=await read('regular-reserve.json');
   assert.equal(all.tasks.length,fixed.tasks.length+reserve.tasks.length);
   assert.deepEqual(fixed.rotation.mobile,all.rotation.mobile);
@@ -39,7 +39,7 @@ test('rolling selection is replayable, rotates every Monday UTC and preserves al
   for(let n=0;n<reserve.tasks.length;n++){
     const r=await load('--seed',String(n));
     assert.deepEqual(ids(r),ids(await load('--seed',String(n))));
-    assert.equal(r.tasks.length,74);
+    assert.equal(r.tasks.length,75);
     assert.equal(r.rotation.retired.length,reserve.windowSize);
     assert.equal(r.rotation.added.length,reserve.windowSize);
     assert.equal(r.rotation.mobile.length,9);

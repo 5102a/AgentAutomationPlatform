@@ -37,11 +37,11 @@ async function loadJson(relPath) {
   return JSON.parse(await readFile(path.join(BENCH_DIR, relPath), 'utf8'));
 }
 
-test('original 65-task regression suite remains intact and valid', async () => {
+test('original 66-task regression suite remains intact and valid', async () => {
   const reg = await loadJson('tasks.json');
   const check = validateBenchmarkRegistry(reg);
   assert.equal(check.ok, true, `tasks.json errors: ${check.errors.join('; ')}`);
-  assert.equal(check.taskCount, 65);
+  assert.equal(check.taskCount, 66);
 });
 
 test('frontend-work-tasks.json passes registry validation and covers all D1-D5 + both hard gates', async () => {
