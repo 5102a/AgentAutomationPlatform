@@ -72,7 +72,7 @@
           role="combobox"
           aria-haspopup="listbox"
           aria-expanded="false"
-          aria-controls="profile-menu"
+          aria-controls="profile-menu-list"
           aria-label="选择 Header Profile"
         >
           <span id="profile-trigger-dot" class="dd-dot empty" aria-hidden="true"></span>
@@ -82,11 +82,11 @@
             <path d="M213.66,101.66l-80,80a8,8,0,0,1-11.32,0l-80-80A8,8,0,0,1,53.66,90.34L128,164.69l74.34-74.35a8,8,0,0,1,11.32,11.32Z"/>
           </svg>
         </button>
-        <div id="profile-menu" class="dd-menu hidden" role="listbox" aria-label="Header Profile 列表">
+        <div id="profile-menu" class="dd-menu hidden">
           <div id="profile-search-wrap" class="dd-search-wrap hidden">
-            <input id="profile-search-input" type="search" class="dd-search-input" placeholder="筛选 Header Profile…" aria-label="筛选 Header Profile" autocomplete="off">
+            <input id="profile-search-input" type="search" class="dd-search-input" placeholder="筛选 Header Profile…" aria-label="筛选 Header Profile" aria-controls="profile-menu-list" autocomplete="off">
           </div>
-          <div id="profile-menu-list" class="dd-list"></div>
+          <div id="profile-menu-list" class="dd-list" role="listbox" aria-label="Header Profile 列表"></div>
         </div>
       </div>
       <button type="button" class="icon-btn" id="btn-new-profile" title="新建 Header Profile" aria-label="新建 Header Profile">

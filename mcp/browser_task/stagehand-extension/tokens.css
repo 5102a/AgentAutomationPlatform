@@ -15,7 +15,7 @@
     --bg: #0a0e17;
     --surface: rgba(22, 29, 44, 0.74);
     --surface-warm: rgba(34, 44, 66, 0.68);
-    --surface-elevated: rgba(28, 37, 56, 0.86);
+    --surface-elevated: rgba(28, 37, 56, 0.96);
     --surface-hover: rgba(42, 54, 80, 0.72);
     --card: rgba(22, 29, 44, 0.86);
     --code-bg: rgba(10, 14, 22, 0.78);
@@ -28,11 +28,11 @@
     --border-soft: rgba(255, 255, 255, 0.06);
     --border-strong: rgba(255, 255, 255, 0.18);
 
-    --accent: #3b82f6;
+    --accent: #2563eb;
     --accent-cyan: #38bdf8;
     --accent-on: #ffffff;
-    --accent-hover: #60a5fa;
-    --accent-active: #2563eb;
+    --accent-hover: #3b82f6;
+    --accent-active: #1d4ed8;
     --accent-soft: rgba(56, 189, 248, 0.14);
     --accent-border: rgba(56, 189, 248, 0.36);
 
@@ -144,7 +144,7 @@
       --code-bg: rgba(235, 241, 250, 0.72);
       --fg: #0f172a;
       --fg-2: #334155;
-      --muted: #64748b;
+      --muted: #475569;
       --meta: #94a3b8;
 
       --border: rgba(15, 23, 42, 0.09);
@@ -152,7 +152,7 @@
       --border-strong: rgba(15, 23, 42, 0.16);
 
       --accent: #2563eb;
-      --accent-cyan: #0ea5e9;
+      --accent-cyan: #0369a1;
       --accent-on: #ffffff;
       --accent-hover: #3b82f6;
       --accent-active: #1d4ed8;
@@ -163,11 +163,11 @@
       --ai-soft: rgba(99, 102, 241, 0.11);
       --ai-border: rgba(99, 102, 241, 0.3);
 
-      --success: #16a34a;
+      --success: #166534;
       --success-soft: rgba(22, 163, 74, 0.11);
-      --warn: #d97706;
+      --warn: #92400e;
       --warn-soft: rgba(217, 119, 6, 0.12);
-      --danger: #dc2626;
+      --danger: #b91c1c;
       --danger-on: #ffffff;
       --danger-soft: rgba(220, 38, 38, 0.11);
 
@@ -197,7 +197,7 @@
     --code-bg: rgba(235, 241, 250, 0.72);
     --fg: #0f172a;
     --fg-2: #334155;
-    --muted: #64748b;
+    --muted: #475569;
     --meta: #94a3b8;
 
     --border: rgba(15, 23, 42, 0.09);
@@ -205,7 +205,7 @@
     --border-strong: rgba(15, 23, 42, 0.16);
 
     --accent: #2563eb;
-    --accent-cyan: #0ea5e9;
+    --accent-cyan: #0369a1;
     --accent-on: #ffffff;
     --accent-hover: #3b82f6;
     --accent-active: #1d4ed8;
@@ -216,11 +216,11 @@
     --ai-soft: rgba(99, 102, 241, 0.11);
     --ai-border: rgba(99, 102, 241, 0.3);
 
-    --success: #16a34a;
+    --success: #166534;
     --success-soft: rgba(22, 163, 74, 0.11);
-    --warn: #d97706;
+    --warn: #92400e;
     --warn-soft: rgba(217, 119, 6, 0.12);
-    --danger: #dc2626;
+    --danger: #b91c1c;
     --danger-on: #ffffff;
     --danger-soft: rgba(220, 38, 38, 0.11);
 

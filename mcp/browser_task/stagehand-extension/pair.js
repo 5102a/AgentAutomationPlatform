@@ -66,6 +66,7 @@ let toastTimer = null;
 let dropdownOpen = false;
 let dropdownQuery = '';
 let dropdownHighlightIdx = -1;
+let lastModalTrigger = null;
 
 function makeId(prefix) {
   if (typeof crypto?.randomUUID === 'function') {
@@ -222,6 +223,18 @@ function renderTabs() {
   $('tab-pair').classList.toggle('hidden', activeTab !== 'pair');
 }
 
+function syncDropdownActiveDescendant() {
+  const opts = [...(profileMenuList?.querySelectorAll('.dd-option') || [])];
+  const activeOpt = dropdownOpen && dropdownHighlightIdx >= 0 ? opts[dropdownHighlightIdx] : null;
+  if (activeOpt?.id) {
+    profileTrigger?.setAttribute('aria-activedescendant', activeOpt.id);
+    profileSearchInput?.setAttribute('aria-activedescendant', activeOpt.id);
+  } else {
+    profileTrigger?.removeAttribute('aria-activedescendant');
+    profileSearchInput?.removeAttribute('aria-activedescendant');
+  }
+}
+
 function closeProfileDropdown({ restoreFocus = false } = {}) {
   if (!dropdownOpen) return;
   dropdownOpen = false;
@@ -231,11 +244,12 @@ function closeProfileDropdown({ restoreFocus = false } = {}) {
   profileDropdown?.classList.remove('open');
   profileMenu?.classList.add('hidden');
   profileTrigger?.setAttribute('aria-expanded', 'false');
+  syncDropdownActiveDescendant();
   if (restoreFocus) profileTrigger?.focus();
 }
 
 function selectProfileId(nextId) {
-  closeProfileDropdown();
+  closeProfileDropdown({ restoreFocus: true });
   closeRename();
   const normalized = nextId || null;
   if ((headerStore.activeProfileId || null) === normalized) return;
@@ -275,8 +289,10 @@ function renderProfileDropdownMenu() {
   if (selectable.length === 0) {
     const emptyNote = document.createElement('div');
     emptyNote.className = 'dd-empty-note';
+    emptyNote.setAttribute('role', 'presentation');
     emptyNote.textContent = '没有匹配的 Header Profile';
     profileMenuList.appendChild(emptyNote);
+    syncDropdownActiveDescendant();
     return;
   }
 
@@ -285,12 +301,14 @@ function renderProfileDropdownMenu() {
     if (entry.kind === 'divider') {
       const div = document.createElement('div');
       div.className = 'dd-divider';
+      div.setAttribute('role', 'presentation');
       profileMenuList.appendChild(div);
       continue;
     }
     const thisIdx = optIndex++;
     const btn = document.createElement('button');
     btn.type = 'button';
+    btn.id = `profile-opt-${thisIdx}`;
     btn.className = 'dd-option';
     btn.setAttribute('role', 'option');
     btn.dataset.optIndex = String(thisIdx);
@@ -350,6 +368,7 @@ function renderProfileDropdownMenu() {
       for (const el of profileMenuList.querySelectorAll('.dd-option')) {
         el.classList.toggle('highlighted', Number(el.dataset.optIndex) === thisIdx);
       }
+      syncDropdownActiveDescendant();
     });
     btn.addEventListener('click', e => {
       e.stopPropagation();
@@ -357,6 +376,7 @@ function renderProfileDropdownMenu() {
     });
     profileMenuList.appendChild(btn);
   }
+  syncDropdownActiveDescendant();
 }
 
 function openProfileDropdown() {
@@ -725,9 +745,11 @@ async function loadHeadersState() {
   updateConnectionHeader();
 }
 
-function closeRename() {
+function closeRename({ restoreFocus = false } = {}) {
+  const wasOpen = !$('rename-edit').classList.contains('hidden');
   $('rename-edit').classList.add('hidden');
   $('rename-view').classList.remove('hidden');
+  if (restoreFocus && wasOpen) $('btn-rename-profile')?.focus();
 }
 
 function createNewProfile() {
@@ -788,6 +810,7 @@ function switchIOMode(mode) {
 }
 
 function openIO() {
+  lastModalTrigger = document.activeElement instanceof HTMLElement ? document.activeElement : null;
   $('modal-io').classList.remove('hidden');
   $('exp-redact').checked = true;
   exportFormat = 'kv';
@@ -877,6 +900,9 @@ function closeModal(id) {
     $('import-text').value = $('export-text').value = '';
     $('import-preview').replaceChildren();
   }
+  const restore = lastModalTrigger;
+  lastModalTrigger = null;
+  if (restore && restore.isConnected) restore.focus();
 }
 
 async function applyImport(append) {
@@ -937,9 +963,13 @@ for (const [idx, btn] of tabButtons.entries()) {
     renderTabs();
   });
   btn.addEventListener('keydown', e => {
-    if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+    let nextIdx = -1;
+    if (e.key === 'ArrowRight') nextIdx = (idx + 1) % tabButtons.length;
+    else if (e.key === 'ArrowLeft') nextIdx = (idx - 1 + tabButtons.length) % tabButtons.length;
+    else if (e.key === 'Home') nextIdx = 0;
+    else if (e.key === 'End') nextIdx = tabButtons.length - 1;
+    else return;
     e.preventDefault();
-    const nextIdx = (idx + (e.key === 'ArrowRight' ? 1 : -1) + tabButtons.length) % tabButtons.length;
     const nextBtn = tabButtons[nextIdx];
     activeTab = nextBtn.dataset.tab;
     renderTabs();
@@ -998,6 +1028,7 @@ document.addEventListener('keydown', e => {
     dropdownHighlightIdx = (dropdownHighlightIdx + 1) % opts.length;
     opts.forEach((el, i) => el.classList.toggle('highlighted', i === dropdownHighlightIdx));
     opts[dropdownHighlightIdx]?.scrollIntoView({ block: 'nearest' });
+    syncDropdownActiveDescendant();
     return;
   }
   if (e.key === 'ArrowUp' && opts.length > 0) {
@@ -1005,6 +1036,7 @@ document.addEventListener('keydown', e => {
     dropdownHighlightIdx = dropdownHighlightIdx <= 0 ? opts.length - 1 : dropdownHighlightIdx - 1;
     opts.forEach((el, i) => el.classList.toggle('highlighted', i === dropdownHighlightIdx));
     opts[dropdownHighlightIdx]?.scrollIntoView({ block: 'nearest' });
+    syncDropdownActiveDescendant();
     return;
   }
   if (e.key === 'Enter' && opts.length > 0 && dropdownHighlightIdx >= 0 && opts[dropdownHighlightIdx]) {
@@ -1025,6 +1057,7 @@ $('btn-dup-profile').addEventListener('click', () => {
   input.value = uniqueProfileName(`${p.name}-copy`);
   $('dup-feedback').classList.add('hidden');
   $('dup-feedback').textContent = '';
+  lastModalTrigger = document.activeElement instanceof HTMLElement ? document.activeElement : null;
   $('modal-dup').classList.remove('hidden');
   input.focus();
   input.select();
@@ -1033,7 +1066,7 @@ $('btn-dup-profile').addEventListener('click', () => {
 $('btn-confirm-dup').addEventListener('click', () => {
   const p = currentProfile();
   if (!p) {
-    $('modal-dup').classList.add('hidden');
+    closeModal('modal-dup');
     return;
   }
   const targetName = $('dup-name-input').value.trim();
@@ -1058,7 +1091,7 @@ $('btn-confirm-dup').addEventListener('click', () => {
   };
   headerStore.profiles.push(copy);
   headerStore.activeProfileId = copy.id;
-  $('modal-dup').classList.add('hidden');
+  closeModal('modal-dup');
   renderHeadersView();
   void persistHeadersNow();
   showToast(`已复制为「${copy.name}」`);
@@ -1066,7 +1099,10 @@ $('btn-confirm-dup').addEventListener('click', () => {
 
 $('dup-name-input').addEventListener('keydown', e => {
   if (e.key === 'Enter') $('btn-confirm-dup').click();
-  if (e.key === 'Escape') $('modal-dup').classList.add('hidden');
+  if (e.key === 'Escape') {
+    e.stopPropagation();
+    closeModal('modal-dup');
+  }
 });
 $('dup-name-input').addEventListener('input', () => {
   $('dup-feedback').classList.add('hidden');
@@ -1080,12 +1116,14 @@ $('btn-del-profile').addEventListener('click', () => {
   const count = (p.headers || []).length;
   const fallbackText = prev ? `上一个 Profile「${prev.name}」` : '「空配置」';
   $('del-desc').textContent = `确定要删除 Profile「${p.name}」（含 ${count} 条 Header）吗？删除后将自动切回${fallbackText}，此操作不可撤销。`;
+  lastModalTrigger = document.activeElement instanceof HTMLElement ? document.activeElement : null;
   $('modal-del').classList.remove('hidden');
+  document.querySelector('#modal-del [data-close="modal-del"]')?.focus();
 });
 
 $('btn-confirm-del').addEventListener('click', () => {
   const p = currentProfile();
-  $('modal-del').classList.add('hidden');
+  closeModal('modal-del');
   if (!p) return;
   const idx = headerStore.profiles.findIndex(item => item.id === p.id);
   headerStore.profiles = headerStore.profiles.filter(item => item.id !== p.id);
@@ -1106,7 +1144,7 @@ $('btn-rename-profile').addEventListener('click', () => {
   $('rename-input').focus();
   $('rename-input').select();
 });
-$('btn-rename-cancel').addEventListener('click', closeRename);
+$('btn-rename-cancel').addEventListener('click', () => closeRename({ restoreFocus: true }));
 $('btn-rename-save').addEventListener('click', () => {
   const p = currentProfile();
   const next = $('rename-input').value.trim();
@@ -1117,14 +1155,18 @@ $('btn-rename-save').addEventListener('click', () => {
     return;
   }
   p.name = next;
-  closeRename();
+  closeRename({ restoreFocus: true });
   renderHeadersView();
   void persistHeadersNow();
   showToast(`已重命名为「${next}」`);
 });
 $('rename-input').addEventListener('keydown', e => {
   if (e.key === 'Enter') $('btn-rename-save').click();
-  if (e.key === 'Escape') closeRename();
+  if (e.key === 'Escape') {
+    e.preventDefault();
+    e.stopPropagation();
+    closeRename({ restoreFocus: true });
+  }
 });
 
 addHeaderBtn.addEventListener('click', () => {
@@ -1186,14 +1228,49 @@ $('import-text').addEventListener('input', renderImport);
 $('btn-import').addEventListener('click', () => applyImport(false));
 $('btn-append').addEventListener('click', () => applyImport(true));
 
+const MODAL_IDS = ['modal-dup', 'modal-del', 'modal-io'];
+const FOCUSABLE_SELECTOR = 'button:not(:disabled), [href], input:not(:disabled):not([type="hidden"]), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])';
+
+function activeOpenModal() {
+  for (const id of MODAL_IDS) {
+    const el = $(id);
+    if (el && !el.classList.contains('hidden')) return el;
+  }
+  return null;
+}
+
+function trapModalTab(e) {
+  const modal = activeOpenModal();
+  if (!modal) return;
+  const focusables = [...modal.querySelectorAll(FOCUSABLE_SELECTOR)].filter(el => el.getClientRects().length > 0);
+  if (focusables.length === 0) return;
+  const first = focusables[0];
+  const last = focusables[focusables.length - 1];
+  if (!modal.contains(document.activeElement)) {
+    e.preventDefault();
+    (e.shiftKey ? last : first).focus();
+    return;
+  }
+  if (e.shiftKey && document.activeElement === first) {
+    e.preventDefault();
+    last.focus();
+  } else if (!e.shiftKey && document.activeElement === last) {
+    e.preventDefault();
+    first.focus();
+  }
+}
+
 for (const btn of document.querySelectorAll('[data-close]')) {
   btn.addEventListener('click', () => closeModal(btn.dataset.close));
 }
 document.addEventListener('keydown', e => {
-  if (e.key !== 'Escape') return;
-  for (const id of ['modal-dup', 'modal-del', 'modal-io']) {
-    if (!$(id).classList.contains('hidden')) closeModal(id);
+  if (e.key === 'Tab') {
+    trapModalTab(e);
+    return;
   }
+  if (e.key !== 'Escape') return;
+  const modal = activeOpenModal();
+  if (modal) closeModal(modal.id);
 });
 
 allowCurrentBtn.addEventListener('click', () => void sendPairAction('approve_current'));

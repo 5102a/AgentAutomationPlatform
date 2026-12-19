@@ -215,16 +215,18 @@
     transition: background var(--motion-fast) var(--ease-standard), color var(--motion-fast) var(--ease-standard), border-color var(--motion-fast) var(--ease-standard);
   }
   .tab-btn:hover { color: var(--fg); }
-  .tab-btn:focus-visible {
-    outline: none;
-    box-shadow: var(--focus-ring);
-  }
   .tab-btn.active,
   .tab-btn[aria-selected="true"] {
     background: var(--card);
     color: var(--fg);
     border-color: var(--border);
     box-shadow: var(--elev-tab);
+  }
+  .tab-btn:focus-visible,
+  .tab-btn.active:focus-visible,
+  .tab-btn[aria-selected="true"]:focus-visible {
+    outline: none;
+    box-shadow: var(--elev-tab), var(--focus-ring);
   }
   .tab-btn[aria-selected="true"]::after {
     content: "";
@@ -270,6 +272,7 @@
     display: flex;
     align-items: center;
     gap: var(--gap-inline);
+    flex-shrink: 0;
   }
   .select-wrap {
     position: relative;
@@ -315,6 +318,7 @@
     cursor: pointer;
     outline: none;
     text-align: left;
+    anchor-name: --profile-trigger;
     transition: border-color var(--motion-fast) var(--ease-standard), box-shadow var(--motion-fast) var(--ease-standard), background var(--motion-fast) var(--ease-standard);
   }
   .p-select-trigger:hover {
@@ -393,12 +397,15 @@
   }
 
   .dd-menu {
-    position: absolute;
-    top: calc(100% + var(--gap-inline));
-    left: 0;
-    width: max(100%, 272px);
-    max-width: 392px;
+    position: fixed;
+    position-anchor: --profile-trigger;
+    top: calc(anchor(bottom) + var(--gap-inline));
+    left: anchor(left);
+    width: max(anchor-size(width), 272px);
+    max-width: min(392px, calc(100vw - 2 * var(--pad-card-sm)));
+    margin: 0;
     background: var(--surface-elevated);
+    backdrop-filter: blur(12px);
     border: 1px solid var(--border-strong);
     border-radius: var(--radius-ctrl-lg);
     padding: var(--space-1);
@@ -433,6 +440,10 @@
     border-color: var(--accent);
     background: var(--card);
     box-shadow: var(--focus-ring);
+  }
+  .dd-search-input::placeholder {
+    color: var(--muted);
+    font-family: var(--font-sans);
   }
 
   .dd-list {
@@ -503,6 +514,9 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+  .dd-option.selected .dd-option-sub {
+    color: var(--fg-2);
   }
   .dd-option-right {
     display: flex;
@@ -588,6 +602,7 @@
     background: var(--surface);
     border: 1px solid var(--border);
     font-size: var(--text-xs);
+    flex-shrink: 0;
   }
   .pm-left {
     display: flex;
@@ -617,6 +632,7 @@
     align-items: center;
     gap: var(--gap-inline);
     flex-wrap: wrap;
+    flex-shrink: 0;
   }
   .chip-btn {
     height: var(--ctrl-h-sm);
@@ -733,6 +749,7 @@
   .add-header-btn {
     width: 100%;
     height: var(--ctrl-h-md);
+    flex-shrink: 0;
     border-radius: var(--radius-ctrl-md);
     border: 1px dashed var(--border-strong);
     background: transparent;
@@ -962,6 +979,7 @@
     max-height: 94%;
     overflow-y: auto;
     background: var(--surface-elevated);
+    backdrop-filter: blur(12px);
     color: var(--fg);
     border: 1px solid var(--border-strong);
     border-radius: var(--radius-md);
@@ -1088,7 +1106,7 @@
     padding: 0 var(--gap-inline);
     border-radius: var(--space-1);
     background: var(--border);
-    color: var(--muted);
+    color: var(--fg-2);
     flex-shrink: 0;
   }
   .curl-forbidden {
