@@ -10,7 +10,7 @@
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, readdir, readFile, rm, stat } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
@@ -18,7 +18,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { performance } from 'node:perf_hooks';
 
-const SCRIPT_VERSION = '1.0.0';
+const SCRIPT_VERSION = '1.1.0';
 const SCHEMA = 'aap.okr.perf-baseline';
 const SCHEMA_VERSION = 1;
 const REPO_ROOT = path.resolve(fileURLToPath(new URL('../', import.meta.url)));
@@ -49,6 +49,64 @@ function median(values) {
   return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
 }
 
+function computePercentileStats(values, digits = 3) {
+  const sorted = values.filter(value => Number.isFinite(value)).sort((a, b) => a - b);
+  const mean = sorted.length ? sorted.reduce((sum, value) => sum + value, 0) / sorted.length : null;
+  return {
+    sampleCount: sorted.length,
+    min: sorted.length ? round(sorted[0], digits) : null,
+    p50: round(percentile(sorted, 0.50), digits),
+    p95: round(percentile(sorted, 0.95), digits),
+    max: sorted.length ? round(sorted[sorted.length - 1], digits) : null,
+    mean: round(mean, digits),
+  };
+}
+
+function computeLatencyStats(values) {
+  const stats = computePercentileStats(values);
+  return {
+    sampleCount: stats.sampleCount,
+    minMs: stats.min,
+    p50Ms: stats.p50,
+    p95Ms: stats.p95,
+    maxMs: stats.max,
+    meanMs: stats.mean,
+  };
+}
+
+function computeByteStats(values) {
+  const stats = computePercentileStats(values, 0);
+  return {
+    sampleCount: stats.sampleCount,
+    minBytes: stats.min,
+    p50Bytes: stats.p50,
+    p95Bytes: stats.p95,
+    maxBytes: stats.max,
+    meanBytes: stats.mean,
+  };
+}
+
+function waitForDelayOrExit(delayMs, child, hasExited) {
+  return new Promise(resolve => {
+    if (hasExited()) {
+      resolve('exit');
+      return;
+    }
+    let settled = false;
+    let timer = null;
+    const finish = outcome => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      child.off('exit', onExit);
+      resolve(outcome);
+    };
+    const onExit = () => finish('exit');
+    timer = setTimeout(() => finish('timer'), Math.max(0, delayMs));
+    child.once('exit', onExit);
+  });
+}
+
 function isInside(parent, child) {
   const rel = path.relative(parent, child);
   return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
@@ -68,6 +126,7 @@ Options:
   --startup-timeout-ms <ms>      Per-run handshake timeout (default: 10000).
   --shutdown-timeout-ms <ms>     Graceful stdin-close timeout (default: 5000).
   --hub-path <path>              Hub entry to measure (default: mcp/hub.mjs).
+  --self-test                    Run offline fixture checks and print JSON.
   --help, -h                     Show this help.
 
 Examples:
@@ -94,6 +153,7 @@ function parseArgs(argv) {
     startupTimeoutMs: 10000,
     shutdownTimeoutMs: 5000,
     hubPath: DEFAULT_HUB_PATH,
+    selfTest: false,
   };
   const valueFlags = new Set([
     '--runs',
@@ -111,6 +171,10 @@ function parseArgs(argv) {
     }
     if (arg === '--json') {
       config.json = true;
+      continue;
+    }
+    if (arg === '--self-test') {
+      config.selfTest = true;
       continue;
     }
     const eq = arg.indexOf('=');
@@ -293,12 +357,13 @@ function waitForChildClose(child, timeoutMs) {
 }
 
 async function shutdownHub(child, timeoutMs) {
-  if (!child) return { requested: false, cleanExit: false, exitCode: null, signal: null, timedOut: false, shutdownMs: null };
+  if (!child) return { requested: false, cleanExit: false, alreadyExited: false, exitCode: null, signal: null, timedOut: false, shutdownMs: null };
   const startedAt = performance.now();
   if (child.exitCode !== null || child.signalCode !== null) {
     return {
       requested: true,
       cleanExit: child.exitCode === 0,
+      alreadyExited: true,
       exitCode: child.exitCode,
       signal: child.signalCode,
       timedOut: false,
@@ -315,6 +380,7 @@ async function shutdownHub(child, timeoutMs) {
   return {
     requested: true,
     cleanExit: !result.timedOut && result.code === 0,
+    alreadyExited: false,
     exitCode: result.code ?? child.exitCode,
     signal: result.signal ?? child.signalCode,
     timedOut: Boolean(result.timedOut),
@@ -477,6 +543,7 @@ async function startHubAndHandshake({ hubPath, repoRoot, env, token, startupTime
       stderr: stderr.trim() || null,
     };
   } catch (error) {
+    const elapsedMs = round(performance.now() - startedAt);
     if (rl) rl.close();
     if (child) await terminateProcessTree(child);
     return {
@@ -489,6 +556,7 @@ async function startHubAndHandshake({ hubPath, repoRoot, env, token, startupTime
       protocolVersion: null,
       error: String(error?.message || error),
       timedOut: error?.code === 'AAP_PERF_TIMEOUT' || /timeout/i.test(String(error?.message || error)),
+      elapsedMs,
       exitCode: child?.exitCode ?? null,
       signal: child?.signalCode ?? null,
       stderr: stderr.trim() || null,
@@ -849,7 +917,6 @@ async function createProcessSampler() {
 
 async function runColdStarts({ config, repoRoot, tempRoot, rootToken }) {
   const samples = [];
-  let shutdownFailures = 0;
   for (let run = 1; run <= config.runs; run += 1) {
     const label = `cold-${String(run).padStart(3, '0')}`;
     const isolation = await prepareIsolation(tempRoot, label);
@@ -868,17 +935,19 @@ async function runColdStarts({ config, repoRoot, tempRoot, rootToken }) {
         initializeMs: null,
         toolsCount: null,
         protocolVersion: null,
-        elapsedMs: round(performance.now() - session.startedAt),
+        elapsedMs: session.elapsedMs ?? round(performance.now() - session.startedAt),
         timedOut: session.timedOut,
+        failureKind: session.timedOut ? 'startup-timeout' : 'handshake-failure',
         exitCode: session.exitCode ?? null,
         signal: session.signal ?? null,
+        shutdownTimedOut: false,
         shutdownClean: null,
         error: session.error,
       });
       continue;
     }
     const shutdown = await shutdownHub(session.child, config.shutdownTimeoutMs);
-    if (!shutdown.cleanExit) shutdownFailures += 1;
+    const shutdownClean = shutdown.cleanExit && !shutdown.alreadyExited;
     samples.push({
       run,
       ok: true,
@@ -888,30 +957,58 @@ async function runColdStarts({ config, repoRoot, tempRoot, rootToken }) {
       protocolVersion: session.protocolVersion,
       elapsedMs: session.coldStartMs,
       timedOut: false,
+      failureKind: shutdownClean ? null : 'shutdown-failure',
       exitCode: shutdown.exitCode,
       signal: shutdown.signal,
-      shutdownClean: shutdown.cleanExit,
+      shutdownClean,
+      shutdownTimedOut: shutdown.timedOut,
       shutdownMs: shutdown.shutdownMs,
-      error: shutdown.cleanExit ? null : `shutdown failed (exitCode=${shutdown.exitCode}, signal=${shutdown.signal}, timedOut=${shutdown.timedOut})`,
+      error: shutdownClean ? null : `shutdown failed (exitCode=${shutdown.exitCode}, signal=${shutdown.signal}, timedOut=${shutdown.timedOut}, alreadyExited=${shutdown.alreadyExited})`,
     });
   }
   const successful = samples.filter(sample => sample.ok);
-  const sorted = successful.map(sample => sample.coldStartMs).sort((a, b) => a - b);
-  const mean = sorted.length ? sorted.reduce((sum, value) => sum + value, 0) / sorted.length : null;
+  const failed = samples.filter(sample => !sample.ok);
+  const shutdownFailures = successful.filter(sample => sample.shutdownClean === false).length;
+  const shutdownTimeouts = successful.filter(sample => sample.shutdownTimedOut).length;
+  const startupTimeouts = failed.filter(sample => sample.timedOut).length;
+  const timeout = samples.filter(sample => sample.timedOut === true || sample.shutdownTimedOut === true).length;
+  const cleanSuccesses = successful.filter(sample => sample.shutdownClean === true).length;
+  const attemptFailures = config.runs - cleanSuccesses;
+  const allAttemptsLatency = computeLatencyStats(samples.map(sample => sample.elapsedMs ?? sample.coldStartMs));
+  const successfulOnlyLatency = computeLatencyStats(successful.map(sample => sample.coldStartMs));
   return {
     metric: 'spawn-to-tools/list-response-ms (includes initialize + notifications/initialized + tools/list)',
     denominator: config.runs,
-    runs: config.runs,
-    succeeded: successful.length,
-    failed: config.runs - successful.length,
+    attempts: config.runs,
+    success: cleanSuccesses,
+    fail: attemptFailures,
+    timeout,
+    startupTimeouts,
     shutdownFailures,
+    shutdownTimeouts,
+    totalFailures: attemptFailures,
+    runs: config.runs,
+    handshakeSuccess: successful.length,
+    handshakeFail: failed.length,
+    succeeded: successful.length,
+    failed: failed.length,
     percentileMethod: 'linear-interpolation-r7',
-    percentileSampleCount: sorted.length,
-    minMs: sorted.length ? sorted[0] : null,
-    p50Ms: round(percentile(sorted, 0.50)),
-    p95Ms: round(percentile(sorted, 0.95)),
-    maxMs: sorted.length ? sorted[sorted.length - 1] : null,
-    meanMs: round(mean),
+    percentileBasis: 'all attempts; successful handshakes use coldStartMs, failed or timed-out handshakes use elapsedMs until exit or timeout',
+    percentileSampleCount: allAttemptsLatency.sampleCount,
+    minMs: allAttemptsLatency.minMs,
+    p50Ms: allAttemptsLatency.p50Ms,
+    p95Ms: allAttemptsLatency.p95Ms,
+    maxMs: allAttemptsLatency.maxMs,
+    meanMs: allAttemptsLatency.meanMs,
+    successBasis: 'handshake succeeded and graceful shutdown exited cleanly; handshake-only counts are retained as handshakeSuccess/succeeded',
+    successfulOnly: {
+      sampleCount: successfulOnlyLatency.sampleCount,
+      minMs: successfulOnlyLatency.minMs,
+      p50Ms: successfulOnlyLatency.p50Ms,
+      p95Ms: successfulOnlyLatency.p95Ms,
+      maxMs: successfulOnlyLatency.maxMs,
+      meanMs: successfulOnlyLatency.meanMs,
+    },
     warmupRuns: 0,
     cachePolicy: 'os-default-no-explicit-warmup',
     samples,
@@ -919,15 +1016,37 @@ async function runColdStarts({ config, repoRoot, tempRoot, rootToken }) {
 }
 
 function createIdleBase(config) {
+  const skipped = config.idleSeconds === 0;
   return {
     sampled: false,
-    skipped: config.idleSeconds === 0,
+    skipped,
+    attempts: skipped ? 0 : 1,
+    success: 0,
+    fail: 0,
+    timeout: 0,
+    completed: skipped ? null : false,
+    earlyExit: false,
+    exit: null,
     durationSeconds: config.idleSeconds,
     actualSamplingDurationMs: 0,
     sampleCount: 0,
     sampleIntervalMs: config.sampleIntervalMs,
     sampling: platformSamplingInfo(),
-    rss: { peakBytes: null, steadyBytes: null, steadyMethod: 'median-of-second-half-samples', minBytes: null, medianBytes: null, maxBytes: null },
+    rss: {
+      sampleCount: 0,
+      percentileSampleCount: 0,
+      peakBytes: null,
+      steadyBytes: null,
+      steadyMethod: 'median-of-second-half-samples',
+      minBytes: null,
+      p50Bytes: null,
+      p95Bytes: null,
+      medianBytes: null,
+      maxBytes: null,
+      meanBytes: null,
+      percentileMethod: 'linear-interpolation-r7',
+      percentileBasis: 'all recorded in-window snapshots; snapshots taken after an observed hub exit are discarded',
+    },
     cpu: {
       timeDeltaMs: null,
       elapsedMs: null,
@@ -977,6 +1096,13 @@ async function runIdle({
   if (!session.ok) {
     return {
       ...createIdleBase(config),
+      attempts: 1,
+      success: 0,
+      fail: 1,
+      timeout: session.timedOut ? 1 : 0,
+      completed: false,
+      earlyExit: false,
+      exit: null,
       handshake: {
         ok: false,
         coldStartMs: null,
@@ -991,11 +1117,38 @@ async function runIdle({
   }
   const samples = [];
   const startedAt = performance.now();
+  const expectedDurationMs = config.idleSeconds * 1000;
   let loopError = null;
+  let idleTimeout = false;
+  let exitInfo = null;
+  const recordExit = (code, signal) => {
+    if (exitInfo) return;
+    exitInfo = {
+      code: code ?? null,
+      signal: signal ?? null,
+      elapsedMs: round(performance.now() - startedAt),
+    };
+  };
+  const onExit = (code, signal) => recordExit(code, signal);
+  if (session.child.exitCode !== null || session.child.signalCode !== null) {
+    recordExit(session.child.exitCode, session.child.signalCode);
+  } else {
+    session.child.once('exit', onExit);
+  }
+  let loopCompletedWindow = false;
   try {
     while (true) {
+      if (exitInfo || session.child.exitCode !== null || session.child.signalCode !== null) {
+        if (!exitInfo) recordExit(session.child.exitCode, session.child.signalCode);
+        break;
+      }
       const snapshotStartedAt = performance.now();
       const snapshot = await sampler.snapshot(session.child.pid);
+      // Never record a post-exit snapshot as a healthy idle sample.
+      if (exitInfo || session.child.exitCode !== null || session.child.signalCode !== null) {
+        if (!exitInfo) recordExit(session.child.exitCode, session.child.signalCode);
+        break;
+      }
       const elapsedMs = performance.now() - startedAt;
       samples.push({
         elapsedMs: round(elapsedMs),
@@ -1006,18 +1159,35 @@ async function runIdle({
         treePids: snapshot.treePids ?? snapshot.pids,
         excludedProcessCount: snapshot.excludedProcessCount ?? 0,
       });
-      if (elapsedMs >= config.idleSeconds * 1000) break;
+      if (elapsedMs >= expectedDurationMs) {
+        loopCompletedWindow = true;
+        break;
+      }
       const waitMs = Math.min(
         config.sampleIntervalMs - (performance.now() - snapshotStartedAt),
-        config.idleSeconds * 1000 - elapsedMs,
+        expectedDurationMs - elapsedMs,
       );
-      if (waitMs > 0) await sleep(waitMs);
+      if (waitMs > 0) {
+        const wake = await waitForDelayOrExit(waitMs, session.child, () => Boolean(
+          exitInfo || session.child.exitCode !== null || session.child.signalCode !== null,
+        ));
+        if (wake === 'exit') break;
+      }
     }
   } catch (error) {
     loopError = String(error?.message || error);
+    idleTimeout = error?.code === 'AAP_PERF_TIMEOUT' || /timeout/i.test(loopError);
   }
+  if (!exitInfo && (session.child.exitCode !== null || session.child.signalCode !== null)) {
+    recordExit(session.child.exitCode, session.child.signalCode);
+  }
+  const exitedBeforeShutdown = exitInfo;
+  session.child.off('exit', onExit);
   const shutdown = await shutdownHub(session.child, config.shutdownTimeoutMs);
+  const shutdownClean = shutdown.cleanExit && !shutdown.alreadyExited;
+  const earlyExit = Boolean(exitedBeforeShutdown && exitedBeforeShutdown.elapsedMs < expectedDurationMs);
   const rssValues = samples.map(sample => sample.rssBytes);
+  const rssStats = computeByteStats(rssValues);
   const steadyStart = Math.floor(samples.length / 2);
   const steadyValues = samples.slice(steadyStart).map(sample => sample.rssBytes);
   const first = samples[0] ?? null;
@@ -1046,10 +1216,37 @@ async function runIdle({
   const excludedProcessCounts = samples.map(sample => sample.excludedProcessCount);
   const excludedProcessCountMin = excludedProcessCounts.length ? Math.min(...excludedProcessCounts) : null;
   const excludedProcessCountMax = excludedProcessCounts.length ? Math.max(...excludedProcessCounts) : null;
-  const error = loopError || (shutdown.cleanExit ? null : `idle hub shutdown failed (exitCode=${shutdown.exitCode}, signal=${shutdown.signal}, timedOut=${shutdown.timedOut})`);
+  let error = null;
+  if (loopError) {
+    error = `idle sampling loop failed: ${loopError}`;
+  } else if (earlyExit) {
+    error = `idle hub exited early before idle window completed (code=${exitedBeforeShutdown.code}, signal=${exitedBeforeShutdown.signal}, elapsedMs=${exitedBeforeShutdown.elapsedMs}, expectedDurationMs=${expectedDurationMs})`;
+  } else if (!loopCompletedWindow || last?.elapsedMs < expectedDurationMs) {
+    error = `idle sampling window incomplete (actualMs=${last?.elapsedMs ?? 0}, expectedMs=${expectedDurationMs})`;
+  } else if (!shutdownClean) {
+    error = `idle hub shutdown failed (exitCode=${shutdown.exitCode}, signal=${shutdown.signal}, timedOut=${shutdown.timedOut}, alreadyExited=${shutdown.alreadyExited})`;
+  } else if (samples.length === 0) {
+    error = 'idle sampling produced no in-window samples';
+  }
+  const completed = Boolean(!error && loopCompletedWindow && samples.length > 0 && !earlyExit && shutdownClean);
   return {
     sampled: samples.length > 0,
     skipped: false,
+    attempts: 1,
+    success: completed ? 1 : 0,
+    fail: completed ? 0 : 1,
+    timeout: idleTimeout || shutdown.timedOut ? 1 : 0,
+    completed,
+    earlyExit,
+    exit: exitedBeforeShutdown
+      ? {
+          early: earlyExit,
+          code: exitedBeforeShutdown.code,
+          signal: exitedBeforeShutdown.signal,
+          elapsedMs: exitedBeforeShutdown.elapsedMs,
+          expectedDurationMs,
+        }
+      : null,
     durationSeconds: config.idleSeconds,
     actualSamplingDurationMs: round(last?.elapsedMs ?? 0),
     sampleCount: samples.length,
@@ -1065,12 +1262,19 @@ async function runIdle({
       error: null,
     },
     rss: {
-      peakBytes: rssValues.length ? Math.max(...rssValues) : null,
+      sampleCount: rssStats.sampleCount,
+      percentileSampleCount: rssStats.sampleCount,
+      peakBytes: rssStats.maxBytes,
       steadyBytes: round(median(steadyValues), 0),
       steadyMethod: 'median-of-second-half-samples',
-      minBytes: rssValues.length ? Math.min(...rssValues) : null,
+      minBytes: rssStats.minBytes,
+      p50Bytes: rssStats.p50Bytes,
+      p95Bytes: rssStats.p95Bytes,
       medianBytes: round(median(rssValues), 0),
-      maxBytes: rssValues.length ? Math.max(...rssValues) : null,
+      maxBytes: rssStats.maxBytes,
+      meanBytes: rssStats.meanBytes,
+      percentileMethod: 'linear-interpolation-r7',
+      percentileBasis: 'all recorded in-window snapshots; snapshots taken after an observed hub exit are discarded',
     },
     cpu: {
       timeDeltaMs: round(cpuTimeDeltaMs),
@@ -1193,12 +1397,218 @@ async function cleanupTempRoot(tempRoot) {
   return result;
 }
 
+async function runSelfTest() {
+  const startedAt = new Date().toISOString();
+  const checks = {
+    coldStartFailureIncluded: false,
+    coldStartTimeoutIncluded: false,
+    idleEarlyExitDetected: false,
+    skippedIdleNotFailure: false,
+  };
+  const details = {};
+  let tempRoot = null;
+  let sampler = null;
+  let fatalError = null;
+  let cleanup = { attempted: false, removed: false, remaining: false, error: null };
+  try {
+    const tempBase = os.tmpdir();
+    if (isInside(REPO_ROOT, path.resolve(tempBase))) {
+      throw new Error(`os.tmpdir() is inside the repository; refusing self-test isolation there: ${tempBase}`);
+    }
+    tempRoot = await mkdtemp(path.join(tempBase, 'aap-okr-perf-selftest-'));
+    const rootToken = `aap-okr-perf-selftest-${process.pid}-${randomBytes(6).toString('hex')}`;
+
+    const failHub = path.join(tempRoot, 'fixture-fail-hub.mjs');
+    await writeFile(failHub, [
+      "process.stderr.write('fixture intentional startup failure\\n');",
+      'process.exit(7);',
+      '',
+    ].join('\n'), 'utf8');
+    const failCold = await runColdStarts({
+      config: {
+        hubPath: failHub,
+        runs: 2,
+        startupTimeoutMs: 1500,
+        shutdownTimeoutMs: 500,
+      },
+      repoRoot: REPO_ROOT,
+      tempRoot,
+      rootToken: `${rootToken}-fail`,
+    });
+    checks.coldStartFailureIncluded = failCold.attempts === 2
+      && failCold.success === 0
+      && failCold.fail === 2
+      && failCold.timeout === 0
+      && failCold.totalFailures === 2
+      && failCold.percentileSampleCount === 2
+      && Number.isFinite(failCold.p50Ms)
+      && failCold.samples.length === 2
+      && failCold.samples.every(sample => sample.ok === false && typeof sample.error === 'string' && sample.error.length > 0)
+      && computeExitCode({ coldStart: failCold }) === 1;
+    details.coldStartFailure = {
+      attempts: failCold.attempts,
+      success: failCold.success,
+      fail: failCold.fail,
+      timeout: failCold.timeout,
+      totalFailures: failCold.totalFailures,
+      percentileSampleCount: failCold.percentileSampleCount,
+      p50Ms: failCold.p50Ms,
+      exitCode: computeExitCode({ coldStart: failCold }),
+    };
+
+    const hangHub = path.join(tempRoot, 'fixture-hang-hub.mjs');
+    await writeFile(hangHub, [
+      '// Deliberately never answers JSON-RPC; the baseline must time out and keep the attempt.',
+      'setInterval(() => {}, 1000);',
+      '',
+    ].join('\n'), 'utf8');
+    const timeoutCold = await runColdStarts({
+      config: {
+        hubPath: hangHub,
+        runs: 2,
+        startupTimeoutMs: 60,
+        shutdownTimeoutMs: 500,
+      },
+      repoRoot: REPO_ROOT,
+      tempRoot,
+      rootToken: `${rootToken}-timeout`,
+    });
+    checks.coldStartTimeoutIncluded = timeoutCold.attempts === 2
+      && timeoutCold.success === 0
+      && timeoutCold.fail === 2
+      && timeoutCold.timeout === 2
+      && timeoutCold.startupTimeouts === 2
+      && timeoutCold.percentileSampleCount === 2
+      && Number.isFinite(timeoutCold.p50Ms)
+      && timeoutCold.samples.every(sample => sample.ok === false && sample.timedOut === true)
+      && computeExitCode({ coldStart: timeoutCold }) === 1;
+    details.coldStartTimeout = {
+      attempts: timeoutCold.attempts,
+      success: timeoutCold.success,
+      fail: timeoutCold.fail,
+      timeout: timeoutCold.timeout,
+      percentileSampleCount: timeoutCold.percentileSampleCount,
+      p50Ms: timeoutCold.p50Ms,
+      exitCode: computeExitCode({ coldStart: timeoutCold }),
+    };
+
+    const earlyExitHub = path.join(tempRoot, 'fixture-early-exit-hub.mjs');
+    await writeFile(earlyExitHub, [
+      "import readline from 'node:readline';",
+      'const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });',
+      'const send = payload => process.stdout.write(`${JSON.stringify(payload)}\\n`);',
+      'rl.on("line", line => {',
+      '  const message = JSON.parse(line);',
+      '  if (message.method === "initialize") {',
+      '    send({ jsonrpc: "2.0", id: message.id, result: { protocolVersion: "2024-11-05", serverInfo: { name: "aap_exoskeleton", version: "fixture" }, capabilities: { tools: {} } } });',
+      '  } else if (message.method === "tools/list") {',
+      '    send({ jsonrpc: "2.0", id: message.id, result: { tools: [{ name: "fixture_tool", description: "fixture", inputSchema: { type: "object" } }] } });',
+      '    setTimeout(() => process.exit(0), 350);',
+      '  }',
+      '});',
+      '',
+    ].join('\n'), 'utf8');
+    sampler = await createProcessSampler();
+    const earlyIdle = await runIdle({
+      config: {
+        hubPath: earlyExitHub,
+        idleSeconds: 2,
+        sampleIntervalMs: 100,
+        startupTimeoutMs: 5000,
+        shutdownTimeoutMs: 1500,
+      },
+      repoRoot: REPO_ROOT,
+      tempRoot,
+      rootToken: `${rootToken}-early`,
+      sampler,
+      logicalCpuCount: 1,
+    });
+    checks.idleEarlyExitDetected = earlyIdle.attempts === 1
+      && earlyIdle.success === 0
+      && earlyIdle.fail === 1
+      && earlyIdle.completed === false
+      && earlyIdle.earlyExit === true
+      && earlyIdle.exit?.early === true
+      && earlyIdle.exit?.code === 0
+      && Number.isFinite(earlyIdle.exit?.elapsedMs)
+      && earlyIdle.exit.elapsedMs < 2000
+      && earlyIdle.samples.every(sample => sample.elapsedMs <= earlyIdle.exit.elapsedMs)
+      && earlyIdle.rss.sampleCount === earlyIdle.sampleCount
+      && typeof earlyIdle.error === 'string'
+      && earlyIdle.error.includes('exited early')
+      && computeExitCode({ idle: earlyIdle }) === 1;
+    details.idleEarlyExit = {
+      attempts: earlyIdle.attempts,
+      success: earlyIdle.success,
+      fail: earlyIdle.fail,
+      completed: earlyIdle.completed,
+      earlyExit: earlyIdle.earlyExit,
+      exit: earlyIdle.exit,
+      sampleCount: earlyIdle.sampleCount,
+      error: earlyIdle.error,
+      exitCode: computeExitCode({ idle: earlyIdle }),
+    };
+
+    const skippedIdle = createIdleBase({ idleSeconds: 0, sampleIntervalMs: 100 });
+    checks.skippedIdleNotFailure = skippedIdle.skipped === true
+      && skippedIdle.attempts === 0
+      && skippedIdle.success === 0
+      && skippedIdle.fail === 0
+      && skippedIdle.timeout === 0
+      && skippedIdle.completed === null
+      && computeExitCode({ idle: skippedIdle }) === 0;
+    details.skippedIdle = {
+      skipped: skippedIdle.skipped,
+      attempts: skippedIdle.attempts,
+      success: skippedIdle.success,
+      fail: skippedIdle.fail,
+      timeout: skippedIdle.timeout,
+      completed: skippedIdle.completed,
+      exitCode: computeExitCode({ idle: skippedIdle }),
+    };
+  } catch (error) {
+    fatalError = String(error?.message || error);
+  } finally {
+    if (sampler) {
+      try { await sampler.close(); } catch (error) {
+        if (!fatalError) fatalError = `sampler close failed: ${String(error?.message || error)}`;
+      }
+    }
+    cleanup = await cleanupTempRoot(tempRoot);
+  }
+  const cleanupOk = !cleanup.attempted || (cleanup.removed && !cleanup.remaining);
+  const ok = !fatalError && cleanupOk && Object.values(checks).every(Boolean);
+  const result = {
+    schema: `${SCHEMA}.self-test`,
+    schemaVersion: SCHEMA_VERSION,
+    scriptVersion: SCRIPT_VERSION,
+    collectedAt: startedAt,
+    ok,
+    checks,
+    details,
+    fatalError,
+    cleanup,
+    exitCode: ok ? 0 : 1,
+  };
+  process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+  return result.exitCode;
+}
+
 function computeExitCode(result) {
   if (result.fatalError) return 1;
-  if ((result.coldStart?.failed ?? 0) > 0) return 1;
-  if ((result.coldStart?.shutdownFailures ?? 0) > 0) return 1;
-  if (result.idle?.error) return 1;
-  if (result.idle?.shutdown && !result.idle.shutdown.cleanExit) return 1;
+  const cold = result.coldStart ?? {};
+  if ((cold.fail ?? 0) > 0 || (cold.failed ?? 0) > 0) return 1;
+  if ((cold.timeout ?? 0) > 0) return 1;
+  if ((cold.shutdownFailures ?? 0) > 0) return 1;
+  if ((cold.shutdownTimeouts ?? 0) > 0) return 1;
+  if ((cold.totalFailures ?? 0) > 0) return 1;
+  const idle = result.idle ?? {};
+  if (idle.error) return 1;
+  if ((idle.fail ?? 0) > 0) return 1;
+  if ((idle.timeout ?? 0) > 0) return 1;
+  if (idle.earlyExit) return 1;
+  if (!idle.skipped && (idle.attempts ?? 0) > 0 && idle.completed !== true) return 1;
+  if (idle.shutdown && !idle.shutdown.cleanExit) return 1;
   if (result.residual?.error) return 1;
   if ((result.residual?.processCount ?? 0) > 0) return 1;
   if ((result.residual?.alivePidsFromLastIdleSnapshot?.length ?? 0) > 0) return 1;
@@ -1224,7 +1634,7 @@ function printHuman(result) {
     `Collected: ${result.collectedAt}`,
     `Commit: ${commit} (git rev-parse exit=${result.target?.gitCommit?.exitCode ?? 'n/a'})`,
     `Environment: Node ${result.target?.nodeVersion} on ${result.target?.platform}/${result.target?.arch}, ${result.target?.os?.logicalCpuCount ?? 'n/a'} logical CPUs`,
-    `Cold start: ${cold.succeeded ?? 0}/${cold.denominator ?? 0} succeeded, p50=${cold.p50Ms ?? 'n/a'}ms, p95=${cold.p95Ms ?? 'n/a'}ms, max=${cold.maxMs ?? 'n/a'}ms`,
+    `Cold start: attempts=${cold.attempts ?? cold.denominator ?? 0}, success=${cold.success ?? cold.succeeded ?? 0}, fail=${cold.fail ?? cold.failed ?? 0}, timeout=${cold.timeout ?? 0}, shutdownFailures=${cold.shutdownFailures ?? 0}, p50=${cold.p50Ms ?? 'n/a'}ms, p95=${cold.p95Ms ?? 'n/a'}ms, max=${cold.maxMs ?? 'n/a'}ms (all attempts basis, n=${cold.percentileSampleCount ?? 0})`,
   ];
   if (idle.skipped) {
     lines.push('Idle: skipped (idle-seconds=0)');
@@ -1232,10 +1642,12 @@ function printHuman(result) {
     const cpuSingle = Number.isFinite(cpu.percentSingleCore) ? `${cpu.percentSingleCore}%` : 'n/a';
     const cpuSystem = Number.isFinite(cpu.percentOfSystem) ? `${cpu.percentOfSystem}%` : 'n/a';
     lines.push(
-      `Idle: ${idle.durationSeconds ?? 'n/a'}s, samples=${idle.sampleCount ?? 0}, peak RSS=${formatMiB(rss.peakBytes)}, steady RSS=${formatMiB(rss.steadyBytes)}, measured processes=${idle.tree?.processCountMin ?? 'n/a'}-${idle.tree?.processCountMax ?? 'n/a'}, excluded console hosts=${idle.tree?.excludedProcessCountMin ?? 'n/a'}-${idle.tree?.excludedProcessCountMax ?? 'n/a'}`,
+      `Idle: attempts=${idle.attempts ?? 0}, success=${idle.success ?? 0}, fail=${idle.fail ?? 0}, timeout=${idle.timeout ?? 0}, completed=${idle.completed === true}, earlyExit=${idle.earlyExit === true}, ${idle.durationSeconds ?? 'n/a'}s, samples=${idle.sampleCount ?? 0}`,
+      `Idle RSS: peak=${formatMiB(rss.peakBytes)}, steady=${formatMiB(rss.steadyBytes)}, p50=${formatMiB(rss.p50Bytes)}, p95=${formatMiB(rss.p95Bytes)}, measured processes=${idle.tree?.processCountMin ?? 'n/a'}-${idle.tree?.processCountMax ?? 'n/a'}, excluded console hosts=${idle.tree?.excludedProcessCountMin ?? 'n/a'}-${idle.tree?.excludedProcessCountMax ?? 'n/a'}`,
       `Idle CPU: ${cpuSingle} of one core, ${cpuSystem} of system (${cpu.logicalCpuCount ?? 'n/a'} logical CPUs)`,
     );
   }
+  if (idle.error) lines.push(`Idle error: ${idle.error}`);
   lines.push(
     `Residual: processes=${residual.processCount ?? 'n/a'}, lease files=${residual.leaseFilesRemaining ?? 'n/a'}`,
     `Cleanup: removed=${result.cleanup?.removed ?? false}, remaining=${result.cleanup?.remaining ?? 'n/a'}`,
@@ -1276,17 +1688,33 @@ function createBaseResult(config, startedAt) {
     coldStart: {
       metric: null,
       denominator: config.runs,
+      attempts: config.runs,
+      success: 0,
+      fail: config.runs,
+      timeout: 0,
+      startupTimeouts: 0,
+      shutdownTimeouts: 0,
+      totalFailures: config.runs,
       runs: config.runs,
       succeeded: 0,
       failed: config.runs,
       shutdownFailures: 0,
       percentileMethod: 'linear-interpolation-r7',
+      percentileBasis: 'all attempts; successful attempts use handshake coldStartMs, failed or timed-out attempts use elapsedMs until exit or timeout',
       percentileSampleCount: 0,
       minMs: null,
       p50Ms: null,
       p95Ms: null,
       maxMs: null,
       meanMs: null,
+      successfulOnly: {
+        sampleCount: 0,
+        minMs: null,
+        p50Ms: null,
+        p95Ms: null,
+        maxMs: null,
+        meanMs: null,
+      },
       warmupRuns: 0,
       cachePolicy: 'os-default-no-explicit-warmup',
       samples: [],
@@ -1302,15 +1730,36 @@ function createBaseResult(config, startedAt) {
       error: null,
     },
     failures: {
+      attempts: {
+        coldStart: config.runs,
+        idle: config.idleSeconds === 0 ? 0 : 1,
+      },
+      coldStartAttempts: config.runs,
+      coldStartSuccess: 0,
+      coldStartFail: config.runs,
+      coldStartTimeout: 0,
+      coldStartShutdownTimeouts: 0,
       coldStartFailures: config.runs,
+      coldStartHandshakeFailures: config.runs,
       coldStartShutdownFailures: 0,
+      coldStartTotalFailures: config.runs,
+      idleAttempts: config.idleSeconds === 0 ? 0 : 1,
+      idleSuccess: 0,
+      idleFail: 0,
+      idleTimeout: 0,
+      idleCompleted: config.idleSeconds === 0 ? null : false,
+      idleEarlyExit: false,
       idleFailure: null,
       residualProcesses: 0,
       residualAlivePidsFromLastIdleSnapshot: 0,
       leaseFilesRemaining: 0,
       residualCheckError: null,
       cleanupFailed: false,
-      denominators: { coldStart: config.runs, idleProcesses: config.idleSeconds === 0 ? 0 : 1 },
+      denominators: {
+        coldStart: config.runs,
+        idleAttempts: config.idleSeconds === 0 ? 0 : 1,
+        idleProcesses: config.idleSeconds === 0 ? 0 : 1,
+      },
     },
     cleanup: { attempted: false, tempRoot: null, removed: false, remaining: false, error: null },
     fatalError: null,
@@ -1323,6 +1772,9 @@ async function main() {
   if (config.help) {
     process.stdout.write(usage());
     return 0;
+  }
+  if (config.selfTest) {
+    return await runSelfTest();
   }
   const startedAt = new Date().toISOString();
   const wallStart = performance.now();
@@ -1374,8 +1826,25 @@ async function main() {
       error: result.residual.error,
     };
     result.failures = {
+      attempts: {
+        coldStart: result.coldStart.attempts,
+        idle: result.idle.attempts,
+      },
+      coldStartAttempts: result.coldStart.attempts,
+      coldStartSuccess: result.coldStart.success,
+      coldStartFail: result.coldStart.fail,
+      coldStartTimeout: result.coldStart.timeout,
+      coldStartShutdownTimeouts: result.coldStart.shutdownTimeouts,
       coldStartFailures: result.coldStart.failed,
+      coldStartHandshakeFailures: result.coldStart.failed,
       coldStartShutdownFailures: result.coldStart.shutdownFailures,
+      coldStartTotalFailures: result.coldStart.fail,
+      idleAttempts: result.idle.attempts,
+      idleSuccess: result.idle.success,
+      idleFail: result.idle.fail,
+      idleTimeout: result.idle.timeout,
+      idleCompleted: result.idle.completed,
+      idleEarlyExit: result.idle.earlyExit,
       idleFailure: result.idle.error,
       residualProcesses: result.residual.processCount,
       residualAlivePidsFromLastIdleSnapshot: result.residual.alivePidsFromLastIdleSnapshot.length,
@@ -1384,6 +1853,7 @@ async function main() {
       cleanupFailed: false,
       denominators: {
         coldStart: config.runs,
+        idleAttempts: result.idle.attempts,
         idleProcesses: config.idleSeconds === 0 ? 0 : 1,
       },
     };
