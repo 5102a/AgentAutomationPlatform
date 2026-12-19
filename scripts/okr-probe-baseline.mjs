@@ -523,6 +523,9 @@ export function buildBaselineReport({
     schema: SCHEMA,
     generatedAt: new Date().toISOString(),
     command,
+    startedAt,
+    finishedAt,
+    durationMs,
     measurement: {
       point: '从发出场景探查请求（CDP 命令或 AAP 探针调用）到结果返回；页面导航与就绪等待属 setup，不计入',
       latencyIncludes: '全部分母样本（含失败、超时、错误尝试）',
@@ -557,6 +560,17 @@ export function validateBaselineReport(report) {
   }
   if (report.schema !== SCHEMA) {
     throw new BaselineValidationError('SCHEMA_MISMATCH', `report.schema must be ${SCHEMA}.`);
+  }
+  for (const key of ['startedAt', 'finishedAt']) {
+    if (typeof report[key] !== 'string' || Number.isNaN(Date.parse(report[key]))) {
+      throw new BaselineValidationError('REPORT_INVALID', `report.${key} must be an ISO timestamp.`);
+    }
+  }
+  if (typeof report.durationMs !== 'number' || !Number.isFinite(report.durationMs) || report.durationMs < 0) {
+    throw new BaselineValidationError('REPORT_INVALID', 'report.durationMs must be a finite number >= 0.');
+  }
+  if (Date.parse(report.finishedAt) < Date.parse(report.startedAt)) {
+    throw new BaselineValidationError('REPORT_INVALID', 'report.finishedAt must not precede report.startedAt.');
   }
   const coverage = report.coverage;
   if (!coverage || typeof coverage !== 'object' || !coverage.browser || !coverage.desktopAx) {

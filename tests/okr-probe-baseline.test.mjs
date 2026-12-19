@@ -142,6 +142,9 @@ test('完整报告可校验，被篡改的报告一律拒绝', () => {
     attempts: syntheticAttempts({ failing: 4, timingOut: 1 }),
   });
   assert.equal(validateBaselineReport(report), report);
+  assert.equal(typeof report.startedAt, 'string');
+  assert.equal(typeof report.finishedAt, 'string');
+  assert.equal(report.durationMs, 60_000);
   assert.equal(report.coverage.desktopAx.status, DESKTOP_AX_BLOCKED.status);
   assert.equal(report.coverage.desktopAx.attempts, 0);
   assert.equal(report.coverage.desktopAx.denominatorIncluded, false);
@@ -178,6 +181,10 @@ test('完整报告可校验，被篡改的报告一律拒绝', () => {
   const badSchema = JSON.parse(JSON.stringify(report));
   badSchema.schema = 'aap.okr.probe-baseline.v0';
   expectCode(() => validateBaselineReport(badSchema), 'SCHEMA_MISMATCH');
+
+  const missingTiming = JSON.parse(JSON.stringify(report));
+  delete missingTiming.durationMs;
+  expectCode(() => validateBaselineReport(missingTiming), 'REPORT_INVALID');
 });
 
 test('冻结的场景集合与 fixture 哈希稳定且无外链', () => {
