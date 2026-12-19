@@ -1,4 +1,5 @@
 import { HEADER_VALUE_RE, SENSITIVE_HEADER_RE, formatHeaderExport, isMaskedHeader, parseHeaderInput, shouldActivateNewProfile, validateHeaderName } from './header-io.mjs';
+import { createIconElement } from './icons.mjs';
 
 const $ = id => document.getElementById(id);
 
@@ -34,7 +35,7 @@ const emptyCard = $('empty-card');
 const headersList = $('headers-list');
 const addHeaderBtn = $('btn-add-header');
 const mcpStrip = $('mcp-strip');
-const mcpStripTitle = $('mcp-strip-title');
+const mcpStripTitleText = $('mcp-strip-title-text');
 const mcpTasksBox = $('mcp-tasks-box');
 const residualStrip = $('residual-strip');
 const residualText = $('residual-text');
@@ -338,7 +339,7 @@ function renderProfileDropdownMenu() {
     const chk = document.createElement('span');
     chk.className = 'dd-check';
     if (isSelected) {
-      chk.innerHTML = '<svg viewBox="0 0 16 16" width="13" height="13" fill="none" aria-hidden="true"><path d="M3.5 8.2L6.6 11.3L12.7 4.8" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+      chk.appendChild(createIconElement('check', 'sm'));
     }
     right.append(chk);
 
@@ -431,6 +432,7 @@ function renderHeadersView() {
       const cb = document.createElement('input');
       cb.type = 'checkbox';
       cb.checked = h.enabled !== false;
+      cb.setAttribute('aria-label', `启用或停用第 ${idx + 1} 条 Header`);
       cb.addEventListener('change', () => {
         h.enabled = cb.checked;
         renderHeadersView();
@@ -438,11 +440,13 @@ function renderHeadersView() {
       });
       const sl = document.createElement('span');
       sl.className = 'slider';
+      sl.setAttribute('aria-hidden', 'true');
       sw.append(cb, sl);
 
       const kIn = document.createElement('input');
       kIn.className = 'h-input';
       kIn.placeholder = 'Header 名称';
+      kIn.setAttribute('aria-label', `第 ${idx + 1} 条 Header 名称`);
       kIn.maxLength = 128;
       kIn.value = h.name || '';
       kIn.addEventListener('input', () => {
@@ -457,6 +461,7 @@ function renderHeadersView() {
       const vIn = document.createElement('input');
       vIn.className = 'h-input';
       vIn.placeholder = 'Header 值';
+      vIn.setAttribute('aria-label', `第 ${idx + 1} 条 Header 值`);
       vIn.maxLength = 1024;
       vIn.value = h.value || '';
       vIn.addEventListener('input', () => {
@@ -470,8 +475,9 @@ function renderHeadersView() {
       const del = document.createElement('button');
       del.type = 'button';
       del.className = 'del-btn';
-      del.textContent = '✕';
       del.title = '删除该条 Header';
+      del.setAttribute('aria-label', `删除第 ${idx + 1} 条 Header`);
+      del.appendChild(createIconElement('x', 'sm'));
       del.addEventListener('click', () => {
         p.headers.splice(idx, 1);
         renderHeadersView();
@@ -496,7 +502,7 @@ function renderMcpActiveStrip() {
     return;
   }
   mcpStrip.classList.remove('hidden');
-  mcpStripTitle.textContent = `⚡ MCP 运行中（${activeMcpTasks.length} 个任务）`;
+  if (mcpStripTitleText) mcpStripTitleText.textContent = `MCP 运行中（${activeMcpTasks.length} 个任务）`;
   mcpTasksBox.innerHTML = '';
   for (const task of activeMcpTasks.slice(0, 3)) {
     const card = document.createElement('div');
@@ -521,8 +527,7 @@ function renderMcpActiveStrip() {
     if (task.headers?.length && !task.lanePreset) {
       const saveBtn = document.createElement('button');
       saveBtn.type = 'button';
-      saveBtn.className = 'chip-btn';
-      saveBtn.style.flexShrink = '0';
+      saveBtn.className = 'chip-btn mcp-save-btn';
       saveBtn.textContent = '存为 Profile';
       saveBtn.addEventListener('click', () => {
         const name = uniqueProfileName(`mcp-${task.taskId || 'lane'}`);
@@ -924,10 +929,20 @@ async function applyImport(append) {
 }
 
 // 事件绑定
-for (const btn of document.querySelectorAll('.tab-btn')) {
+const tabButtons = [...document.querySelectorAll('.tab-btn')];
+for (const [idx, btn] of tabButtons.entries()) {
   btn.addEventListener('click', () => {
     activeTab = btn.dataset.tab;
     renderTabs();
+  });
+  btn.addEventListener('keydown', e => {
+    if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+    e.preventDefault();
+    const nextIdx = (idx + (e.key === 'ArrowRight' ? 1 : -1) + tabButtons.length) % tabButtons.length;
+    const nextBtn = tabButtons[nextIdx];
+    activeTab = nextBtn.dataset.tab;
+    renderTabs();
+    nextBtn.focus();
   });
 }
 $('conn-jump').addEventListener('click', () => {

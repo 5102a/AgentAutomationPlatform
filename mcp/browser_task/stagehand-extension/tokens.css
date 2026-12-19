@@ -1,0 +1,258 @@
+/* AAP Unified Design System v1.0 — Single Source of Truth CSS Tokens
+ * Derived from AetherDesk Unified Design System v2.0 (vendored snapshot, zero runtime coupling).
+ * Default theme: Spatial Dark. Light theme: Porcelain Light (via prefers-color-scheme: light or [data-theme="light"]).
+ */
+
+@layer reset, tokens, base, components, utilities;
+
+@layer tokens {
+  :root,
+  [data-theme="dark"],
+  .dark {
+    color-scheme: dark;
+
+    /* ─── Spatial Dark Defaults ─────────────────────────────────────── */
+    --bg: #0a0e17;
+    --surface: rgba(22, 29, 44, 0.74);
+    --surface-warm: rgba(34, 44, 66, 0.68);
+    --surface-elevated: rgba(28, 37, 56, 0.86);
+    --surface-hover: rgba(42, 54, 80, 0.72);
+    --card: rgba(22, 29, 44, 0.86);
+    --code-bg: rgba(10, 14, 22, 0.78);
+    --fg: #f4f7fc;
+    --fg-2: #c7d2e3;
+    --muted: #8494ad;
+    --meta: #5d6d86;
+
+    --border: rgba(255, 255, 255, 0.11);
+    --border-soft: rgba(255, 255, 255, 0.06);
+    --border-strong: rgba(255, 255, 255, 0.18);
+
+    --accent: #3b82f6;
+    --accent-cyan: #38bdf8;
+    --accent-on: #ffffff;
+    --accent-hover: #60a5fa;
+    --accent-active: #2563eb;
+    --accent-soft: rgba(56, 189, 248, 0.14);
+    --accent-border: rgba(56, 189, 248, 0.36);
+
+    --ai-accent: #818cf8;
+    --ai-soft: rgba(129, 140, 248, 0.15);
+    --ai-border: rgba(129, 140, 248, 0.36);
+
+    --success: #34d399;
+    --success-soft: rgba(52, 211, 153, 0.14);
+    --warn: #fbbf24;
+    --warn-soft: rgba(251, 191, 36, 0.15);
+    --danger: #fb7185;
+    --danger-on: #0a0e17;
+    --danger-soft: rgba(251, 113, 133, 0.15);
+
+    --switch-thumb-bg: #ffffff;
+    --backdrop-scrim: rgba(6, 10, 18, 0.62);
+
+    /* ─── Typography (Strict 3-tier weights: 400 / 500 / 600) ──────── */
+    --font-display:
+      "Inter", "SF Pro Display", "Segoe UI Variable", "MiSans", "PingFang SC", "Noto Sans SC",
+      "Microsoft YaHei UI", sans-serif;
+    --font-sans:
+      "Inter", "SF Pro Text", "Segoe UI Variable", "MiSans", "PingFang SC", "Noto Sans SC",
+      "Microsoft YaHei UI", sans-serif;
+    --font-mono: "JetBrains Mono", "SF Mono", "Cascadia Mono", Consolas, monospace;
+
+    --weight-regular: 400;
+    --weight-medium: 500;
+    --weight-semibold: 600;
+
+    --text-2xs: 10px;
+    --text-xs: 11px;
+    --text-sm: 12px;
+    --text-base: 13px;
+    --text-lg: 14px;
+    --text-xl: 16px;
+
+    --leading-body: 1.48;
+    --leading-tight: 1.25;
+    --tracking-display: -0.02em;
+
+    /* ─── 4px Spacing Scale & Component-Scoped Spacing ──────────────── */
+    --space-1: 4px;
+    --space-2: 8px;
+    --space-3: 12px;
+    --space-4: 16px;
+    --space-5: 20px;
+    --space-6: 24px;
+    --space-8: 32px;
+
+    --gap-inline: 6px;
+    --gap-control: 8px;
+    --gap-grid: 12px;
+    --pad-card-sm: 14px;
+    --pad-card-lg: 18px;
+    --gap-section: 18px;
+
+    /* ─── Golden Control Proportion Matrix ─────────────────────────── */
+    --ctrl-h-xs: 22px;
+    --ctrl-h-sm: 28px;
+    --ctrl-h-md: 34px;
+    --ctrl-h-lg: 40px;
+
+    --radius-ctrl-xs: 9999px;
+    --radius-ctrl-sm: 7px;
+    --radius-ctrl-md: 9px;
+    --radius-ctrl-lg: 11px;
+    --radius-sm: 8px;
+    --radius-md: 14px;
+    --radius-lg: 18px;
+    --radius-pill: 9999px;
+
+    /* ─── Elevation, Focus & Motion ────────────────────────────────── */
+    --elev-flat: none;
+    --elev-ring: 0 0 0 1px var(--border);
+    --elev-raised: 0 14px 36px rgba(0, 0, 0, 0.44), inset 0 1px 0 rgba(255, 255, 255, 0.16);
+    --elev-popover: 0 14px 34px rgba(0, 0, 0, 0.52), 0 2px 8px rgba(0, 0, 0, 0.32);
+    --elev-toast: 0 6px 18px rgba(0, 0, 0, 0.36);
+    --elev-tab: 0 1px 3px rgba(0, 0, 0, 0.28);
+    --elev-thumb: 0 1px 2px rgba(0, 0, 0, 0.32);
+    --focus-ring: 0 0 0 2px rgba(56, 189, 248, 0.55);
+
+    --scrollbar-thumb-idle: transparent;
+    --scrollbar-thumb: rgba(148, 163, 184, 0.42);
+    --scrollbar-track: transparent;
+
+    --motion-fast: 150ms;
+    --motion-base: 220ms;
+    --ease-standard: cubic-bezier(0.2, 0, 0, 1);
+
+    /* ─── Extension Popup Dimensions ───────────────────────────────── */
+    --popup-width: 420px;
+    --popup-min-height: 240px;
+    --popup-max-height: 590px;
+    --popup-io-min-height: 500px;
+  }
+
+  /* Porcelain Light — automatic when OS prefers light and not forced dark */
+  @media (prefers-color-scheme: light) {
+    :root:not([data-theme="dark"]):not(.dark) {
+      color-scheme: light;
+      --bg: #f3f6fb;
+      --surface: rgba(255, 255, 255, 0.88);
+      --surface-warm: rgba(235, 241, 250, 0.85);
+      --surface-elevated: rgba(255, 255, 255, 0.96);
+      --surface-hover: rgba(226, 232, 240, 0.78);
+      --card: #ffffff;
+      --code-bg: rgba(235, 241, 250, 0.72);
+      --fg: #0f172a;
+      --fg-2: #334155;
+      --muted: #64748b;
+      --meta: #94a3b8;
+
+      --border: rgba(15, 23, 42, 0.09);
+      --border-soft: rgba(15, 23, 42, 0.05);
+      --border-strong: rgba(15, 23, 42, 0.16);
+
+      --accent: #2563eb;
+      --accent-cyan: #0ea5e9;
+      --accent-on: #ffffff;
+      --accent-hover: #3b82f6;
+      --accent-active: #1d4ed8;
+      --accent-soft: rgba(37, 99, 235, 0.1);
+      --accent-border: rgba(37, 99, 235, 0.28);
+
+      --ai-accent: #6366f1;
+      --ai-soft: rgba(99, 102, 241, 0.11);
+      --ai-border: rgba(99, 102, 241, 0.3);
+
+      --success: #16a34a;
+      --success-soft: rgba(22, 163, 74, 0.11);
+      --warn: #d97706;
+      --warn-soft: rgba(217, 119, 6, 0.12);
+      --danger: #dc2626;
+      --danger-on: #ffffff;
+      --danger-soft: rgba(220, 38, 38, 0.11);
+
+      --switch-thumb-bg: #ffffff;
+      --backdrop-scrim: rgba(15, 23, 42, 0.42);
+
+      --elev-raised: 0 10px 30px rgba(15, 23, 42, 0.09), inset 0 1px 0 rgba(255, 255, 255, 0.92);
+      --elev-popover: 0 12px 30px rgba(15, 23, 42, 0.14), 0 2px 6px rgba(15, 23, 42, 0.06);
+      --elev-toast: 0 4px 14px rgba(15, 23, 42, 0.18);
+      --elev-tab: 0 1px 3px rgba(15, 23, 42, 0.08);
+      --elev-thumb: 0 1px 2px rgba(15, 23, 42, 0.2);
+      --focus-ring: 0 0 0 2px rgba(37, 99, 235, 0.45);
+      --scrollbar-thumb: rgba(100, 116, 139, 0.38);
+    }
+  }
+
+  /* Porcelain Light — explicit attribute/class override */
+  [data-theme="light"],
+  .light {
+    color-scheme: light;
+    --bg: #f3f6fb;
+    --surface: rgba(255, 255, 255, 0.88);
+    --surface-warm: rgba(235, 241, 250, 0.85);
+    --surface-elevated: rgba(255, 255, 255, 0.96);
+    --surface-hover: rgba(226, 232, 240, 0.78);
+    --card: #ffffff;
+    --code-bg: rgba(235, 241, 250, 0.72);
+    --fg: #0f172a;
+    --fg-2: #334155;
+    --muted: #64748b;
+    --meta: #94a3b8;
+
+    --border: rgba(15, 23, 42, 0.09);
+    --border-soft: rgba(15, 23, 42, 0.05);
+    --border-strong: rgba(15, 23, 42, 0.16);
+
+    --accent: #2563eb;
+    --accent-cyan: #0ea5e9;
+    --accent-on: #ffffff;
+    --accent-hover: #3b82f6;
+    --accent-active: #1d4ed8;
+    --accent-soft: rgba(37, 99, 235, 0.1);
+    --accent-border: rgba(37, 99, 235, 0.28);
+
+    --ai-accent: #6366f1;
+    --ai-soft: rgba(99, 102, 241, 0.11);
+    --ai-border: rgba(99, 102, 241, 0.3);
+
+    --success: #16a34a;
+    --success-soft: rgba(22, 163, 74, 0.11);
+    --warn: #d97706;
+    --warn-soft: rgba(217, 119, 6, 0.12);
+    --danger: #dc2626;
+    --danger-on: #ffffff;
+    --danger-soft: rgba(220, 38, 38, 0.11);
+
+    --switch-thumb-bg: #ffffff;
+    --backdrop-scrim: rgba(15, 23, 42, 0.42);
+
+    --elev-raised: 0 10px 30px rgba(15, 23, 42, 0.09), inset 0 1px 0 rgba(255, 255, 255, 0.92);
+    --elev-popover: 0 12px 30px rgba(15, 23, 42, 0.14), 0 2px 6px rgba(15, 23, 42, 0.06);
+    --elev-toast: 0 4px 14px rgba(15, 23, 42, 0.18);
+    --elev-tab: 0 1px 3px rgba(15, 23, 42, 0.08);
+    --elev-thumb: 0 1px 2px rgba(15, 23, 42, 0.2);
+    --focus-ring: 0 0 0 2px rgba(37, 99, 235, 0.45);
+    --scrollbar-thumb: rgba(100, 116, 139, 0.38);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root,
+  [data-theme="dark"],
+  [data-theme="light"],
+  .dark,
+  .light {
+    --motion-fast: 0ms;
+    --motion-base: 0ms;
+  }
+
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0ms !important;
+    scroll-behavior: auto !important;
+  }
+}
