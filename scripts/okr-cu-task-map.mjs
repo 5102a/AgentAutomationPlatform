@@ -329,7 +329,7 @@ export function buildTaskMap({ tasksDocument, baselineDocument, taskBytes, basel
         status: 'task-definition-and-historical-baseline-present',
         gaps: [
           '离线映射不改写历史基线；本轮未重跑真实桌面任务。',
-          '64 道无历史通过记录的新题仅有定义，无 65 题全量通过证据。',
+          `${newTasks.length} 道无历史通过记录的新题（当前 ${tasks.length} 题，历史基线 ${baselineResults.length} 题）仅有定义，无 ${tasks.length} 题全量通过证据。`,
         ],
       },
       {

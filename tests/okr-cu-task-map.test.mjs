@@ -148,6 +148,14 @@ test('KR1.3 映射：65 题与历史 24 题的分类、平台和安全统计', a
   );
   assert.equal(map.platformMatrix.platforms[1].nativeTaskCoverage, 'unverified');
   assert.equal(map.platformMatrix.platforms[2].nativeTaskCoverage, 'none');
+  const win32Gaps = map.platformMatrix.platforms[0].gaps;
+  assert.equal(win32Gaps.length, 2);
+  assert.equal(
+    win32Gaps[1],
+    `${summary.newWithoutHistoricalControlCount} 道无历史通过记录的新题（当前 ${summary.currentTaskCount} 题，历史基线 ${summary.historicalTaskCount} 题）仅有定义，无 ${summary.currentTaskCount} 题全量通过证据。`,
+  );
+  assert.match(win32Gaps[1], /^41 道无历史通过记录的新题（当前 65 题，历史基线 24 题）/);
+  assert.doesNotMatch(win32Gaps[1], /64 道/);
 });
 
 test('KR1.3 映射：重复生成结果按深比较完全一致', async () => {
@@ -209,5 +217,9 @@ test('KR1.3 映射：纯构建函数不依赖外部可变的文件输入', () =>
   assert.equal(first.summary.expectedClassificationSlots, 3);
   assert.equal(first.summary.missingClassificationSlots.length, 2);
   assert.equal(first.mappings[0].coverage.kind, 'new-no-historical-control');
+  assert.equal(
+    first.platformMatrix.platforms[0].gaps[1],
+    '1 道无历史通过记录的新题（当前 1 题，历史基线 0 题）仅有定义，无 1 题全量通过证据。',
+  );
   assert.equal(DEFAULT_PATHS.out.endsWith('cu-task-map.json'), true);
 });
