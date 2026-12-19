@@ -19,6 +19,11 @@ Design goals (AAP-OKR-PERF-60M-01 recovery):
 * Formal runs (``--run-mode formal``) refuse to start unless PhysFree > 15 GiB and
   CommitFree > 20 GiB at preflight; diagnostic runs can never be frozen as the
   Q1 baseline. Monitor records ``runMode``/``freezeEligible``/``contamination``.
+* Formal runs also refuse any ``--contamination-window-seconds`` /
+  ``--contamination-cpu-mean-pct`` relaxation: the rule is fixed at 30 s / 40 %
+  and an override fails hard (exit code 4, reason in stderr and monitor).
+  Diagnostic runs may annotate with another rule; the freeze gate never uses a
+  producer-declared rule.
 * ``--detach`` waits for the pid file and Job Object readiness of the detached
   supervisor and returns non-zero when it never becomes ready.
 * ``main()`` propagates the real final exit code (child failure, threshold stop
@@ -64,6 +69,7 @@ DEFAULT_CONTAMINATION_CPU_MEAN_PCT = 40.0
 STILL_ACTIVE = 259
 EXIT_CODE_PREFLIGHT_FAILED = 3
 EXIT_CODE_DETACH_NOT_READY = 3
+EXIT_CODE_CONTAMINATION_RULE_RELAXED = 4
 EXIT_CODE_MISSING_RESULT_JSON = 126
 EXIT_CODE_SUPERVISOR_EXCEPTION = 125
 EXIT_CODE_THRESHOLD_STOP = 124
@@ -520,6 +526,8 @@ def build_contamination(samples, warnings, triggered_stop, window_seconds, mean_
         reasons.append("phys_free_below_warn_threshold")
     if triggered_stop:
         reasons.append("phys_free_below_stop_threshold")
+    fixed_rule = (float(window_seconds) == DEFAULT_CONTAMINATION_WINDOW_SECONDS
+                  and float(mean_cpu_pct) == DEFAULT_CONTAMINATION_CPU_MEAN_PCT)
     return {
         "detected": bool(reasons),
         "reasons": reasons,
@@ -527,13 +535,100 @@ def build_contamination(samples, warnings, triggered_stop, window_seconds, mean_
         "rule": {
             "rollingCpuWindowSeconds": window_seconds,
             "rollingCpuMeanPct": mean_cpu_pct,
+            "fixed": fixed_rule,
             "physFreeWarnBelowBytes": WARN_BYTES,
             "physFreeWarnBelowGiB": gi(WARN_BYTES),
             "physFreeStopBelowBytes": STOP_BYTES,
             "physFreeStopBelowGiB": gi(STOP_BYTES),
-            "note": "A sample is hot when the trailing host CPU busy mean over window_seconds reaches mean_cpu_pct; hot windows or threshold warnings make a run ineligible for formal freeze.",
+            "note": "A sample is hot when the trailing host CPU busy mean over window_seconds reaches mean_cpu_pct; hot windows or threshold warnings make a run ineligible for formal freeze. Formal runs must use the fixed 30 s / 40 % rule; the freeze gate recomputes with that rule regardless of what is declared here.",
         },
     }
+
+
+def formal_contamination_override_reason(args):
+    """Return a refusal reason when a formal run asks for a relaxed rule."""
+    if args.run_mode != "formal":
+        return None
+    window = float(args.contamination_window_seconds)
+    mean = float(args.contamination_cpu_mean_pct)
+    if (window == DEFAULT_CONTAMINATION_WINDOW_SECONDS
+            and mean == DEFAULT_CONTAMINATION_CPU_MEAN_PCT):
+        return None
+    return (
+        "formal runs must use the fixed contamination rule "
+        f"(rollingCpuWindowSeconds={DEFAULT_CONTAMINATION_WINDOW_SECONDS}, "
+        f"rollingCpuMeanPct={DEFAULT_CONTAMINATION_CPU_MEAN_PCT}); refused "
+        f"--contamination-window-seconds={window} --contamination-cpu-mean-pct={mean}"
+    )
+
+
+def refuse_formal_contamination_override(args, monitor_path, exit_path, reason):
+    """Fail hard before any measurement when a formal run relaxes the rule."""
+    now = iso_now()
+    payload = {
+        "schema": "aap.okr.perf-supervisor",
+        "schemaVersion": 4,
+        "scope": args.label,
+        "runMode": args.run_mode,
+        "freezeEligible": False,
+        "freezeReasons": ["formal_contamination_rule_override_refused"],
+        "contamination": {
+            "detected": False,
+            "reasons": [],
+            "windows": [],
+            "rule": {
+                "rollingCpuWindowSeconds": DEFAULT_CONTAMINATION_WINDOW_SECONDS,
+                "rollingCpuMeanPct": DEFAULT_CONTAMINATION_CPU_MEAN_PCT,
+                "fixed": True,
+                "note": "Fixed rule for formal runs; the requested override was refused.",
+            },
+            "requestedRule": {
+                "rollingCpuWindowSeconds": float(args.contamination_window_seconds),
+                "rollingCpuMeanPct": float(args.contamination_cpu_mean_pct),
+            },
+        },
+        "status": "formal-contamination-rule-refused",
+        "exitCode": EXIT_CODE_CONTAMINATION_RULE_RELAXED,
+        "exitCodeSource": "supervisor-formal-contamination-rule-refused",
+        "refusal": {
+            "reason": reason,
+            "requestedWindowSeconds": float(args.contamination_window_seconds),
+            "requestedMeanPct": float(args.contamination_cpu_mean_pct),
+            "fixedWindowSeconds": DEFAULT_CONTAMINATION_WINDOW_SECONDS,
+            "fixedMeanPct": DEFAULT_CONTAMINATION_CPU_MEAN_PCT,
+        },
+        "idleSeconds": args.idle_seconds,
+        "runs": args.runs,
+        "detached": True,
+        "supervisorPid": os.getpid(),
+        "supervisorParentPid": os.getppid(),
+        "supervisorInJob": supervisor_in_job(),
+        "childPid": None,
+        "jobObjectAttached": False,
+        "jobTerminateReturn": None,
+        "startedAt": now,
+        "finishedAt": now,
+        "lastHeartbeatAt": now,
+        "thresholds": {
+            "physFreeStopBelowBytes": STOP_BYTES,
+            "physFreeStopBelowGiB": gi(STOP_BYTES),
+            "physFreeWarnBelowBytes": WARN_BYTES,
+            "physFreeWarnBelowGiB": gi(WARN_BYTES),
+        },
+        "summary": {
+            "sampleCount": 0,
+            "processSampleCount": 0,
+            "warningSampleCount": 0,
+            "stopTriggered": False,
+        },
+        "resultJson": None,
+        "processSamples": [],
+        "samples": [],
+    }
+    write_json_atomic(monitor_path, payload)
+    write_text_atomic(exit_path, f"{EXIT_CODE_CONTAMINATION_RULE_RELAXED}\n")
+    sys.stderr.write(f"refusing formal contamination rule override: {reason}\n")
+    return EXIT_CODE_CONTAMINATION_RULE_RELAXED
 
 
 def evaluate_freeze_reasons(run_mode, status, final_exit_code, triggered_stop, job_attached,
@@ -821,6 +916,10 @@ def main(argv):
         if target.exists():
             sys.stderr.write(f"refusing to overwrite existing evidence target: {target}\n")
             return 2
+
+    override_reason = formal_contamination_override_reason(args)
+    if override_reason is not None:
+        return refuse_formal_contamination_override(args, monitor_path, exit_path, override_reason)
 
     started_at = iso_now()
     started_mono = time.monotonic()

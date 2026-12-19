@@ -2,11 +2,18 @@
 // Freeze gate for AAP OKR Hub perf baseline evidence.
 //
 // A run may only be frozen as the Q1 formal baseline when the result JSON and
-// the supervisor monitor agree that it was a formal, uncontaminated, clean run:
+// the supervisor monitor agree that it was a formal, uncontaminated, clean run
+// of the full 60 minute / 15 cold-start shape:
 //   * runMode === "formal" in result, monitor and (if present) runmeta sidecar;
 //   * freezeEligible === true with no freeze reasons and no contamination;
 //   * the 5 GiB hard-stop / 10 GiB warn thresholds were not relaxed;
-//   * the monitor's own 2 s host samples show no trailing 30 s CPU mean >= 40%;
+//   * the monitor's own host samples show no trailing 30 s CPU mean >= 40%,
+//     recomputed with the FIXED rule below (producer-declared rules are never
+//     used, and a declaration that differs from the fixed rule is a failure);
+//   * monitor.idleSeconds === 3600, monitor.runs === 15, result config/cold
+//     start/idle agree, monitor samples cover the whole window without gaps
+//     above the tolerance, and the result window sits inside the monitor window;
+//   * monitor.schemaVersion === 4 and result.scriptVersion === 1.3.0;
 //   * the result JSON hash recorded by the monitor matches the file on disk.
 //
 // Exit codes: 0 eligible, 1 not eligible (fail closed), 2 usage error.
@@ -20,6 +27,20 @@ export const REQUIRED_STOP_BYTES = 5 * GIB;
 export const REQUIRED_WARN_BYTES = 10 * GIB;
 export const DEFAULT_WINDOW_SECONDS = 30;
 export const DEFAULT_MEAN_PCT = 40;
+// Non-negotiable contamination rule: the gate always recomputes with these
+// values and rejects evidence whose declared rule differs.
+export const FIXED_CONTAMINATION_RULE = Object.freeze({
+  rollingCpuWindowSeconds: DEFAULT_WINDOW_SECONDS,
+  rollingCpuMeanPct: DEFAULT_MEAN_PCT,
+});
+// Non-negotiable formal run shape.
+export const REQUIRED_IDLE_SECONDS = 3600;
+export const REQUIRED_RUNS = 15;
+export const MAX_SAMPLE_GAP_SECONDS = 10;
+export const MAX_FIRST_SAMPLE_SECONDS = 10;
+export const WINDOW_CLOCK_TOLERANCE_MS = 5000;
+export const REQUIRED_MONITOR_SCHEMA_VERSION = 4;
+export const REQUIRED_RESULT_SCRIPT_VERSION = '1.3.0';
 const SCHEMA = 'aap.okr.perf-freeze-gate';
 
 function round3(value) {
@@ -85,6 +106,82 @@ function sha256(buffer) {
   return createHash('sha256').update(buffer).digest('hex');
 }
 
+function ruleMatchesFixed(rule) {
+  if (!rule || typeof rule !== 'object') return false;
+  return Number(rule.rollingCpuWindowSeconds) === FIXED_CONTAMINATION_RULE.rollingCpuWindowSeconds
+    && Number(rule.rollingCpuMeanPct) === FIXED_CONTAMINATION_RULE.rollingCpuMeanPct;
+}
+
+function validateRunShape({ result, monitor, add }) {
+  if (monitor.idleSeconds !== REQUIRED_IDLE_SECONDS) add('monitor_idle_seconds_not_3600');
+  if (monitor.runs !== REQUIRED_RUNS) add('monitor_runs_not_15');
+  if (result.config?.idleSeconds !== REQUIRED_IDLE_SECONDS) add('result_idle_seconds_not_3600');
+  if (result.config?.runs !== REQUIRED_RUNS) add('result_runs_not_15');
+  if (result.coldStart?.attempts !== REQUIRED_RUNS) add('result_cold_start_attempts_not_15');
+
+  const idle = result.idle;
+  if (!idle || typeof idle !== 'object') {
+    add('result_idle_missing');
+  } else {
+    if (idle.completed !== true) add('result_idle_not_completed');
+    if (idle.durationSeconds !== REQUIRED_IDLE_SECONDS) add('result_idle_duration_not_3600');
+    if (!(Number(idle.actualSamplingDurationMs) >= REQUIRED_IDLE_SECONDS * 1000)) {
+      add('result_idle_sampling_too_short');
+    }
+    const idleSamples = Array.isArray(idle.samples) ? idle.samples : [];
+    if (idleSamples.length === 0) {
+      add('result_idle_samples_missing');
+    } else {
+      const lastElapsedMs = idleSamples.reduce(
+        (max, sample) => Math.max(max, Number(sample?.elapsedMs ?? Number.NEGATIVE_INFINITY)),
+        Number.NEGATIVE_INFINITY,
+      );
+      if (!(lastElapsedMs >= REQUIRED_IDLE_SECONDS * 1000)) add('result_idle_samples_not_covering_window');
+      if (Number(idle.sampleCount) !== idleSamples.length) add('result_idle_sample_count_mismatch');
+    }
+  }
+
+  const shape = { firstSampleSeconds: null, lastSampleSeconds: null, maxGapSeconds: null, sampleCount: 0 };
+  const samples = Array.isArray(monitor.samples) ? monitor.samples : [];
+  if (samples.length > 0) {
+    const times = samples.map(sample => Number(sample?.elapsedSeconds));
+    if (times.some(value => !Number.isFinite(value))) {
+      add('monitor_sample_times_invalid');
+    } else {
+      times.sort((a, b) => a - b);
+      shape.sampleCount = times.length;
+      shape.firstSampleSeconds = times[0];
+      shape.lastSampleSeconds = times[times.length - 1];
+      let maxGap = 0;
+      for (let index = 1; index < times.length; index += 1) {
+        maxGap = Math.max(maxGap, times[index] - times[index - 1]);
+      }
+      shape.maxGapSeconds = maxGap;
+      if (times[0] > MAX_FIRST_SAMPLE_SECONDS) add('monitor_first_sample_too_late');
+      if (times[times.length - 1] < REQUIRED_IDLE_SECONDS) add('monitor_samples_not_covering_window');
+      if (maxGap > MAX_SAMPLE_GAP_SECONDS) add('monitor_sample_gap_exceeds_tolerance');
+    }
+  }
+
+  const startedAt = Date.parse(monitor.startedAt ?? '');
+  const finishedAt = Date.parse(monitor.finishedAt ?? '');
+  const collectedAt = Date.parse(result.collectedAt ?? '');
+  const durationMs = Number(result.durationMs);
+  if (!Number.isFinite(startedAt) || !Number.isFinite(finishedAt)
+    || !Number.isFinite(collectedAt) || !Number.isFinite(durationMs)) {
+    add('window_clock_missing');
+  } else {
+    if (finishedAt - startedAt < REQUIRED_IDLE_SECONDS * 1000) add('monitor_window_too_short');
+    const resultEnd = collectedAt + durationMs;
+    if (collectedAt < startedAt - WINDOW_CLOCK_TOLERANCE_MS
+      || resultEnd > finishedAt + WINDOW_CLOCK_TOLERANCE_MS) {
+      add('result_window_outside_monitor_window');
+    }
+  }
+
+  return shape;
+}
+
 export function evaluateFreezeEligibility({
   result,
   monitor,
@@ -119,30 +216,46 @@ export function evaluateFreezeEligibility({
 
   // 2. Freeze flags and reasons emitted by the producers.
   if (result.freezeEligible !== true) add('result_not_freeze_eligible');
-  if (Array.isArray(result.freezeReasons) && result.freezeReasons.length > 0) add('result_freeze_reasons');
+  if (!Array.isArray(result.freezeReasons)) add('result_freeze_reasons_missing');
+  else if (result.freezeReasons.length > 0) add('result_freeze_reasons');
   if (monitor.freezeEligible !== true) add('monitor_not_freeze_eligible');
   if (Array.isArray(monitor.freezeReasons) && monitor.freezeReasons.length > 0) add('monitor_freeze_reasons');
   if (!Array.isArray(monitor.freezeReasons)) add('monitor_freeze_reasons_missing');
 
-  // 3. Contamination: monitor self-report and an independent recomputation from raw samples.
+  // 2b. Producer versions must be the ones this gate understands.
+  if (monitor.schemaVersion !== REQUIRED_MONITOR_SCHEMA_VERSION) add('monitor_schema_version_not_4');
+  if (typeof result.scriptVersion !== 'string') add('result_script_version_missing');
+  else if (result.scriptVersion !== REQUIRED_RESULT_SCRIPT_VERSION) add('result_script_version_mismatch');
+
+  // 3. Contamination: monitor self-report plus an independent recomputation from
+  // raw samples using the FIXED rule. Producer-declared rules are never trusted;
+  // a declaration that differs from the fixed rule is itself a failure.
   const contamination = monitor.contamination;
   if (!contamination || typeof contamination !== 'object') {
     add('monitor_contamination_missing');
-  } else if (contamination.detected !== false) {
-    add('monitor_contamination_detected');
+  } else {
+    if (contamination.detected !== false) add('monitor_contamination_detected');
+    if (!contamination.rule || typeof contamination.rule !== 'object') add('monitor_contamination_rule_missing');
+    else if (!ruleMatchesFixed(contamination.rule)) add('contamination_rule_not_fixed');
+  }
+  if (result.contamination?.detected === true) add('result_contamination_detected');
+  if (result.contamination?.rule && !ruleMatchesFixed(result.contamination.rule)) {
+    add('result_contamination_rule_not_fixed');
   }
   if (!Array.isArray(monitor.samples) || monitor.samples.length === 0) {
     add('monitor_samples_missing');
   } else {
-    const rule = contamination?.rule ?? {};
     const windows = detectCpuContaminationWindows(monitor.samples, {
-      windowSeconds: Number(rule.rollingCpuWindowSeconds ?? DEFAULT_WINDOW_SECONDS),
-      meanPct: Number(rule.rollingCpuMeanPct ?? DEFAULT_MEAN_PCT),
+      windowSeconds: FIXED_CONTAMINATION_RULE.rollingCpuWindowSeconds,
+      meanPct: FIXED_CONTAMINATION_RULE.rollingCpuMeanPct,
     });
     if (windows.length > 0) add('independent_cpu_contamination');
   }
   if (Number(monitor.summary?.warningSampleCount ?? 0) > 0) add('phys_free_warn_samples');
   if (monitor.summary?.stopTriggered === true) add('threshold_stop_triggered');
+
+  // 3b. Run shape: a formal freeze requires the full 60 minute / 15 cold-start run.
+  const shape = validateRunShape({ result, monitor, add });
 
   // 4. Run completion and exit status.
   if (monitor.status !== 'completed') add(`monitor_status_${monitor.status ?? 'missing'}`);
@@ -202,6 +315,11 @@ export function evaluateFreezeEligibility({
       processSampleCount: processSamples.length,
       resultBytes: resultBuffer ? resultBuffer.length : null,
       resultSha256: resultBuffer ? sha256(resultBuffer) : null,
+      idleSeconds: monitor.idleSeconds ?? null,
+      runs: monitor.runs ?? null,
+      firstSampleSeconds: shape.firstSampleSeconds,
+      lastSampleSeconds: shape.lastSampleSeconds,
+      maxGapSeconds: shape.maxGapSeconds,
     },
   };
 }

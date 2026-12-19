@@ -27,6 +27,10 @@ type Snapshot = {
   treePids: number[];
   excludedProcessCount: number;
   unavailableProcessCount: number;
+  commitBytes: number | null;
+  vmmemWslRssBytes: number | null;
+  physicalFreeBytes: number | null;
+  commitFreeBytes: number | null;
 };
 
 type Sampler = {
@@ -597,24 +601,45 @@ async function runSupervisor(root: string, args: string[], env: Record<string, s
   return await runCommand(python, ['-B', wrapper, supervisorPath, ...args], { env: { ...process.env, ...env } });
 }
 
-function healthyPerfResult() {
+const IDLE_SAMPLES = Array.from({ length: 3601 }, (_, index) => ({ elapsedMs: index * 1000 + 500 }));
+
+// Fixtures are intentionally `any`: the gate probes deliberately build
+// malformed variants of these shapes.
+function healthyPerfResult(): any {
   return {
+    schema: 'aap.okr.perf-baseline',
+    scriptVersion: '1.3.0',
     runMode: 'formal',
     freezeEligible: true,
     freezeReasons: [] as string[],
     exitCode: 0,
     fatalError: null,
     fatalErrorCode: null,
-    contamination: { detected: false },
+    contamination: { detected: false, reasons: [] as string[], windows: [] as Array<unknown> },
+    collectedAt: '2026-12-20T00:00:00.000Z',
+    durationMs: 3_615_000,
+    config: { runs: 15, idleSeconds: 3600, sampleIntervalMs: 1000 },
+    coldStart: { denominator: 15, attempts: 15, success: 15 },
+    idle: {
+      sampled: true,
+      skipped: false,
+      completed: true,
+      earlyExit: false,
+      durationSeconds: 3600,
+      actualSamplingDurationMs: 3_600_500,
+      sampleCount: IDLE_SAMPLES.length,
+      sampleIntervalMs: 1000,
+      samples: IDLE_SAMPLES,
+    },
     residual: { processCount: 0, alivePidsFromLastIdleSnapshot: [] as number[], leaseFilesRemaining: 0 },
     cleanup: { attempted: true, removed: true, remaining: false },
   };
 }
 
-function healthyMonitor() {
-  const samples = Array.from({ length: 25 }, (_, index) => ({
-    elapsedSeconds: 2 + index * 2,
-    at: new Date(Date.UTC(2026, 11, 20, 0, 0, index * 2)).toISOString(),
+function healthyMonitor(): any {
+  const samples = Array.from({ length: 1801 }, (_, index) => ({
+    elapsedSeconds: index * 2,
+    at: new Date(Date.UTC(2026, 11, 20, 0, 0, 0) + index * 2000).toISOString(),
     hostCpuBusyPct: 10,
   }));
   return {
@@ -628,9 +653,14 @@ function healthyMonitor() {
       detected: false,
       reasons: [] as string[],
       windows: [] as Array<unknown>,
-      rule: { rollingCpuWindowSeconds: 30, rollingCpuMeanPct: 40 },
+      rule: { rollingCpuWindowSeconds: 30, rollingCpuMeanPct: 40, fixed: true },
     },
     thresholds: { physFreeStopBelowBytes: 5 * GIB, physFreeWarnBelowBytes: 10 * GIB },
+    idleSeconds: 3600,
+    runs: 15,
+    sampleIntervalSeconds: 2,
+    startedAt: '2026-12-19T23:59:50.000Z',
+    finishedAt: '2026-12-20T01:00:20.000Z',
     status: 'completed',
     exitCode: 0,
     exitCodeSource: 'child-process',
@@ -645,6 +675,16 @@ function healthyMonitor() {
 
 function bufferOf(value: unknown): Buffer {
   return Buffer.from(JSON.stringify(value), 'utf8');
+}
+
+function monitorForResult(monitor: any, resultBuffer: Buffer): any {
+  return {
+    ...monitor,
+    resultJson: {
+      bytes: resultBuffer.length,
+      sha256: createHash('sha256').update(resultBuffer).digest('hex'),
+    },
+  };
 }
 
 test('computeFreezeEligibility rejects diagnostic, contaminated and dirty runs', async () => {
@@ -673,11 +713,7 @@ test('freeze gate accepts only clean formal evidence and rejects mislabeled or c
   const gate = await loadFreezeGate();
   const result = healthyPerfResult();
   const resultBuffer = bufferOf(result);
-  const monitor = healthyMonitor();
-  monitor.resultJson = {
-    bytes: resultBuffer.length,
-    sha256: createHash('sha256').update(resultBuffer).digest('hex'),
-  };
+  const monitor = monitorForResult(healthyMonitor(), resultBuffer);
 
   const clean = gate.evaluateFreezeEligibility({ result, monitor, resultBuffer });
   assert.equal(clean.eligible, true, `unexpected reasons: ${clean.reasons.join(', ')}`);
@@ -701,8 +737,8 @@ test('freeze gate accepts only clean formal evidence and rejects mislabeled or c
   assert.ok(legacy.reasons.includes('monitor_contamination_missing'));
 
   // Hot CPU window in raw samples is rejected even when the monitor claims clean.
-  const hotSamples = monitor.samples.map((sample, index) => (
-    index >= 5 && index <= 20 ? { ...sample, hostCpuBusyPct: 90 } : sample
+  const hotSamples = monitor.samples.map((sample: any, index: number) => (
+    index >= 100 && index <= 400 ? { ...sample, hostCpuBusyPct: 90 } : sample
   ));
   const hot = gate.evaluateFreezeEligibility({ result, monitor: { ...monitor, samples: hotSamples }, resultBuffer });
   assert.equal(hot.eligible, false);
@@ -747,6 +783,228 @@ test('freeze gate accepts only clean formal evidence and rejects mislabeled or c
   } finally {
     await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
+});
+
+test('freeze gate recomputes contamination with the fixed rule and rejects declared relaxations', async () => {
+  const gate = await loadFreezeGate();
+  const result = healthyPerfResult();
+  const resultBuffer = bufferOf(result);
+  const monitor = monitorForResult(healthyMonitor(), resultBuffer);
+
+  // Every host sample is hot (the A1 counter-evidence shape).
+  const hotSamples = monitor.samples.map((sample: any) => ({ ...sample, hostCpuBusyPct: 90 }));
+  const hot = gate.evaluateFreezeEligibility({ result, monitor: { ...monitor, samples: hotSamples }, resultBuffer });
+  assert.equal(hot.eligible, false);
+  assert.ok(hot.reasons.includes('independent_cpu_contamination'));
+
+  // The producer declares a relaxed rule and claims the run is clean.
+  const relaxedRule = { rollingCpuWindowSeconds: 2, rollingCpuMeanPct: 99 };
+  const declaredRelaxed = gate.evaluateFreezeEligibility({
+    result,
+    monitor: {
+      ...monitor,
+      samples: hotSamples,
+      contamination: { detected: false, reasons: [], windows: [], rule: relaxedRule },
+    },
+    resultBuffer,
+  });
+  assert.equal(declaredRelaxed.eligible, false);
+  assert.ok(declaredRelaxed.reasons.includes('contamination_rule_not_fixed'));
+  assert.ok(declaredRelaxed.reasons.includes('independent_cpu_contamination'));
+
+  // A declared relaxation alone (calm samples) is still a failure.
+  const calmRelaxed = gate.evaluateFreezeEligibility({
+    result,
+    monitor: { ...monitor, contamination: { ...monitor.contamination, rule: relaxedRule } },
+    resultBuffer,
+  });
+  assert.equal(calmRelaxed.eligible, false);
+  assert.ok(calmRelaxed.reasons.includes('contamination_rule_not_fixed'));
+  assert.equal(calmRelaxed.reasons.includes('independent_cpu_contamination'), false);
+
+  // A missing rule declaration is rejected too.
+  const missingRule = gate.evaluateFreezeEligibility({
+    result,
+    monitor: { ...monitor, contamination: { detected: false, reasons: [], windows: [] } },
+    resultBuffer,
+  });
+  assert.equal(missingRule.eligible, false);
+  assert.ok(missingRule.reasons.includes('monitor_contamination_rule_missing'));
+
+  // Result-side declarations are checked as well.
+  const resultRelaxed = { ...result, contamination: { ...result.contamination, rule: relaxedRule } };
+  const resultRelaxedBuffer = bufferOf(resultRelaxed);
+  const resultRelaxedVerdict = gate.evaluateFreezeEligibility({
+    result: resultRelaxed,
+    monitor: monitorForResult(monitor, resultRelaxedBuffer),
+    resultBuffer: resultRelaxedBuffer,
+  });
+  assert.equal(resultRelaxedVerdict.eligible, false);
+  assert.ok(resultRelaxedVerdict.reasons.includes('result_contamination_rule_not_fixed'));
+
+  // The declared result rule alone (monitor fixed) still fails.
+  const resultDetected = { ...result, contamination: { ...result.contamination, detected: true } };
+  const resultDetectedBuffer = bufferOf(resultDetected);
+  const resultDetectedVerdict = gate.evaluateFreezeEligibility({
+    result: resultDetected,
+    monitor: monitorForResult(monitor, resultDetectedBuffer),
+    resultBuffer: resultDetectedBuffer,
+  });
+  assert.ok(resultDetectedVerdict.reasons.includes('result_contamination_detected'));
+});
+
+test('freeze gate rejects runs that are not a full 60 minute 15 cold-start formal baseline', async () => {
+  const gate = await loadFreezeGate();
+  const result = healthyPerfResult();
+  const resultBuffer = bufferOf(result);
+  const monitor = monitorForResult(healthyMonitor(), resultBuffer);
+  assert.equal(gate.evaluateFreezeEligibility({ result, monitor, resultBuffer }).eligible, true);
+
+  const expectReason = (verdict: any, reason: string) => {
+    assert.equal(verdict.eligible, false, `expected ${reason}; got ${verdict.reasons.join(', ')}`);
+    assert.ok(verdict.reasons.includes(reason), `missing ${reason}; got ${verdict.reasons.join(', ')}`);
+  };
+
+  // Short idle window (A2 probe shape).
+  const shortResult = {
+    ...result,
+    config: { ...result.config, idleSeconds: 10 },
+    idle: { ...result.idle, durationSeconds: 10, actualSamplingDurationMs: 10_000 },
+  };
+  const shortBuffer = bufferOf(shortResult);
+  const short = gate.evaluateFreezeEligibility({
+    result: shortResult,
+    monitor: monitorForResult({ ...monitor, idleSeconds: 10 }, shortBuffer),
+    resultBuffer: shortBuffer,
+  });
+  expectReason(short, 'monitor_idle_seconds_not_3600');
+  expectReason(short, 'result_idle_seconds_not_3600');
+  expectReason(short, 'result_idle_duration_not_3600');
+  expectReason(short, 'result_idle_sampling_too_short');
+
+  // Too few cold starts.
+  const fewRunsResult = {
+    ...result,
+    config: { ...result.config, runs: 1 },
+    coldStart: { ...result.coldStart, attempts: 1 },
+  };
+  const fewRunsBuffer = bufferOf(fewRunsResult);
+  const fewRuns = gate.evaluateFreezeEligibility({
+    result: fewRunsResult,
+    monitor: monitorForResult({ ...monitor, runs: 1 }, fewRunsBuffer),
+    resultBuffer: fewRunsBuffer,
+  });
+  expectReason(fewRuns, 'monitor_runs_not_15');
+  expectReason(fewRuns, 'result_runs_not_15');
+  expectReason(fewRuns, 'result_cold_start_attempts_not_15');
+
+  // Sample gap above tolerance.
+  const gapped = { ...monitor, samples: monitor.samples.filter((_: any, index: number) => index < 500 || index > 530) };
+  expectReason(
+    gate.evaluateFreezeEligibility({ result, monitor: gapped, resultBuffer }),
+    'monitor_sample_gap_exceeds_tolerance',
+  );
+
+  // Samples do not cover the window.
+  const truncated = { ...monitor, samples: monitor.samples.slice(0, 100) };
+  expectReason(
+    gate.evaluateFreezeEligibility({ result, monitor: truncated, resultBuffer }),
+    'monitor_samples_not_covering_window',
+  );
+
+  // A single-sample monitor can never be frozen.
+  const single = { ...monitor, samples: monitor.samples.slice(0, 1) };
+  expectReason(
+    gate.evaluateFreezeEligibility({ result, monitor: single, resultBuffer }),
+    'monitor_samples_not_covering_window',
+  );
+
+  // First sample arrives too late.
+  const late = {
+    ...monitor,
+    samples: monitor.samples.map((sample: any) => ({ ...sample, elapsedSeconds: sample.elapsedSeconds + 20 })),
+  };
+  expectReason(
+    gate.evaluateFreezeEligibility({ result, monitor: late, resultBuffer }),
+    'monitor_first_sample_too_late',
+  );
+
+  // Result idle not completed / too short / samples not covering / count mismatch.
+  expectReason(
+    gate.evaluateFreezeEligibility({ result: { ...result, idle: { ...result.idle, completed: false } }, monitor, resultBuffer }),
+    'result_idle_not_completed',
+  );
+  const idleShort = { ...result, idle: { ...result.idle, actualSamplingDurationMs: 3_599_000 } };
+  const idleShortBuffer = bufferOf(idleShort);
+  expectReason(
+    gate.evaluateFreezeEligibility({
+      result: idleShort,
+      monitor: monitorForResult(monitor, idleShortBuffer),
+      resultBuffer: idleShortBuffer,
+    }),
+    'result_idle_sampling_too_short',
+  );
+  const idleTruncated = { ...result, idle: { ...result.idle, samples: IDLE_SAMPLES.slice(0, 100), sampleCount: 100 } };
+  const idleTruncatedBuffer = bufferOf(idleTruncated);
+  expectReason(
+    gate.evaluateFreezeEligibility({
+      result: idleTruncated,
+      monitor: monitorForResult(monitor, idleTruncatedBuffer),
+      resultBuffer: idleTruncatedBuffer,
+    }),
+    'result_idle_samples_not_covering_window',
+  );
+  const idleCountMismatch = { ...result, idle: { ...result.idle, sampleCount: IDLE_SAMPLES.length - 1 } };
+  const idleCountMismatchBuffer = bufferOf(idleCountMismatch);
+  expectReason(
+    gate.evaluateFreezeEligibility({
+      result: idleCountMismatch,
+      monitor: monitorForResult(monitor, idleCountMismatchBuffer),
+      resultBuffer: idleCountMismatchBuffer,
+    }),
+    'result_idle_sample_count_mismatch',
+  );
+
+  // Window clocks must be self-consistent.
+  const outside = { ...result, collectedAt: '2026-12-20T02:00:00.000Z' };
+  const outsideBuffer = bufferOf(outside);
+  expectReason(
+    gate.evaluateFreezeEligibility({
+      result: outside,
+      monitor: monitorForResult(monitor, outsideBuffer),
+      resultBuffer: outsideBuffer,
+    }),
+    'result_window_outside_monitor_window',
+  );
+  const shortMonitorWindow = { ...monitor, startedAt: '2026-12-20T00:00:00.000Z', finishedAt: '2026-12-20T00:10:00.000Z' };
+  expectReason(
+    gate.evaluateFreezeEligibility({ result, monitor: shortMonitorWindow, resultBuffer }),
+    'monitor_window_too_short',
+  );
+  expectReason(
+    gate.evaluateFreezeEligibility({ result: { ...result, collectedAt: undefined, durationMs: null }, monitor, resultBuffer }),
+    'window_clock_missing',
+  );
+
+  // Producer versions must be the ones the gate understands.
+  expectReason(
+    gate.evaluateFreezeEligibility({ result, monitor: { ...monitor, schemaVersion: 3 }, resultBuffer }),
+    'monitor_schema_version_not_4',
+  );
+  expectReason(
+    gate.evaluateFreezeEligibility({ result: { ...result, scriptVersion: '1.2.0' }, monitor, resultBuffer }),
+    'result_script_version_mismatch',
+  );
+  expectReason(
+    gate.evaluateFreezeEligibility({ result: { ...result, scriptVersion: undefined }, monitor, resultBuffer }),
+    'result_script_version_missing',
+  );
+
+  // A result without freeze reasons cannot be frozen.
+  expectReason(
+    gate.evaluateFreezeEligibility({ result: { ...result, freezeReasons: undefined }, monitor, resultBuffer }),
+    'result_freeze_reasons_missing',
+  );
 });
 
 test('supervisor propagates a failing child exit code and records matching evidence', { skip: process.platform !== 'win32' }, async () => {
@@ -899,16 +1157,16 @@ test('supervisor formal preflight refuses to start when memory gates are not met
   }
 });
 
-test('supervisor marks a formal run contaminated when host CPU stays hot', { skip: process.platform !== 'win32' }, async () => {
+test('supervisor marks a diagnostic run contaminated when host CPU stays hot', { skip: process.platform !== 'win32' }, async () => {
   const root = await mkdtemp(join(tmpdir(), 'aap-okr-sup-hot-'));
   try {
     const stubRepo = await writeStubRepo(root, STUB_FINISH_SCRIPT);
-    const prefix = join(root, 'formal-hot');
+    const prefix = join(root, 'diagnostic-hot');
     const run = await runSupervisor(root, [
       '--prefix', prefix,
       '--repo', stubRepo,
       '--node', process.execPath,
-      '--run-mode', 'formal',
+      '--run-mode', 'diagnostic',
       '--runs', '1',
       '--idle-seconds', '0',
       '--sample-interval', '0.1',
@@ -925,7 +1183,8 @@ test('supervisor marks a formal run contaminated when host CPU stays hot', { ski
     assert.equal(run.code, 0, `stderr=${run.stderr}`);
     const monitor = JSON.parse(await readFile(`${prefix}.monitor.json`, 'utf8'));
     assert.equal(monitor.status, 'completed');
-    assert.equal(monitor.runMode, 'formal');
+    assert.equal(monitor.runMode, 'diagnostic');
+    assert.equal(monitor.contamination.rule.fixed, false);
     assert.equal(monitor.freezeEligible, false);
     assert.ok(monitor.freezeReasons.includes('contamination_detected'));
     assert.ok(monitor.freezeReasons.includes('host_cpu_rolling_mean_above_threshold'));
@@ -952,8 +1211,6 @@ test('supervisor marks a clean formal run as freeze-eligible', { skip: process.p
       '--sample-interval', '0.1',
       '--process-sample-interval', '100',
       '--monitor-write-interval', '0.1',
-      '--contamination-window-seconds', '0.5',
-      '--contamination-cpu-mean-pct', '40',
     ], {
       STUB_DELAY_MS: '900',
       AAP_TEST_PHYS_BYTES_SEQ: [30 * GIB, 30 * GIB].join(','),
@@ -964,11 +1221,61 @@ test('supervisor marks a clean formal run as freeze-eligible', { skip: process.p
     const monitor = JSON.parse(await readFile(`${prefix}.monitor.json`, 'utf8'));
     assert.equal(monitor.status, 'completed');
     assert.equal(monitor.runMode, 'formal');
+    assert.equal(monitor.contamination.rule.rollingCpuWindowSeconds, 30);
+    assert.equal(monitor.contamination.rule.rollingCpuMeanPct, 40);
+    assert.equal(monitor.contamination.rule.fixed, true);
     assert.equal(monitor.preflight.passed, true);
     assert.equal(monitor.freezeEligible, true, `freezeReasons=${JSON.stringify(monitor.freezeReasons)}`);
     assert.deepEqual(monitor.freezeReasons, []);
     assert.equal(monitor.contamination.detected, false);
     assert.equal(monitor.samples.length > 0, true);
+  } finally {
+    await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test('supervisor refuses to relax the contamination rule in formal mode', { skip: process.platform !== 'win32' }, async () => {
+  const root = await mkdtemp(join(tmpdir(), 'aap-okr-sup-refuse-'));
+  try {
+    const stubRepo = await writeStubRepo(root, STUB_FINISH_SCRIPT);
+    const prefix = join(root, 'formal-relaxed');
+    const run = await runSupervisor(root, [
+      '--prefix', prefix,
+      '--repo', stubRepo,
+      '--node', process.execPath,
+      '--run-mode', 'formal',
+      '--runs', '1',
+      '--idle-seconds', '0',
+      '--sample-interval', '0.1',
+      '--process-sample-interval', '100',
+      '--contamination-window-seconds', '2',
+      '--contamination-cpu-mean-pct', '99',
+    ], {
+      STUB_DELAY_MS: '900',
+      AAP_TEST_PHYS_BYTES_SEQ: [30 * GIB, 30 * GIB].join(','),
+      AAP_TEST_COMMIT_BYTES: String(30 * GIB),
+      AAP_TEST_CPU_BUSY_PCT: '90',
+    });
+    assert.equal(run.code, 4, `stdout=${run.stdout} stderr=${run.stderr}`);
+    assert.match(run.stderr, /refusing formal contamination rule override/);
+    const monitor = JSON.parse(await readFile(`${prefix}.monitor.json`, 'utf8'));
+    assert.equal(monitor.status, 'formal-contamination-rule-refused');
+    assert.equal(monitor.exitCode, 4);
+    assert.equal(monitor.exitCodeSource, 'supervisor-formal-contamination-rule-refused');
+    assert.equal(monitor.runMode, 'formal');
+    assert.equal(monitor.freezeEligible, false);
+    assert.ok(monitor.freezeReasons.includes('formal_contamination_rule_override_refused'));
+    assert.equal(monitor.refusal.requestedMeanPct, 99);
+    assert.equal(monitor.refusal.requestedWindowSeconds, 2);
+    assert.equal(monitor.refusal.fixedMeanPct, 40);
+    assert.equal(monitor.refusal.fixedWindowSeconds, 30);
+    assert.equal(monitor.childPid, null);
+    assert.equal(monitor.jobObjectAttached, false);
+    assert.equal(monitor.samples.length, 0);
+    assert.equal((await readFile(`${prefix}.exitcode.txt`, 'utf8')).trim(), '4');
+    // Nothing was measured and no pid file was written.
+    await assert.rejects(readFile(`${prefix}.supervisor.pid.txt`, 'utf8'));
+    await assert.rejects(readFile(`${prefix}.json`, 'utf8'));
   } finally {
     await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
@@ -1048,6 +1355,24 @@ test('supervisor helper logic: contamination windows, freeze reasons, preflight 
       '    run_mode = "diagnostic"',
       'seq["phys"] = 1 * GIB; seq["commit"] = 1 * GIB',
       'assert mod.run_preflight(DiagArgs())["passed"] is True',
+'# 3b. formal runs must use the fixed contamination rule; relaxations are refused.',
+'class RuleArgs:',
+'    run_mode = "formal"',
+'    contamination_window_seconds = 30.0',
+'    contamination_cpu_mean_pct = 40.0',
+'assert mod.formal_contamination_override_reason(RuleArgs()) is None',
+'RuleArgs.contamination_cpu_mean_pct = 99.0',
+'assert "refused" in mod.formal_contamination_override_reason(RuleArgs())',
+'RuleArgs.contamination_cpu_mean_pct = 40.0',
+'RuleArgs.contamination_window_seconds = 2.0',
+'assert "refused" in mod.formal_contamination_override_reason(RuleArgs())',
+'class DiagRuleArgs:',
+'    run_mode = "diagnostic"',
+'    contamination_window_seconds = 2.0',
+'    contamination_cpu_mean_pct = 99.0',
+'assert mod.formal_contamination_override_reason(DiagRuleArgs()) is None',
+'assert mod.build_contamination([], [], False, 30.0, 40.0)["rule"]["fixed"] is True',
+'assert mod.build_contamination([], [], False, 2.0, 99.0)["rule"]["fixed"] is False',
       '# 4. detach readiness with synthetic files (no WMI).',
       'tmp = pathlib.Path(tempfile.mkdtemp(prefix="aap-okr-ready-"))',
       'try:',
