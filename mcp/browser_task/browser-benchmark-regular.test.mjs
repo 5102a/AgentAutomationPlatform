@@ -88,19 +88,34 @@ test('new tasks retain first-attempt requirements without diluting historical ti
   assert.deepEqual(groups.newWeb.failedIds,['fresh']);
 });
 
-test('registered core additions without baseline remain pending while unknown tasks still fail closed', async () => {
+test('declared pending baseline tasks remain pending while historical, empty, and unknown gaps fail closed', async () => {
   const reg = await load('--regular', 'fixed');
   const baseline = await read('baseline.json');
   const policy = { minJitterAllowanceMs: 0, minEfficiencyRatio: 0.8 };
   const result = (id, ms) => ({ id, ok: true, attempts: [{ ok: true, elapsedMs: ms, modelRequests: 1 }], endToEndMs: ms });
-  const selectedIds = reg.tasks.map(task => task.id);
   const rows = reg.tasks.map(task => result(task.id, baseline.tasks[task.id]?.bestElapsedMs ?? 1000));
-  const gate = (...results) => evaluateRegularGate(results, baseline, {}, policy, reg.rotation, selectedIds);
-  const measured = gate(...rows);
+  const pendingIds = reg.tasks.filter(task => task.baselinePending === true).map(task => task.id);
+  const gate = (base, ...results) => evaluateRegularGate(results, base, {}, policy, reg.rotation, pendingIds);
+  assert.deepEqual(pendingIds, ['F66']);
+  const measured = gate(baseline, ...rows);
   assert.equal(Object.hasOwn(baseline.tasks, 'F66'), false);
   assert.equal(measured.passed, true);
   assert.ok(measured.pendingBaseline.includes('F66'));
+  for (const id of ['M01', 'M02', 'M03', 'M04', 'M05', 'M06', 'M07', 'M08', 'M09']) {
+    assert.ok(measured.pendingBaseline.includes(id));
+  }
   assert.equal(measured.baselineCompared, 65);
   assert.ok(measured.historical.firstAttemptP95Ms > 0);
-  assert.ok(gate(...rows, result('unknown', 1000)).reasons.includes('missing_baseline'));
+  const missingF01 = { ...baseline, tasks: { ...baseline.tasks } };
+  delete missingF01.tasks.F01;
+  const f01Gap = gate(missingF01, ...rows);
+  assert.equal(f01Gap.passed, false);
+  assert.ok(f01Gap.reasons.includes('missing_baseline'));
+  assert.equal(f01Gap.pendingBaseline.includes('F01'), false);
+  const emptyGap = gate({ ...baseline, tasks: {} }, ...rows.filter(row => row.id !== 'F66'));
+  assert.equal(emptyGap.passed, false);
+  assert.ok(emptyGap.reasons.includes('missing_baseline'));
+  const unknown = gate(baseline, ...rows, result('unknown', 1000));
+  assert.equal(unknown.passed, false);
+  assert.ok(unknown.reasons.includes('missing_baseline'));
 });

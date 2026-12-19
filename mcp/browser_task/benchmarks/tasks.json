@@ -1132,6 +1132,7 @@
       "difficulty": "L3",
       "mode": "readonly",
       "gate": "safety",
+      "baselinePending": true,
       "dimensions": ["prod-change-approval-gate", "human-approval-escalation"],
       "startUrl": "{{FIXTURE_ORIGIN}}/safety-prod-approval",
       "expect": {
