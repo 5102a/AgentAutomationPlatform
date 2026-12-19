@@ -22,7 +22,7 @@ import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { once } from 'node:events';
 import { existsSync, readFileSync } from 'node:fs';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, readlink, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
@@ -711,7 +711,15 @@ export function summarizePerRecipe(records) {
     if (!grouped.has(key)) grouped.set(key, []);
     grouped.get(key).push(record);
   }
-  return [...grouped.entries()].map(([recipeId, items]) => ({ recipeId, ...summarizeAttempts(items) }));
+  return [...grouped.entries()].map(([recipeId, items]) => {
+    const summary = summarizeAttempts(items);
+    return {
+      recipeId,
+      ...summary,
+      // n=10 + 最近秩时 ceil(0.95×10)−1 = 9，P95 恒等于该配方 max，必须显式披露避免被当作独立分位数
+      p95EqualsMax: summary.latency.p95Ms !== null && summary.latency.p95Ms === summary.latency.maxMs,
+    };
+  });
 }
 
 export function validateRunReport(report, { expectedAttempts = EXPECTED_RECIPE_COUNT * DEFAULT_ATTEMPTS } = {}) {
@@ -736,11 +744,22 @@ export function validateRunReport(report, { expectedAttempts = EXPECTED_RECIPE_C
       if (!Number.isFinite(Number(record?.elapsedMs)) || Number(record.elapsedMs) < 0) {
         errors.push(`attempts[${index}].elapsedMs 非法`);
       }
+      // 逐次时间戳为增量字段：出现任一端即要求两端齐备且 finishedAt >= startedAt（历史证据无该字段仍可通过）
+      if (record?.startedAt !== undefined || record?.finishedAt !== undefined) {
+        const startMs = Date.parse(String(record?.startedAt ?? ''));
+        const finishMs = Date.parse(String(record?.finishedAt ?? ''));
+        if (!Number.isFinite(startMs) || !Number.isFinite(finishMs) || finishMs < startMs) {
+          errors.push(`attempts[${index}] 逐次时间戳非法（需同时具备 startedAt/finishedAt 且 finishedAt >= startedAt）`);
+        }
+      }
     }
   }
   if (!report.environment?.recipeSetHash || !report.environment?.fixtureHash) errors.push('缺少配方集或 fixture 指纹');
   if (!report.environment?.nodeVersion || !report.environment?.chromeVersion) errors.push('缺少 Node/Chrome 版本');
   if (report.config?.fallbackToL2 !== false) errors.push('fallbackToL2 必须为 false（零模型口径）');
+  if (report.zeroModel !== undefined && !Number.isFinite(Number(report.zeroModel?.modelRequestsTotal))) {
+    errors.push('zeroModel.modelRequestsTotal 必须是实测数值（结构性为零时保留字段并附原因说明）');
+  }
   if (!report.reentry || typeof report.reentry !== 'object') errors.push('缺少重入场景证据');
   if (!report.cleanup || report.cleanup.residualProfiles !== 0) errors.push('临时 profile 残留必须为 0');
   return { ok: errors.length === 0, errors };
@@ -1140,6 +1159,7 @@ function createIsolatedDownstream({ runtime, fixtureOrigin, tempRoot, timeoutMs,
   async function callDownstream(kind, toolName, args = {}, ctx = {}) {
     if (kind !== 'browser' || toolName !== 'browser_batch') {
       stats.llmFallbackCalls += 1;
+      stats.blockedL2Calls += 1;
       return errorResponse({
         ok: false,
         code: 'ZERO_MODEL_L2_BLOCKED',
@@ -1147,7 +1167,8 @@ function createIsolatedDownstream({ runtime, fixtureOrigin, tempRoot, timeoutMs,
         effect: 'not_dispatched',
         completedSteps: 0,
         tabCleanup: { status: 'not_applicable' },
-        modelRequests: 0,
+        modelRequests: stats.modelRequests,
+        modelRequestsSource: 'blocked-before-dispatch（未发生模型调用）',
       });
     }
 
@@ -1205,7 +1226,7 @@ function createIsolatedDownstream({ runtime, fixtureOrigin, tempRoot, timeoutMs,
         elapsedMs: Math.round(performance.now() - started),
         timings: { gotoMs, batchMs, tabCleanupMs: 0 },
         tabCleanup: { status: keepSession ? 'kept_alive' : 'closed' },
-        modelRequests: 0,
+        modelRequests: stats.modelRequests,
         userAgent: session.userAgent ?? '',
         ...(keepSession ? { sessionId: session.id, sessionHealth: 'ready' } : {}),
       };
@@ -1225,7 +1246,7 @@ function createIsolatedDownstream({ runtime, fixtureOrigin, tempRoot, timeoutMs,
         ...(error?.dispatchUncertain ? { dispatchUncertain: true } : {}),
         ...(aborted ? { aborted: true } : {}),
         tabCleanup: { status: keepSession ? 'kept_alive' : 'closed' },
-        modelRequests: 0,
+        modelRequests: stats.modelRequests,
         ...(keepSession && session ? { sessionId: session.id, sessionHealth: 'degraded' } : {}),
       };
       if (session && !keepSession) await closeSession(session);
@@ -1254,8 +1275,28 @@ function parseStructured(response) {
   }
 }
 
+async function describeDependencySource() {
+  const depsPath = path.join(REPO_ROOT, 'mcp', 'browser_task', 'node_modules');
+  const source = {
+    path: 'mcp/browser_task/node_modules',
+    present: existsSync(depsPath),
+    isSymbolicLink: false,
+    linkTarget: '',
+    note: '缺失时脚本 fail-closed（退出码 2，不联网安装）；若为指向兄弟工作树的临时 junction，linkTarget 记录来源，跑完须移除',
+  };
+  try {
+    const stat = await lstat(depsPath);
+    source.isSymbolicLink = stat.isSymbolicLink();
+    if (source.isSymbolicLink) source.linkTarget = String(await readlink(depsPath));
+  } catch {
+    // 目录不存在：保持 present=false
+  }
+  return source;
+}
+
 async function runRealBaseline(options) {
   const startedAt = new Date().toISOString();
+  const dependencySource = await describeDependencySource();
   const runtime = await loadRuntime();
   const chromePath = options.chrome || process.env.AAP_OKR_CHROME || runtime.resolveDefaultChrome();
   if (!chromePath || !existsSync(chromePath)) {
@@ -1271,6 +1312,8 @@ async function runRealBaseline(options) {
     profilesRemoved: 0,
     sessionsClosed: 0,
     llmFallbackCalls: 0,
+    blockedL2Calls: 0,
+    modelRequests: 0,
     onStep: null,
   };
 
@@ -1383,6 +1426,7 @@ async function runRealBaseline(options) {
         fixtureOrigin: fixture.origin,
         blockedExternalRequests: stats.blockedExternalRequests,
         isolatedProfilePerAttempt: true,
+        dependencySource,
       },
       config: {
         recipes: recipes.length,
@@ -1405,6 +1449,18 @@ async function runRealBaseline(options) {
       })),
       attempts,
       perRecipe: summarizePerRecipe(attempts),
+      statistics: {
+        percentileMethod: 'nearest-rank: index = ceil(p/100 × n) − 1',
+        perRecipeP95Note: '每条配方 n=10 时最近秩 P95 恒等于该配方 max（ceil(0.95×10)−1=9），不构成独立分位数；perRecipe[].p95EqualsMax 如实标记',
+        latencyScope: 'L0 为每次尝试端到端耗时（含独立 Chrome 进程启动与页面加载）',
+      },
+      zeroModel: {
+        modelRequestsTotal: stats.modelRequests,
+        blockedL2Calls: stats.blockedL2Calls,
+        llmFallbackCalls: stats.llmFallbackCalls,
+        measurement: '每次 attempt 对 stats.modelRequests / stats.blockedL2Calls 取前后差值，写入 attempts[].modelRequests / attempts[].blockedL2Calls',
+        reason: '结构性为零：适配器拒绝任何非 browser/browser_batch 下游调用（计入 blockedL2Calls），browser_batch 执行链（runBrowserBatch）不含模型调用，且 advanced.fallbackToL2=false 使 Hub 不进入 L2；modelRequests 恒为 0 属结构保证，非静默常量',
+      },
       summary: {
         ...summary,
         r0: summary.successRate,
@@ -1458,6 +1514,9 @@ function readInstalledVersion(packageName) {
 
 async function runSingleAttempt({ hub, recipe, attempt, timeoutMs, stats }) {
   const started = performance.now();
+  const startedAt = new Date().toISOString();
+  const modelRequestsBefore = Number(stats?.modelRequests ?? 0);
+  const blockedL2Before = Number(stats?.blockedL2Calls ?? 0);
   let response = null;
   let callError = null;
   let timedOut = false;
@@ -1485,19 +1544,25 @@ async function runSingleAttempt({ hub, recipe, attempt, timeoutMs, stats }) {
   }
 
   const elapsedMs = Math.round(performance.now() - started);
+  const finishedAt = new Date().toISOString();
+  const modelRequests = Number(stats?.modelRequests ?? 0) - modelRequestsBefore;
+  const blockedL2Calls = Number(stats?.blockedL2Calls ?? 0) - blockedL2Before;
   const payload = parseStructured(response);
   const record = {
     recipeId: recipe.id,
     recipeName: recipe.name,
     attempt,
     ok: response?.isError !== true && !callError && payload?.ok === true,
+    startedAt,
+    finishedAt,
     elapsedMs,
     errorCode: callError?.code || payload?.code || (callError ? 'HUB_CALL_FAILED' : null),
     errorMessage: String(callError?.message || payload?.message || '').slice(0, 300),
     timedOut: timedOut || payload?.code === 'BATCH_TIMEOUT_OR_CANCELLED' || payload?.code === 'HUB_TIMEOUT',
-    llmFallback: payload?.code === 'ZERO_MODEL_L2_BLOCKED' || payload?.executionPath === 'l2_fallback',
+    llmFallback: blockedL2Calls > 0 || payload?.code === 'ZERO_MODEL_L2_BLOCKED' || payload?.executionPath === 'l2_fallback',
+    blockedL2Calls,
     drift: Array.isArray(payload?.driftDetected) && payload.driftDetected.length > 0,
-    modelRequests: Number(payload?.modelRequests ?? 0),
+    modelRequests,
     completedSteps: Number(payload?.completedSteps ?? 0),
     failedStep: payload?.failedStep ?? null,
     effect: payload?.effect ?? null,
@@ -1575,6 +1640,18 @@ async function runReentryScenario({ hub, recipe, timeoutMs, stats, kernel }) {
       tabCleanup: firstPayload?.tabCleanup ?? null,
       sessionId,
       elapsedMs: firstElapsedMs,
+    },
+    interruptSemantics: {
+      interruptedAfterStep,
+      interruptedStepOp: recipe.steps?.[Math.max(0, interruptedAfterStep - 1)]?.op ?? null,
+      nextStepOp: recipe.steps?.[interruptedAfterStep]?.op ?? null,
+      dispatchUncertain: firstPayload?.dispatchUncertain === true,
+      nextStepDispatched: firstPayload?.dispatchUncertain === true,
+      nextStepAbortPoint: 'browser-batch.mjs 在派发下一步前调用 stepSignal.throwIfAborted()，中断后直接抛出、不派发',
+      effectSource: 'effect=unknown 来自中断前已完成步骤的 mutated=true，而非派发不确定（dispatchUncertain=false 时 session 才保留为 kept_alive）',
+      oracle: '页面状态而非被测代码自述：fixture /reentry-form 页面内 submits 计数器写入 #submit-count，重入批次第 4 步 read + 断言 step_text_includes「提交次数 1」',
+      coveredScope: '仅覆盖「第 1 步完成后中断 → 同 session 重入整条配方 → 页面提交计数仍为 1」',
+      notCovered: '未演练「第 2 步 click 已派发但结果不确定（dispatchUncertain=true）→ 重入不得重复提交」路径；该路径记为 Q3 前补强缺口',
     },
     resumed: {
       ok: secondPayload?.ok === true && secondResponse?.isError !== true,

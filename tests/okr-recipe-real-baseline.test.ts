@@ -20,6 +20,8 @@ interface AttemptRecord {
   llmFallback?: boolean;
   drift?: boolean;
   modelRequests?: number;
+  startedAt?: string;
+  finishedAt?: string;
 }
 interface LatencyStats { count: number; p50Ms: number | null; p95Ms: number | null; maxMs: number | null; meanMs: number | null }
 interface Summary {
@@ -54,7 +56,7 @@ interface BaselineModule {
   };
   percentile: (values: number[], p: number) => number | null;
   summarizeAttempts: (records: AttemptRecord[]) => Summary;
-  summarizePerRecipe: (records: AttemptRecord[]) => Array<Summary & { recipeId: string }>;
+  summarizePerRecipe: (records: AttemptRecord[]) => Array<Summary & { recipeId: string; p95EqualsMax: boolean }>;
   validateRunReport: (report: unknown, options?: { expectedAttempts?: number }) => { ok: boolean; errors: string[] };
   parseArgs: (argv: string[]) => { json: boolean; selfTest: boolean; out: string; attempts: number; timeoutMs: number; chrome: string };
   runSelfTest: () => { ok: boolean; failures: string[] };
@@ -251,6 +253,39 @@ test('按配方分组统计保留每条配方的分母', () => {
   const a = grouped.find(item => item.recipeId === 'a');
   assert.equal(a?.attempts, 2);
   assert.equal(a?.failures, 1);
+});
+
+test('per-recipe P95 在 n=10 最近秩下恒等于该配方 max（证据须显式披露）', () => {
+  const attempts = Array.from({ length: 10 }, (_, index) => ({ recipeId: 'a', ok: true, elapsedMs: 100 + index * 10 }));
+  const [group] = baseline.summarizePerRecipe(attempts);
+  assert.equal(group?.latency.p95Ms, group?.latency.maxMs);
+  assert.equal(group?.p95EqualsMax, true);
+});
+
+test('报告校验拒绝残缺/倒置的逐次时间戳与非数值 modelRequests 计数', () => {
+  const attempts = Array.from({ length: 150 }, (_, index) => ({
+    recipeId: `r${index % 15}`,
+    ok: true,
+    elapsedMs: 100,
+    startedAt: '2026-12-20T00:00:00.000Z',
+    finishedAt: '2026-12-20T00:00:01.000Z',
+  }));
+  const base = {
+    schema: baseline.REPORT_SCHEMA,
+    environment: { recipeSetHash: 'sha256:x', fixtureHash: 'sha256:y', nodeVersion: 'v24.0.0', chromeVersion: '158.0.0.0' },
+    config: { expectedAttempts: 150, fallbackToL2: false },
+    attempts,
+    summary: baseline.summarizeAttempts(attempts),
+    reentry: { covered: true },
+    cleanup: { residualProfiles: 0 },
+  };
+  assert.equal(baseline.validateRunReport(base).ok, true);
+  const missingFinish = attempts.map((record, index) => (index === 0 ? { ...record, finishedAt: undefined } : record));
+  assert.equal(baseline.validateRunReport({ ...base, attempts: missingFinish }).ok, false);
+  const inverted = attempts.map((record, index) => (index === 0 ? { ...record, startedAt: '2026-12-20T00:00:05.000Z' } : record));
+  assert.equal(baseline.validateRunReport({ ...base, attempts: inverted }).ok, false);
+  assert.equal(baseline.validateRunReport({ ...base, zeroModel: { modelRequestsTotal: 0 } }).ok, true);
+  assert.equal(baseline.validateRunReport({ ...base, zeroModel: { modelRequestsTotal: 'zero' } }).ok, false);
 });
 
 test('报告校验拒绝分母收缩、残留 profile、缺指纹与非零模型口径', () => {
