@@ -216,6 +216,56 @@ test('预期故障标记与原始文本缺失一律 fail closed', () => {
   ]), 'MALFORMED_ATTEMPT');
 });
 
+test('预期故障标记与非 ok 状态冲突一律 fail closed（场景 6 路径 2 误超时）', () => {
+  const baseReport = buildBaselineReport({
+    command: 'unit-test',
+    startedAt: '2026-01-01T00:00:00.000Z',
+    finishedAt: '2026-01-01T00:01:00.000Z',
+    durationMs: 60_000,
+    environment: syntheticEnvironment(),
+    cleanup: syntheticCleanup(),
+    attempts: syntheticAttempts(),
+  });
+
+  const pathTwoMisTimeout = {
+    ...BASE_ATTEMPT,
+    scenarioId: EXPECTED_FAULT_SCENARIO_ID,
+    attempt: 1,
+    status: 'timeout',
+    latencyMs: 5,
+    expectedError: true,
+    timeoutText: 'CDP_TIMEOUT: Runtime.evaluate exceeded 3000ms',
+    errorText: 'PROBE_SELECTOR_MISSING: #missing-control',
+  };
+  expectCode(() => summarizeAttempts([pathTwoMisTimeout]), 'EXPECTED_FAULT_STATUS_CONFLICT');
+
+  expectCode(() => summarizeAttempts([
+    {
+      ...BASE_ATTEMPT,
+      scenarioId: EXPECTED_FAULT_SCENARIO_ID,
+      attempt: 1,
+      status: 'error',
+      latencyMs: 5,
+      expectedTimeout: true,
+      timeoutText: 'Internal error',
+      errorText: 'boom',
+    },
+  ]), 'EXPECTED_FAULT_STATUS_CONFLICT');
+
+  const tamperedReport = JSON.parse(JSON.stringify(baseReport));
+  const faultAttempt = tamperedReport.attempts.find(attempt => attempt.scenarioId === EXPECTED_FAULT_SCENARIO_ID);
+  faultAttempt.status = 'timeout';
+  faultAttempt.timeoutText = 'Internal error';
+  expectCode(() => validateBaselineReport(tamperedReport), 'EXPECTED_FAULT_STATUS_CONFLICT');
+
+  const conflictingSummary = JSON.parse(JSON.stringify(summarizeAttempts(syntheticAttempts())));
+  const faultEntry = conflictingSummary.perScenario.find(entry => entry.scenarioId === EXPECTED_FAULT_SCENARIO_ID);
+  faultEntry.ok = REQUIRED_TRIALS_PER_SCENARIO - 1;
+  faultEntry.timeout = 1;
+  faultEntry.unexpectedTimeout = 0;
+  expectCode(() => assertCompleteCoverage(conflictingSummary), 'COUNT_MISMATCH');
+});
+
 test('分母不足或场景集合不一致时拒绝出报告', () => {
   const shortSummary = summarizeAttempts(syntheticAttempts({ trials: REQUIRED_TRIALS_PER_SCENARIO - 1 }));
   expectCode(() => assertCompleteCoverage(shortSummary), 'INSUFFICIENT_DENOMINATOR');
@@ -417,7 +467,7 @@ test('探查代码全部通过只读静态校验，凭证读取被拦截', async
   );
 });
 
-test('CLI 对非法参数 fail closed 并给出真实退出码', () => {
+test('CLI 对非法参数与自检给出真实退出码', () => {
   const bad = spawnSync(process.execPath, [SCRIPT_PATH, '--trials', '5'], { encoding: 'utf8', windowsHide: true });
   assert.equal(bad.status, 2);
   assert.match(bad.stderr, /参数错误/);
@@ -425,9 +475,9 @@ test('CLI 对非法参数 fail closed 并给出真实退出码', () => {
   const missingOut = spawnSync(process.execPath, [SCRIPT_PATH, '--out'], { encoding: 'utf8', windowsHide: true });
   assert.equal(missingOut.status, 2);
 
-  const help = spawnSync(process.execPath, [SCRIPT_PATH, '--help'], { encoding: 'utf8', windowsHide: true });
-  assert.equal(help.status, 0);
-  assert.match(help.stdout, /--self-test/);
+  const selfTest = spawnSync(process.execPath, [SCRIPT_PATH, '--self-test'], { encoding: 'utf8', windowsHide: true });
+  assert.equal(selfTest.status, 0);
+  assert.match(selfTest.stdout, /self-test ok/);
 });
 
 test('stableStringify 与摘要口径可复现', () => {

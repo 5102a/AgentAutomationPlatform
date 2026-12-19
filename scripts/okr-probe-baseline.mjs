@@ -231,6 +231,12 @@ export function summarizeAttempts(attempts, { scenarioIds = SCENARIO_IDS } = {})
         throw new BaselineValidationError('UNEXPECTED_FAULT_FLAG', `${where}.${flag} may only be true on scenario ${EXPECTED_FAULT_SCENARIO_ID}.`);
       }
     }
+    if ((attempt.expectedTimeout === true || attempt.expectedError === true) && status !== 'ok') {
+      throw new BaselineValidationError(
+        'EXPECTED_FAULT_STATUS_CONFLICT',
+        `${where} marks an expected fault but status is ${status}; an expected fault is only valid on a successful (ok) attempt.`,
+      );
+    }
     for (const textKey of ['timeoutText', 'errorText']) {
       const value = attempt[textKey];
       if (value !== null && (typeof value !== 'string' || value.length === 0)) {
@@ -339,6 +345,9 @@ export function assertCompleteCoverage(summary, {
     if (entry.rawTimeoutCount > entry.attempts || entry.rawErrorCount > entry.attempts) {
       throw new BaselineValidationError('COUNT_MISMATCH', `scenario ${entry.scenarioId} raw counts must never exceed its denominator.`);
     }
+    if (entry.unexpectedTimeout !== entry.timeout || entry.unexpectedError !== entry.error) {
+      throw new BaselineValidationError('COUNT_MISMATCH', `scenario ${entry.scenarioId} expected faults may only be recorded on ok attempts; unexpected counts must equal status counts.`);
+    }
   }
   if (summary.totalAttempts !== summary.perScenario.reduce((total, entry) => total + entry.attempts, 0)) {
     throw new BaselineValidationError('COUNT_MISMATCH', 'totalAttempts does not equal the sum of per-scenario denominators.');
@@ -354,6 +363,9 @@ export function assertCompleteCoverage(summary, {
   }
   if (summary.rawErrorCount !== summary.unexpectedError + summary.expectedError) {
     throw new BaselineValidationError('COUNT_MISMATCH', 'raw error count must equal unexpected + expected.');
+  }
+  if (summary.unexpectedTimeout !== summary.timeout || summary.unexpectedError !== summary.error) {
+    throw new BaselineValidationError('COUNT_MISMATCH', 'expected faults may only be recorded on ok attempts; unexpected counts must equal status counts.');
   }
   const baseline = summary.comparisonBaseline;
   if (!baseline || typeof baseline !== 'object' || !Array.isArray(baseline.scenarioIds)) {
@@ -1317,10 +1329,14 @@ async function runScenarioAttempts({ pageClient, pageAdapter, fixtureUrl, probeM
         record.errorCode = error?.code ?? 'UNKNOWN_ERROR';
         record.errorMessage = describeError(error);
         record.detail = null;
+        // 预期故障只对整次成功（ok）的尝试成立：本次尝试失败即清空预期标记，失败本身按非预期计入，
+        // 不产出 expected* 为真而 status 非 ok 的冲突记录（闸门同样会拒绝此类输入）。
+        signals.expectedTimeout = false;
+        signals.expectedError = false;
         const rawText = clipText(rawErrorText(error));
         if (record.status === 'timeout') {
-          if (!signals.timeoutText) signals.timeoutText = rawText;
-        } else if (!signals.errorText) {
+          signals.timeoutText = rawText;
+        } else {
           signals.errorText = rawText;
         }
       }
