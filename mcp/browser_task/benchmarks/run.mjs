@@ -184,9 +184,10 @@ export function evaluateAttemptGate(results, baseline, config, policy = {}) {
 
 // Keep historical speed checks on matched IDs only. New cases still count
 // for correctness, first-attempt reliability and their own published latency.
-export function evaluateRegularGate(results, baseline, config, policy = {}, rotation) {
+export function evaluateRegularGate(results, baseline, config, policy = {}, rotation, registeredIds = []) {
   const newIds = new Set([...rotation.mobile, ...rotation.added]);
-  const pending = results.filter(r => newIds.has(r.id) && !baseline.tasks?.[r.id]);
+  const registered = new Set(registeredIds);
+  const pending = results.filter(r => (newIds.has(r.id) || registered.has(r.id)) && !baseline.tasks?.[r.id]);
   if (!pending.length) return evaluateAttemptGate(results, baseline, config, policy);
   const matched = results.filter(r => !pending.includes(r));
   const overall = evaluateAttemptGate(results, baseline, config, policy);
@@ -1018,7 +1019,7 @@ if (isCli) {
         earlyStop: opts.earlyStop,
       };
       const attemptGate = registry.rotation
-        ? evaluateRegularGate(results, baseline, experimentConfig, registry.efficiencyPolicy, registry.rotation)
+        ? evaluateRegularGate(results, baseline, experimentConfig, registry.efficiencyPolicy, registry.rotation, selected.map(t => t.id))
         : evaluateAttemptGate(results, baseline, experimentConfig, registry.efficiencyPolicy);
       const summary = {
         candidate: candidate.name,

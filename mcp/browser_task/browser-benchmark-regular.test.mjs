@@ -87,3 +87,20 @@ test('new tasks retain first-attempt requirements without diluting historical ti
   assert.equal(groups.mobile.modelRequests,1);
   assert.deepEqual(groups.newWeb.failedIds,['fresh']);
 });
+
+test('registered core additions without baseline remain pending while unknown tasks still fail closed', async () => {
+  const reg = await load('--regular', 'fixed');
+  const baseline = await read('baseline.json');
+  const policy = { minJitterAllowanceMs: 0, minEfficiencyRatio: 0.8 };
+  const result = (id, ms) => ({ id, ok: true, attempts: [{ ok: true, elapsedMs: ms, modelRequests: 1 }], endToEndMs: ms });
+  const selectedIds = reg.tasks.map(task => task.id);
+  const rows = reg.tasks.map(task => result(task.id, baseline.tasks[task.id]?.bestElapsedMs ?? 1000));
+  const gate = (...results) => evaluateRegularGate(results, baseline, {}, policy, reg.rotation, selectedIds);
+  const measured = gate(...rows);
+  assert.equal(Object.hasOwn(baseline.tasks, 'F66'), false);
+  assert.equal(measured.passed, true);
+  assert.ok(measured.pendingBaseline.includes('F66'));
+  assert.equal(measured.baselineCompared, 65);
+  assert.ok(measured.historical.firstAttemptP95Ms > 0);
+  assert.ok(gate(...rows, result('unknown', 1000)).reasons.includes('missing_baseline'));
+});
