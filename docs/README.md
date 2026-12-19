@@ -13,6 +13,7 @@
 | 按任务类型查模块红线与验证命令 | [工程 Harness 与上下文地图](harness.md) | [控制分区与风险路由](control-partition.md)、[Agent 工作方法](agent-workflow.md)、[源代码入口](../AGENTS.md) |
 | 浏览器与桌面 MCP 能力规格与评测 | [Browser Use 能力规格](browser-use-spec.md)、[Browser Use 评测协议](browser-eval-protocol.md) | [Computer Use 能力规格](computer-use-spec.md)、[MCP 目录](../mcp/README.md) |
 | 按作业类型加载仓库级 Skill | [MCP 开发与实机回归](../.agents/skills/mcp-and-benchmark/SKILL.md) | [发版与回滚](../.agents/skills/release-and-rollback/SKILL.md) |
+| 插件面板交互性能基线 | [面板交互性能基线](okr/panel-perf-baseline.md) | [设计系统 QA 证据](okr/design-system-qa.md) |
 
 ## 各类事实的维护位置
 
