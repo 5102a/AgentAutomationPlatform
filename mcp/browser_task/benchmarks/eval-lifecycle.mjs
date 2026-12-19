@@ -903,7 +903,7 @@ export function ingestEvaluationReport(
     const allowedDrop = suiteMeta?.baseline?.allowedDropRatio ?? 0.07;
     const minFloor = Math.round(baselineScore * (1 - allowedDrop) * 10) / 10;
     const scoreOk = scorecard.capabilityScore >= minFloor;
-    const gatesOk = scorecard.gates?.passed !== false;
+    const gatesOk = scorecard.gates?.passed === true;
     regressionHealth = {
       ok: scoreOk && gatesOk,
       score: scorecard.capabilityScore,
