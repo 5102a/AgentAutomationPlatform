@@ -127,17 +127,19 @@
 `statistics.perRecipeP95Note`、`cleanup`、`validation` 均已写入证据。
 第一轮（并发负载窗口，sha256 `3f4833374aa86b1e949f178cb70d1de7aab152e0663675f98be684e7d6a7b2e0`，113,186 字节）
 证据保留为 `<evidence-dir>/recipe-real-browser-15x10.round1-superseded.json`。
-该第一轮修订前证据**不含** `attempts[].startedAt`/`finishedAt`、`zeroModel`、`statistics`、
+该第一轮修订前证据**不含** `attempts[].startedAt`/`finishedAt`、`attempts[].blockedL2Calls`、`zeroModel`、`statistics`、
 `perRecipe[].p95EqualsMax`、`reentry.interruptSemantics` 与 `environment.dependencySource`，仅作历史留档；
 上文与第 9 节对上述字段的引用均以本次新证据为准。`environment.gitDirty` 字段在两版证据中均未产出
 （原因与干净性佐证见第 9 节）。
 
 ### 干净窗口主机样本（L0 冻结依据）
 
-采样：2 秒/样本，`GetSystemTimes` + `GlobalMemoryStatusEx`（与 `okr-perf-supervisor` 同口径；
+采样：名义 2 秒/样本，`GetSystemTimes` + `GlobalMemoryStatusEx`（与 `okr-perf-supervisor` 同口径；
 采样器原始输出 `recipe-real-browser-15x10.window.json` 与 `.samples.jsonl`，汇总
 `recipe-real-browser-15x10.window-summary.json`）。窗口前 4 样本（无基线运行，环境常驻）、
-窗口内 54 样本、窗口后 2 样本：
+窗口内 54 样本（实际覆盖约 118.2 秒）、窗口后 2 样本。60 样本的 59 个间隔 min 2.003 秒 / max 3.553 秒，
+其中 12 个间隔为 2.64–3.55 秒（约每 10 秒一次 `tasklist` 进程计数阻塞导致的周期性空洞）；
+样本数少于名义 2 秒网格，判读按实际采样点计：
 
 | 段 | CPU busy mean | P50 | P95 | max | PhysFree min | CommitFree min |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -145,7 +147,7 @@
 | **证据窗口** | **24.72%** | **25.73%** | **33.93%** | **35.61%** | **45.25 GiB** | **26.02 GiB** |
 | 窗口后 | 21.70% | — | — | 25.32% | 46.15 GiB | 27.42 GiB |
 
-- 窗口内 `java` 进程 0 个、`python` 1–2 个（采样器自身）、`chrome` 28–36 个（环境常驻 28 + 基线 headless 进程树）、
+- 窗口内 `java` 进程 0 个、`python` 1–2 个（采样器自身）、`chrome` 全采样 28–36 个（含窗口前常驻样本 28；窗口内 29–36，环境常驻 28 + 基线 headless 进程树）、
   `node` 12–16 个（环境常驻 + 基线 1 个）；60m 性能基线监督器已于 `05:29:39 CST` 结束，窗口在其后；
   窗口后快照 `headlessOrOkrChrome=0`，无残留 Chrome、无 `aap-okr-real-*` 临时目录。
 - 采样器 `window.json` 内 `hostCpuBusyPct` 分母误含 idle（`total=idle+kernel+user`），与监督器口径
@@ -155,9 +157,15 @@
 ### L0 冻结结论
 
 对照第一轮并发窗口（CPU busy 均值 41.7%、P50 42.3%）与提交前窗口（26.1%），本次窗口均值 **24.72%**、
-峰值 35.61%，且窗口前环境基线仅 8.85%——增量主要来自基线自身 152 个隔离 Chrome 启动；内存余量充足
+峰值 35.61%，且窗口前环境基线仅 8.85%——增量与基线自身 152 次隔离 Chrome 启动相容，窗口内未见其他性能/
+浏览器批量负载；内存余量充足
 （PhysFree ≥ 45.25 GiB、CommitFree ≥ 26.02 GiB，高于 20 GiB 门槛）。**L0 711 / 1172 / 1424 ms 可冻结**；
 R0 = 1.0 与"150 分母 / 零模型 / 真实链路"口径维持冻结。
+
+对照数字来源：同机 60m 性能基线监督器 `perf-60m-formal-hub-idle-20261220-042933.monitor.json`
+（sha256 `462dd62dd9652f2ba943b61ebe8377f5b3a22ef3a4644ee1293b32e70a107f8e`）：第一轮窗口
+`04:39:50.094–04:42:35.954 CST` 82 样本 mean 41.715% / P50 42.274%；提交前窗口 `04:31:41–04:33:40 CST`
+60 样本 mean 26.051% / P50 25.024%。
 
 ### 统计口径披露（per-recipe P95 = 该配方 max）
 
