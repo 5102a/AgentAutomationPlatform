@@ -33,7 +33,7 @@
 ## 静态门禁与验证命令
 
 - 正常校验（退出码 `0`）：`node scripts/check-design-tokens.mjs`（亦可通过 `pnpm run check:design-tokens` 调用）
-- 负向自检（验证 14 类违规样例均被拦截并返回非零语义）：`node scripts/check-design-tokens.mjs --self-test`
+- 负向自检（验证 18 类违规样例均被拦截并返回非零语义，含双浅色块漂移与非末尾 `prefers-reduced-motion`）：`node scripts/check-design-tokens.mjs --self-test`
 - 专项单测：`node --test mcp/browser_task/stagehand-extension/design-system.test.mjs`
 
 `scripts/check-design-tokens.mjs` 按目录动态扫描 HTML、组件 CSS 与由 HTML `<script>` 及相对 `import` 发现的 UI JS 模块，校验 JSON/CSS 令牌漂移、硬编码颜色、禁用字重、未定义 CSS 变量、硬编码动效时长、内联样式、禁用字符图标/Emoji、非 Phosphor SVG 与纯图标按钮可访问性名称。

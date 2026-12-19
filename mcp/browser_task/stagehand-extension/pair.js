@@ -216,6 +216,7 @@ function renderTabs() {
     const isAct = btn.dataset.tab === activeTab;
     btn.classList.toggle('active', isAct);
     btn.setAttribute('aria-selected', isAct ? 'true' : 'false');
+    btn.setAttribute('tabindex', isAct ? '0' : '-1');
   }
   $('tab-headers').classList.toggle('hidden', activeTab !== 'headers');
   $('tab-pair').classList.toggle('hidden', activeTab !== 'pair');

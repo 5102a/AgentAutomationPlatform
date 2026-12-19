@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { PHOSPHOR_PATHS, PHOSPHOR_VIEWBOX, createIconElement, renderIconSvg } from './icons.mjs';
@@ -21,9 +22,26 @@ test('design tokens verifier passes on current repository with zero violations',
 
 test('design tokens verifier rejects all negative fixture cases', async () => {
   const results = await runNegativeSelfTests({ root: REPO_ROOT });
-  assert.ok(results.length >= 12);
+  assert.ok(results.length >= 18);
   const failed = results.filter(r => !r.passed);
   assert.deepEqual(failed, [], `Negative cases not caught: ${failed.map(f => f.name).join(', ')}`);
+});
+
+test('design tokens verifier accepts reduced-motion block placed before trailing rules', async t => {
+  const temp = await mkdtemp(path.join(tmpdir(), 'aap-ds-pos-'));
+  t.after(() => rm(temp, { recursive: true, force: true }));
+  const uiDir = path.join(temp, 'ui');
+  await mkdir(uiDir, { recursive: true });
+  const json = await readFile(path.join(EXT_DIR, 'design-tokens.json'), 'utf8');
+  const tokensCss = await readFile(path.join(EXT_DIR, 'tokens.css'), 'utf8');
+  const tokensWithTrailingRule = `${tokensCss}\n@layer utilities {\n  .after-reduced-motion { display: block; }\n}\n`;
+  await writeFile(path.join(uiDir, 'design-tokens.json'), json, 'utf8');
+  await writeFile(path.join(uiDir, 'tokens.css'), tokensWithTrailingRule, 'utf8');
+  await writeFile(path.join(uiDir, 'panel.html'), '<!doctype html><html lang="zh-CN"><head><link rel="stylesheet" href="tokens.css"><link rel="stylesheet" href="panel.css"></head><body><button type="button">ok</button></body></html>', 'utf8');
+  await writeFile(path.join(uiDir, 'panel.css'), '.ok { color: var(--fg); }', 'utf8');
+
+  const result = await verifyDesignTokens({ root: temp, uiDir: 'ui' });
+  assert.equal(result.ok, true, `Expected pass with trailing rule after reduced-motion, got:\n${result.violations.join('\n')}`);
 });
 
 test('icons helper renders Phosphor 256x256 SVGs and rejects unknown icons', () => {
@@ -60,8 +78,18 @@ test('icons helper renders Phosphor 256x256 SVGs and rejects unknown icons', () 
   assert.throws(() => createIconElement('nonexistent-icon', 'sm', '', fakeDoc), /Unknown Phosphor icon/);
 });
 
+test('icons.mjs includes full upstream Phosphor Icons MIT copyright and license notice', async () => {
+  const src = await readFile(path.join(EXT_DIR, 'icons.mjs'), 'utf8');
+  assert.match(src, /Copyright \(c\) 2020-2021 Phosphor Icons/);
+  assert.match(src, /MIT License/);
+  assert.match(src, /Permission is hereby granted, free of charge/);
+  assert.match(src, /THE SOFTWARE IS PROVIDED "AS IS"/);
+  assert.match(src, /@phosphor-icons\/web\/-\/web-2\.1\.1\.tgz/);
+});
+
 test('pair.html loads tokens before popup.css and preserves critical controls and ARIA wiring', async () => {
   const html = await readFile(path.join(EXT_DIR, 'pair.html'), 'utf8');
+  const pairJs = await readFile(path.join(EXT_DIR, 'pair.js'), 'utf8');
   const tokensPos = html.indexOf('href="tokens.css"');
   const popupPos = html.indexOf('href="popup.css"');
   assert.ok(tokensPos > 0 && popupPos > tokensPos, 'tokens.css must be linked before popup.css');
@@ -85,6 +113,9 @@ test('pair.html loads tokens before popup.css and preserves critical controls an
   assert.ok(html.includes('aria-controls="tab-pair"'));
   assert.ok(html.includes('aria-labelledby="tab-btn-headers"'));
   assert.ok(html.includes('aria-labelledby="tab-btn-pair"'));
+  assert.match(html, /id="tab-btn-headers"[\s\S]*?tabindex="0"/);
+  assert.match(html, /id="tab-btn-pair"[\s\S]*?tabindex="-1"/);
+  assert.match(pairJs, /btn\.setAttribute\('tabindex',\s*isAct\s*\?\s*'0'\s*:\s*'-1'\)/);
   assert.ok(html.includes('<button type="button" id="conn-jump"'), 'conn-jump should be a focusable button');
 });
 

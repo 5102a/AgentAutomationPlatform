@@ -98,9 +98,9 @@ function normalizeCssValue(value) {
   return value.trim().replace(/\s+/g, ' ').toLowerCase();
 }
 
-function parseCssBlockVars(cssSource, selectorMatcher) {
+function collectRuleBlocks(cssSource, mediaStack = []) {
   const clean = stripCssComments(cssSource);
-  const vars = new Map();
+  const blocks = [];
   let i = 0;
   while (i < clean.length) {
     const open = clean.indexOf('{', i);
@@ -114,20 +114,24 @@ function parseCssBlockVars(cssSource, selectorMatcher) {
       j += 1;
     }
     const body = clean.slice(open + 1, j - 1);
-    if (header.startsWith('@layer') || header.startsWith('@media')) {
-      if (header.startsWith('@media') && selectorMatcher(header, true)) {
-        const inner = parseCssBlockVars(body, selectorMatcher);
-        for (const [k, v] of inner) vars.set(k, v);
-      } else if (header.startsWith('@layer')) {
-        const inner = parseCssBlockVars(body, selectorMatcher);
-        for (const [k, v] of inner) vars.set(k, v);
-      }
-    } else if (selectorMatcher(header, false)) {
-      for (const match of body.matchAll(/(--[a-zA-Z0-9_-]+)\s*:\s*([^;}\n]+);/g)) {
-        vars.set(match[1], normalizeCssValue(match[2]));
-      }
+    if (/^@layer\b/i.test(header)) {
+      blocks.push(...collectRuleBlocks(body, mediaStack));
+    } else if (/^@media\b/i.test(header)) {
+      blocks.push(...collectRuleBlocks(body, [...mediaStack, header]));
+    } else if (header) {
+      blocks.push({ header, mediaStack, body });
     }
     i = j;
+  }
+  return blocks;
+}
+
+function collectVarsFromBlocks(blocks) {
+  const vars = new Map();
+  for (const block of blocks) {
+    for (const match of block.body.matchAll(/(--[a-zA-Z0-9_-]+)\s*:\s*([^;}\n]+);/g)) {
+      vars.set(match[1], normalizeCssValue(match[2]));
+    }
   }
   return vars;
 }
@@ -211,8 +215,15 @@ function checkTokenJsonAndCssSync(jsonRaw, tokensCssRaw, relJson, relCss, report
   if (!/\[data-theme=["']light["']\]/.test(cleanCss) || !/\.light\b/.test(cleanCss)) {
     report(`${relCss} 缺少 Porcelain Light 显式覆写选择器（[data-theme="light"] / .light）`);
   }
-  const reducedBlock = /@media\s*\(\s*prefers-reduced-motion\s*:\s*reduce\s*\)\s*\{([\s\S]*)\}\s*$/m.exec(cleanCss)?.[1] ?? '';
-  if (!/--motion-fast\s*:\s*0ms\b/.test(reducedBlock) || !/--motion-base\s*:\s*0ms\b/.test(reducedBlock)) {
+  const ruleBlocks = collectRuleBlocks(tokensCssRaw);
+  const isMediaLight = media => /@media\s*\(\s*prefers-color-scheme\s*:\s*light\s*\)/i.test(media);
+  const isReducedMotion = media => /@media\s*\(\s*prefers-reduced-motion\s*:\s*reduce\s*\)/i.test(media);
+
+  const reducedMotionBlocks = ruleBlocks.filter(
+    block => block.mediaStack.some(isReducedMotion) && (block.header.includes(':root') || block.header.includes('[data-theme') || block.header.includes('.dark') || block.header.includes('.light')),
+  );
+  const reducedMotionVars = collectVarsFromBlocks(reducedMotionBlocks);
+  if (reducedMotionVars.get('--motion-fast') !== '0ms' || reducedMotionVars.get('--motion-base') !== '0ms') {
     report(`${relCss} 必须在 @media (prefers-reduced-motion: reduce) 中将 --motion-fast 与 --motion-base 归零`);
   }
 
@@ -222,14 +233,17 @@ function checkTokenJsonAndCssSync(jsonRaw, tokensCssRaw, relJson, relCss, report
     }
   }
 
-  const darkVars = parseCssBlockVars(tokensCssRaw, (header, isMedia) => {
-    if (isMedia) return false;
-    return header.includes(':root') && !header.includes('light');
-  });
-  const lightVars = parseCssBlockVars(tokensCssRaw, (header, isMedia) => {
-    if (isMedia) return false;
-    return header.includes('[data-theme="light"]') || header.includes('.light');
-  });
+  const darkVars = collectVarsFromBlocks(
+    ruleBlocks.filter(block => block.mediaStack.length === 0 && block.header.includes(':root') && !block.header.includes('light')),
+  );
+  const mediaLightBlocks = ruleBlocks.filter(
+    block => block.mediaStack.some(isMediaLight) && block.header.includes(':root'),
+  );
+  const explicitLightBlocks = ruleBlocks.filter(
+    block => block.mediaStack.length === 0 && (block.header.includes('[data-theme="light"]') || block.header.includes('.light')),
+  );
+  const mediaLightVars = collectVarsFromBlocks(mediaLightBlocks);
+  const explicitLightVars = collectVarsFromBlocks(explicitLightBlocks);
 
   const expectedDark = meta.colors?.dark ?? {};
   const expectedLight = meta.colors?.light ?? {};
@@ -246,10 +260,16 @@ function checkTokenJsonAndCssSync(jsonRaw, tokensCssRaw, relJson, relCss, report
   }
   for (const [key, val] of Object.entries(expectedLight)) {
     const cssKey = `--${camelToKebab(key)}`;
-    const actual = lightVars.get(cssKey);
-    if (!actual) report(`${relCss} 缺少 Porcelain Light 令牌 ${cssKey}`);
-    else if (actual !== normalizeCssValue(String(val))) {
-      report(`${relCss} 浅色令牌 ${cssKey} 与 ${relJson} 漂移（JSON=${val}, CSS=${actual}）`);
+    const expected = normalizeCssValue(String(val));
+    const mediaActual = mediaLightVars.get(cssKey);
+    if (!mediaActual) report(`${relCss} prefers-color-scheme: light 缺少 Porcelain Light 令牌 ${cssKey}`);
+    else if (mediaActual !== expected) {
+      report(`${relCss} prefers-color-scheme: light 浅色令牌 ${cssKey} 与 ${relJson} 漂移（JSON=${val}, CSS=${mediaActual}）`);
+    }
+    const explicitActual = explicitLightVars.get(cssKey);
+    if (!explicitActual) report(`${relCss} [data-theme="light"] 缺少 Porcelain Light 令牌 ${cssKey}`);
+    else if (explicitActual !== expected) {
+      report(`${relCss} [data-theme="light"] 浅色令牌 ${cssKey} 与 ${relJson} 漂移（JSON=${val}, CSS=${explicitActual}）`);
     }
   }
 
@@ -526,8 +546,39 @@ export async function runNegativeSelfTests({ root = DEFAULT_ROOT, uiDir = DEFAUL
       expectMatch: /漂移/,
     },
     {
+      name: 'tokens-media-light-drift',
+      files: { 'tokens.css': validTokensCss.replace('--bg: #f3f6fb;', '--bg: #eef2f7;') },
+      expectMatch: /prefers-color-scheme: light 浅色令牌 --bg.*漂移/,
+    },
+    {
+      name: 'tokens-explicit-light-drift',
+      files: {
+        'tokens.css': (() => {
+          const marker = '[data-theme="light"],';
+          const idx = validTokensCss.indexOf(marker);
+          if (idx < 0) return validTokensCss;
+          return validTokensCss.slice(0, idx) + validTokensCss.slice(idx).replace('--bg: #f3f6fb;', '--bg: #e8eef6;');
+        })(),
+      },
+      expectMatch: /\[data-theme="light"\] 浅色令牌 --bg.*漂移/,
+    },
+    {
       name: 'tokens-missing-reduced-motion',
       files: { 'tokens.css': validTokensCss.replace('--motion-fast: 0ms;', '--motion-fast: 150ms;') },
+      expectMatch: /prefers-reduced-motion/,
+    },
+    {
+      name: 'tokens-reduced-motion-drift-mid-file',
+      files: {
+        'tokens.css': `${validTokensCss.replace('--motion-base: 0ms;', '--motion-base: 220ms;')}\n@layer utilities { .tail { display: block; } }\n`,
+      },
+      expectMatch: /prefers-reduced-motion/,
+    },
+    {
+      name: 'tokens-reduced-motion-block-removed',
+      files: {
+        'tokens.css': validTokensCss.slice(0, validTokensCss.indexOf('@media (prefers-reduced-motion: reduce)')) + '\n@layer utilities { .tail { display: block; } }\n',
+      },
       expectMatch: /prefers-reduced-motion/,
     },
   ];
