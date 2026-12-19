@@ -2,10 +2,11 @@
 /**
  * Offline, reproducible cold-start and idle-resource baseline for mcp/hub.mjs.
  *
- * Uses only Node built-in modules plus OS process inspection (PowerShell/CIM on
- * Windows, /proc on Linux, ps on macOS). No model, browser, desktop, or network
- * calls are made. State and temp directories are created outside the repository
- * and removed before exit.
+ * Uses only Node built-in modules plus OS process inspection (a persistent
+ * hidden PowerShell host calling Win32 Toolhelp32/GetProcessTimes/
+ * GetProcessMemoryInfo on Windows, /proc on Linux, ps on macOS). No model,
+ * browser, desktop, or network calls are made. State and temp directories are
+ * created outside the repository and removed before exit.
  */
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
@@ -18,7 +19,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { performance } from 'node:perf_hooks';
 
-const SCRIPT_VERSION = '1.1.0';
+const SCRIPT_VERSION = '1.2.0';
 const SCHEMA = 'aap.okr.perf-baseline';
 const SCHEMA_VERSION = 1;
 const REPO_ROOT = path.resolve(fileURLToPath(new URL('../', import.meta.url)));
@@ -83,6 +84,64 @@ function computeByteStats(values) {
     p95Bytes: stats.p95,
     maxBytes: stats.max,
     meanBytes: stats.mean,
+  };
+}
+
+export function computeIdleCpuStats(samples, logicalCpuCount) {
+  const list = Array.isArray(samples) ? samples : [];
+  const first = list[0] ?? null;
+  const last = list[list.length - 1] ?? null;
+  const validLogicalCpuCount = Number.isInteger(logicalCpuCount) && logicalCpuCount > 0 ? logicalCpuCount : null;
+  if (!first || !last || !(last.elapsedMs > first.elapsedMs)) {
+    return {
+      timeDeltaMs: null,
+      elapsedMs: null,
+      percentSingleCore: null,
+      percentOfSystem: null,
+      logicalCpuCount: validLogicalCpuCount,
+      note: 'at least two samples over positive elapsed time are required for CPU percent',
+    };
+  }
+  const elapsedMs = last.elapsedMs - first.elapsedMs;
+  const timeDeltaMs = last.cpuTimeMs - first.cpuTimeMs;
+  if (!Number.isFinite(first.cpuTimeMs) || !Number.isFinite(last.cpuTimeMs)) {
+    return {
+      timeDeltaMs: null,
+      elapsedMs: round(elapsedMs),
+      percentSingleCore: null,
+      percentOfSystem: null,
+      logicalCpuCount: validLogicalCpuCount,
+      note: 'cpuTimeMs must be finite across the first and last samples',
+    };
+  }
+  if (timeDeltaMs < 0) {
+    return {
+      timeDeltaMs: null,
+      elapsedMs: round(elapsedMs),
+      percentSingleCore: null,
+      percentOfSystem: null,
+      logicalCpuCount: validLogicalCpuCount,
+      note: 'cumulative CPU time decreased across samples; CPU percent reported as null',
+    };
+  }
+  if (validLogicalCpuCount === null) {
+    return {
+      timeDeltaMs: round(timeDeltaMs),
+      elapsedMs: round(elapsedMs),
+      percentSingleCore: null,
+      percentOfSystem: null,
+      logicalCpuCount: null,
+      note: 'logicalCpuCount must be a positive integer to compute CPU percent',
+    };
+  }
+  const singleCorePercent = (timeDeltaMs / elapsedMs) * 100;
+  return {
+    timeDeltaMs: round(timeDeltaMs),
+    elapsedMs: round(elapsedMs),
+    percentSingleCore: round(singleCorePercent),
+    percentOfSystem: round(singleCorePercent / validLogicalCpuCount),
+    logicalCpuCount: validLogicalCpuCount,
+    note: null,
   };
 }
 
@@ -287,11 +346,11 @@ function displayPath(filePath, repoRoot) {
 function platformSamplingInfo() {
   if (process.platform === 'win32') {
     return {
-      method: 'persistent hidden PowerShell Win32_Process CIM snapshots',
-      cpuTimeSource: 'KernelModeTime + UserModeTime (100ns ticks, summed over measured process tree)',
-      rssSource: 'WorkingSetSize (bytes, summed over measured process tree)',
+      method: 'persistent hidden PowerShell host + compiled Win32 Toolhelp32/GetProcessTimes/GetProcessMemoryInfo snapshots',
+      cpuTimeSource: 'Win32 GetProcessTimes KernelTime + UserTime (100ns ticks, live each snapshot, summed over measured process tree)',
+      rssSource: 'Win32 GetProcessMemoryInfo WorkingSetSize (bytes, summed over measured process tree)',
       excludedProcessNames: ['conhost.exe', 'OpenConsole.exe'],
-      notes: 'Sampler runs outside the measured tree. Windows console hosts are excluded from RSS/CPU sums and processCount; CPU is cumulative kernel+user time; one core = 100%.',
+      notes: 'Sampler runs outside the measured tree. Each snapshot enumerates the live process tree with Toolhelp32, opens only tree PIDs, and queries current kernel+user time and working set with Win32 APIs; no per-sample CIM query. Windows console hosts are excluded from RSS/CPU sums and processCount; one core = 100%.',
     };
   }
   if (process.platform === 'linux') {
@@ -564,50 +623,337 @@ async function startHubAndHandshake({ hubPath, repoRoot, env, token, startupTime
   }
 }
 
-function buildWindowsSamplerScript() {
+export function buildWindowsSamplerScript() {
   return `
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
+[Console]::InputEncoding = [System.Text.Encoding]::UTF8
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$OutputEncoding = [System.Text.Encoding]::UTF8
+$nativeSource = @'
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+
+public static class AapOkrWin32Sampler
+{
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct PROCESSENTRY32W
+    {
+        public uint dwSize;
+        public uint cntUsage;
+        public uint th32ProcessID;
+        public IntPtr th32DefaultHeapID;
+        public uint th32ModuleID;
+        public uint cntThreads;
+        public uint th32ParentProcessID;
+        public int pcPriClassBase;
+        public uint dwFlags;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)]
+        public string szExeFile;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct FILETIME
+    {
+        public uint dwLowDateTime;
+        public uint dwHighDateTime;
+        public ulong Value { get { return ((ulong)dwHighDateTime << 32) | dwLowDateTime; } }
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct PROCESS_MEMORY_COUNTERS
+    {
+        public uint cb;
+        public uint PageFaultCount;
+        public UIntPtr PeakWorkingSetSize;
+        public UIntPtr WorkingSetSize;
+        public UIntPtr QuotaPeakPagedPoolUsage;
+        public UIntPtr QuotaPagedPoolUsage;
+        public UIntPtr QuotaPeakNonPagedPoolUsage;
+        public UIntPtr QuotaNonPagedPoolUsage;
+        public UIntPtr PagefileUsage;
+        public UIntPtr PeakPagefileUsage;
+    }
+
+    private const uint TH32CS_SNAPPROCESS = 0x00000002;
+    private const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
+    private const uint PROCESS_VM_READ = 0x0010;
+    private static readonly IntPtr INVALID_HANDLE_VALUE = new IntPtr(-1);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr CreateToolhelp32Snapshot(uint dwFlags, uint th32ProcessID);
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    private static extern bool Process32FirstW(IntPtr hSnapshot, ref PROCESSENTRY32W lppe);
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    private static extern bool Process32NextW(IntPtr hSnapshot, ref PROCESSENTRY32W lppe);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern SafeProcessHandle OpenProcess(uint dwDesiredAccess, bool bInheritHandle, uint dwProcessId);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool GetProcessTimes(SafeProcessHandle hProcess, out FILETIME creation, out FILETIME exit, out FILETIME kernel, out FILETIME user);
+
+    [DllImport("psapi.dll", SetLastError = true)]
+    private static extern bool GetProcessMemoryInfo(SafeProcessHandle hProcess, out PROCESS_MEMORY_COUNTERS counters, uint cb);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool CloseHandle(IntPtr hObject);
+
+    public sealed class PidSnapshot
+    {
+        public bool ok;
+        public string error;
+        public string errorType;
+        public string errorCode;
+        public long rssBytes;
+        public double cpuTimeMs;
+        public int processCount;
+        public int[] pids;
+        public int[] treePids;
+        public int excludedProcessCount;
+        public int unavailableProcessCount;
+    }
+
+    private sealed class ProcRow
+    {
+        public int pid;
+        public int ppid;
+        public string name;
+    }
+
+    public static PidSnapshot Snapshot(int rootPid)
+    {
+        var result = new PidSnapshot();
+        try
+        {
+            var all = ReadProcessTable();
+            var byPid = new Dictionary<int, ProcRow>();
+            foreach (var row in all) byPid[row.pid] = row;
+            var rootExists = byPid.ContainsKey(rootPid);
+            if (!rootExists)
+            {
+                result.ok = false;
+                result.error = "root process exited before snapshot pid=" + rootPid;
+                result.errorType = "RootProcessExited";
+                result.errorCode = "ROOT_PROCESS_EXITED";
+                return result;
+            }
+            var set = new HashSet<int>();
+            set.Add(rootPid);
+            bool changed = true;
+            while (changed)
+            {
+                changed = false;
+                foreach (var row in all)
+                {
+                    if (set.Contains(row.ppid) && set.Add(row.pid)) changed = true;
+                }
+            }
+            var tree = new List<int>(set);
+            tree.Sort();
+            var pids = new List<int>();
+            long rss = 0;
+            double cpu = 0;
+            int excluded = 0;
+            int unavailable = 0;
+            foreach (var pid in tree)
+            {
+                ProcRow row;
+                if (!byPid.TryGetValue(pid, out row)) continue;
+                if (string.Equals(row.name, "conhost.exe", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(row.name, "OpenConsole.exe", StringComparison.OrdinalIgnoreCase))
+                {
+                    excluded++;
+                    continue;
+                }
+                SafeProcessHandle handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, false, (uint)pid);
+                if (handle == null || handle.IsInvalid)
+                {
+                    if (pid == rootPid && rootExists)
+                    {
+                        int err = Marshal.GetLastWin32Error();
+                        if (handle != null) handle.Dispose();
+                        if (err == 87 || !RootPidPresent(rootPid))
+                        {
+                            return RootExited(result, rootPid);
+                        }
+                        result.ok = false;
+                        result.error = "OpenProcess failed for root pid=" + pid + " win32Error=" + err;
+                        result.errorType = "Win32SamplerError";
+                        result.errorCode = "ROOT_PROCESS_OPEN_FAILED";
+                        return result;
+                    }
+                    if (handle != null) handle.Dispose();
+                    unavailable++;
+                    continue;
+                }
+                FILETIME creation, exit, kernel, user;
+                bool timesOk = GetProcessTimes(handle, out creation, out exit, out kernel, out user);
+                if (!timesOk)
+                {
+                    int err = Marshal.GetLastWin32Error();
+                    if (pid == rootPid && rootExists)
+                    {
+                        handle.Dispose();
+                        if (err == 87 || !RootPidPresent(rootPid))
+                        {
+                            return RootExited(result, rootPid);
+                        }
+                        result.ok = false;
+                        result.error = "GetProcessTimes failed for root pid=" + pid + " win32Error=" + err;
+                        result.errorType = "Win32SamplerError";
+                        result.errorCode = "ROOT_PROCESS_TIMES_FAILED";
+                        return result;
+                    }
+                    handle.Dispose();
+                    unavailable++;
+                    continue;
+                }
+                PROCESS_MEMORY_COUNTERS mem;
+                mem.cb = (uint)Marshal.SizeOf(typeof(PROCESS_MEMORY_COUNTERS));
+                ulong workingSet = 0;
+                if (GetProcessMemoryInfo(handle, out mem, mem.cb))
+                {
+                    workingSet = mem.WorkingSetSize.ToUInt64();
+                }
+                else
+                {
+                    int err = Marshal.GetLastWin32Error();
+                    if (pid == rootPid && rootExists)
+                    {
+                        handle.Dispose();
+                        if (!RootPidPresent(rootPid))
+                        {
+                            return RootExited(result, rootPid);
+                        }
+                        result.ok = false;
+                        result.error = "GetProcessMemoryInfo failed for root pid=" + pid + " win32Error=" + err;
+                        result.errorType = "Win32SamplerError";
+                        result.errorCode = "ROOT_PROCESS_MEMORY_FAILED";
+                        return result;
+                    }
+                    unavailable++;
+                }
+                handle.Dispose();
+                rss += (long)workingSet;
+                cpu += kernel.Value / 10000.0 + user.Value / 10000.0;
+                pids.Add(pid);
+            }
+            result.ok = true;
+            result.rssBytes = rss;
+            result.cpuTimeMs = cpu;
+            result.processCount = pids.Count;
+            result.pids = pids.ToArray();
+            result.treePids = tree.ToArray();
+            result.excludedProcessCount = excluded;
+            result.unavailableProcessCount = unavailable;
+            return result;
+        }
+        catch (Exception ex)
+        {
+            result.ok = false;
+            result.error = ex.Message ?? ex.GetType().FullName;
+            result.errorType = ex.GetType().FullName;
+            result.errorCode = ex is OutOfMemoryException ? "OUT_OF_MEMORY" : "SAMPLER_SNAPSHOT_ERROR";
+            return result;
+        }
+    }
+
+    private static PidSnapshot RootExited(PidSnapshot result, int rootPid)
+    {
+        result.ok = false;
+        result.error = "root process exited before snapshot pid=" + rootPid;
+        result.errorType = "RootProcessExited";
+        result.errorCode = "ROOT_PROCESS_EXITED";
+        return result;
+    }
+
+    private static bool RootPidPresent(int rootPid)
+    {
+        try
+        {
+            foreach (var row in ReadProcessTable())
+            {
+                if (row.pid == rootPid) return true;
+            }
+        }
+        catch
+        {
+            // If the process table cannot be reread, keep the original Win32
+            // failure rather than misclassifying it as a clean root exit.
+            return true;
+        }
+        return false;
+    }
+
+    private static List<ProcRow> ReadProcessTable()
+    {
+        var rows = new List<ProcRow>();
+        IntPtr snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if (snap == INVALID_HANDLE_VALUE) throw new InvalidOperationException("CreateToolhelp32Snapshot failed: " + Marshal.GetLastWin32Error());
+        try
+        {
+            var entry = new PROCESSENTRY32W();
+            entry.dwSize = (uint)Marshal.SizeOf(typeof(PROCESSENTRY32W));
+            if (!Process32FirstW(snap, ref entry))
+            {
+                int err = Marshal.GetLastWin32Error();
+                if (err == 18) return rows;
+                throw new InvalidOperationException("Process32FirstW failed: " + err);
+            }
+            do
+            {
+                var row = new ProcRow();
+                row.pid = (int)entry.th32ProcessID;
+                row.ppid = (int)entry.th32ParentProcessID;
+                row.name = entry.szExeFile ?? "";
+                rows.Add(row);
+            } while (Process32NextW(snap, ref entry));
+        }
+        finally
+        {
+            CloseHandle(snap);
+        }
+        return rows;
+    }
+
+    private sealed class SafeProcessHandle : SafeHandleZeroOrMinusOneIsInvalid
+    {
+        public SafeProcessHandle() : base(true) { }
+        public SafeProcessHandle(IntPtr handle, bool ownsHandle) : base(ownsHandle) { SetHandle(handle); }
+        protected override bool ReleaseHandle() { return CloseHandle(handle); }
+    }
+}
+'@
+try {
+  Add-Type -TypeDefinition $nativeSource -Language CSharp
+} catch {
+  $script:SamplerInitError = [ordered]@{ message = [string]$_.Exception.Message; type = [string]$_.Exception.GetType().FullName }
+}
 while ($true) {
   $line = [Console]::In.ReadLine()
   if ($null -eq $line) { break }
   if ($line -eq 'quit') { break }
+  $req = $null
   try {
     $req = $line | ConvertFrom-Json
     if ($req.op -eq 'snapshot') {
-      $all = @(Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,Name,WorkingSetSize,KernelModeTime,UserModeTime)
-      $set = New-Object 'System.Collections.Generic.HashSet[int]'
-      [void]$set.Add([int]$req.rootPid)
-      $changed = $true
-      while ($changed) {
-        $changed = $false
-        foreach ($p in $all) {
-          $procId = [int]$p.ProcessId
-          $parentId = [int]$p.ParentProcessId
-          if ($set.Contains($parentId) -and -not $set.Contains($procId)) {
-            [void]$set.Add($procId)
-            $changed = $true
-          }
+      if ($script:SamplerInitError) {
+        $resp = [ordered]@{ ok = $false; error = $script:SamplerInitError.message; errorType = $script:SamplerInitError.type; errorCode = 'SAMPLER_INIT_ERROR' }
+      } else {
+        $snap = [AapOkrWin32Sampler]::Snapshot([int]$req.rootPid)
+        if ($snap.ok) {
+          $resp = [ordered]@{ ok = $true; rssBytes = [int64]$snap.rssBytes; cpuTimeMs = [double]$snap.cpuTimeMs; processCount = [int]$snap.processCount; pids = @($snap.pids); treePids = @($snap.treePids); excludedProcessCount = [int]$snap.excludedProcessCount; unavailableProcessCount = [int]$snap.unavailableProcessCount }
+        } else {
+          $snapErrorType = if ($snap.errorType) { [string]$snap.errorType } else { 'Win32SamplerError' }
+          $snapErrorCode = if ($snap.errorCode) { [string]$snap.errorCode } else { 'SAMPLER_SNAPSHOT_ERROR' }
+          $resp = [ordered]@{ ok = $false; error = [string]$snap.error; errorType = $snapErrorType; errorCode = $snapErrorCode }
         }
       }
-      [int64]$rss = 0
-      [double]$cpu = 0
-      $pids = New-Object 'System.Collections.Generic.List[int]'
-      [int]$excludedCount = 0
-      $excludedNames = @('conhost.exe', 'OpenConsole.exe')
-      foreach ($p in $all) {
-        if ($set.Contains([int]$p.ProcessId)) {
-          if ($excludedNames -contains [string]$p.Name) {
-            $excludedCount++
-            continue
-          }
-          $rss += [int64]$p.WorkingSetSize
-          $cpu += ([double]$p.KernelModeTime + [double]$p.UserModeTime) / 10000.0
-          $pids.Add([int]$p.ProcessId)
-        }
-      }
-      $treePids = @($set | Sort-Object)
-      $resp = [ordered]@{ ok = $true; rssBytes = $rss; cpuTimeMs = $cpu; processCount = $pids.Count; pids = @($pids.ToArray()); treePids = @($treePids); excludedProcessCount = $excludedCount }
     } elseif ($req.op -eq 'findToken') {
       $all = @(Get-CimInstance Win32_Process | Select-Object ProcessId,Name,CommandLine)
       $token = [string]$req.token
@@ -622,41 +968,170 @@ while ($true) {
       $resp = [ordered]@{ ok = $false; error = 'unknown op' }
     }
   } catch {
-    $resp = [ordered]@{ ok = $false; error = [string]$_.Exception.Message }
+    $exception = $_.Exception
+    $exceptionType = [string]$exception.GetType().FullName
+    $errorCode = if ($exceptionType -eq 'System.OutOfMemoryException' -or $exception.InnerException -is [System.OutOfMemoryException]) { 'OUT_OF_MEMORY' } else { 'SAMPLER_ERROR' }
+    $resp = [ordered]@{ ok = $false; error = [string]$exception.Message; errorType = $exceptionType; errorCode = $errorCode }
   }
+  if ($null -ne $req -and $req.rpcId) { $resp['rpcId'] = [string]$req.rpcId }
   [Console]::Out.WriteLine(($resp | ConvertTo-Json -Depth 6 -Compress))
   [Console]::Out.Flush()
 }
 `;
 }
 
-class LineRpcSampler {
-  constructor(child, platform) {
+function samplerError(message, code, response = null) {
+  const error = new Error(message);
+  error.code = code;
+  if (response?.errorCode) error.samplerErrorCode = String(response.errorCode);
+  if (response?.errorType) error.samplerErrorType = String(response.errorType);
+  return error;
+}
+
+function requireNonNegativeFinite(value, field, response) {
+  const numeric = typeof value === 'number' ? value : (typeof value === 'string' && value.trim() !== '' ? Number(value) : NaN);
+  if (!Number.isFinite(numeric) || numeric < 0) {
+    throw samplerError(
+      `sampler response invalid: ${field} must be a finite non-negative number (got ${JSON.stringify(value)})`,
+      'SAMPLER_INVALID_RESPONSE',
+      response,
+    );
+  }
+  return numeric;
+}
+
+export function parseSnapshotResponse(response) {
+  if (!response || typeof response !== 'object') {
+    throw samplerError('sampler response invalid: not an object', 'SAMPLER_INVALID_RESPONSE');
+  }
+  if (!response.ok) {
+    const message = response.error ? String(response.error) : 'sampler snapshot failed';
+    const suffix = response.errorCode ? ` [${response.errorCode}]` : '';
+    throw samplerError(`${message}${suffix}`, 'SAMPLER_SNAPSHOT_ERROR', response);
+  }
+  const rssBytes = requireNonNegativeFinite(response.rssBytes, 'rssBytes', response);
+  const cpuTimeMs = requireNonNegativeFinite(response.cpuTimeMs, 'cpuTimeMs', response);
+  const processCount = requireNonNegativeFinite(response.processCount, 'processCount', response);
+  if (!Number.isInteger(processCount)) {
+    throw samplerError(`sampler response invalid: processCount must be an integer (got ${JSON.stringify(response.processCount)})`, 'SAMPLER_INVALID_RESPONSE', response);
+  }
+  const validatePids = (value, field, fallback = null) => {
+    const candidate = value === undefined && fallback !== null ? fallback : value;
+    const invalid = pid => {
+      if (typeof pid === 'number') return !Number.isSafeInteger(pid) || pid < 0;
+      if (typeof pid === 'string' && /^\d+$/.test(pid.trim())) {
+        const numeric = Number(pid.trim());
+        return !Number.isSafeInteger(numeric) || numeric < 0;
+      }
+      return true;
+    };
+    if (!Array.isArray(candidate) || candidate.some(invalid)) {
+      throw samplerError(`sampler response invalid: ${field} must be an array of non-negative integer PIDs`, 'SAMPLER_INVALID_RESPONSE', response);
+    }
+    return candidate.map(pid => Number(pid));
+  };
+  const pids = validatePids(response.pids, 'pids');
+  const treePids = validatePids(response.treePids, 'treePids', pids);
+  const excludedProcessCount = requireNonNegativeFinite(response.excludedProcessCount ?? 0, 'excludedProcessCount', response);
+  const unavailableProcessCount = requireNonNegativeFinite(response.unavailableProcessCount ?? 0, 'unavailableProcessCount', response);
+  return {
+    rssBytes,
+    cpuTimeMs,
+    processCount,
+    pids,
+    treePids,
+    excludedProcessCount,
+    unavailableProcessCount,
+  };
+}
+
+export function decodePowerShellStderr(input) {
+  const buffer = Buffer.isBuffer(input) ? input : Buffer.from(String(input ?? ''), 'utf8');
+  let text;
+  try {
+    // Windows PowerShell 5.1 writes localized stderr in the console code page,
+    // while PowerShell 7 usually writes UTF-8. A strict UTF-8 probe keeps
+    // both readable instead of turning GBK bytes into U+FFFD.
+    text = new TextDecoder('utf-8', { fatal: true }).decode(buffer);
+  } catch {
+    try {
+      text = new TextDecoder('gbk').decode(buffer);
+    } catch {
+      text = buffer.toString('utf8');
+    }
+  }
+  const clixml = /<Objs\b[\s\S]*<\/Objs>/i.exec(text);
+  if (clixml) {
+    const decodeXml = value => value
+      .replace(/_x([0-9A-Fa-f]{4})_/g, (_, hex) => String.fromCharCode(Number.parseInt(hex, 16)))
+      .replace(/&lt;/g, '<')
+      .replace(/&gt;/g, '>')
+      .replace(/&quot;/g, '"')
+      .replace(/&apos;/g, "'")
+      .replace(/&amp;/g, '&');
+    const errorTexts = [...clixml[0].matchAll(/<S\b[^>]*S="Error"[^>]*>([\s\S]*?)<\/S>/gi)]
+      .map(match => decodeXml(match[1]));
+    text = errorTexts.length ? errorTexts.join('') : clixml[0].replace(/<[^>]+>/g, ' ');
+  }
+  return text.replace(/\r\n/g, '\n').trim();
+}
+
+export class LineRpcSampler {
+  constructor(child, platform, { cleanupDir = null } = {}) {
     this.child = child;
     this.platform = platform;
     this.pending = null;
     this.closed = false;
-    this.stderr = '';
+    this.stderrChunks = [];
+    this.stderrBytes = 0;
+    this.cleanupDir = cleanupDir;
     this.rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
     this.rl.on('line', line => {
       if (!this.pending) return;
+      let parsed;
+      try {
+        parsed = JSON.parse(line);
+      } catch {
+        const waiter = this.pending;
+        this.pending = null;
+        clearTimeout(waiter.timer);
+        waiter.reject(samplerError(`invalid sampler output: ${line.slice(0, 200)}`, 'SAMPLER_INVALID_OUTPUT'));
+        return;
+      }
+      // Replies carry the request's rpcId. A late reply from a timed-out
+      // request is ignored instead of being attributed to the next request.
+      if (this.pending.rpcId !== null && parsed?.rpcId !== this.pending.rpcId) return;
       const waiter = this.pending;
       this.pending = null;
       clearTimeout(waiter.timer);
-      try {
-        waiter.resolve(JSON.parse(line));
-      } catch (error) {
-        waiter.reject(new Error(`invalid sampler output: ${line.slice(0, 200)}`));
-      }
+      waiter.resolve(parsed);
     });
     child.stderr.on('data', chunk => {
-      if (this.stderr.length < 8192) this.stderr += chunk.toString('utf8');
+      if (this.stderrBytes >= 16384) return;
+      const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      const take = buffer.subarray(0, Math.min(buffer.length, 16384 - this.stderrBytes));
+      this.stderrChunks.push(take);
+      this.stderrBytes += take.length;
     });
-    child.on('error', error => this.failPending(error));
+    child.on('error', error => {
+      this.closed = true;
+      this.failPending(samplerError(`sampler process error: ${String(error?.message || error)}`, 'SAMPLER_PROCESS_ERROR'));
+    });
     child.on('exit', (code, signal) => {
       this.closed = true;
-      this.failPending(new Error(`sampler exited (code=${code}, signal=${signal}) ${this.stderr.trim().slice(0, 500)}`));
+      const stderr = this.stderrText();
+      const error = samplerError(
+        `sampler exited (code=${code}, signal=${signal})${stderr ? `: ${stderr.slice(0, 500)}` : ''}`,
+        'SAMPLER_EXITED',
+      );
+      error.samplerErrorType = 'ProcessExited';
+      this.failPending(error);
     });
+  }
+
+  stderrText() {
+    if (!this.stderrChunks.length) return '';
+    return decodePowerShellStderr(Buffer.concat(this.stderrChunks));
   }
 
   failPending(error) {
@@ -667,17 +1142,26 @@ class LineRpcSampler {
     waiter.reject(error);
   }
 
-  request(payload, timeoutMs = 15000) {
-    if (this.closed) return Promise.reject(new Error('sampler is closed'));
-    if (this.pending) return Promise.reject(new Error('sampler request already pending'));
+  request(payload, timeoutMs = 15000, { rpcId = null } = {}) {
+    if (this.closed) {
+      const stderr = this.stderrText();
+      return Promise.reject(samplerError(
+        `sampler is closed${stderr ? `: ${stderr.slice(0, 500)}` : ''}`,
+        'SAMPLER_CLOSED',
+      ));
+    }
+    if (this.pending) return Promise.reject(samplerError('sampler request already pending', 'SAMPLER_BUSY'));
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
-        if (this.pending?.timer === timer) this.pending = null;
-        reject(new Error(`sampler timeout after ${timeoutMs}ms`));
+        if (this.pending?.timer === timer) {
+          this.pending = null;
+        }
+        reject(samplerError(`sampler timeout after ${timeoutMs}ms`, 'AAP_PERF_TIMEOUT'));
       }, timeoutMs);
-      this.pending = { resolve, reject, timer };
+      this.pending = { resolve, reject, timer, rpcId };
       try {
-        this.child.stdin.write(`${JSON.stringify(payload)}\n`);
+        const wirePayload = rpcId === null ? payload : { ...payload, rpcId };
+        this.child.stdin.write(`${JSON.stringify(wirePayload)}\n`);
       } catch (error) {
         clearTimeout(timer);
         this.pending = null;
@@ -687,39 +1171,62 @@ class LineRpcSampler {
   }
 
   async snapshot(rootPid) {
-    const response = await this.request({ op: 'snapshot', rootPid });
-    if (!response?.ok) throw new Error(response?.error || 'sampler snapshot failed');
-    const pids = Array.isArray(response.pids) ? response.pids.map(Number) : [];
-    return {
-      rssBytes: Number(response.rssBytes) || 0,
-      cpuTimeMs: Number(response.cpuTimeMs) || 0,
-      processCount: Number(response.processCount) || 0,
-      pids,
-      treePids: Array.isArray(response.treePids) ? response.treePids.map(Number) : pids,
-      excludedProcessCount: Number(response.excludedProcessCount) || 0,
-    };
+    const response = await this.request({ op: 'snapshot', rootPid }, 15000, { rpcId: randomBytes(8).toString('hex') });
+    return parseSnapshotResponse(response);
   }
 
   async findToken(token) {
-    const response = await this.request({ op: 'findToken', token });
-    if (!response?.ok) throw new Error(response?.error || 'sampler token scan failed');
+    const response = await this.request({ op: 'findToken', token }, 15000, { rpcId: randomBytes(8).toString('hex') });
+    if (!response?.ok) {
+      throw samplerError(response?.error || 'sampler token scan failed', 'SAMPLER_TOKEN_SCAN_FAILED', response);
+    }
     return Array.isArray(response.processes) ? response.processes : [];
   }
 
   async close() {
-    if (this.closed) return;
-    try { this.child.stdin.write('quit\n'); } catch { /* ignore */ }
-    try { this.child.stdin.end(); } catch { /* ignore */ }
-    const result = await waitForChildClose(this.child, 1000);
-    if (result.timedOut) await terminateProcessTree(this.child);
-    this.rl.close();
-    this.closed = true;
+    try {
+      if (!this.closed) {
+        try { this.child.stdin.write('quit\n'); } catch { /* ignore */ }
+        try { this.child.stdin.end(); } catch { /* ignore */ }
+        const result = await waitForChildClose(this.child, 1000);
+        if (result.timedOut) await terminateProcessTree(this.child);
+        this.closed = true;
+      }
+      try { this.rl.close(); } catch { /* ignore */ }
+      this.failPending(samplerError('sampler is closed', 'SAMPLER_CLOSED'));
+    } catch (error) {
+      const wrapped = samplerError(
+        `sampler close failed: ${String(error?.message || error)}`,
+        'SAMPLER_CLOSE_FAILED',
+      );
+      wrapped.samplerErrorType = error?.name || 'Error';
+      throw wrapped;
+    } finally {
+      if (this.cleanupDir) {
+        try { await rm(this.cleanupDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); } catch { /* best effort */ }
+      }
+    }
   }
 }
 
-async function createWindowsSampler() {
+async function createWindowsSampler({ tempRoot = null } = {}) {
   const script = buildWindowsSamplerScript();
-  const encoded = Buffer.from(script, 'utf16le').toString('base64');
+  let scriptDir;
+  let ownsScriptDir = false;
+  if (tempRoot) {
+    await mkdir(tempRoot, { recursive: true });
+    scriptDir = await mkdtemp(path.join(tempRoot, 'sampler-'));
+  } else {
+    const tempBase = os.tmpdir();
+    if (isInside(REPO_ROOT, path.resolve(tempBase))) {
+      throw new Error(`os.tmpdir() is inside the repository; refusing sampler script there: ${tempBase}`);
+    }
+    scriptDir = await mkdtemp(path.join(tempBase, 'aap-okr-sampler-'));
+    ownsScriptDir = true;
+  }
+  const scriptPath = path.join(scriptDir, 'win32-sampler.ps1');
+  // A BOM makes Windows PowerShell 5.1 read the UTF-8 script correctly.
+  await writeFile(scriptPath, Buffer.concat([Buffer.from([0xEF, 0xBB, 0xBF]), Buffer.from(script, 'utf8')]), { flag: 'wx' });
   const systemRoot = process.env.SystemRoot || 'C:\\Windows';
   const candidates = [
     path.join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
@@ -735,7 +1242,7 @@ async function createWindowsSampler() {
         '-NoProfile',
         '-NonInteractive',
         '-WindowStyle', 'Hidden',
-        '-EncodedCommand', encoded,
+        '-File', scriptPath,
       ], {
         windowsHide: true,
         stdio: ['pipe', 'pipe', 'pipe'],
@@ -748,10 +1255,13 @@ async function createWindowsSampler() {
         child.once('spawn', onSpawn);
         child.once('error', onError);
       });
-      return new LineRpcSampler(child, 'win32');
+      return new LineRpcSampler(child, 'win32', { cleanupDir: scriptDir });
     } catch (error) {
       lastError = error;
     }
+  }
+  if (ownsScriptDir) {
+    try { await rm(scriptDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); } catch { /* best effort */ }
   }
   throw new Error(`unable to start Windows process sampler: ${lastError?.message || lastError}`);
 }
@@ -896,8 +1406,8 @@ async function findTokenDarwin(token) {
     .map(proc => ({ pid: proc.pid, name: null, commandLine: proc.commandLine }));
 }
 
-async function createProcessSampler() {
-  if (process.platform === 'win32') return createWindowsSampler();
+export async function createProcessSampler(options = {}) {
+  if (process.platform === 'win32') return createWindowsSampler(options);
   if (process.platform === 'linux') {
     return {
       snapshot: snapshotLinux,
@@ -1068,10 +1578,12 @@ function createIdleBase(config) {
     shutdown: null,
     residual: null,
     error: null,
+    errorCode: null,
+    errorType: null,
   };
 }
 
-async function runIdle({
+export async function runIdle({
   config,
   repoRoot,
   tempRoot,
@@ -1094,6 +1606,8 @@ async function runIdle({
     startupTimeoutMs: config.startupTimeoutMs,
   });
   if (!session.ok) {
+    const errorCode = session.timedOut ? 'HUB_HANDSHAKE_TIMEOUT' : 'HUB_HANDSHAKE_FAILED';
+    const errorType = session.timedOut ? 'HubHandshakeTimeout' : 'HubHandshakeFailure';
     return {
       ...createIdleBase(config),
       attempts: 1,
@@ -1113,12 +1627,16 @@ async function runIdle({
         error: session.error,
       },
       error: session.error,
+      errorCode,
+      errorType,
     };
   }
   const samples = [];
   const startedAt = performance.now();
   const expectedDurationMs = config.idleSeconds * 1000;
   let loopError = null;
+  let loopErrorCode = null;
+  let loopErrorType = null;
   let idleTimeout = false;
   let exitInfo = null;
   const recordExit = (code, signal) => {
@@ -1158,6 +1676,7 @@ async function runIdle({
         pids: snapshot.pids,
         treePids: snapshot.treePids ?? snapshot.pids,
         excludedProcessCount: snapshot.excludedProcessCount ?? 0,
+        unavailableProcessCount: snapshot.unavailableProcessCount ?? 0,
       });
       if (elapsedMs >= expectedDurationMs) {
         loopCompletedWindow = true;
@@ -1176,7 +1695,19 @@ async function runIdle({
     }
   } catch (error) {
     loopError = String(error?.message || error);
+    loopErrorCode = error?.samplerErrorCode || error?.code || 'IDLE_LOOP_ERROR';
+    loopErrorType = error?.samplerErrorType || error?.name || 'Error';
     idleTimeout = error?.code === 'AAP_PERF_TIMEOUT' || /timeout/i.test(loopError);
+    // If the hub exited while a snapshot was in flight, classify it as an
+    // early exit rather than masking the hub failure with a sampler message.
+    if ((loopErrorCode === 'ROOT_PROCESS_EXITED' || /root process exited/i.test(loopError))
+      && (session.child.exitCode !== null || session.child.signalCode !== null)) {
+      if (!exitInfo) recordExit(session.child.exitCode, session.child.signalCode);
+      loopError = null;
+      loopErrorCode = null;
+      loopErrorType = null;
+      idleTimeout = false;
+    }
   }
   if (!exitInfo && (session.child.exitCode !== null || session.child.signalCode !== null)) {
     recordExit(session.child.exitCode, session.child.signalCode);
@@ -1192,24 +1723,7 @@ async function runIdle({
   const steadyValues = samples.slice(steadyStart).map(sample => sample.rssBytes);
   const first = samples[0] ?? null;
   const last = samples[samples.length - 1] ?? null;
-  let cpuTimeDeltaMs = null;
-  let cpuElapsedMs = null;
-  let singleCorePercent = null;
-  let systemPercent = null;
-  let cpuNote = null;
-  if (first && last && last.elapsedMs > first.elapsedMs) {
-    cpuElapsedMs = last.elapsedMs - first.elapsedMs;
-    cpuTimeDeltaMs = last.cpuTimeMs - first.cpuTimeMs;
-    if (cpuTimeDeltaMs < 0) {
-      cpuNote = 'cumulative CPU time decreased across samples; CPU percent reported as null';
-      cpuTimeDeltaMs = null;
-    } else {
-      singleCorePercent = (cpuTimeDeltaMs / cpuElapsedMs) * 100;
-      systemPercent = singleCorePercent / logicalCpuCount;
-    }
-  } else {
-    cpuNote = 'at least two samples over positive elapsed time are required for CPU percent';
-  }
+  const cpuComputation = computeIdleCpuStats(samples, logicalCpuCount);
   const processCounts = samples.map(sample => sample.processCount);
   const treeProcessCountMin = processCounts.length ? Math.min(...processCounts) : null;
   const treeProcessCountMax = processCounts.length ? Math.max(...processCounts) : null;
@@ -1217,16 +1731,28 @@ async function runIdle({
   const excludedProcessCountMin = excludedProcessCounts.length ? Math.min(...excludedProcessCounts) : null;
   const excludedProcessCountMax = excludedProcessCounts.length ? Math.max(...excludedProcessCounts) : null;
   let error = null;
+  let errorCode = null;
+  let errorType = null;
   if (loopError) {
     error = `idle sampling loop failed: ${loopError}`;
+    errorCode = loopErrorCode;
+    errorType = loopErrorType;
   } else if (earlyExit) {
     error = `idle hub exited early before idle window completed (code=${exitedBeforeShutdown.code}, signal=${exitedBeforeShutdown.signal}, elapsedMs=${exitedBeforeShutdown.elapsedMs}, expectedDurationMs=${expectedDurationMs})`;
+    errorCode = 'IDLE_EARLY_EXIT';
+    errorType = 'IdleEarlyExit';
   } else if (!loopCompletedWindow || last?.elapsedMs < expectedDurationMs) {
     error = `idle sampling window incomplete (actualMs=${last?.elapsedMs ?? 0}, expectedMs=${expectedDurationMs})`;
+    errorCode = 'IDLE_WINDOW_INCOMPLETE';
+    errorType = 'IdleWindowIncomplete';
   } else if (!shutdownClean) {
     error = `idle hub shutdown failed (exitCode=${shutdown.exitCode}, signal=${shutdown.signal}, timedOut=${shutdown.timedOut}, alreadyExited=${shutdown.alreadyExited})`;
+    errorCode = 'IDLE_SHUTDOWN_FAILED';
+    errorType = 'IdleShutdownFailure';
   } else if (samples.length === 0) {
     error = 'idle sampling produced no in-window samples';
+    errorCode = 'IDLE_NO_SAMPLES';
+    errorType = 'IdleNoSamples';
   }
   const completed = Boolean(!error && loopCompletedWindow && samples.length > 0 && !earlyExit && shutdownClean);
   return {
@@ -1277,13 +1803,8 @@ async function runIdle({
       percentileBasis: 'all recorded in-window snapshots; snapshots taken after an observed hub exit are discarded',
     },
     cpu: {
-      timeDeltaMs: round(cpuTimeDeltaMs),
-      elapsedMs: round(cpuElapsedMs),
-      percentSingleCore: round(singleCorePercent),
-      percentOfSystem: round(systemPercent),
-      logicalCpuCount,
+      ...cpuComputation,
       definition: 'single-core = cpuTimeDelta / elapsed * 100; system = single-core / logicalCpuCount',
-      note: cpuNote,
     },
     tree: {
       processCountMin: treeProcessCountMin,
@@ -1296,6 +1817,8 @@ async function runIdle({
     shutdown,
     residual: null,
     error,
+    errorCode,
+    errorType,
   };
 }
 
@@ -1403,6 +1926,7 @@ async function runSelfTest() {
     coldStartFailureIncluded: false,
     coldStartTimeoutIncluded: false,
     idleEarlyExitDetected: false,
+    idleHandshakeFailurePreserved: false,
     skippedIdleNotFailure: false,
   };
   const details = {};
@@ -1428,7 +1952,7 @@ async function runSelfTest() {
       config: {
         hubPath: failHub,
         runs: 2,
-        startupTimeoutMs: 1500,
+        startupTimeoutMs: 5000,
         shutdownTimeoutMs: 500,
       },
       repoRoot: REPO_ROOT,
@@ -1508,11 +2032,11 @@ async function runSelfTest() {
       '});',
       '',
     ].join('\n'), 'utf8');
-    sampler = await createProcessSampler();
+    sampler = await createProcessSampler({ tempRoot });
     const earlyIdle = await runIdle({
       config: {
         hubPath: earlyExitHub,
-        idleSeconds: 2,
+        idleSeconds: 5,
         sampleIntervalMs: 100,
         startupTimeoutMs: 5000,
         shutdownTimeoutMs: 1500,
@@ -1531,7 +2055,8 @@ async function runSelfTest() {
       && earlyIdle.exit?.early === true
       && earlyIdle.exit?.code === 0
       && Number.isFinite(earlyIdle.exit?.elapsedMs)
-      && earlyIdle.exit.elapsedMs < 2000
+      && earlyIdle.exit?.expectedDurationMs === 5000
+      && earlyIdle.exit.elapsedMs < earlyIdle.exit.expectedDurationMs
       && earlyIdle.samples.every(sample => sample.elapsedMs <= earlyIdle.exit.elapsedMs)
       && earlyIdle.rss.sampleCount === earlyIdle.sampleCount
       && typeof earlyIdle.error === 'string'
@@ -1546,7 +2071,49 @@ async function runSelfTest() {
       exit: earlyIdle.exit,
       sampleCount: earlyIdle.sampleCount,
       error: earlyIdle.error,
+      errorCode: earlyIdle.errorCode,
+      errorType: earlyIdle.errorType,
       exitCode: computeExitCode({ idle: earlyIdle }),
+    };
+
+    const failIdleHub = path.join(tempRoot, 'fixture-idle-handshake-fail-hub.mjs');
+    await writeFile(failIdleHub, [
+      "process.stderr.write('fixture intentional idle startup failure\\n');",
+      'process.exit(9);',
+      '',
+    ].join('\n'), 'utf8');
+    const failedIdleHandshake = await runIdle({
+      config: {
+        hubPath: failIdleHub,
+        idleSeconds: 5,
+        sampleIntervalMs: 100,
+        startupTimeoutMs: 5000,
+        shutdownTimeoutMs: 1000,
+      },
+      repoRoot: REPO_ROOT,
+      tempRoot,
+      rootToken: `${rootToken}-idle-fail`,
+      sampler,
+      logicalCpuCount: 1,
+    });
+    checks.idleHandshakeFailurePreserved = failedIdleHandshake.attempts === 1
+      && failedIdleHandshake.success === 0
+      && failedIdleHandshake.fail === 1
+      && failedIdleHandshake.completed === false
+      && failedIdleHandshake.errorCode === 'HUB_HANDSHAKE_FAILED'
+      && failedIdleHandshake.errorType === 'HubHandshakeFailure'
+      && typeof failedIdleHandshake.error === 'string'
+      && failedIdleHandshake.error.length > 0
+      && computeExitCode({ idle: failedIdleHandshake }) === 1;
+    details.idleHandshakeFailure = {
+      attempts: failedIdleHandshake.attempts,
+      success: failedIdleHandshake.success,
+      fail: failedIdleHandshake.fail,
+      completed: failedIdleHandshake.completed,
+      error: failedIdleHandshake.error,
+      errorCode: failedIdleHandshake.errorCode,
+      errorType: failedIdleHandshake.errorType,
+      exitCode: computeExitCode({ idle: failedIdleHandshake }),
     };
 
     const skippedIdle = createIdleBase({ idleSeconds: 0, sampleIntervalMs: 100 });
@@ -1594,8 +2161,8 @@ async function runSelfTest() {
   return result.exitCode;
 }
 
-function computeExitCode(result) {
-  if (result.fatalError) return 1;
+export function computeExitCode(result) {
+  if (result.fatalError || result.fatalErrorCode) return 1;
   const cold = result.coldStart ?? {};
   if ((cold.fail ?? 0) > 0 || (cold.failed ?? 0) > 0) return 1;
   if ((cold.timeout ?? 0) > 0) return 1;
@@ -1603,7 +2170,7 @@ function computeExitCode(result) {
   if ((cold.shutdownTimeouts ?? 0) > 0) return 1;
   if ((cold.totalFailures ?? 0) > 0) return 1;
   const idle = result.idle ?? {};
-  if (idle.error) return 1;
+  if (idle.error || idle.errorCode || idle.errorType) return 1;
   if ((idle.fail ?? 0) > 0) return 1;
   if ((idle.timeout ?? 0) > 0) return 1;
   if (idle.earlyExit) return 1;
@@ -1750,6 +2317,8 @@ function createBaseResult(config, startedAt) {
       idleCompleted: config.idleSeconds === 0 ? null : false,
       idleEarlyExit: false,
       idleFailure: null,
+      idleFailureCode: null,
+      idleFailureType: null,
       residualProcesses: 0,
       residualAlivePidsFromLastIdleSnapshot: 0,
       leaseFilesRemaining: 0,
@@ -1763,6 +2332,8 @@ function createBaseResult(config, startedAt) {
     },
     cleanup: { attempted: false, tempRoot: null, removed: false, remaining: false, error: null },
     fatalError: null,
+    fatalErrorCode: null,
+    fatalErrorType: null,
     exitCode: 1,
   };
 }
@@ -1803,7 +2374,7 @@ async function main() {
     result.coldStart = await runColdStarts({ config, repoRoot: REPO_ROOT, tempRoot, rootToken });
 
     // Start the OS sampler only after cold-start samples so its startup never perturbs them.
-    sampler = await createProcessSampler();
+    sampler = await createProcessSampler({ tempRoot });
     result.idle = await runIdle({
       config,
       repoRoot: REPO_ROOT,
@@ -1846,6 +2417,8 @@ async function main() {
       idleCompleted: result.idle.completed,
       idleEarlyExit: result.idle.earlyExit,
       idleFailure: result.idle.error,
+      idleFailureCode: result.idle.errorCode,
+      idleFailureType: result.idle.errorType,
       residualProcesses: result.residual.processCount,
       residualAlivePidsFromLastIdleSnapshot: result.residual.alivePidsFromLastIdleSnapshot.length,
       leaseFilesRemaining: result.residual.leaseFilesRemaining,
@@ -1859,10 +2432,33 @@ async function main() {
     };
   } catch (error) {
     result.fatalError = String(error?.message || error);
+    result.fatalErrorCode = error?.code || 'BASELINE_FATAL';
+    result.fatalErrorType = error?.name || 'Error';
+    const message = result.fatalError;
+    result.idle.error = message;
+    result.idle.errorCode = result.fatalErrorCode;
+    result.idle.errorType = result.fatalErrorType;
+    result.idle.attempts = result.idle.attempts || (config.idleSeconds === 0 ? 0 : 1);
+    result.idle.fail = Math.max(result.idle.fail || 0, config.idleSeconds === 0 ? 0 : 1);
+    result.idle.completed = result.idle.completed ?? (config.idleSeconds === 0 ? null : false);
+    result.failures.idleFailure = message;
+    result.failures.idleFailureCode = result.fatalErrorCode;
+    result.failures.idleFailureType = result.fatalErrorType;
   } finally {
     if (sampler) {
       try { await sampler.close(); } catch (error) {
-        if (!result.fatalError) result.fatalError = `sampler close failed: ${String(error?.message || error)}`;
+        const message = String(error?.message || error);
+        if (!result.fatalError) {
+          result.fatalError = message;
+          result.fatalErrorCode = error?.code || 'SAMPLER_CLOSE_FAILED';
+          result.fatalErrorType = error?.samplerErrorType || error?.name || 'Error';
+          result.failures.idleFailure = message;
+          result.failures.idleFailureCode = result.fatalErrorCode;
+          result.failures.idleFailureType = result.fatalErrorType;
+          result.idle.error = result.idle.error || message;
+          result.idle.errorCode = result.idle.errorCode || result.fatalErrorCode;
+          result.idle.errorType = result.idle.errorType || result.fatalErrorType;
+        }
       }
     }
     result.cleanup = await cleanupTempRoot(tempRoot);
@@ -1880,10 +2476,13 @@ async function main() {
   return result.exitCode;
 }
 
-try {
-  const code = await main();
-  if (typeof code === 'number') process.exitCode = code;
-} catch (error) {
-  process.stderr.write(`okr-perf-baseline fatal: ${String(error?.message || error)}\n`);
-  process.exitCode = 2;
+const isDirectExecution = Boolean(process.argv[1]) && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (isDirectExecution) {
+  try {
+    const code = await main();
+    if (typeof code === 'number') process.exitCode = code;
+  } catch (error) {
+    process.stderr.write(`okr-perf-baseline fatal: ${String(error?.message || error)}\n`);
+    process.exitCode = 2;
+  }
 }
