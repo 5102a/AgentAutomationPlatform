@@ -38,7 +38,7 @@ Q1 只冻结以下指标，**不对 Q3 或年末目标做达标判定**：
 | `summary.comparisonBaseline.latencyMs` | 剔除 `timeout-error-path` 后的 5 场景 × 30 = 150 次 | **Q3 / 年末 0.70x / 0.50x 的唯一比较基准** |
 
 - `summary.comparisonBaseline` 同时带 `scenarioIds`、`excludedScenarioIds`、`excludedReason`、`attempts` 与 `latencyMs`，闸门校验其场景集合恰为 5 个非合成场景、分母 ≥ 150、样本数等于分母、分母等于所含场景分母之和。
-- **全局 P95 / max 不得用作比较基准**：场景 6 的延迟由合成 300ms 超时常数主导（首轮实测场景 6 p50/p95 = 310.87/325.30ms，其余五场景 p95 ≤ 31.29ms），会把全局 P95 抬到 313.62ms，掩盖真实探查耗时。
+- **全局 P95 / max 不得用作比较基准**：场景 6 的延迟由合成 300ms 超时常数主导（实测场景 6 p50/p95 = 308.26/311.19ms，其余五场景 p95 ≤ 29.01ms），会把全局 P95 抬到 309.14ms，掩盖真实探查耗时。
 - 逐场景 P50/P95/max 始终单独输出（`summary.perScenario[].latencyMs`）。
 
 ## 2. 场景与判定
@@ -52,7 +52,7 @@ Q1 只冻结以下指标，**不对 Q3 或年末目标做达标判定**：
 | 5 | `scroll-then-locate` | 探针内 `scrollIntoView` + 两帧 `requestAnimationFrame` 后读取 `#tail-target` 文本与视口几何 | `scrollTop > 200` 且目标落入视口内 |
 | 6 | `timeout-error-path` | 4s 忙循环配 300ms 引擎级超时（必须表现为超时），随后读取不存在的 `#absent-control`（必须报 `PROBE_SELECTOR_MISSING`） | 两条路径都按预期出现；否则记错误 |
 
-任意场景的载荷不满足判定即记为该次尝试失败（`status: "error"`，`errorCode: "SCENARIO_ASSERTION_FAILED"`），不会静默跳过。场景 6 的两条路径按预期出现时，该次尝试 `status` 仍为 `ok`，同时带 `expectedTimeout` / `expectedError` 标记与原文（见 §1.1）。
+任意场景的载荷不满足判定即记为该次尝试失败（`status: "error"`，`errorCode: "SCENARIO_ASSERTION_FAILED"`），不会静默跳过。场景 6 的两条路径按预期出现时，该次尝试 `status` 仍为 `ok`，同时带 `expectedTimeout` / `expectedError` 标记与原文（见 §1.1）；若整次尝试失败（`status` 非 `ok`），预期标记会被清空并按非预期失败计入，证据中若出现预期标记与非 `ok` 状态并存则被 `EXPECTED_FAULT_STATUS_CONFLICT` 拒绝。
 
 ## 3. 测量点与隔离
 
@@ -72,6 +72,7 @@ Q1 只冻结以下指标，**不对 Q3 或年末目标做达标判定**：
 - 任一场景尝试数 < 30、总尝试数 < 180、场景集合与冻结集合不一致；
 - 尝试记录畸形（状态非法、耗时非有限数、重复序号、跳号）；
 - `expectedTimeout` / `expectedError` 非布尔值，或在 `timeout-error-path` 以外的场景上为 `true`（`UNEXPECTED_FAULT_FLAG`）；
+- `expectedTimeout` / `expectedError` 为 `true` 但 `status` 不是 `ok`（`EXPECTED_FAULT_STATUS_CONFLICT`），或 summary 中 `unexpectedTimeout ≠ timeout` / `unexpectedError ≠ error`（`COUNT_MISMATCH`）；
 - 出现超时或错误（含预期项）却未保留 `timeoutText` / `errorText` 原文（`RAW_TEXT_MISSING`）；
 - 原始计数与 `unexpected + expected` 恒等式不符，或原始计数超过分母；
 - 比较基线缺失、场景集合不是 5 个非合成场景、分母 < 150 或样本数与分母不一致；
@@ -90,29 +91,30 @@ node scripts/okr-probe-baseline.mjs --json --out "$env:USERPROFILE\.orca\bots\aa
 - `--json`：将完整报告输出到 stdout；`--out <path>`：同时写入文件（目录自动创建）。
 - 报告字段：`schema`、`measurement`（测量点、分位数口径、状态集合、头条/原始口径说明、原文保留上限、比较基准说明）、`environment`（git 提交与脏标记、Node、Chrome 版本与路径、模式与隔离标记、场景集哈希与 fixture 哈希、只读护栏）、`coverage`、`summary`（全局两套分位数、逐场景分位数、预期/非预期/原始计数与比率、`comparisonBaseline`）、`attempts`（逐次记录，含 `expectedTimeout` / `expectedError` / `timeoutText` / `errorText`）、`cleanup`、`limitations`。
 
-## 6. Q1 冻结数值（首轮实测）
+## 6. Q1 冻结数值（实测）
 
-来源：首轮 180/180 成功运行证据（提交 `65245d4`，`gitDirty=false`，Chrome `158.0.8127.108`，Node `v24.19.0`，`startedAt=2026-12-19T20:18:43.604Z`，`durationMs=20387.38`，清理核验 `browserClosed/childExited/profileRemoved=true`、`residualProcesses=0`）。
+来源：180/180 成功运行证据 `probe-browser-6x30.json`（sha256 `ac3889808c26a52c02aa5bf940e8dd24565c61f56b5e2af3b54a547376bf2148`，96250 字节；提交 `3b555af379133b6e2e9ebfb08fa267e90c36a04e`，`gitDirty=false`，Chrome `158.0.8127.108`，Node `v24.19.0`，`startedAt=2026-12-19T21:34:27.393Z`，`finishedAt=2026-12-19T21:34:47.701Z`，`durationMs=20307.89`，清理核验 `browserClosed/childExited/profileRemoved=true`、`residualProcesses=0`；首轮证据已备份为 `probe-browser-6x30.round1-superseded.json`）。
 
 | 口径 | 样本 | P50 | P95 | max | min | mean |
 | --- | --- | --- | --- | --- | --- | --- |
-| 全局（全部场景） | 180 | 9.87 | 313.62 | 325.52 | 0.88 | 59.06 |
-| 比较基准（剔除场景 6） | 150 | 1.84 | 25.43 | 40.94 | 0.88 | 8.42 |
+| 全局（全部场景） | 180 | 8.13 | 309.14 | 317.19 | 0.76 | 58.47 |
+| 比较基准（剔除场景 6） | 150 | 2.34 | 23.18 | 30.29 | 0.76 | 8.41 |
 
-- 全局口径 180 次：`ok=180`、`timeout=0`、`error=0`，成功率 1.0。
-- 比较基线 150 次的数值由同一份证据按同一 nearest-rank 口径重算得到；全局 P95=313.62ms / max=325.52ms 由场景 6 的合成 300ms 超时常数主导，**不得**用作 Q3/年末比较基准。
+- 全局口径 180 次：`ok=180`、`timeout=0`、`error=0`；`successRate=1`、`unexpectedTimeoutRate=0`、`unexpectedErrorRate=0`。
+- 预期/原始计数：`expectedTimeout=30`、`expectedError=30`、`unexpectedTimeout=0`、`unexpectedError=0`、`rawTimeoutCount=30`、`rawErrorCount=30`，对应 `rawTimeoutRate=0.166667`、`rawErrorRate=0.166667`（30/180，全部来自场景 6 设计上的预期故障）；`rawTimeoutCount = unexpectedTimeout + expectedTimeout` 与 `rawErrorCount = unexpectedError + expectedError` 均成立。
+- 全局 P95=309.14ms / max=317.19ms 由场景 6 的合成 300ms 超时常数主导，**不得**用作 Q3/年末比较基准；比较基准使用剔除场景 6 后的 150 次口径。
 - 逐场景（各 n=30，全部 `ok`）：
 
-| 场景 | P50 | P95 | max | mean |
-| --- | --- | --- | --- | --- |
-| `ax-tree-structure` | 16.33 | 17.90 | 18.18 | 16.44 |
-| `interactive-element-locate` | 1.53 | 3.33 | 4.53 | 1.75 |
-| `table-text-extract` | 0.97 | 1.21 | 3.02 | 1.06 |
-| `iframe-shadow-probe` | 1.62 | 4.04 | 10.83 | 2.12 |
-| `scroll-then-locate` | 19.97 | 31.29 | 40.94 | 20.76 |
-| `timeout-error-path` | 310.87 | 325.30 | 325.52 | 312.25 |
+| 场景 | P50 | P95 | max | min | mean |
+| --- | --- | --- | --- | --- | --- |
+| `ax-tree-structure` | 17.02 | 20.69 | 21.44 | 16.22 | 17.33 |
+| `interactive-element-locate` | 1.55 | 3.61 | 6.28 | 1.36 | 1.97 |
+| `table-text-extract` | 0.97 | 3.69 | 8.51 | 0.76 | 1.44 |
+| `iframe-shadow-probe` | 1.72 | 3.25 | 6.91 | 1.39 | 2.05 |
+| `scroll-then-locate` | 19.49 | 29.01 | 30.29 | 8.13 | 19.26 |
+| `timeout-error-path` | 308.26 | 311.19 | 317.19 | 305.73 | 308.75 |
 
-- 首轮证据早于 §1.1 的预期/原始口径拆分，因此不含 `expectedTimeout` / `expectedError` / `timeoutText` / `errorText` 字段；按设计，场景 6 的 30 次尝试在重跑后应记 `expectedTimeout=30`、`expectedError=30`、`unexpectedTimeout=0`、`unexpectedError=0`、`rawTimeoutCount=30`、`rawErrorCount=30`。**重跑后须用新证据刷新本节数值。**
+- 场景 6 的 30 次尝试逐次核对：`status=ok` 30/30、`expectedTimeout=true` 30/30、`expectedError=true` 30/30；`timeoutText` 全部为 `Internal error`（300ms 引擎级超时），`errorText` 全部为 `PROBE_SELECTOR_MISSING: #absent-control` 的原始错误文本。
 - Desktop AX：`blocked_not_measured`，`attempts=0`，`denominatorIncluded=false`（见 §7）。
 
 ## 7. 未覆盖的阻塞项
