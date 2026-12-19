@@ -3,8 +3,16 @@
  * KR3.1 Agent 首次独立验收率（A0）Q1 离线基线与证据完整率统计器。
  *
  * 仅使用 Node 内置模块；离线、确定性、零外网、不调用付费模型、不修改仓库。
- * 从冻结的 Bot Home item34 与 work 快照按事先声明的可复现规则选出固定 20 个代表性任务，
- * 计算 A0、证据完整率、缺口清单及 Q3/年末目标阈值。
+ *
+ * 设计约束（复核整改版）：
+ * 1. 输入 fail-closed：item34 / work 快照缺失、畸形、空数组、dispatch 未被源快照佐证、
+ *    事件未覆盖、任务数不等于固定分母时，一律抛 BaselineInputError 并以非零码退出，
+ *    stdout 不产出任何指标。
+ * 2. 结论全部派生：任务家族映射与逐任务结论（首轮结果 / 重试 / 返工 / 超时 / 复核结论 /
+ *    5 项证据布尔值）一律由源快照 item34（links + events）与 work（items）按本文档与
+ *    RULES 中公开写明的确定性规则抽取；不再存在任何按任务 ID 硬编码的结论表。
+ *    无法从源快照验证的字段按保守值处理（计未通过 / 计缺证）并在 limitations 与
+ *    逐任务 derivationNotes 中写明原因。
  */
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -48,554 +56,56 @@ export class BaselineInputError extends Error {
 }
 
 /**
- * 逻辑任务家族映射：仅负责把重试链 / 同会话跟进 / 返工 dispatch 归并到同一逻辑任务，
- * 并标注任务类别（执行/工具/独立复核/设计文档审计）。绝不依据验收好坏做筛选。
+ * 公开写明的确定性抽取规则（标签字典 + 正则）。规则只做「从源文本/结构中识别事实」，
+ * 不包含任何按任务 ID 写死的结论。
  */
-export const TASK_FAMILY_MAP = Object.freeze({
-  // Non-review families (15 distinct settled logical tasks in item34)
-  ctx_1020263f2cc3: { familyKey: 'AAP-OKR-DS-01', category: 'design_doc_qa_audit', isReview: false, label: 'AAP-OKR-DS-01 设计系统 token 统一与面板迁移' },
-  ctx_05bc6ab936e3: { familyKey: 'AAP-OKR-DS-01', category: 'design_doc_qa_audit', isReview: false },
-  ctx_87015dd8b2cd: { familyKey: 'AAP-OKR-RECIPE-01', category: 'tooling', isReview: false, label: 'AAP-OKR-RECIPE-01 配方重入与恢复离线基线' },
-  ctx_09d2ef85ddb6: { familyKey: 'AAP-OKR-RECIPE-01', category: 'tooling', isReview: false },
-  ctx_2736056d678b: { familyKey: 'AAP-OKR-RECIPE-01', category: 'tooling', isReview: false },
-  ctx_385fca7aedcc: { familyKey: 'AAP-OKR-RECIPE-01', category: 'tooling', isReview: false },
-  ctx_2cb4b3befe49: { familyKey: 'AAP-OKR-RECIPE-01', category: 'tooling', isReview: false },
-  ctx_8646cd365a82: { familyKey: 'AAP-OKR-PERF-01', category: 'tooling', isReview: false, label: 'AAP-OKR-PERF-01 Hub 冷启动与空闲资源基线工具' },
-  ctx_62ab08c7cdad: { familyKey: 'AAP-OKR-PERF-01', category: 'tooling', isReview: false },
-  ctx_711a633ed24e: { familyKey: 'AAP-OKR-PERF-01', category: 'tooling', isReview: false },
-  ctx_e2de796296c0: { familyKey: 'AAP-OKR-PERF-01', category: 'tooling', isReview: false },
-  ctx_688d0a4d4732: { familyKey: 'AAP-OKR-PERF-01', category: 'tooling', isReview: false },
-  ctx_e3b9b7d264d0: { familyKey: 'AAP-OKR-DS-QA-01', category: 'design_doc_qa_audit', isReview: false, label: 'AAP-OKR-DS-QA-01 真实 Chrome 面板视觉与交互 QA' },
-  ctx_f6db8e67f1f3: { familyKey: 'AAP-OKR-DS-QA-01', category: 'design_doc_qa_audit', isReview: false },
-  ctx_27ec11694a13: { familyKey: 'AAP-OKR-BENCH-AUDIT-01', category: 'design_doc_qa_audit', isReview: false, label: 'AAP-OKR-BENCH-AUDIT-01 Q1 基准前提只读审计' },
-  ctx_eebbe0d2b344: { familyKey: 'AAP-OKR-BENCH-GATE-01', category: 'execution', isReview: false, label: 'AAP-OKR-BENCH-GATE-01 Browser 门禁与 null grading 修复' },
-  ctx_db7ed91b04ec: { familyKey: 'AAP-OKR-PERF-120M-01', category: 'execution', isReview: false, label: 'AAP-OKR-PERF-120M-01 正式 120 分钟 Hub 基线（首跑）' },
-  ctx_83793949ad13: { familyKey: 'AAP-OKR-PANEL-PERF-01', category: 'tooling', isReview: false, label: 'AAP-OKR-PANEL-PERF-01 插件面板交互响应基线工具' },
-  ctx_f96ffa7ef8ea: { familyKey: 'AAP-OKR-CI-BASELINE-01', category: 'tooling', isReview: false, label: 'AAP-OKR-CI-BASELINE-01 CI 速度与可信效率基线工具' },
-  ctx_27a04f89ec5c: { familyKey: 'AAP-OKR-BENCH-DEPS-01', category: 'execution', isReview: false, label: 'AAP-OKR-BENCH-DEPS-01 f261a66/5225c18 fail-closed 修复' },
-  ctx_1ea96f99daad: { familyKey: 'AAP-OKR-BENCH-DEPS-01', category: 'execution', isReview: false },
-  ctx_9033ab2d389d: { familyKey: 'AAP-OKR-RECIPE-LATENCY-01', category: 'tooling', isReview: false, label: 'AAP-OKR-RECIPE-LATENCY-01 配方回放延迟基线' },
-  ctx_766c60ed535b: { familyKey: 'AAP-OKR-RECIPE-LATENCY-01', category: 'tooling', isReview: false },
-  ctx_9d773adb4ed1: { familyKey: 'AAP-OKR-LEDGER-TRACE-01', category: 'tooling', isReview: false, label: 'AAP-OKR-LEDGER-TRACE-01 账本/审批/Trace 自动验收套件基线' },
-  ctx_c4449178b318: { familyKey: 'AAP-OKR-PERF-CPU-FIX-01', category: 'execution', isReview: false, label: 'AAP-OKR-PERF-CPU-FIX-01 修复空闲 CPU 采样口径' },
-  ctx_69b294ab5174: { familyKey: 'AAP-OKR-PERF-CPU-FIX-01', category: 'execution', isReview: false },
-  ctx_09b119bb4114: { familyKey: 'AAP-OKR-CU-MAP-01', category: 'design_doc_qa_audit', isReview: false, label: 'AAP-OKR-CU-MAP-01 Computer Use 任务映射与缺口文档' },
-  ctx_96dad37a9074: { familyKey: 'AAP-OKR-CU-MAP-01', category: 'design_doc_qa_audit', isReview: false },
-  ctx_2a9ce458cb3d: { familyKey: 'AAP-OKR-PERF-120M-02', category: 'execution', isReview: false, label: 'AAP-OKR-PERF-120M-02 正式 120 分钟 Hub 基线（次跑）' },
-
-  // Review families (earliest 5 by firstStartedAt enter fixed 20; remaining 10 excluded by chronological cap)
-  ctx_32994ef9f7cc: { familyKey: 'REV-DS-01', category: 'independent_review', isReview: true, label: 'AAP-OKR-DS-01 独立复核' },
-  ctx_3bb4e1d733b2: { familyKey: 'REV-DS-01', category: 'independent_review', isReview: true },
-  ctx_1225ca78ba5e: { familyKey: 'REV-DS-01', category: 'independent_review', isReview: true },
-  ctx_fe1231dd60ff: { familyKey: 'REV-DS-QA-01-9660e52', category: 'independent_review', isReview: true, label: 'AAP-OKR-DS-QA-01 9660e52 独立复核' },
-  ctx_58d442a5094e: { familyKey: 'REV-DS-QA-01-9660e52', category: 'independent_review', isReview: true },
-  ctx_3019204b4d65: { familyKey: 'REV-DS-QA-01-9660e52', category: 'independent_review', isReview: true },
-  ctx_e24e73dd67e7: { familyKey: 'REV-PERF-01-40ee476', category: 'independent_review', isReview: true, label: 'AAP-OKR-PERF-01 独立复核（40ee476）' },
-  ctx_0c17b862e281: { familyKey: 'REV-RECIPE-01', category: 'independent_review', isReview: true, label: 'RECIPE-01 独立复核（f3329e0 / 76ad5ab 增量）' },
-  ctx_dc715cfccda1: { familyKey: 'REV-RECIPE-01', category: 'independent_review', isReview: true },
-  ctx_a32b43b101a2: { familyKey: 'REV-PERF-01-46c1486', category: 'independent_review', isReview: true, label: 'AAP-OKR-PERF-01 46c1486 增量独立复核' },
-  ctx_8a293fa0427d: { familyKey: 'REV-BENCH-GATE-01', category: 'independent_review', isReview: true, label: 'AAP-OKR-BENCH-GATE-01 6b8f668 独立复核' },
-  ctx_fa3bf874d52a: { familyKey: 'REV-PANEL-PERF-01', category: 'independent_review', isReview: true, label: 'AAP-OKR-PANEL-PERF-01 3e55640 独立复核' },
-  ctx_e76b942b1074: { familyKey: 'REV-BENCH-DEPS-f261a66', category: 'independent_review', isReview: true, label: 'AAP-OKR-BENCH-DEPS-01 f261a66 独立复核' },
-  ctx_d573cdcf0c50: { familyKey: 'REV-CI-BASELINE-01', category: 'independent_review', isReview: true, label: 'AAP-OKR-CI-BASELINE-01 b615bf2 独立复核' },
-  ctx_2ef4e1c5e110: { familyKey: 'REV-BENCH-DEPS-5225c18', category: 'independent_review', isReview: true, label: 'AAP-OKR-BENCH-DEPS-01 5225c18 独立复核' },
-  ctx_1ab87650dc1b: { familyKey: 'REV-LEDGER-TRACE-01', category: 'independent_review', isReview: true, label: 'AAP-OKR-LEDGER-TRACE-01 bc192ee 独立复核' },
-  ctx_8bc685af50c1: { familyKey: 'REV-CU-MAP-da7f324', category: 'independent_review', isReview: true, label: 'AAP-OKR-CU-MAP-01 da7f324 独立复核' },
-  ctx_ea3ee0e02ae6: { familyKey: 'REV-RECIPE-LATENCY-01', category: 'independent_review', isReview: true, label: 'AAP-OKR-RECIPE-LATENCY-01 bca7199 独立复核' },
-  ctx_8b0f5b114470: { familyKey: 'REV-CU-MAP-37869bb', category: 'independent_review', isReview: true, label: 'AAP-OKR-CU-MAP-01 37869bb 独立复核' },
-  ctx_297ae3b4cb55: { familyKey: 'REV-PERF-CPU-FIX-01', category: 'independent_review', isReview: true, label: 'AAP-OKR-PERF-CPU-FIX-01 e8122bf 独立复核' },
-});
-
-/**
- * 逐任务冻结事实核对表（全部源自 item34 JSON 的 events/links 与 work JSON，禁止编造）。
- * 对于不在冻结快照中的合成/测试输入，eval 时会走通用推断回退路径。
- */
-export const FROZEN_TASK_FACTS = Object.freeze({
-  'AAP-OKR-DS-01': {
-    firstRoundExecutionOutcome: 'succeeded',
-    reviewVerdict: 'conditional_pass',
-    reviewDispatchId: 'ctx_fe1231dd60ff',
-    followUpReviewDispatchId: 'ctx_2f0096d5e795',
-    reworkRounds: 1,
-    retryAttempts: 0,
-    hadTimeout: false,
-    modelReceipt: 'configured=gemini-helium/effort=high; runtime=not_exposed_by_antigravity (e443)',
-    commandsAndExitCodes: 'check-design-tokens=0, --self-test=0 (14/14->18/18), design-system.test=0 (5/5->7/7), check-docs=0, check-harness=0, stagehand-extension-modules.test=1 (3/4, timeout/missing ws)->0 (4/4)',
-    evidencePaths: ['commit:78417b6', 'commit:c6b99b8', 'branch:5102a/aap-okr-ds-01'],
-    eventAnchors: ['e263', 'e293', 'e411', 'e428', 'e443'],
-    evidence: {
-      modelReceiptConsistent: false,
-      executionReport: true,
-      commandAndExitCode: true,
-      independentReviewReceipt: true,
-      evidencePathOrHash: true,
-    },
-    missingEvidenceNotes: {
-      modelReceiptConsistent: 'Antigravity 运行时不暴露 runtime 字段（见 e443），无法形成 configured=runtime 硬回执。',
-    },
-    classificationReason: '首轮提交 78417b6 获有条件通过（e411），含 5 项整改要求；随后在 ctx_05bc6ab936e3 整改提交 c6b99b8（e428）才经 e443 终验通过，故返工轮次=1，计首次未通过。',
-  },
-  'AAP-OKR-RECIPE-01': {
-    firstRoundExecutionOutcome: 'failed',
-    reviewVerdict: 'conditional_pass',
-    reviewDispatchId: 'ctx_0c17b862e281',
-    followUpReviewDispatchId: 'ctx_dc715cfccda1',
-    reworkRounds: 1,
-    retryAttempts: 3,
-    hadTimeout: false,
-    modelReceipt: 'first_attempt=missing (providerResponseFailed); retry_ctx_385fca7aedcc=configured/runtime deepseek-v4.1-flash/high (e774)',
-    commandsAndExitCodes: 'first_attempt=providerResponseFailed (no valid worker_done per e381); retry_ctx_385fca7aedcc: node scripts/okr-recipe-reentry-baseline.mjs=0 (193/193)',
-    evidencePaths: ['commit:f3329e04ad9b0854bcfd2ee5f981217cf6552f21', 'commit:76ad5ab31ea27e63a0917e820fb8fad525ffe19d', 'branch:5102a/aap-okr-recipe-01'],
-    eventAnchors: ['e269', 'e340', 'e352', 'e381', 'e735', 'e738', 'e774', 'e778', 'e790', 'e805', 'e806', 'e820'],
-    evidence: {
-      modelReceiptConsistent: false,
-      executionReport: false,
-      commandAndExitCode: false,
-      independentReviewReceipt: true,
-      evidencePathOrHash: true,
-    },
-    missingEvidenceNotes: {
-      modelReceiptConsistent: 'e774 的 configured/runtime 回执归属重试 ctx_385fca7aedcc，首试 ctx_87015dd8b2cd 失败无模型回执。',
-      executionReport: 'e381 明确记录首试三次均 providerResponseFailed 且尚无有效 worker_done；links[] 中文本系 Orca 回填后期重试报告。',
-      commandAndExitCode: '首试失败无有效执行命令与真实退出码（links[] 文本为重试回填，不可替代首试证据）。',
-    },
-    classificationReason: '首试 ctx_87015dd8b2cd 及两次自动重试均 providerResponseFailed 触及 3 次熔断（e381）；第 4 次 ctx_385fca7aedcc 交付 f3329e0 后初审 e790 指出 skipped/todo/cancelled 口径遗留，返工 76ad5ab（ctx_2cb4b3befe49，e805）才通过增量复核 e806。',
-  },
-  'REV-DS-01': {
-    firstRoundExecutionOutcome: 'failed',
-    reviewVerdict: 'not_independently_reviewed',
-    reviewDispatchId: null,
-    reworkRounds: 0,
-    retryAttempts: 3,
-    hadTimeout: false,
-    modelReceipt: 'missing (providerResponseFailed x3 on codex deepseek-v4.1-flash/high per e381)',
-    commandsAndExitCodes: 'missing (report.body 仅通用 Worker failed on an error)',
-    evidencePaths: [],
-    eventAnchors: ['e294', 'e316', 'e360', 'e381', 'e820'],
-    evidence: {
-      modelReceiptConsistent: false,
-      executionReport: false,
-      commandAndExitCode: false,
-      independentReviewReceipt: false,
-      evidencePathOrHash: false,
-    },
-    missingEvidenceNotes: {
-      modelReceiptConsistent: '三次 Codex 复核尝试均 providerResponseFailed，无 runtime 回执。',
-      executionReport: 'links[].report.body 仅为 Orca 通用失败模板，无执行报告。',
-      commandAndExitCode: '无命令与真实退出码。',
-      independentReviewReceipt: '复核任务本身失败且无二次独立复核回执。',
-      evidencePathOrHash: '无提交哈希、产物路径或 sha256。',
-    },
-    classificationReason: '首试 ctx_32994ef9f7cc 及其后续两次 Codex 尝试（ctx_3bb4e1d733b2、ctx_1225ca78ba5e）均 providerResponseFailed（e381），后续改为 Antigravity ctx_fe1231dd60ff 执行，计首次未通过。',
-  },
-  'AAP-OKR-PERF-01': {
-    firstRoundExecutionOutcome: 'failed',
-    reviewVerdict: 'conditional_pass',
-    reviewDispatchId: 'ctx_e24e73dd67e7',
-    followUpReviewDispatchId: 'ctx_a32b43b101a2',
-    reworkRounds: 1,
-    retryAttempts: 3,
-    hadTimeout: false,
-    modelReceipt: 'first_attempt=missing (providerResponseFailed); retry_ctx_e2de796296c0/e849=deepseek-v4.1-flash/high',
-    commandsAndExitCodes: 'first_attempt=providerResponseFailed (no valid worker_done per e391/e446); retry_ctx_e2de796296c0: 30s smoke=0, negative paths=1, check-modules=1 (env)',
-    evidencePaths: ['commit:40ee4766b9f0639a5a44cbcfebaef3e852b6082d', 'commit:46c1486a4c3e37bbdcec1bc9f2e1fc7d487e670a', 'branch:5102a/aap-okr-perf-01'],
-    eventAnchors: ['e295', 'e329', 'e391', 'e444', 'e446', 'e736', 'e738', 'e788', 'e789', 'e812', 'e820', 'e849', 'e859'],
-    evidence: {
-      modelReceiptConsistent: false,
-      executionReport: false,
-      commandAndExitCode: false,
-      independentReviewReceipt: true,
-      evidencePathOrHash: true,
-    },
-    missingEvidenceNotes: {
-      modelReceiptConsistent: '首试失败无 configured/runtime 模型回执；后续重试亦未见明确 admitted/runtime 字段。',
-      executionReport: 'e391/e446 记录三次尝试均 providerResponseFailed，links[] 文本系重试报告回填。',
-      commandAndExitCode: '首试失败无有效执行命令与真实退出码。',
-    },
-    classificationReason: '首试 ctx_8646cd365a82 及两次重试（ctx_62ab08c7cdad、ctx_711a633ed24e）均 providerResponseFailed 触及熔断（e446）；第 4 次交付 40ee476 后初审 e812 为有条件通过，返工 46c1486（e849）才通过增量复核 e859。',
-  },
-  'AAP-OKR-DS-QA-01': {
-    firstRoundExecutionOutcome: 'stopped',
-    reviewVerdict: 'passed',
-    reviewDispatchId: 'ctx_3019204b4d65',
-    reworkRounds: 0,
-    retryAttempts: 1,
-    hadTimeout: false,
-    modelReceipt: 'configured=gemini-helium/effort=high; runtime=not_exposed_by_antigravity',
-    commandsAndExitCodes: 'first_attempt=stopped (usage limit / restartFailed per e505); retry_ctx_f6db8e67f1f3: check-design-tokens=0, design-system.test=0, verify=1 (665/667 flaky)',
-    evidencePaths: ['commit:9660e52', 'docs/okr/design-system-qa.md', 'branch:5102a/aap-okr-ds-01'],
-    eventAnchors: ['e450', 'e505', 'e515', 'e606', 'e654', 'e820'],
-    evidence: {
-      modelReceiptConsistent: false,
-      executionReport: false,
-      commandAndExitCode: false,
-      independentReviewReceipt: true,
-      evidencePathOrHash: true,
-    },
-    missingEvidenceNotes: {
-      modelReceiptConsistent: 'Antigravity 运行时不暴露 runtime 字段，仅有自报 configured=gemini-helium/effort=high。',
-      executionReport: '首试 ctx_e3b9b7d264d0 因 usage limit / restartFailed 中断（e505），links[] 文本系续作 ctx_f6db8e67f1f3 报告回填。',
-      commandAndExitCode: '首试中断无独立退出码回执；且不在 work 快照中。',
-    },
-    classificationReason: '首试 ctx_e3b9b7d264d0 触发 usage limit / restartFailed 中断（e505），续作 ctx_f6db8e67f1f3 提交 9660e52（e606）后虽通过 ctx_3019204b4d65 复核（e654），但首试未完成且发生续作重试，计首次未通过。',
-  },
-  'AAP-OKR-BENCH-AUDIT-01': {
-    firstRoundExecutionOutcome: 'succeeded',
-    reviewVerdict: 'not_reviewed',
-    reviewDispatchId: null,
-    reworkRounds: 0,
-    retryAttempts: 0,
-    hadTimeout: false,
-    modelReceipt: 'self_reported=deepseek-v4.1-flash/effort=high; runtime=missing',
-    commandsAndExitCodes: 'GIT_OPTIONAL_LOCKS=0 git rev-parse HEAD=0, GIT_OPTIONAL_LOCKS=0 git status --porcelain=0 (read-only audit)',
-    evidencePaths: ['commit:ad4b2069004659b3b8bb0b01d4518acd5f64a252'],
-    eventAnchors: ['e506', 'e606'],
-    evidence: {
-      modelReceiptConsistent: false,
-      executionReport: true,
-      commandAndExitCode: true,
-      independentReviewReceipt: false,
-      evidencePathOrHash: true,
-    },
-    missingEvidenceNotes: {
-      modelReceiptConsistent: '报告仅自报 model=deepseek-v4.1-flash effort=high，无 runtime/admitted 校验回执。',
-      independentReviewReceipt: 'item34 与 work 快照中无该审计任务的独立复核回执。',
-    },
-    classificationReason: '首试一次完工（e606），但未经过独立复核；按 KR3.1 口径“未复核均计首次未通过”。',
-  },
-  'REV-DS-QA-01-9660e52': {
-    firstRoundExecutionOutcome: 'stopped',
-    reviewVerdict: 'not_independently_reviewed',
-    reviewDispatchId: null,
-    reworkRounds: 0,
-    retryAttempts: 1,
-    hadTimeout: false,
-    modelReceipt: 'first_attempt=antigravity usage limit (e620), runtime=missing',
-    commandsAndExitCodes: 'first_attempt=stopped (usage limit per e620); links[] retains earlier DS-01 review text',
-    evidencePaths: ['commit:9660e52'],
-    eventAnchors: ['e383', 'e613', 'e620', 'e654', 'e820'],
-    evidence: {
-      modelReceiptConsistent: false,
-      executionReport: false,
-      commandAndExitCode: false,
-      independentReviewReceipt: false,
-      evidencePathOrHash: true,
-    },
-    missingEvidenceNotes: {
-      modelReceiptConsistent: 'Antigravity 复核 worker 再次 usage limit（e620），无 runtime 回执。',
-      executionReport: 'ctx_58d442a5094e 被停止且无独立失败报告（links[] 沿用同会话早期 DS-01 复核报告），亦不在 work 快照中。',
-      commandAndExitCode: '首试停止无本次 9660e52 复核的命令与真实退出码。',
-      independentReviewReceipt: '复核任务本身被停止且无二次独立复核回执。',
-    },
-    classificationReason: '首试 ctx_fe1231dd60ff/ctx_58d442a5094e 触发 usage limit 被停止（e620），改派 Codex ctx_3019204b4d65 完成（e654），计首次未通过。',
-  },
-  'AAP-OKR-BENCH-GATE-01': {
-    firstRoundExecutionOutcome: 'succeeded',
-    reviewVerdict: 'passed',
-    reviewDispatchId: 'ctx_8a293fa0427d',
-    reworkRounds: 0,
-    retryAttempts: 0,
-    hadTimeout: false,
-    modelReceipt: 'configured/runtime=deepseek-v4.1-flash/high admitted (e868; self-report consistent)',
-    commandsAndExitCodes: 'gate-regression.test.mjs=0 (11/11), check-harness.mjs=0, node --check (6 files)=0, git diff --check=0, validate-only=1 (env missing sdk)',
-    evidencePaths: ['commit:6b8f668', 'branch:5102a/aap-okr-bench-gate-01'],
-    eventAnchors: ['e657', 'e868'],
-    evidence: {
-      modelReceiptConsistent: true,
-      executionReport: true,
-      commandAndExitCode: true,
-      independentReviewReceipt: true,
-      evidencePathOrHash: true,
-    },
-    missingEvidenceNotes: {},
-    classificationReason: '首试 ctx_eebbe0d2b344 一次提交 6b8f668（e868），经独立复核 ctx_8a293fa0427d 无条件通过且无返工/重试，计首次通过（A0 +1）。',
-  },
-  'REV-RECIPE-01': {
-    firstRoundExecutionOutcome: 'succeeded',
-    reviewVerdict: 'not_independently_reviewed',
-    reviewDispatchId: null,
-    reworkRounds: 0,
-    retryAttempts: 0,
-    hadTimeout: false,
-    modelReceipt: 'e790/e806 note codex deepseek-v4.1-flash/high; no explicit runtime/admitted token',
-    commandsAndExitCodes: 'node scripts/okr-recipe-reentry-baseline.mjs=0 (42.5s, 193/193), check-harness=0, check=0, check:docs=0',
-    evidencePaths: ['commit:f3329e0', 'commit:76ad5ab'],
-    eventAnchors: ['e779', 'e790', 'e806'],
-    evidence: {
-      modelReceiptConsistent: false,
-      executionReport: true,
-      commandAndExitCode: true,
-      independentReviewReceipt: false,
-      evidencePathOrHash: true,
-    },
-    missingEvidenceNotes: {
-      modelReceiptConsistent: 'e790/e806 仅标注 codex / deepseek-v4.1-flash / high，未显式记录 runtime/admitted 校验字段。',
-      independentReviewReceipt: '复核类任务在 item34 中无二次独立复核（meta-review）回执；严格口径计未复核。',
-    },
-    classificationReason: '单次执行产出 f3329e0 初审（e790）及同会话 76ad5ab 增量复核（e806），但无独立二次复核回执；严格 A0 计未通过（敏感性参考见报告）。',
-  },
-  'REV-PERF-01-40ee476': {
-    firstRoundExecutionOutcome: 'succeeded',
-    reviewVerdict: 'not_independently_reviewed',
-    reviewDispatchId: null,
-    reworkRounds: 0,
-    retryAttempts: 0,
-    hadTimeout: false,
-    modelReceipt: 'e812 notes codex deepseek-v4.1-flash/high; no explicit runtime/admitted token',
-    commandsAndExitCodes: '15/15 cold start smoke=0, negative paths=1, check-node/docs/harness=0, check-modules=1 (env)',
-    evidencePaths: ['commit:40ee4766b9f0639a5a44cbcfebaef3e852b6082d'],
-    eventAnchors: ['e789', 'e812'],
-    evidence: {
-      modelReceiptConsistent: false,
-      executionReport: true,
-      commandAndExitCode: true,
-      independentReviewReceipt: false,
-      evidencePathOrHash: true,
-    },
-    missingEvidenceNotes: {
-      modelReceiptConsistent: 'e812 未显式记录 runtime/admitted 校验字段。',
-      independentReviewReceipt: '复核类任务无二次独立复核回执；严格口径计未复核。',
-    },
-    classificationReason: '首试产出 40ee476 有条件通过意见（e812），但无独立二次复核回执；严格 A0 计未通过（敏感性参考见报告）。',
-  },
-  'REV-PERF-01-46c1486': {
-    firstRoundExecutionOutcome: 'succeeded',
-    reviewVerdict: 'not_independently_reviewed',
-    reviewDispatchId: null,
-    reworkRounds: 0,
-    retryAttempts: 0,
-    hadTimeout: false,
-    modelReceipt: 'codex deepseek-v4.1-flash/high admitted (e859)',
-    commandsAndExitCodes: 'node --check=0, --self-test --json=0, 15x30s smoke=0, check-node/check-docs/check-harness=0',
-    evidencePaths: ['commit:46c1486a4c3e37bbdcec1bc9f2e1fc7d487e670a'],
-    eventAnchors: ['e850', 'e859'],
-    evidence: {
-      modelReceiptConsistent: true,
-      executionReport: true,
-      commandAndExitCode: true,
-      independentReviewReceipt: false,
-      evidencePathOrHash: true,
-    },
-    missingEvidenceNotes: {
-      independentReviewReceipt: '复核类任务无二次独立复核回执；严格口径计未复核。',
-    },
-    classificationReason: '首试完成 46c1486 增量复核且 e859 记录 admitted 回执，但无独立二次复核回执；严格 A0 计未通过（敏感性参考见报告）。',
-  },
-  'AAP-OKR-PERF-120M-01': {
-    firstRoundExecutionOutcome: 'failed',
-    reviewVerdict: 'not_reviewed',
-    reviewDispatchId: null,
-    reworkRounds: 0,
-    retryAttempts: 0,
-    hadTimeout: false,
-    modelReceipt: 'missing (events >e868 truncated)',
-    commandsAndExitCodes: 'node scripts/okr-perf-baseline.mjs --json --runs 15 --idle-seconds 7200 = 1 (77.27 min OOM, invalid baseline)',
-    evidencePaths: ['commit:46c1486a4c3e37bbdcec1bc9f2e1fc7d487e670a', 'okr-evidence/perf-120m-46c1486.json', 'sha256:2a9509001bae396c1bce0f81746cfa264fd3e91e5548db8a557d33b9aa1128eb'],
-    eventAnchors: ['e860'],
-    evidence: {
-      modelReceiptConsistent: false,
-      executionReport: true,
-      commandAndExitCode: true,
-      independentReviewReceipt: false,
-      evidencePathOrHash: true,
-    },
-    missingEvidenceNotes: {
-      modelReceiptConsistent: 'report.body 与可见事件（e247..e868）均无模型 runtime 回执（e869..e1307 未导出）。',
-      independentReviewReceipt: '任务失败（退出码 1），无独立复核回执。',
-    },
-    classificationReason: '正式 120 分钟基线运行 77.27 分钟后因内存不足退出码 1，idle CPU 不可用、判定非有效基线且无独立复核，计首次未通过。',
-  },
-  'AAP-OKR-PANEL-PERF-01': {
-    firstRoundExecutionOutcome: 'succeeded',
-    reviewVerdict: 'passed',
-    reviewDispatchId: 'ctx_fa3bf874d52a',
-    reworkRounds: 0,
-    retryAttempts: 0,
-    hadTimeout: false,
-    modelReceipt: 'missing (reviewer ctx_fa3bf874d52a explicitly noted no model receipt file)',
-    commandsAndExitCodes: 'node scripts/okr-panel-perf-baseline.mjs --out ...panel-perf-9660e52.json = 0 (140/140), unit 9/9=0, check:harness=0, check:docs=0',
-    evidencePaths: ['commit:3e55640291f2cda976163711696a43bd547fd05', 'okr-evidence/panel-perf-9660e52.json'],
-    eventAnchors: [],
-    evidence: {
-      modelReceiptConsistent: false,
-      executionReport: true,
-      commandAndExitCode: true,
-      independentReviewReceipt: true,
-      evidencePathOrHash: true,
-    },
-    missingEvidenceNotes: {
-      modelReceiptConsistent: 'report.body 无模型回执，且复核 ctx_fa3bf874d52a 明确指出未发现独立模型回执文件；e869..e1307 未导出。',
-    },
-    classificationReason: '首试 ctx_83793949ad13 一次提交 3e55640，经独立复核 ctx_fa3bf874d52a 通过（附非阻塞合成 fixture 残余风险，无返工/重试），计首次通过（A0 +1）。',
-  },
-  'AAP-OKR-CI-BASELINE-01': {
-    firstRoundExecutionOutcome: 'succeeded',
-    reviewVerdict: 'passed',
-    reviewDispatchId: 'ctx_d573cdcf0c50',
-    reworkRounds: 0,
-    retryAttempts: 0,
-    hadTimeout: false,
-    modelReceipt: 'missing (reviewer ctx_d573cdcf0c50 explicitly noted no model receipt)',
-    commandsAndExitCodes: 'node scripts/okr-ci-baseline.mjs --no-proxy --limit 100 --output ...ci-baseline.json = 0, check:node/build/check/check:docs/check:harness=0, pnpm test=0 (49/49), test:mcp-unit=1 (env)',
-    evidencePaths: ['commit:b615bf2c192df384a5a2ee2e454a2e72d3b5fde2', 'okr-evidence/ci-baseline.json'],
-    eventAnchors: [],
-    evidence: {
-      modelReceiptConsistent: false,
-      executionReport: true,
-      commandAndExitCode: true,
-      independentReviewReceipt: true,
-      evidencePathOrHash: true,
-    },
-    missingEvidenceNotes: {
-      modelReceiptConsistent: 'report.body 无模型回执，复核 ctx_d573cdcf0c50 明确指出未发现独立模型回执；e869..e1307 未导出。',
-    },
-    classificationReason: '首试 ctx_f96ffa7ef8ea 一次提交 b615bf2，经独立复核 ctx_d573cdcf0c50 通过（记录非阻塞 timed_out 重复计入 otherCount 瑕疵，当前样本 timed_out=0，无返工/重试），计首次通过（A0 +1）。',
-  },
-  'AAP-OKR-BENCH-DEPS-01': {
-    firstRoundExecutionOutcome: 'succeeded',
-    reviewVerdict: 'rejected',
-    reviewDispatchId: 'ctx_e76b942b1074',
-    followUpReviewDispatchId: 'ctx_2ef4e1c5e110',
-    reworkRounds: 1,
-    retryAttempts: 0,
-    hadTimeout: false,
-    modelReceipt: 'reviewer ctx_e76b942b1074 checked deepseek-v4.1-flash/high; no explicit runtime/admitted token in snapshot',
-    commandsAndExitCodes: 'f261a66: 5 checks=0, 31/31 tests=0 (but rejected for fail-closed defect); fix 5225c18: validate-only=0, 31/31=0, check-modules=0, check:harness=0',
-    evidencePaths: ['commit:f261a66', 'commit:5225c18378556d4bb49b62a4b382c7f2993f4782'],
-    eventAnchors: [],
-    evidence: {
-      modelReceiptConsistent: false,
-      executionReport: true,
-      commandAndExitCode: true,
-      independentReviewReceipt: true,
-      evidencePathOrHash: true,
-    },
-    missingEvidenceNotes: {
-      modelReceiptConsistent: '快照仅见复核摘要提及 deepseek-v4.1-flash/high，缺少明确 runtime/admitted 字段；e869..e1307 未导出。',
-    },
-    classificationReason: '首轮提交 f261a66 被独立复核 ctx_e76b942b1074 明确判定不通过（缺 baseline 历史题被静默放行，违反 fail-closed）；返工 ctx_1ea96f99daad 提交 5225c18 后才通过 ctx_2ef4e1c5e110，计首次未通过。',
-  },
-  'AAP-OKR-RECIPE-LATENCY-01': {
-    firstRoundExecutionOutcome: 'failed',
-    reviewVerdict: 'passed',
-    reviewDispatchId: 'ctx_ea3ee0e02ae6',
-    reworkRounds: 0,
-    retryAttempts: 1,
-    hadTimeout: false,
-    modelReceipt: 'first_attempt=missing (providerResponseFailed); retry_ctx_766c60ed535b=configured/runtime deepseek-v4.1-flash/high (per ctx_ea3ee0e02ae6)',
-    commandsAndExitCodes: 'first_attempt=providerResponseFailed; retry_ctx_766c60ed535b: --runs 30 --json=0, check:node/build/check/check:docs/check:harness/--self-test=0',
-    evidencePaths: ['commit:bca71999815154d08191eb648eccfb30a3821064', 'okr-evidence/recipe-latency-76ad5ab.json'],
-    eventAnchors: [],
-    evidence: {
-      modelReceiptConsistent: false,
-      executionReport: false,
-      commandAndExitCode: false,
-      independentReviewReceipt: true,
-      evidencePathOrHash: true,
-    },
-    missingEvidenceNotes: {
-      modelReceiptConsistent: 'ctx_ea3ee0e02ae6 核对的 configured/runtime 归属重试 ctx_766c60ed535b，不归属首试失败 ctx_9033ab2d389d。',
-      executionReport: '首试 ctx_9033ab2d389d state=failed（providerResponseFailed）；links[] 报告为重试回填。',
-      commandAndExitCode: '首试失败无有效执行命令与真实退出码。',
-    },
-    classificationReason: '首试 ctx_9033ab2d389d state=failed（providerResponseFailed）；重试 ctx_766c60ed535b 交付 bca7199 并通过 ctx_ea3ee0e02ae6，但重试不洗首试，计首次未通过。',
-  },
-  'AAP-OKR-LEDGER-TRACE-01': {
-    firstRoundExecutionOutcome: 'succeeded',
-    reviewVerdict: 'passed',
-    reviewDispatchId: 'ctx_1ab87650dc1b',
-    reworkRounds: 0,
-    retryAttempts: 0,
-    hadTimeout: false,
-    modelReceipt: 'missing (events >e868 truncated)',
-    commandsAndExitCodes: 'node scripts/okr-ledger-trace-baseline.mjs=0 (30/30), --out=0, --self-test=0 (17/17), check-node/docs/harness/diff=0',
-    evidencePaths: ['commit:bc192ee'],
-    eventAnchors: [],
-    evidence: {
-      modelReceiptConsistent: false,
-      executionReport: true,
-      commandAndExitCode: true,
-      independentReviewReceipt: true,
-      evidencePathOrHash: true,
-    },
-    missingEvidenceNotes: {
-      modelReceiptConsistent: 'report.body 与复核 ctx_1ab87650dc1b 均未记录模型回执；e869..e1307 未导出。',
-    },
-    classificationReason: '首试 ctx_9d773adb4ed1 一次提交 bc192ee，经独立复核 ctx_1ab87650dc1b 无阻塞通过（无返工/重试），计首次通过（A0 +1）。',
-  },
-  'AAP-OKR-PERF-CPU-FIX-01': {
-    firstRoundExecutionOutcome: 'failed',
-    reviewVerdict: 'passed',
-    reviewDispatchId: 'ctx_297ae3b4cb55',
-    reworkRounds: 0,
-    retryAttempts: 1,
-    hadTimeout: false,
-    modelReceipt: 'missing (events >e868 truncated)',
-    commandsAndExitCodes: 'first_attempt=providerResponseFailed; retry_ctx_69b294ab5174: node --check=0, okr-perf-baseline.test.ts=0 (8/8), --self-test=0, smoke=0',
-    evidencePaths: ['commit:e8122bf62a4841f700fe06b5d812e02a37c8e1ed', 'branch:5102a/aap-okr-perf-01'],
-    eventAnchors: [],
-    evidence: {
-      modelReceiptConsistent: false,
-      executionReport: false,
-      commandAndExitCode: false,
-      independentReviewReceipt: true,
-      evidencePathOrHash: true,
-    },
-    missingEvidenceNotes: {
-      modelReceiptConsistent: 'report.body 与复核 ctx_297ae3b4cb55 均未记录模型回执；e869..e1307 未导出。',
-      executionReport: '首试 ctx_c4449178b318 state=failed（providerResponseFailed）；links[] 报告为重试回填。',
-      commandAndExitCode: '首试失败无有效执行命令与真实退出码。',
-    },
-    classificationReason: '首试 ctx_c4449178b318 state=failed（providerResponseFailed）；重试 ctx_69b294ab5174 交付 e8122bf 并通过 ctx_297ae3b4cb55，但重试不洗首试，计首次未通过。',
-  },
-  'AAP-OKR-CU-MAP-01': {
-    firstRoundExecutionOutcome: 'succeeded',
-    reviewVerdict: 'rejected',
-    reviewDispatchId: 'ctx_8bc685af50c1',
-    followUpReviewDispatchId: 'ctx_8b0f5b114470',
-    reworkRounds: 1,
-    retryAttempts: 0,
-    hadTimeout: false,
-    modelReceipt: 'reviewer ctx_8bc685af50c1 cites deepseek-v4.1-flash effort high; no explicit runtime/admitted token in snapshot',
-    commandsAndExitCodes: 'da7f324: script/test/check=0 (but rejected for hardcoded 64 vs 41); fix 37869bb: script/test/check:node/docs/harness/diff=0',
-    evidencePaths: ['commit:da7f324', 'commit:37869bb043cda3c055dbedc5685f4af90170caf8'],
-    eventAnchors: [],
-    evidence: {
-      modelReceiptConsistent: false,
-      executionReport: true,
-      commandAndExitCode: true,
-      independentReviewReceipt: true,
-      evidencePathOrHash: true,
-    },
-    missingEvidenceNotes: {
-      modelReceiptConsistent: '快照仅见复核摘要提及 deepseek-v4.1-flash/high，无明确 runtime/admitted 字段；e869..e1307 未导出。',
-    },
-    classificationReason: '首轮提交 da7f324 被独立复核 ctx_8bc685af50c1 明确判定不通过（gaps 文案硬编码 64 实际为 41）；返工 ctx_96dad37a9074 提交 37869bb 后才通过 ctx_8b0f5b114470，计首次未通过。',
-  },
-  'AAP-OKR-PERF-120M-02': {
-    firstRoundExecutionOutcome: 'failed',
-    reviewVerdict: 'not_reviewed',
-    reviewDispatchId: null,
-    reworkRounds: 0,
-    retryAttempts: 0,
-    hadTimeout: false,
-    modelReceipt: 'missing (events >e868 truncated)',
-    commandsAndExitCodes: '120m Hub baseline supervisor exit=124 (4716.188s, physical memory 19.916% < 20% redline; 0-byte stdout JSON)',
-    evidencePaths: ['commit:e8122bf', 'okr-evidence/perf-120m-e8122bf.monitor.json'],
-    eventAnchors: [],
-    evidence: {
-      modelReceiptConsistent: false,
-      executionReport: true,
-      commandAndExitCode: true,
-      independentReviewReceipt: false,
-      evidencePathOrHash: true,
-    },
-    missingEvidenceNotes: {
-      modelReceiptConsistent: 'report.body 无模型 runtime 回执；e869..e1307 未导出。',
-      independentReviewReceipt: '运行按内存红线中止（退出码 124），无独立复核回执。',
-    },
-    classificationReason: '正式 120 分钟基线次跑在 4716.188s 因物理内存红线中止（exit 124，stdout JSON 0 字节），无独立复核，计首次未通过。',
-  },
+export const RULES = Object.freeze({
+  /** Orca dispatch id 形态；不符合即视为畸形/合成输入。 */
+  dispatchId: /^ctx_[0-9a-f]{12}$/,
+  /** 任务代码：完整形态 AAP-OKR-XXX-01。 */
+  codeFull: /AAP-OKR-[A-Z0-9]+(?:-[A-Z0-9]+)*/g,
+  /** 任务代码：裸形态（如 RECIPE-01 / PERF-01 / CU-MAP），归一化时补 AAP-OKR- 前缀。 */
+  codeBare: /(?<![A-Za-z0-9-])([A-Z][A-Z0-9]*(?:-[A-Z0-9]+)+)(?![A-Za-z0-9-])/g,
+  /** 提交短哈希 / 长哈希（排除紧邻下划线或连字符的 id 片段，如 worker_/task_/ctx_/UUID）。 */
+  commitHash: /(?<![0-9a-fA-F_-])[0-9a-f]{7,40}(?![0-9a-fA-F_-])/g,
+  /** 标题含「复核」视为复核类派单。 */
+  reviewTitle: /复核/,
+  /** 标题含「整改/小修/修复/补证」视为整改返工派单（不是独立复核）。 */
+  reworkTitle: /整改|小修|修复|补证/,
+  /** Orca 通用失败模板（provider 失败 / 未产出 worker_done）。 */
+  genericFailureReport: /Worker failed on an error/,
+  /** 首轮报告标题自述失败 / 基线无效 / 中止 → 首轮结果判 failed（即使 link state 为 completed）。 */
+  selfDeclaredFailureSubject: /失败|非有效基线|无效基线|基线无效|中止|终止|红线|invalid baseline/i,
+  /** 首轮报告正文中的窄口径「基线无效」声明。 */
+  selfDeclaredFailureBody: /非有效基线|无效基线|基线无效|invalid baseline/i,
+  /** 命令与真实退出码证据。 */
+  exitCode: /(?:退出码|退出|exit(?:\s*code)?)\s*(?:为|是)?\s*[=:：]?\s*\d+|\bexit\s+\d+|[=＝]\s*\d+(?![\d.])/i,
+  /** 模型回执正向证据（configured 与 runtime/admitted 同时成立）。 */
+  receiptPositive: /回执\s*admitted|\badmitted\b|configured\s*=[^\s，,；;]{0,60}\bruntime\s*=/i,
+  /** 模型回执反向证据（runtime 未暴露 / 明确缺回执）。 */
+  receiptNegative: /不暴露\s*runtime|runtime\s*字段[^。；;]{0,20}(?:未|不|缺)|(?:无|未(?:记录|发现|见)|缺少)[^。；;]{0,16}(?:模型)?回执|no\s+model\s+receipt|runtime\s*=\s*missing/i,
+  /** 复核结论陈述标记。 */
+  reviewStatement: /复核/,
+  /** 复核结论标签字典（按文本中最早出现位置判定；同位置按数组顺序优先）。 */
+  verdicts: Object.freeze([
+    { verdict: 'rejected', re: /不通过|未通过|拒绝|rejected/i },
+    { verdict: 'conditional_pass', re: /有条件通过|条件通过|conditional|通过但有[^。]{0,60}(?:遗留|整改|要求)/i },
+    { verdict: 'passed', re: /复核通过|验收通过|无条件通过|结论通过|通过|passed/i },
+  ]),
+  /** 执行完工陈述（用于无 dispatch id 的完工评论归属）。 */
+  executionCompletion: /完成|完工|提交/,
+  /** 证据路径 / sha256 证据。 */
+  evidencePath: /[\w./-]+\.(?:json|md|mjs|ts|tsx|txt|log)\b|sha256\s*[:：]?\s*[0-9a-f]{64}|\bcommit\s*[:：]?\s*[0-9a-f]{7,40}/i,
+  /** 任务类别标签字典（先按标题命中，标题无命中时回退到家族报告正文；按顺序命中即定类）。 */
+  categories: Object.freeze([
+    { category: 'design_doc_qa_audit', re: /审计|audit|设计|design|\bQA\b|映射|\bmap\b/i },
+    { category: 'execution', re: /正式\s*\d+\s*分钟|正式[^，。；;]{0,12}基线|修复|缺陷|\bfix\b/i },
+    { category: 'tooling', re: /基线|baseline|工具|脚本/i },
+  ]),
+  /** 未完工状态（计为需要补跑的尝试）。 */
+  unfinishedStates: Object.freeze(['failed', 'stopped', 'timeout', 'timed_out']),
+  /** 超时状态。 */
+  timeoutStates: Object.freeze(['timeout', 'timed_out']),
 });
 
 function round(value, digits = 6) {
@@ -609,62 +119,504 @@ function roundPercent(ratio) {
   return round(ratio * 100, 2);
 }
 
-function classifyFallbackFamily(link) {
-  const title = String(link.title ?? '');
-  if (/独立复核|增量复核|复核/.test(title)) {
-    return { familyKey: link.ref, category: 'independent_review', isReview: true, label: title };
-  }
-  if (/审计|audit|设计|design|\bQA\b|映射|map/i.test(title)) {
-    return { familyKey: link.ref, category: 'design_doc_qa_audit', isReview: false, label: title };
-  }
-  if (/基线|baseline|工具|脚本/i.test(title)) {
-    return { familyKey: link.ref, category: 'tooling', isReview: false, label: title };
-  }
-  return { familyKey: link.ref, category: 'execution', isReview: false, label: title };
+function nonEmptyString(value) {
+  return typeof value === 'string' && value.trim().length > 0;
+}
+
+function reportText(link) {
+  const subject = typeof link?.report?.subject === 'string' ? link.report.subject : '';
+  const body = typeof link?.report?.body === 'string' ? link.report.body : '';
+  return `${subject}\n${body}`.trim();
+}
+
+function matchAll(text, re) {
+  const flags = re.flags.includes('g') ? re.flags : `${re.flags}g`;
+  return [...String(text ?? '').matchAll(new RegExp(re.source, flags))].map(m => m[0]);
 }
 
 /**
- * 严格 fail-closed 校验冻结输入结构。
+ * 严格 fail-closed 校验冻结输入结构与内部一致性。
+ * 任何缺失 / 畸形 / 空 / 无法佐证的输入都抛 BaselineInputError。
  */
 export function validateSourceSnapshots(item34, work) {
   if (!item34 || typeof item34 !== 'object' || Array.isArray(item34)) {
     throw new BaselineInputError('item34 输入缺失或不是 JSON 对象');
   }
-  const item = item34?.result?.item;
+  if (item34.ok !== true) {
+    throw new BaselineInputError('item34 快照缺少 ok=true 响应信封');
+  }
+  const result = item34.result;
+  if (!result || typeof result !== 'object' || Array.isArray(result)) {
+    throw new BaselineInputError('item34.result 缺失或不是 JSON 对象');
+  }
+  const item = result.item;
   const links = item?.links;
-  const events = item34?.result?.events;
-  if (!item || typeof item !== 'object' || !Array.isArray(links) || links.length === 0) {
+  const events = result.events;
+  if (!item || typeof item !== 'object' || Array.isArray(item)) {
+    throw new BaselineInputError('item34.result.item 缺失或不是 JSON 对象');
+  }
+  if (!nonEmptyString(item.uid)) {
+    throw new BaselineInputError('item34.result.item.uid 缺失或为空');
+  }
+  if (!nonEmptyString(item.lastEventId)) {
+    throw new BaselineInputError('item34.result.item.lastEventId 缺失或为空');
+  }
+  if (!Array.isArray(links) || links.length === 0) {
     throw new BaselineInputError('item34.result.item.links 缺失或为空数组');
   }
-  if (!Array.isArray(events)) {
-    throw new BaselineInputError('item34.result.events 缺失或不是数组');
+  if (!Array.isArray(events) || events.length === 0) {
+    throw new BaselineInputError('item34.result.events 缺失或为空数组');
   }
+
+  const nextCursor = result.nextCursor ?? null;
+  if (nextCursor !== null && !nonEmptyString(nextCursor)) {
+    throw new BaselineInputError('item34.result.nextCursor 畸形');
+  }
+
+  // events 结构与单调性
+  const eventIds = new Set();
+  let prevAt = -Infinity;
+  for (let i = 0; i < events.length; i += 1) {
+    const event = events[i];
+    if (!event || typeof event !== 'object' || Array.isArray(event)) {
+      throw new BaselineInputError(`item34.result.events[${i}] 不是对象`);
+    }
+    if (!nonEmptyString(event.id)) {
+      throw new BaselineInputError(`item34.result.events[${i}] 缺少有效 id`);
+    }
+    if (eventIds.has(event.id)) {
+      throw new BaselineInputError(`item34.result.events[${i}] id 重复：${event.id}`);
+    }
+    eventIds.add(event.id);
+    if (!nonEmptyString(event.kind)) {
+      throw new BaselineInputError(`item34.result.events[${i}] 缺少有效 kind`);
+    }
+    if (typeof event.at !== 'number' || !Number.isFinite(event.at)) {
+      throw new BaselineInputError(`item34.result.events[${i}] 缺少有效 at 时间戳`);
+    }
+    if (event.at < prevAt) {
+      throw new BaselineInputError(`item34.result.events[${i}] 时间戳乱序（${event.id}）`);
+    }
+    prevAt = event.at;
+    if (!event.data || typeof event.data !== 'object' || Array.isArray(event.data)) {
+      throw new BaselineInputError(`item34.result.events[${i}] 缺少有效 data 对象`);
+    }
+  }
+  if (nextCursor !== null && events[events.length - 1].id !== nextCursor) {
+    throw new BaselineInputError(
+      `item34 事件导出与 nextCursor 不一致：末条事件 ${events[events.length - 1].id} != nextCursor ${nextCursor}`,
+    );
+  }
+  const eventsTruncated = Boolean(nextCursor && item.lastEventId && nextCursor !== item.lastEventId);
+
+  // links 结构
+  const linkRefs = new Set();
   for (let i = 0; i < links.length; i += 1) {
     const link = links[i];
-    if (!link || typeof link !== 'object' || typeof link.ref !== 'string' || !link.ref.trim()) {
-      throw new BaselineInputError(`item34.result.item.links[${i}] 缺少有效 ref`);
+    if (!link || typeof link !== 'object' || Array.isArray(link)) {
+      throw new BaselineInputError(`item34.result.item.links[${i}] 不是对象`);
     }
-    if (typeof link.state !== 'string' || !link.state.trim()) {
+    if (link.kind !== 'dispatch') {
+      throw new BaselineInputError(`item34.result.item.links[${i}] kind 非 dispatch`);
+    }
+    if (!nonEmptyString(link.ref) || !RULES.dispatchId.test(link.ref)) {
+      throw new BaselineInputError(`item34.result.item.links[${i}] 缺少有效 ref（须匹配 ${RULES.dispatchId}）`);
+    }
+    if (linkRefs.has(link.ref)) {
+      throw new BaselineInputError(`item34.result.item.links[${i}] ref 重复：${link.ref}`);
+    }
+    linkRefs.add(link.ref);
+    if (!nonEmptyString(link.state)) {
       throw new BaselineInputError(`item34.result.item.links[${i}] 缺少有效 state`);
     }
     if (typeof link.startedAt !== 'number' || !Number.isFinite(link.startedAt)) {
       throw new BaselineInputError(`item34.result.item.links[${i}] 缺少有效 startedAt 时间戳`);
     }
+    if (!nonEmptyString(link.title)) {
+      throw new BaselineInputError(`item34.result.item.links[${i}] 缺少有效 title`);
+    }
+    if (!nonEmptyString(link.agent)) {
+      throw new BaselineInputError(`item34.result.item.links[${i}] 缺少有效 agent`);
+    }
+    if (link.settledAt !== null && link.settledAt !== undefined) {
+      if (typeof link.settledAt !== 'number' || !Number.isFinite(link.settledAt) || link.settledAt < link.startedAt) {
+        throw new BaselineInputError(`item34.result.item.links[${i}] settledAt 畸形`);
+      }
+    }
+    if (link.latest !== null && link.latest !== undefined && !RULES.dispatchId.test(String(link.latest))) {
+      throw new BaselineInputError(`item34.result.item.links[${i}] latest 畸形`);
+    }
+    if (link.report !== null && link.report !== undefined) {
+      if (typeof link.report !== 'object' || Array.isArray(link.report)) {
+        throw new BaselineInputError(`item34.result.item.links[${i}] report 畸形`);
+      }
+    }
   }
+
+  // work 结构
   if (!work || typeof work !== 'object' || Array.isArray(work)) {
     throw new BaselineInputError('work 输入缺失或不是 JSON 对象');
   }
-  const workItems = work?.result?.items;
-  if (!Array.isArray(workItems)) {
-    throw new BaselineInputError('work.result.items 缺失或不是数组');
+  if (work.ok !== true) {
+    throw new BaselineInputError('work 快照缺少 ok=true 响应信封');
   }
-  return { item, links, events, workItems };
+  const workItems = work?.result?.items;
+  if (!Array.isArray(workItems) || workItems.length === 0) {
+    throw new BaselineInputError('work.result.items 缺失或为空数组');
+  }
+  const workByDispatch = new Map();
+  for (let i = 0; i < workItems.length; i += 1) {
+    const w = workItems[i];
+    if (!w || typeof w !== 'object' || Array.isArray(w)) {
+      throw new BaselineInputError(`work.result.items[${i}] 不是对象`);
+    }
+    if (!nonEmptyString(w.dispatchId) || !RULES.dispatchId.test(w.dispatchId)) {
+      throw new BaselineInputError(`work.result.items[${i}] 缺少有效 dispatchId`);
+    }
+    if (!nonEmptyString(w.state)) {
+      throw new BaselineInputError(`work.result.items[${i}] 缺少有效 state`);
+    }
+    if (!nonEmptyString(w.title)) {
+      throw new BaselineInputError(`work.result.items[${i}] 缺少有效 title`);
+    }
+    if (typeof w.startedAt !== 'number' || !Number.isFinite(w.startedAt)) {
+      throw new BaselineInputError(`work.result.items[${i}] 缺少有效 startedAt 时间戳`);
+    }
+    if (workByDispatch.has(w.dispatchId)) {
+      throw new BaselineInputError(`work.result.items[${i}] dispatchId 重复：${w.dispatchId}`);
+    }
+    workByDispatch.set(w.dispatchId, w);
+  }
+
+  // 事件引用的 dispatch 必须存在于 links 或 work（links 属于同一源快照）
+  const eventLinkedDispatches = new Set();
+  for (const event of events) {
+    if (event.kind !== 'linked') continue;
+    const raw = event.data?.links;
+    if (raw === undefined || raw === null) continue;
+    if (!Array.isArray(raw)) {
+      throw new BaselineInputError(`事件 ${event.id} 的 data.links 畸形`);
+    }
+    for (const entry of raw) {
+      if (typeof entry !== 'string' || !entry.startsWith('dispatch:')) continue;
+      const id = entry.slice('dispatch:'.length);
+      if (!RULES.dispatchId.test(id)) {
+        throw new BaselineInputError(`事件 ${event.id} 引用畸形 dispatch：${id}`);
+      }
+      if (!linkRefs.has(id) && !workByDispatch.has(id)) {
+        throw new BaselineInputError(`事件 ${event.id} 引用了不在源快照中的 dispatch：${id}`);
+      }
+      eventLinkedDispatches.add(id);
+    }
+  }
+
+  // 每条 link 必须被事件或 work 快照佐证，且与 work 记录一致
+  let eventCorroboratedLinks = 0;
+  for (let i = 0; i < links.length; i += 1) {
+    const link = links[i];
+    const inEvents = eventLinkedDispatches.has(link.ref);
+    const workSelf = workByDispatch.get(link.ref);
+    const workLatest = link.latest ? workByDispatch.get(String(link.latest)) : undefined;
+    if (inEvents) eventCorroboratedLinks += 1;
+    for (const [label, w] of [['自身', workSelf], ['latest', workLatest]]) {
+      if (!w) continue;
+      if (w.state !== link.state) {
+        throw new BaselineInputError(
+          `links[${i}] ${link.ref} 与 work ${label}记录 state 不一致：${link.state} vs ${w.state}`,
+        );
+      }
+      if (w.startedAt !== link.startedAt) {
+        throw new BaselineInputError(
+          `links[${i}] ${link.ref} 与 work ${label}记录 startedAt 不一致：${link.startedAt} vs ${w.startedAt}`,
+        );
+      }
+    }
+    if (!inEvents && !workSelf && !workLatest) {
+      throw new BaselineInputError(
+        `links[${i}] ${link.ref} 未被任何事件或 work 记录佐证（疑似合成/未知 dispatch）`,
+      );
+    }
+  }
+  if (eventCorroboratedLinks === 0) {
+    throw new BaselineInputError('item34 事件未覆盖任何 link（links 与 events 不属于同一源快照）');
+  }
+
+  return {
+    item,
+    links,
+    events,
+    workItems,
+    workByDispatch,
+    eventLinkedDispatches,
+    eventsTruncated,
+    nextCursor,
+  };
+}
+
+function extractCodes(text) {
+  const full = matchAll(text, RULES.codeFull);
+  const bare = matchAll(text, RULES.codeBare)
+    .map(t => t.replace(/^AAP-OKR-/, ''))
+    .filter(t => !t.startsWith('AAP-OKR-'));
+  return { full, bare };
+}
+
+function normalizeBareCode(bare) {
+  return `AAP-OKR-${bare}`;
+}
+
+/**
+ * 从源快照派生逻辑任务家族（替代硬编码 TASK_FAMILY_MAP）：
+ * 1. 任务代码取自 link/work 标题（完整 AAP-OKR-* 优先，其次裸代码补前缀）；
+ * 2. 标题无代码时，按标题中的提交短哈希回溯引用同一提交的复核派单，沿用其任务代码；
+ * 3. 代码不在已知代码集合时，按唯一前缀匹配解析，无法唯一解析即 fail-closed；
+ * 4. 标题含「复核」且不含「整改/小修/修复/补证」→ 独立复核类；
+ * 5. 同一任务代码存在多个复核家族时，用被复核提交短哈希消歧。
+ */
+export function deriveTaskFamilies(item34, work) {
+  const validated = validateSourceSnapshots(item34, work);
+  const { links, workItems, workByDispatch } = validated;
+
+  const titles = [
+    ...links.map(l => l.title),
+    ...workItems.map(w => w.title),
+  ];
+  const knownCodes = new Set();
+  for (const title of titles) {
+    for (const code of extractCodes(title).full) knownCodes.add(code);
+  }
+
+  const resolveCode = (candidate, contextLabel) => {
+    if (knownCodes.has(candidate)) return candidate;
+    const prefixed = [...knownCodes].filter(code => code.startsWith(candidate));
+    if (prefixed.length === 1) return prefixed[0];
+    throw new BaselineInputError(
+      `无法从源快照唯一解析任务代码 ${candidate}（${contextLabel}）；候选：${prefixed.join(', ') || '无'}`,
+    );
+  };
+
+  // 复核派单标题索引：短哈希 -> 任务代码集合
+  const reviewTitleByHash = new Map();
+  for (const link of links) {
+    const isReview = RULES.reviewTitle.test(link.title) && !RULES.reworkTitle.test(link.title);
+    if (!isReview) continue;
+    const codes = extractCodes(link.title).full;
+    if (codes.length === 0) continue;
+    for (const hash of matchAll(link.title, RULES.commitHash)) {
+      const set = reviewTitleByHash.get(hash) ?? new Set();
+      set.add(resolveCode(codes[0], `复核标题 ${link.title}`));
+      reviewTitleByHash.set(hash, set);
+    }
+  }
+
+  const assignments = new Map();
+  for (const link of links) {
+    const { full, bare } = extractCodes(link.title);
+    let code = null;
+    let codeRule = null;
+    if (full.length > 0) {
+      code = resolveCode(full[0], `link ${link.ref}`);
+      codeRule = 'title_code_full';
+    } else if (bare.length > 0) {
+      code = resolveCode(normalizeBareCode(bare[0]), `link ${link.ref}`);
+      codeRule = 'title_code_bare';
+    } else {
+      const hashes = matchAll(link.title, RULES.commitHash);
+      const candidates = new Set();
+      for (const hash of hashes) {
+        for (const c of reviewTitleByHash.get(hash) ?? []) candidates.add(c);
+      }
+      if (candidates.size !== 1) {
+        throw new BaselineInputError(
+          `link ${link.ref}（${link.title}）无法从源快照派生任务家族：标题无任务代码且提交引用不唯一`,
+        );
+      }
+      code = [...candidates][0];
+      codeRule = 'reviewed_commit_reference';
+    }
+    const isReview = RULES.reviewTitle.test(link.title) && !RULES.reworkTitle.test(link.title);
+    assignments.set(link.ref, {
+      code,
+      codeRule,
+      isReview,
+      subjectHashes: matchAll(link.title, RULES.commitHash),
+    });
+  }
+
+  // 家族分组：复核类按「任务代码 + 标题中的被复核提交哈希」分组，避免不同提交的复核被合并
+  const families = new Map();
+  for (const link of links) {
+    const assign = assignments.get(link.ref);
+    const baseKey = assign.isReview
+      ? `REV-${assign.code.replace(/^AAP-OKR-/, '')}`
+      : assign.code;
+    const groupKey = assign.isReview
+      ? `${baseKey}|${assign.subjectHashes[0] ?? ''}`
+      : baseKey;
+    const existing = families.get(groupKey);
+    if (!existing) {
+      families.set(groupKey, {
+        familyKey: baseKey,
+        baseKey,
+        code: assign.code,
+        isReview: assign.isReview,
+        links: [link],
+        subjectHashes: [...assign.subjectHashes],
+        codeRules: [assign.codeRule],
+      });
+    } else {
+      existing.links.push(link);
+      existing.subjectHashes.push(...assign.subjectHashes);
+      existing.codeRules.push(assign.codeRule);
+    }
+  }
+
+  // 复核家族消歧：同一 baseKey 存在多个复核家族时追加被复核提交短哈希
+  const baseKeyCount = new Map();
+  for (const family of families.values()) {
+    if (!family.isReview) continue;
+    baseKeyCount.set(family.baseKey, (baseKeyCount.get(family.baseKey) ?? 0) + 1);
+  }
+  for (const family of families.values()) {
+    if (!family.isReview) continue;
+    if ((baseKeyCount.get(family.baseKey) ?? 0) < 2) continue;
+    let hash = family.subjectHashes[0] ?? null;
+    if (!hash) {
+      for (const link of family.links) {
+        const found = matchAll(reportText(link), RULES.commitHash)[0];
+        if (found) {
+          hash = found;
+          break;
+        }
+      }
+    }
+    if (!hash) {
+      throw new BaselineInputError(
+        `复核家族 ${family.baseKey} 无法从源快照派生被复核提交短哈希用于消歧`,
+      );
+    }
+    family.familyKey = `${family.baseKey}-${hash.slice(0, 7)}`;
+  }
+
+  // 家族内 dispatch 明细 + latest 续作链
+  const eventFirstLinkedAt = new Map();
+  for (const event of validated.events) {
+    if (event.kind !== 'linked' || !Array.isArray(event.data?.links)) continue;
+    for (const raw of event.data.links) {
+      if (typeof raw !== 'string' || !raw.startsWith('dispatch:')) continue;
+      const id = raw.slice('dispatch:'.length);
+      const prev = eventFirstLinkedAt.get(id);
+      if (prev === undefined || event.at < prev) eventFirstLinkedAt.set(id, event.at);
+    }
+  }
+
+  const linkRefSet = new Set(links.map(l => l.ref));
+  const result = [];
+  for (const family of families.values()) {
+    const dispatches = family.links.map(link => {
+      const firstSeenAtMs = Math.min(link.startedAt, eventFirstLinkedAt.get(link.ref) ?? link.startedAt);
+      const workSelf = workByDispatch.get(link.ref);
+      const workLatest = link.latest ? workByDispatch.get(String(link.latest)) : undefined;
+      return {
+        dispatchId: link.ref,
+        latestDispatchId: link.latest ?? null,
+        state: link.state,
+        agent: link.agent,
+        startedAt: new Date(link.startedAt).toISOString(),
+        settledAt: typeof link.settledAt === 'number' ? new Date(link.settledAt).toISOString() : null,
+        firstSeenAtMs,
+        title: link.title,
+        workspace: workSelf?.workspace ?? workLatest?.workspace ?? null,
+        inWorkSnapshot: Boolean(workSelf || workLatest),
+        inEventSnapshot: eventFirstLinkedAt.has(link.ref),
+        report: link.report ?? null,
+        link,
+      };
+    });
+
+    const continuations = [];
+    const unresolvedContinuations = [];
+    for (const d of dispatches) {
+      if (!d.latestDispatchId) continue;
+      if (linkRefSet.has(d.latestDispatchId)) continue;
+      const w = workByDispatch.get(d.latestDispatchId);
+      if (!w) {
+        unresolvedContinuations.push({ fromDispatchId: d.dispatchId, dispatchId: d.latestDispatchId });
+        continue;
+      }
+      continuations.push({
+        fromDispatchId: d.dispatchId,
+        dispatchId: w.dispatchId,
+        title: w.title,
+        state: w.state,
+        agent: w.agent,
+        workspace: w.workspace ?? null,
+        startedAtMs: w.startedAt,
+        startedAt: new Date(w.startedAt).toISOString(),
+        isReviewTitle: RULES.reviewTitle.test(w.title) && !RULES.reworkTitle.test(w.title),
+        isReworkTitle: RULES.reworkTitle.test(w.title),
+      });
+    }
+
+    dispatches.sort((a, b) => a.firstSeenAtMs - b.firstSeenAtMs || a.dispatchId.localeCompare(b.dispatchId));
+    const firstDispatch = dispatches[0];
+    const category = deriveCategory(family, dispatches, continuations);
+
+    result.push({
+      familyKey: family.familyKey,
+      code: family.code,
+      isReview: family.isReview,
+      category,
+      label: deriveLabel(family, dispatches),
+      firstStartedAtMs: firstDispatch.firstSeenAtMs,
+      firstDispatch,
+      dispatches,
+      continuations,
+      unresolvedContinuations,
+      codeRules: [...new Set(family.codeRules)],
+    });
+  }
+
+  return { families: result, validated };
+}
+
+function familyTitleText(dispatches, continuations) {
+  return [
+    ...dispatches.map(d => d.title),
+    ...continuations.map(c => c.title),
+  ].join('\n');
+}
+
+function familyCorpusText(dispatches, continuations) {
+  const parts = [];
+  for (const d of dispatches) {
+    parts.push(d.title);
+    parts.push(reportText(d.link));
+  }
+  for (const c of continuations) parts.push(c.title);
+  return parts.join('\n');
+}
+
+function deriveCategory(family, dispatches, continuations) {
+  if (family.isReview) return 'independent_review';
+  for (const text of [familyTitleText(dispatches, continuations), familyCorpusText(dispatches, continuations)]) {
+    for (const rule of RULES.categories) {
+      if (rule.re.test(text)) return rule.category;
+    }
+  }
+  return 'execution';
+}
+
+function deriveLabel(family, dispatches) {
+  // 优先使用含完整任务代码的标题，其次首条 dispatch 标题
+  const withCode = dispatches.find(d => extractCodes(d.title).full.length > 0);
+  return (withCode ?? dispatches[0]).title;
 }
 
 /**
  * 从冻结快照确定性选出固定 N=20 任务集：
  * 1. 排除仅处于 working（尚未完工）的派单；
- * 2. 按逻辑任务家族归并重试链与跟进整改，锚定最早一次 dispatchId；
+ * 2. 按派生家族归并重试链与跟进整改，锚定最早一次 dispatchId；
  * 3. 纳入全部已结算非复核类逻辑任务（按最早 startedAt、dispatchId 升序）；
  * 4. 其余名额按最早 startedAt、dispatchId 升序从独立复核类逻辑任务中补齐至 N=20，不按结果好坏挑选。
  */
@@ -672,84 +624,34 @@ export function selectFixedCohort(item34, work, { cohortSize = FIXED_COHORT_SIZE
   if (!Number.isInteger(cohortSize) || cohortSize <= 0) {
     throw new BaselineInputError(`cohortSize 必须为正整数，收到：${String(cohortSize)}`);
   }
-  const { links, events, workItems } = validateSourceSnapshots(item34, work);
-  const workByDispatch = new Map();
-  for (const w of workItems) {
-    if (w && typeof w.dispatchId === 'string') workByDispatch.set(w.dispatchId, w);
-  }
+  const { families, validated } = deriveTaskFamilies(item34, work);
+  const { links, eventsTruncated } = validated;
 
-  // Extract earliest linked timestamp per dispatch from events to handle multi-turn reused links
-  const firstEventLinkedAt = new Map();
-  for (const event of events) {
-    if (event?.kind !== 'linked' || !Array.isArray(event?.data?.links)) continue;
-    for (const raw of event.data.links) {
-      if (typeof raw !== 'string' || !raw.startsWith('dispatch:')) continue;
-      const id = raw.slice('dispatch:'.length);
-      const prev = firstEventLinkedAt.get(id);
-      if (typeof event.at === 'number' && (prev === undefined || event.at < prev)) {
-        firstEventLinkedAt.set(id, event.at);
+  const settledFamilies = families.filter(f => f.dispatches.some(d => d.state !== 'working'));
+  const excludedWorking = [];
+  for (const family of families) {
+    for (const d of family.dispatches) {
+      if (d.state === 'working') {
+        excludedWorking.push({
+          dispatchId: d.dispatchId,
+          title: d.title,
+          state: d.state,
+          reason: 'unsettled_working_dispatch',
+        });
       }
     }
   }
+  const settled = settledFamilies
+    .map(f => ({
+      ...f,
+      dispatches: f.dispatches.filter(d => d.state !== 'working'),
+    }))
+    .map(f => ({ ...f, firstDispatch: f.dispatches[0], firstStartedAtMs: f.dispatches[0].firstSeenAtMs }));
 
-  const settledLinks = links.filter(link => link.state !== 'working');
-  const excludedWorking = links.filter(link => link.state === 'working').map(link => ({
-    dispatchId: link.ref,
-    title: link.title ?? null,
-    state: link.state,
-    reason: 'unsettled_working_dispatch',
-  }));
-
-  const families = new Map();
-  for (const link of settledLinks) {
-    const mapped = TASK_FAMILY_MAP[link.ref] ?? classifyFallbackFamily(link);
-    const earliestAt = Math.min(
-      link.startedAt,
-      firstEventLinkedAt.get(link.ref) ?? link.startedAt,
-    );
-    const existing = families.get(mapped.familyKey);
-    const linkSummary = {
-      dispatchId: link.ref,
-      latestDispatchId: link.latest ?? null,
-      state: link.state,
-      agent: link.agent ?? null,
-      startedAt: new Date(link.startedAt).toISOString(),
-      firstSeenAtMs: earliestAt,
-      settledAt: typeof link.settledAt === 'number' ? new Date(link.settledAt).toISOString() : null,
-      title: link.title ?? null,
-      workspace: workByDispatch.get(link.ref)?.workspace ?? (link.latest ? workByDispatch.get(link.latest)?.workspace ?? null : null),
-      inWorkSnapshot: Boolean(workByDispatch.get(link.ref) || (link.latest && workByDispatch.get(link.latest))),
-    };
-    if (!existing) {
-      families.set(mapped.familyKey, {
-        familyKey: mapped.familyKey,
-        category: mapped.category,
-        isReview: mapped.isReview,
-        label: mapped.label ?? link.title ?? mapped.familyKey,
-        firstStartedAtMs: earliestAt,
-        firstDispatch: linkSummary,
-        dispatches: [linkSummary],
-      });
-    } else {
-      existing.dispatches.push(linkSummary);
-      if (mapped.label) existing.label = mapped.label;
-      if (
-        earliestAt < existing.firstStartedAtMs
-        || (earliestAt === existing.firstStartedAtMs && link.ref.localeCompare(existing.firstDispatch.dispatchId) < 0)
-      ) {
-        existing.firstStartedAtMs = earliestAt;
-        existing.firstDispatch = linkSummary;
-      }
-    }
-  }
-
-  for (const family of families.values()) {
-    family.dispatches.sort((a, b) => a.firstSeenAtMs - b.firstSeenAtMs || a.dispatchId.localeCompare(b.dispatchId));
-  }
-
-  const sortChrono = (a, b) => a.firstStartedAtMs - b.firstStartedAtMs || a.firstDispatch.dispatchId.localeCompare(b.firstDispatch.dispatchId);
-  const nonReviewFamilies = [...families.values()].filter(f => !f.isReview).sort(sortChrono);
-  const reviewFamilies = [...families.values()].filter(f => f.isReview).sort(sortChrono);
+  const sortChrono = (a, b) => a.firstStartedAtMs - b.firstStartedAtMs
+    || a.firstDispatch.dispatchId.localeCompare(b.firstDispatch.dispatchId);
+  const nonReviewFamilies = settled.filter(f => !f.isReview).sort(sortChrono);
+  const reviewFamilies = settled.filter(f => f.isReview).sort(sortChrono);
 
   if (nonReviewFamilies.length + reviewFamilies.length < cohortSize) {
     throw new BaselineInputError(
@@ -769,14 +671,32 @@ export function selectFixedCohort(item34, work, { cohortSize = FIXED_COHORT_SIZE
   }));
 
   const selected = [...selectedNonReview, ...selectedReview].sort(sortChrono);
+
+  // 事件未截断时，入选家族必须有事件覆盖；截断时允许但必须显式标注
+  for (const family of selected) {
+    const covered = family.dispatches.some(d => d.inEventSnapshot);
+    if (!covered && !eventsTruncated) {
+      throw new BaselineInputError(
+        `入选任务 ${family.familyKey} 无任何事件覆盖，且事件导出未被截断（无法确认任务真实存在）`,
+      );
+    }
+    family.eventCoverage = covered ? 'covered' : 'uncovered_truncated_export';
+  }
+
   return {
     selected,
     excludedWorking,
     excludedReview,
-    totalSettledLinks: settledLinks.length,
+    totalSettledLinks: links.filter(l => l.state !== 'working').length,
     totalNonReviewFamilies: nonReviewFamilies.length,
     totalReviewFamilies: reviewFamilies.length,
     reviewQuota,
+    eventsTruncated,
+    context: {
+      events: validated.events,
+      workByDispatch: validated.workByDispatch,
+      allFamilies: families,
+    },
   };
 }
 
@@ -942,41 +862,312 @@ export function computeAcceptanceMetrics(tasks, { expectedDenominator = FIXED_CO
   };
 }
 
-function deriveGenericFacts(family) {
+function extractVerdict(text) {
+  let best = null;
+  for (const rule of RULES.verdicts) {
+    const match = rule.re.exec(text);
+    if (!match) continue;
+    if (best === null || match.index < best.index) {
+      best = { verdict: rule.verdict, index: match.index, token: match[0] };
+    }
+  }
+  return best;
+}
+
+function firstDispatchIdIn(text) {
+  const match = /ctx_[0-9a-f]{12}/.exec(text);
+  return match ? match[0] : null;
+}
+
+/** 规则正则可能带 /g，直接 test 会受 lastIndex 影响；统一用无状态副本判定。 */
+function testRule(re, text) {
+  return new RegExp(re.source, re.flags.replace(/g/g, '')).test(text);
+}
+
+/** 语句级切分：只按句号与换行切分，保留分号，保证「代码 + 结论 + dispatch id」同句可判定。 */
+function splitClauses(text) {
+  return String(text ?? '')
+    .split(/[。\n]/)
+    .map(s => s.trim())
+    .filter(s => s.length > 0);
+}
+
+/**
+ * 从源快照派生单个任务的全部结论与证据布尔值（无任何硬编码结论）。
+ */
+export function deriveTaskFacts(family, context) {
+  const events = context?.events ?? [];
   const first = family.firstDispatch;
+  const ownReports = family.dispatches.map(d => ({ dispatchId: d.dispatchId, text: reportText(d.link) }));
+  const firstReport = reportText(first.link);
+  const derivationNotes = [];
+  const anchors = new Set();
+
+  // ---- 首轮执行结果 ----
   const state = first.state;
-  const outcome = state === 'completed' ? 'succeeded'
-    : state === 'timeout' || state === 'timed_out' ? 'timed_out'
-      : state === 'stopped' ? 'stopped'
-        : state === 'failed' ? 'failed'
-          : 'unknown';
+  let outcome;
+  let outcomeRule;
+  if (state === 'completed') {
+    const subject = typeof first.link?.report?.subject === 'string' ? first.link.report.subject : '';
+    const selfDeclared = RULES.selfDeclaredFailureSubject.test(subject)
+      || RULES.selfDeclaredFailureBody.test(firstReport);
+    if (selfDeclared) {
+      outcome = 'failed';
+      outcomeRule = 'completed_state_but_report_self_declares_failure';
+      derivationNotes.push('首轮 link state=completed，但首轮报告标题自述失败/中止/红线，或正文声明基线无效，按 failed 计。');
+    } else {
+      outcome = 'succeeded';
+      outcomeRule = 'first_dispatch_state_completed';
+    }
+  } else if (state === 'failed') {
+    outcome = 'failed';
+    outcomeRule = 'first_dispatch_state_failed';
+  } else if (state === 'stopped') {
+    outcome = 'stopped';
+    outcomeRule = 'first_dispatch_state_stopped';
+  } else if (RULES.timeoutStates.includes(state)) {
+    outcome = 'timed_out';
+    outcomeRule = 'first_dispatch_state_timeout';
+  } else {
+    throw new BaselineInputError(`任务 ${family.familyKey} 首轮 dispatch ${first.dispatchId} state 未知：${state}`);
+  }
+
+  const hadTimeout = RULES.timeoutStates.includes(state);
+
+  // ---- 重试与返工 ----
+  const retryAttempts = family.dispatches.filter(d => RULES.unfinishedStates.includes(d.state)).length;
+  const reworkContinuations = family.continuations.filter(c => !c.isReviewTitle);
+  const reworkRounds = reworkContinuations.length;
+  if (family.continuations.length > reworkRounds) {
+    derivationNotes.push('存在复核类续作 dispatch（增量复核），不计返工轮次。');
+  }
+  for (const c of family.unresolvedContinuations) {
+    derivationNotes.push(`续作 dispatch ${c.dispatchId} 不在 work 快照中，无法验证，按无返工证据处理（fail-closed）。`);
+  }
+  if (RULES.reworkTitle.test(first.title)) {
+    derivationNotes.push('快照中该家族最早可见 dispatch 本身即为整改/修复派单，原始首轮交付 dispatch 不在 item34.links 内；首轮结论按可见最早 dispatch 派生。');
+  }
+
+  // ---- 复核结论 ----
+  const codeTokens = new Set([family.code, family.code.replace(/^AAP-OKR-/, '')]);
+  const mentionsCode = text => [...codeTokens].some(token => text.includes(token));
+
+  const candidates = [];
+  if (!family.isReview) {
+    // 候选来源 1：同任务代码、已完工的复核类 dispatch 报告
+    for (const other of context?.allFamilies ?? []) {
+      if (!other.isReview || other.code !== family.code) continue;
+      for (const d of other.dispatches) {
+        if (d.state !== 'completed') continue;
+        const text = reportText(d.link);
+        const hit = extractVerdict(text);
+        if (!hit) continue;
+        candidates.push({
+          ts: d.link.settledAt ?? d.link.startedAt,
+          dispatchId: d.dispatchId,
+          verdict: hit.verdict,
+          text,
+          source: `review_dispatch_report:${d.dispatchId}`,
+        });
+      }
+    }
+  }
+  // 候选来源 2：事件评论中「同时提及任务代码 + 复核标记 + 可抽取结论」的语句
+  for (const event of events) {
+    if (event.kind !== 'commented') continue;
+    const text = typeof event.data?.text === 'string' ? event.data.text : '';
+    if (!text) continue;
+    for (const clause of splitClauses(text)) {
+      if (!mentionsCode(clause)) continue;
+      // 映射 / 汇总类语句（箭头串联多个 dispatch）不是复核结论陈述
+      if (clause.includes('->') || clause.includes('→')) continue;
+      const reviewMatch = RULES.reviewStatement.exec(clause);
+      if (!reviewMatch) continue;
+      const hit = extractVerdict(clause);
+      if (!hit) continue;
+      const idMatch = /ctx_[0-9a-f]{12}/.exec(clause);
+      // 复核结论陈述的复核 dispatch id 必须位于复核标记之后；先出现 id 的多主题语句丢弃
+      if (idMatch && idMatch.index < reviewMatch.index) continue;
+      candidates.push({
+        ts: event.at,
+        dispatchId: idMatch ? idMatch[0] : null,
+        verdict: hit.verdict,
+        text: clause,
+        source: `event_comment:${event.id}`,
+      });
+    }
+  }
+  candidates.sort((a, b) => a.ts - b.ts || String(a.source).localeCompare(String(b.source)));
+
+  // 同一复核 dispatch 可能同时出现在报告与评论中：按 dispatchId 去重，保留最早一条结论
+  const reviewCandidates = [];
+  const seenReviewIds = new Set();
+  for (const candidate of candidates) {
+    if (candidate.dispatchId) {
+      if (seenReviewIds.has(candidate.dispatchId)) continue;
+      seenReviewIds.add(candidate.dispatchId);
+    }
+    reviewCandidates.push(candidate);
+  }
+
+  let reviewVerdict;
+  let reviewDispatchId = null;
+  let followUpReviewDispatchId = null;
+  if (family.isReview) {
+    // 复核类任务需要针对其自身的二次独立复核（meta-review）回执
+    const ownIds = new Set(family.dispatches.map(d => d.dispatchId));
+    const meta = reviewCandidates.find(c => {
+      const id = c.dispatchId;
+      return id && !ownIds.has(id) && family.dispatches.some(d => c.text.includes(d.dispatchId));
+    });
+    if (meta) {
+      reviewVerdict = meta.verdict;
+      reviewDispatchId = meta.dispatchId;
+      anchors.add(meta.source);
+    } else {
+      reviewVerdict = 'not_independently_reviewed';
+      derivationNotes.push('源快照中不存在针对该复核任务自身的二次独立复核（meta-review）回执，按未复核计。');
+    }
+  } else if (reviewCandidates.length === 0) {
+    reviewVerdict = 'not_reviewed';
+    derivationNotes.push('源快照中未找到该任务的独立复核结论，按未复核计（fail-closed）。');
+  } else {
+    const firstReview = reviewCandidates[0];
+    reviewVerdict = firstReview.verdict;
+    reviewDispatchId = firstReview.dispatchId;
+    anchors.add(firstReview.source);
+    const second = reviewCandidates.find(c => c.dispatchId && c.dispatchId !== reviewDispatchId);
+    if (second) {
+      followUpReviewDispatchId = second.dispatchId;
+      anchors.add(second.source);
+    }
+  }
+
+  // ---- 证据布尔值 ----
+  const executionReport = state === 'completed'
+    && firstReport.length > 0
+    && !RULES.genericFailureReport.test(firstReport);
+  const commandAndExitCode = executionReport && RULES.exitCode.test(firstReport);
+
+  const evidencePathOrHash = ownReports.some(
+    r => testRule(RULES.commitHash, r.text) || RULES.evidencePath.test(r.text),
+  );
+
+  // 模型回执：仅采信首轮 dispatch 自身报告 + 明确指向首轮 dispatch 的评论语句
+  // + 提及本任务代码且为完工陈述（不含复核标记）的无 dispatch id 语句
+  const receiptCorpus = [];
+  if (state === 'completed') receiptCorpus.push(...splitClauses(firstReport));
+  for (const event of events) {
+    if (event.kind !== 'commented') continue;
+    const text = typeof event.data?.text === 'string' ? event.data.text : '';
+    if (!text) continue;
+    for (const clause of splitClauses(text)) {
+      const id = firstDispatchIdIn(clause);
+      if (id === first.dispatchId) {
+        receiptCorpus.push(clause);
+        continue;
+      }
+      if (!id && mentionsCode(clause) && RULES.executionCompletion.test(clause) && !RULES.reviewStatement.test(clause)) {
+        receiptCorpus.push(clause);
+      }
+    }
+  }
+  const receiptText = receiptCorpus.join('\n');
+  const receiptPositive = RULES.receiptPositive.test(receiptText);
+  const receiptNegative = RULES.receiptNegative.test(receiptText);
+  const modelReceiptConsistent = receiptPositive && !receiptNegative;
+
+  const independentReviewReceipt = family.isReview
+    ? reviewVerdict !== 'not_independently_reviewed'
+    : reviewCandidates.length > 0 && Boolean(reviewDispatchId);
+
+  const evidence = {
+    modelReceiptConsistent,
+    executionReport,
+    commandAndExitCode,
+    independentReviewReceipt,
+    evidencePathOrHash,
+  };
+
+  const missingEvidenceNotes = {};
+  if (!modelReceiptConsistent) {
+    missingEvidenceNotes.modelReceiptConsistent = receiptNegative
+      ? '首轮证据文本明确指出 runtime 未暴露或缺少模型回执。'
+      : '首轮证据文本中未找到 configured 与 runtime/admitted 同时成立的模型回执。';
+  }
+  if (!executionReport) {
+    missingEvidenceNotes.executionReport = state === 'completed'
+      ? '首轮报告为空或为 Orca 通用失败模板。'
+      : `首轮 dispatch state=${state}，未产出可归因的首轮执行报告（links 文本可能为后续重试回填）。`;
+  }
+  if (!commandAndExitCode) {
+    missingEvidenceNotes.commandAndExitCode = executionReport
+      ? '首轮报告未包含可核验的命令与真实退出码。'
+      : '首轮无有效执行报告，因而无命令与真实退出码。';
+  }
+  if (!independentReviewReceipt) {
+    missingEvidenceNotes.independentReviewReceipt = family.isReview
+      ? '复核类任务缺少二次独立复核（meta-review）回执。'
+      : '源快照中未找到该任务的独立复核回执。';
+  }
+  if (!evidencePathOrHash) {
+    missingEvidenceNotes.evidencePathOrHash = '家族自身 dispatch 报告中未找到提交哈希、证据路径或 sha256。';
+  }
+
+  const modelReceipt = {
+    verified: modelReceiptConsistent,
+    positiveToken: receiptPositive ? (receiptText.match(RULES.receiptPositive)?.[0] ?? null) : null,
+    negativeToken: receiptNegative ? (receiptText.match(RULES.receiptNegative)?.[0] ?? null) : null,
+  };
+  const commandsAndExitCodes = executionReport
+    ? [...new Set(matchAll(firstReport, RULES.exitCode))].slice(0, 12)
+    : [];
+  const evidencePaths = [...new Set([
+    ...ownReports.flatMap(r => matchAll(r.text, RULES.commitHash)),
+    ...ownReports.flatMap(r => matchAll(r.text, /[\w./-]+\.(?:json|md|mjs|ts|tsx|txt|log)\b/g)),
+  ])].slice(0, 12);
+
   return {
     firstRoundExecutionOutcome: outcome,
-    reviewVerdict: 'not_reviewed',
-    reviewDispatchId: null,
-    reworkRounds: 0,
-    retryAttempts: Math.max(0, family.dispatches.length - 1),
-    hadTimeout: outcome === 'timed_out',
-    modelReceipt: 'unknown',
-    commandsAndExitCodes: 'unknown',
-    evidencePaths: [],
-    eventAnchors: [],
-    evidence: {
-      modelReceiptConsistent: false,
-      executionReport: false,
-      commandAndExitCode: false,
-      independentReviewReceipt: false,
-      evidencePathOrHash: false,
-    },
-    missingEvidenceNotes: {
-      modelReceiptConsistent: '未在冻结事实表中命中，通用回退按缺失处理（fail-closed）。',
-      executionReport: '未在冻结事实表中命中，通用回退按缺失处理（fail-closed）。',
-      commandAndExitCode: '未在冻结事实表中命中，通用回退按缺失处理（fail-closed）。',
-      independentReviewReceipt: '未在冻结事实表中命中，通用回退按缺失处理（fail-closed）。',
-      evidencePathOrHash: '未在冻结事实表中命中，通用回退按缺失处理（fail-closed）。',
-    },
-    classificationReason: '未命中冻结事实表，按 fail-closed 保守计未通过与缺证。',
+    outcomeRule,
+    reviewVerdict,
+    reviewDispatchId,
+    followUpReviewDispatchId,
+    reworkRounds,
+    retryAttempts,
+    hadTimeout,
+    modelReceipt,
+    commandsAndExitCodes,
+    evidencePaths,
+    eventAnchors: [...anchors].sort(),
+    evidence,
+    missingEvidenceNotes,
+    derivationNotes,
+    classificationReason: buildClassificationReason({
+      family,
+      outcome,
+      outcomeRule,
+      reviewVerdict,
+      reviewDispatchId,
+      retryAttempts,
+      reworkRounds,
+    }),
   };
+}
+
+function buildClassificationReason({ family, outcome, outcomeRule, reviewVerdict, reviewDispatchId, retryAttempts, reworkRounds }) {
+  const parts = [
+    `家族 ${family.familyKey} 由标题任务代码派生（规则：${family.codeRules.join('/')}）`,
+    `首轮 dispatch ${family.firstDispatch.dispatchId} state=${family.firstDispatch.state} → ${outcome}（${outcomeRule}）`,
+  ];
+  if (retryAttempts > 0) parts.push(`家族内未完工 dispatch ${retryAttempts} 次 → 重试计 ${retryAttempts}`);
+  if (reworkRounds > 0) parts.push(`存在 ${reworkRounds} 次可验证整改续作 → 返工计 ${reworkRounds}`);
+  parts.push(
+    reviewDispatchId
+      ? `复核结论 ${reviewVerdict}（来源 dispatch ${reviewDispatchId}）`
+      : `复核结论 ${reviewVerdict}（源快照无可归因复核回执）`,
+  );
+  return parts.join('；');
 }
 
 function getGitMetadata(repoRoot = DEFAULT_ROOT) {
@@ -1020,25 +1211,26 @@ export function buildBaselineReport({
   const eventsTruncated = Boolean(nextCursor && lastEventId && nextCursor !== lastEventId);
 
   const tasks = selection.selected.map((family, index) => {
-    const curated = FROZEN_TASK_FACTS[family.familyKey];
-    const facts = curated ?? deriveGenericFacts(family);
+    const facts = deriveTaskFacts(family, selection.context);
     const acceptance = evaluateTaskAcceptance(facts);
     const evidenceCheck = evaluateEvidenceCompleteness(facts.evidence);
+    const latestDispatch = family.dispatches[family.dispatches.length - 1];
     return {
       index: index + 1,
       taskId: family.familyKey,
+      taskCode: family.code,
       label: family.label,
       category: family.category,
       firstDispatchId: family.firstDispatch.dispatchId,
       allDispatchIds: family.dispatches.map(d => d.dispatchId),
-      latestDispatchId: family.dispatches[family.dispatches.length - 1]?.latestDispatchId
-        ?? family.dispatches[family.dispatches.length - 1]?.dispatchId
-        ?? null,
+      continuationDispatchIds: family.continuations.map(c => c.dispatchId),
+      latestDispatchId: latestDispatch?.latestDispatchId ?? latestDispatch?.dispatchId ?? null,
       agent: family.firstDispatch.agent,
       workspace: family.firstDispatch.workspace,
       firstStartedAt: new Date(family.firstStartedAtMs).toISOString(),
       firstRoundStateRaw: family.firstDispatch.state,
       firstRoundExecutionOutcome: facts.firstRoundExecutionOutcome,
+      outcomeRule: facts.outcomeRule,
       reviewVerdict: facts.reviewVerdict,
       reviewDispatchId: facts.reviewDispatchId ?? null,
       followUpReviewDispatchId: facts.followUpReviewDispatchId ?? null,
@@ -1054,8 +1246,11 @@ export function buildBaselineReport({
       evidence: facts.evidence,
       evidenceCheck,
       missingEvidenceNotes: facts.missingEvidenceNotes,
+      derivationNotes: facts.derivationNotes,
       classificationReason: facts.classificationReason,
       inWorkSnapshot: family.firstDispatch.inWorkSnapshot,
+      eventCoverage: family.eventCoverage,
+      familyCodeRules: family.codeRules,
     };
   });
 
@@ -1067,18 +1262,34 @@ export function buildBaselineReport({
   ).length;
 
   return {
-    schemaVersion: 1,
+    schemaVersion: 2,
     kind: 'okr-agent-acceptance-baseline',
     kr: 'KR3.1',
     generatedAt,
     command,
     git: repoMeta ?? getGitMetadata(),
     sources: sourceMeta,
+    derivationPolicy: {
+      failClosed: '输入缺失/畸形/空/无法佐证/任务数不等于固定分母时非零退出且不产出指标。',
+      familyMapping: '由 link/work 标题任务代码派生；无代码时按被复核提交短哈希回溯；无法唯一解析即 fail-closed。',
+      outcome: '首轮 dispatch state 映射；state=completed 但报告自述失败/基线无效时判 failed。',
+      retry: '家族内 state ∈ {failed,stopped,timeout,timed_out} 的 dispatch 计数。',
+      rework: '家族内可验证（存在于 work 快照）且非复核类标题的 latest 续作 dispatch 计数。',
+      review: '复核结论取自「同任务代码的已完成复核 dispatch 报告」与「提及该任务代码且含复核结论的事件评论」，按时间取最早；复核类任务需 meta-review。',
+      evidence: {
+        modelReceiptConsistent: '首轮 dispatch 自身报告 + 明确指向首轮 dispatch 的评论中同时存在 configured 与 runtime/admitted 正向回执且无反向声明。',
+        executionReport: '首轮 dispatch state=completed 且报告非空、非 Orca 通用失败模板。',
+        commandAndExitCode: 'executionReport 成立且首轮报告含可核验退出码。',
+        independentReviewReceipt: '存在可归因的独立复核 dispatch 与结论（复核类任务需 meta-review）。',
+        evidencePathOrHash: '家族自身 dispatch 报告含提交哈希、证据路径或 sha256。',
+      },
+      unverifiableHandling: '无法从源快照验证的字段一律取保守值（未通过 / 缺证）并在 derivationNotes 与 limitations 写明。',
+    },
     selectionRule: {
       cohortSize,
       excludeStates: ['working'],
-      dedupeBy: 'logical_task_family_anchored_to_first_attempt',
-      rule: '纳入全部已结算的非复核类逻辑任务（15 个），再按最早 startedAt/dispatchId 升序纳入独立复核类逻辑任务补齐至 20 个；禁止按验收好坏挑选。',
+      dedupeBy: 'logical_task_family_derived_from_source_titles',
+      rule: '纳入全部已结算的非复核类逻辑任务，再按最早 startedAt/dispatchId 升序纳入独立复核类逻辑任务补齐至 20 个；禁止按验收好坏挑选。',
       totalSettledLinksInItem34: selection.totalSettledLinks,
       totalNonReviewFamilies: selection.totalNonReviewFamilies,
       totalReviewFamilies: selection.totalReviewFamilies,
@@ -1093,7 +1304,7 @@ export function buildBaselineReport({
         total: nonReviewTasks.length,
         rate: nonReviewTasks.length > 0 ? round(nonReviewAccepted / nonReviewTasks.length, 6) : null,
         percent: nonReviewTasks.length > 0 ? roundPercent(nonReviewAccepted / nonReviewTasks.length) : null,
-        note: '仅作参考：若剔除 5 个复核类任务只看 15 个非复核任务。正式 A0 仍以固定 20 任务为准。',
+        note: '仅作参考：若剔除复核类任务只看非复核任务。正式 A0 仍以固定 20 任务为准。',
       },
       ifSingleRoundReviewsSelfAccepted: {
         accepted: metrics.a0.numerator + reviewTasksCompletedFirstTry,
@@ -1111,18 +1322,19 @@ export function buildBaselineReport({
       eventsNextCursor: nextCursor,
       eventsTruncated,
       truncationImpact: eventsTruncated
-        ? `item34 仅导出了前 ${events.length} 条事件（${events[0]?.id}..${events[events.length - 1]?.id}），缺失 ${nextCursor} 之后至 ${lastEventId} 的事件正文，导致后段任务可能缺少评论锚点与 admitted/runtime 模型回执。`
+        ? `item34 仅导出了前 ${events.length} 条事件（${events[0]?.id}..${events[events.length - 1]?.id}），缺失 ${nextCursor} 之后至 ${lastEventId} 的事件正文；未覆盖事件的任务仅能由 links/work 报告派生，且已在 eventCoverage 标注。`
         : null,
       knownSnapshotQuirks: [
-        'Orca 在同一 task 重试或同会话续作时，会将后期成功/最新报告回填到早期 failed/stopped dispatch 的 links[].report；脚本严格以事件锚点与首试 state 为准，不以重试报告洗白首试。',
-        'ctx_e3b9b7d264d0 与 ctx_fe1231dd60ff（stopped）未出现在 agent-acceptance-source-work.json 快照中。',
-        'work 快照含 ctx_0e507e33f812（OKR-01 原稿量化增量），未关联至 item34.links，未纳入本基线分母。',
+        'Orca 在同一 task 重试或同会话续作时，会将后期成功/最新报告回填到早期 failed/stopped dispatch 的 links[].report；派生规则一律以首轮 dispatch state 为准，不以回填报告洗白首试。',
+        'item34.links 存在条目复用（同一 dispatch id 先后承载不同任务），因此复核结论优先取事件评论中的显式陈述。',
+        'work 快照含未关联至 item34.links 的 dispatch（未纳入本基线分母）。',
       ],
     },
     limitations: [
       '本基线为基于 2026-12-19/20 历史 dispatch 与复核记录的回溯统计（retrospective baseline），不等同于前瞻性盲测。',
       'Q3/年末要求的 20 题盲测尚未执行，当前无盲测数据。',
-      '证据完整率未达 100% 主要受两项客观因素制约：Antigravity 运行时不暴露 runtime 字段；item34 快照仅导出前 50 条事件且早期部分任务缺少独立模型回执文件。',
+      'item34 事件导出被截断，未覆盖事件的任务只能依据 links/work 报告派生，模型回执等字段按 fail-closed 保守处理。',
+      '部分家族在快照中最早可见 dispatch 本身即为整改/修复派单（原始首轮交付 dispatch 不在 item34.links 内），其首轮结论按可见最早 dispatch 派生并已在 derivationNotes 标注。',
       '严格口径下独立复核类任务本身缺乏二次独立复核（meta-review）回执，已单列敏感性参考。',
     ],
     tasks,
@@ -1196,6 +1408,62 @@ export function runSelfTest() {
     if (!threwBadSource) throw new Error('expected malformed snapshot to throw');
   });
 
+  check('empty_events_and_work_items_fail_closed', () => {
+    const baseLink = {
+      kind: 'dispatch',
+      ref: 'ctx_000000000001',
+      state: 'completed',
+      startedAt: 1000,
+      title: 'AAP-OKR-SELFTEST-01 自检任务',
+      agent: 'codex',
+      report: { subject: 'ok', body: 'commit 1234567 exit 0' },
+    };
+    const item34 = {
+      ok: true,
+      result: {
+        item: { uid: 'u', lastEventId: 'e2', links: [baseLink] },
+        events: [{ id: 'e1', kind: 'linked', at: 900, data: { links: ['dispatch:ctx_000000000001'] } }],
+        nextCursor: 'e1',
+      },
+    };
+    const work = {
+      ok: true,
+      result: { items: [{ dispatchId: 'ctx_000000000001', state: 'completed', title: baseLink.title, startedAt: 1000, workspace: 'w' }] },
+    };
+    // 基线输入应通过校验
+    validateSourceSnapshots(item34, work);
+    const emptyEvents = { ...item34, result: { ...item34.result, events: [] } };
+    let threw = false;
+    try {
+      validateSourceSnapshots(emptyEvents, work);
+    } catch {
+      threw = true;
+    }
+    if (!threw) throw new Error('expected empty events to throw');
+    const emptyWork = { ok: true, result: { items: [] } };
+    threw = false;
+    try {
+      validateSourceSnapshots(item34, emptyWork);
+    } catch {
+      threw = true;
+    }
+    if (!threw) throw new Error('expected empty work items to throw');
+    const unknownLink = {
+      ...item34,
+      result: {
+        ...item34.result,
+        item: { ...item34.result.item, links: [{ ...baseLink, ref: 'ctx_000000000002' }] },
+      },
+    };
+    threw = false;
+    try {
+      validateSourceSnapshots(unknownLink, { ok: true, result: { items: [] } });
+    } catch {
+      threw = true;
+    }
+    if (!threw) throw new Error('expected uncorroborated link to throw');
+  });
+
   check('missing_evidence_fields_detected', () => {
     const ev = evaluateEvidenceCompleteness({
       modelReceiptConsistent: false,
@@ -1207,6 +1475,15 @@ export function runSelfTest() {
     if (ev.complete !== false || ev.completeCount !== 3 || ev.missingFields.length !== 2) {
       throw new Error(`unexpected evidence check: ${JSON.stringify(ev)}`);
     }
+  });
+
+  check('verdict_dictionary_precedence', () => {
+    const rejected = extractVerdict('独立复核结论：判定不通过，需返工');
+    if (rejected?.verdict !== 'rejected') throw new Error(`expected rejected, got ${rejected?.verdict}`);
+    const conditional = extractVerdict('独立复核结果：有条件通过，0 阻塞回归');
+    if (conditional?.verdict !== 'conditional_pass') throw new Error(`expected conditional_pass, got ${conditional?.verdict}`);
+    const passed = extractVerdict('只读复核通过：门禁变更');
+    if (passed?.verdict !== 'passed') throw new Error(`expected passed, got ${passed?.verdict}`);
   });
 
   const failed = results.filter(r => !r.passed);

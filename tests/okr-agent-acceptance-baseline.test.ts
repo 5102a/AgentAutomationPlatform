@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { access, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -85,6 +85,94 @@ function allEvidenceTrue(): EvidenceFlags {
     independentReviewReceipt: true,
     evidencePathOrHash: true,
   };
+}
+
+type FixtureLink = {
+  kind: 'dispatch';
+  ref: string;
+  state: string;
+  startedAt: number;
+  settledAt: number | null;
+  title: string;
+  agent: string;
+  latest: string | null;
+  report: { subject: string; body: string };
+};
+
+/**
+ * 合法合成快照：link 形态、work 佐证、事件覆盖与 nextCursor 一致性全部满足 fail-closed 校验。
+ * 事件按 startedAt 升序，保证时间线单调且每条 link 都有事件覆盖。
+ */
+function makeFixtureLinks(): FixtureLink[] {
+  const rows: Array<[string, string, number, string]> = [
+    ['ctx_000000000001', 'failed', 1000, 'AAP-OKR-T1-01 执行任务 1'],
+    ['ctx_000000000002', 'completed', 2000, 'AAP-OKR-T2-01 工具基线 2'],
+    ['ctx_000000000003', 'failed', 1500, 'AAP-OKR-T3-01 独立复核'],
+    ['ctx_000000000004', 'completed', 2500, 'AAP-OKR-T4-01 独立复核'],
+    ['ctx_000000000005', 'completed', 3500, 'AAP-OKR-T5-01 独立复核'],
+    ['ctx_000000000006', 'working', 4000, 'AAP-OKR-T6-01 在制任务'],
+  ];
+  return rows.map(([ref, state, startedAt, title]) => ({
+    kind: 'dispatch' as const,
+    ref,
+    state,
+    startedAt,
+    settledAt: state === 'working' ? null : startedAt + 10,
+    title,
+    agent: 'codex',
+    latest: null,
+    report: { subject: title, body: 'ok' },
+  }));
+}
+
+function makeFixtureItem34(links: FixtureLink[] = makeFixtureLinks()) {
+  const ordered = [...links].sort((a, b) => a.startedAt - b.startedAt);
+  const events = ordered.map((link, index) => ({
+    id: `e${index + 1}`,
+    kind: 'linked',
+    at: link.startedAt,
+    data: { links: [`dispatch:${link.ref}`] },
+  }));
+  const lastEventId = events[events.length - 1].id;
+  return {
+    ok: true,
+    result: {
+      item: { uid: 'item34', lastEventId, links },
+      events,
+      nextCursor: lastEventId,
+    },
+  };
+}
+
+function makeFixtureWork(links: FixtureLink[] = makeFixtureLinks()) {
+  return {
+    ok: true,
+    result: {
+      items: links.map(link => ({
+        id: link.ref,
+        dispatchId: link.ref,
+        state: link.state,
+        title: link.title,
+        startedAt: link.startedAt,
+        agent: link.agent,
+        workspace: 'ws',
+      })),
+    },
+  };
+}
+
+async function runCli(args: string[]): Promise<{ code: number; stdout: string; stderr: string }> {
+  try {
+    const { stdout, stderr } = await execFileAsync(process.execPath, [scriptFile, ...args], { windowsHide: true });
+    return { code: 0, stdout, stderr };
+  } catch (error) {
+    const failure = error as { code?: number; stdout?: string; stderr?: string };
+    return {
+      code: typeof failure.code === 'number' ? failure.code : 1,
+      stdout: failure.stdout ?? '',
+      stderr: failure.stderr ?? '',
+    };
+  }
 }
 
 test('evaluateTaskAcceptance treats rework, retries, failures, timeouts, and unreviewed work as first-pass failures', async () => {
@@ -270,22 +358,49 @@ test('computeAcceptanceMetrics keeps failures, timeouts, and missing evidence in
 
 test('validateSourceSnapshots and computeAcceptanceMetrics fail closed on empty or malformed inputs', async () => {
   const mod = await loadModule();
+  const links = makeFixtureLinks();
+  const item34 = makeFixtureItem34(links);
+  const work = makeFixtureWork(links);
+
+  // 合法合成快照必须通过校验（负向断言才有意义）
+  assert.ok(mod.validateSourceSnapshots(item34, work));
 
   assert.throws(() => mod.validateSourceSnapshots(null, null), /item34/);
-  assert.throws(() => mod.validateSourceSnapshots({ result: { item: { links: [] }, events: [] } }, { result: { items: [] } }), /为空/);
+  assert.throws(() => mod.validateSourceSnapshots({ result: item34.result }, work), /ok=true/);
   assert.throws(
-    () => mod.validateSourceSnapshots(
-      { result: { item: { links: [{ ref: 'ctx_1', state: 'completed' }] }, events: [] } },
-      { result: { items: [] } },
-    ),
-    /startedAt/,
+    () => mod.validateSourceSnapshots({ ...item34, result: { ...item34.result, item: { ...item34.result.item, links: [] } } }, work),
+    /links 缺失或为空/,
   );
   assert.throws(
-    () => mod.validateSourceSnapshots(
-      { result: { item: { links: [{ ref: 'ctx_1', state: 'completed', startedAt: 1 }] }, events: [] } },
-      {},
-    ),
+    () => mod.validateSourceSnapshots({ ...item34, result: { ...item34.result, events: [] } }, work),
+    /events 缺失或为空/,
+  );
+  assert.throws(
+    () => mod.validateSourceSnapshots(item34, { ok: true, result: { items: [] } }),
     /work\.result\.items/,
+  );
+  assert.throws(() => mod.validateSourceSnapshots(item34, { result: { items: work.result.items } }), /ok=true/);
+  assert.throws(
+    () => mod.validateSourceSnapshots(
+      { ...item34, result: { ...item34.result, item: { ...item34.result.item, links: [{ ...links[0], ref: 'ctx_1' }] } } },
+      work,
+    ),
+    /有效 ref/,
+  );
+  // 合成/未知 link：既无事件引用也无 work 佐证
+  const syntheticLink: FixtureLink = {
+    ...links[0],
+    ref: 'ctx_ffffffffffff',
+    title: 'AAP-OKR-T9-01 合成任务',
+    startedAt: 5000,
+    settledAt: 5010,
+  };
+  assert.throws(
+    () => mod.validateSourceSnapshots(
+      { ...item34, result: { ...item34.result, item: { ...item34.result.item, links: [...links, syntheticLink] } } },
+      work,
+    ),
+    /未被任何事件或 work 记录佐证/,
   );
   assert.throws(() => mod.computeAcceptanceMetrics([]), /分母不可为 0/);
   assert.throws(() => mod.computeAcceptanceMetrics([{ firstRoundExecutionOutcome: 'succeeded', reviewVerdict: 'passed', reworkRounds: 0, retryAttempts: 0 }], { expectedDenominator: 20 }), /固定口径/);
@@ -294,48 +409,85 @@ test('validateSourceSnapshots and computeAcceptanceMetrics fail closed on empty 
 
 test('selectFixedCohort excludes working dispatches and fills remaining quota chronologically without outcome peeking', async () => {
   const mod = await loadModule();
-  const item34 = {
-    result: {
-      item: {
-        links: [
-          { ref: 'ctx_exec_1', state: 'failed', agent: 'codex', startedAt: 1000, title: '执行任务 1' },
-          { ref: 'ctx_exec_2', state: 'completed', agent: 'codex', startedAt: 2000, title: '工具基线 2' },
-          { ref: 'ctx_rev_early', state: 'failed', agent: 'codex', startedAt: 1500, title: '任务 A 独立复核' },
-          { ref: 'ctx_rev_mid', state: 'completed', agent: 'codex', startedAt: 2500, title: '任务 B 独立复核' },
-          { ref: 'ctx_rev_late', state: 'completed', agent: 'codex', startedAt: 3500, title: '任务 C 独立复核' },
-          { ref: 'ctx_working', state: 'working', agent: 'codex', startedAt: 4000, title: '在制任务' },
-        ],
-      },
-      events: [],
-    },
-  };
-  const work = { result: { items: [] } };
-  const selected = mod.selectFixedCohort(item34, work, { cohortSize: 4 });
+  const links = makeFixtureLinks();
+  const selected = mod.selectFixedCohort(makeFixtureItem34(links), makeFixtureWork(links), { cohortSize: 4 });
   assert.equal(selected.selected.length, 4);
-  assert.deepEqual(selected.excludedWorking.map(x => x.dispatchId), ['ctx_working']);
-  assert.deepEqual(selected.excludedReview.map(x => x.familyKey), ['ctx_rev_late']);
+  assert.deepEqual(selected.excludedWorking.map(x => x.dispatchId), ['ctx_000000000006']);
+  assert.deepEqual(selected.excludedReview.map(x => x.familyKey), ['REV-T5-01']);
   assert.deepEqual(
     selected.selected.map(x => x.firstDispatch.dispatchId),
-    ['ctx_exec_1', 'ctx_rev_early', 'ctx_exec_2', 'ctx_rev_mid'],
+    ['ctx_000000000001', 'ctx_000000000003', 'ctx_000000000002', 'ctx_000000000004'],
+  );
+  // 家族、类别与复核标记均由源快照派生，而非按 dispatch id 硬编码
+  assert.deepEqual(
+    selected.selected.map(x => ({ familyKey: x.familyKey, isReview: x.isReview, category: x.category })),
+    [
+      { familyKey: 'AAP-OKR-T1-01', isReview: false, category: 'execution' },
+      { familyKey: 'REV-T3-01', isReview: true, category: 'independent_review' },
+      { familyKey: 'AAP-OKR-T2-01', isReview: false, category: 'tooling' },
+      { familyKey: 'REV-T4-01', isReview: true, category: 'independent_review' },
+    ],
   );
 });
 
-test('runSelfTest passes and CLI fails closed on missing or malformed source files', async () => {
+test('runSelfTest passes and CLI fails closed on missing, malformed, empty, or synthetic source files', async () => {
   const mod = await loadModule();
   const selfTest = mod.runSelfTest();
   assert.equal(selfTest.ok, true);
   assert.equal(selfTest.failed, 0);
 
+  const links = makeFixtureLinks();
+  const item34 = makeFixtureItem34(links);
+  const work = makeFixtureWork(links);
+
   const dir = await mkdtemp(join(tmpdir(), 'aap-okr-accept-test-'));
   try {
-    const badFile = join(dir, 'bad.json');
-    await writeFile(badFile, '{not-json', 'utf8');
-    await assert.rejects(
-      execFileAsync(process.execPath, [scriptFile, '--item34', badFile, '--work', badFile], { windowsHide: true }),
-    );
-    await assert.rejects(
-      execFileAsync(process.execPath, [scriptFile, '--item34', join(dir, 'missing.json'), '--work', badFile], { windowsHide: true }),
-    );
+    const write = async (name: string, value: unknown) => {
+      const file = join(dir, name);
+      await writeFile(file, typeof value === 'string' ? value : JSON.stringify(value), 'utf8');
+      return file;
+    };
+    const badFile = await write('bad.json', '{not-json');
+    const goodItem34 = await write('item34.json', item34);
+    const goodWork = await write('work.json', work);
+    const emptyEvents = await write('empty-events.json', { ...item34, result: { ...item34.result, events: [] } });
+    const emptyWorkItems = await write('empty-work.json', { ok: true, result: { items: [] } });
+    const emptyLinks = await write('empty-links.json', {
+      ...item34,
+      result: { ...item34.result, item: { ...item34.result.item, links: [] } },
+    });
+    const syntheticLinks = await write('synthetic-links.json', {
+      ...item34,
+      result: {
+        ...item34.result,
+        item: {
+          ...item34.result.item,
+          links: [
+            ...links,
+            { ...links[0], ref: 'ctx_ffffffffffff', title: 'AAP-OKR-T9-01 合成任务', startedAt: 5000, settledAt: 5010 },
+          ],
+        },
+      },
+    });
+    const outPath = join(dir, 'out.json');
+
+    const negativeCases: Array<[string, string, string]> = [
+      ['畸形 JSON', badFile, badFile],
+      ['缺失文件', join(dir, 'missing.json'), goodWork],
+      ['events 为空', emptyEvents, goodWork],
+      ['work.result.items 为空', goodItem34, emptyWorkItems],
+      ['links 为空', emptyLinks, goodWork],
+      ['合成未知 links', syntheticLinks, goodWork],
+    ];
+
+    for (const [label, item34Path, workPath] of negativeCases) {
+      const result = await runCli(['--json', '--out', outPath, '--item34', item34Path, '--work', workPath]);
+      assert.notEqual(result.code, 0, `${label}：应非零退出`);
+      assert.equal(result.stdout.trim(), '', `${label}：stdout 必须为空`);
+      assert.ok(result.stderr.includes('okr-agent-acceptance-baseline'), `${label}：stderr 应给出诊断`);
+      await assert.rejects(access(outPath), `${label}：不得产出证据文件`);
+    }
+
     const { stdout } = await execFileAsync(
       process.execPath,
       [scriptFile, '--self-test', '--json'],
