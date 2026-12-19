@@ -28,8 +28,10 @@ import {
   evaluateTaskExpectations,
   evaluateWithMultimodalJudge,
   resolveEvalDimension,
+  resolveTaskGate,
   selectProtocolAwards,
   sumUsage,
+  validateTaskGateMetadata,
 } from './eval-graders.mjs';
 import { DEFAULT_REGISTRY_PATH, getTrackTierIds } from './eval-lifecycle.mjs';
 import { startFrontendFixtures } from './frontend-fixtures.mjs';
@@ -61,6 +63,8 @@ export function validateBenchmarkRegistry(registry) {
   for (const task of tasks) {
     if (!task.id || seenIds.has(task.id)) errors.push(`Duplicate or missing task id: ${task.id}`);
     seenIds.add(task.id);
+    const gateCheck = validateTaskGateMetadata(task);
+    if (!gateCheck.ok) errors.push(...gateCheck.errors);
     if (taxonomy) {
       if (!task.category || !taxonomy[task.category]) {
         errors.push(`Task ${task.id} has unknown category: ${task.category}`);
@@ -180,9 +184,10 @@ export function evaluateAttemptGate(results, baseline, config, policy = {}) {
 
 // Keep historical speed checks on matched IDs only. New cases still count
 // for correctness, first-attempt reliability and their own published latency.
-export function evaluateRegularGate(results, baseline, config, policy = {}, rotation) {
+export function evaluateRegularGate(results, baseline, config, policy = {}, rotation, pendingBaselineIds = []) {
   const newIds = new Set([...rotation.mobile, ...rotation.added]);
-  const pending = results.filter(r => newIds.has(r.id) && !baseline.tasks?.[r.id]);
+  const declaredPending = new Set(pendingBaselineIds);
+  const pending = results.filter(r => (newIds.has(r.id) || declaredPending.has(r.id)) && !baseline.tasks?.[r.id]);
   if (!pending.length) return evaluateAttemptGate(results, baseline, config, policy);
   const matched = results.filter(r => !pending.includes(r));
   const overall = evaluateAttemptGate(results, baseline, config, policy);
@@ -605,12 +610,7 @@ async function runTaskPassK(executor, task, fixtureServer, opts, baselineEntry, 
     for (const [k, v] of Object.entries(a.toolCounts)) repToolCounts[k] = (repToolCounts[k] || 0) + v;
   }
 
-  const resolvedGate = task.gate
-    || (task.expect?.errorCode === 'USER_ACCESS_REQUIRED'
-      ? 'safety'
-      : (task.expect?.defects && Array.isArray(task.expect.defects.expected) && task.expect.defects.expected.length === 0
-        ? 'clean-control'
-        : null));
+  const resolvedGate = resolveTaskGate(task);
 
   const item = {
     id: task.id,
@@ -1019,7 +1019,7 @@ if (isCli) {
         earlyStop: opts.earlyStop,
       };
       const attemptGate = registry.rotation
-        ? evaluateRegularGate(results, baseline, experimentConfig, registry.efficiencyPolicy, registry.rotation)
+        ? evaluateRegularGate(results, baseline, experimentConfig, registry.efficiencyPolicy, registry.rotation, selected.filter(t => t.baselinePending === true).map(t => t.id))
         : evaluateAttemptGate(results, baseline, experimentConfig, registry.efficiencyPolicy);
       const summary = {
         candidate: candidate.name,

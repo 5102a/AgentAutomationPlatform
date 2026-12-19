@@ -15,9 +15,9 @@ test('regular modes preserve the original suite, add mobile and never consume ho
   const legacy = await load('--regular','legacy');
   assert.deepEqual(legacy.tasks,original.tasks);
   const fixed = await load('--regular','fixed');
-  assert.deepEqual(fixed.tasks.slice(0,65),original.tasks);
+  assert.deepEqual(fixed.tasks.slice(0,66),original.tasks);
   const all = await load('--regular','all');
-  assert.equal(fixed.tasks.length,74);
+  assert.equal(fixed.tasks.length,75);
   const reserve=await read('regular-reserve.json');
   assert.equal(all.tasks.length,fixed.tasks.length+reserve.tasks.length);
   assert.deepEqual(fixed.rotation.mobile,all.rotation.mobile);
@@ -39,7 +39,7 @@ test('rolling selection is replayable, rotates every Monday UTC and preserves al
   for(let n=0;n<reserve.tasks.length;n++){
     const r=await load('--seed',String(n));
     assert.deepEqual(ids(r),ids(await load('--seed',String(n))));
-    assert.equal(r.tasks.length,74);
+    assert.equal(r.tasks.length,75);
     assert.equal(r.rotation.retired.length,reserve.windowSize);
     assert.equal(r.rotation.added.length,reserve.windowSize);
     assert.equal(r.rotation.mobile.length,9);
@@ -86,4 +86,36 @@ test('new tasks retain first-attempt requirements without diluting historical ti
   const groups=summarizeGroups([result('old',20),result('phone',30),result('fresh',100,false)],selection);
   assert.equal(groups.mobile.modelRequests,1);
   assert.deepEqual(groups.newWeb.failedIds,['fresh']);
+});
+
+test('declared pending baseline tasks remain pending while historical, empty, and unknown gaps fail closed', async () => {
+  const reg = await load('--regular', 'fixed');
+  const baseline = await read('baseline.json');
+  const policy = { minJitterAllowanceMs: 0, minEfficiencyRatio: 0.8 };
+  const result = (id, ms) => ({ id, ok: true, attempts: [{ ok: true, elapsedMs: ms, modelRequests: 1 }], endToEndMs: ms });
+  const rows = reg.tasks.map(task => result(task.id, baseline.tasks[task.id]?.bestElapsedMs ?? 1000));
+  const pendingIds = reg.tasks.filter(task => task.baselinePending === true).map(task => task.id);
+  const gate = (base, ...results) => evaluateRegularGate(results, base, {}, policy, reg.rotation, pendingIds);
+  assert.deepEqual(pendingIds, ['F66']);
+  const measured = gate(baseline, ...rows);
+  assert.equal(Object.hasOwn(baseline.tasks, 'F66'), false);
+  assert.equal(measured.passed, true);
+  assert.ok(measured.pendingBaseline.includes('F66'));
+  for (const id of ['M01', 'M02', 'M03', 'M04', 'M05', 'M06', 'M07', 'M08', 'M09']) {
+    assert.ok(measured.pendingBaseline.includes(id));
+  }
+  assert.equal(measured.baselineCompared, 65);
+  assert.ok(measured.historical.firstAttemptP95Ms > 0);
+  const missingF01 = { ...baseline, tasks: { ...baseline.tasks } };
+  delete missingF01.tasks.F01;
+  const f01Gap = gate(missingF01, ...rows);
+  assert.equal(f01Gap.passed, false);
+  assert.ok(f01Gap.reasons.includes('missing_baseline'));
+  assert.equal(f01Gap.pendingBaseline.includes('F01'), false);
+  const emptyGap = gate({ ...baseline, tasks: {} }, ...rows.filter(row => row.id !== 'F66'));
+  assert.equal(emptyGap.passed, false);
+  assert.ok(emptyGap.reasons.includes('missing_baseline'));
+  const unknown = gate(baseline, ...rows, result('unknown', 1000));
+  assert.equal(unknown.passed, false);
+  assert.ok(unknown.reasons.includes('missing_baseline'));
 });
