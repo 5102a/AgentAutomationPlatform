@@ -119,11 +119,29 @@ function rate(count, total) {
   return total > 0 ? round6(count / total) : 0;
 }
 
+function countFlag(attempts, key) {
+  return attempts.filter(attempt => attempt[key] === true).length;
+}
+
+function countUnion(attempts, status, flag) {
+  return attempts.filter(attempt => attempt.status === status || attempt[flag] === true).length;
+}
+
+/**
+ * 单场景汇总。`timeout`/`error` 是 status 层原始计数；`expected*` 是场景 6 设计上的预期项；
+ * `unexpected*` 是头条口径（非预期失败）；`raw*` 是含预期项的原始口径。三个口径同时输出，不隐藏任何一次失败。
+ */
 function summarizeBucket(scenarioId, bucket, title) {
   const total = bucket.length;
   const ok = countBy(bucket, 'ok');
   const timeout = countBy(bucket, 'timeout');
   const error = countBy(bucket, 'error');
+  const expectedTimeout = countFlag(bucket, 'expectedTimeout');
+  const expectedError = countFlag(bucket, 'expectedError');
+  const unexpectedTimeout = bucket.filter(attempt => attempt.status === 'timeout' && attempt.expectedTimeout !== true).length;
+  const unexpectedError = bucket.filter(attempt => attempt.status === 'error' && attempt.expectedError !== true).length;
+  const rawTimeoutCount = countUnion(bucket, 'timeout', 'expectedTimeout');
+  const rawErrorCount = countUnion(bucket, 'error', 'expectedError');
   return {
     scenarioId,
     title,
@@ -131,9 +149,17 @@ function summarizeBucket(scenarioId, bucket, title) {
     ok,
     timeout,
     error,
+    expectedTimeout,
+    expectedError,
+    unexpectedTimeout,
+    unexpectedError,
+    rawTimeoutCount,
+    rawErrorCount,
     successRate: rate(ok, total),
-    timeoutRate: rate(timeout, total),
-    errorRate: rate(error, total),
+    unexpectedTimeoutRate: rate(unexpectedTimeout, total),
+    unexpectedErrorRate: rate(unexpectedError, total),
+    rawTimeoutRate: rate(rawTimeoutCount, total),
+    rawErrorRate: rate(rawErrorCount, total),
     latencyMs: latencyStats(bucket.map(attempt => attempt.latencyMs)),
   };
 }
@@ -149,6 +175,21 @@ const SCENARIO_TITLES = Object.freeze({
 
 export const SCENARIO_IDS = Object.freeze(Object.keys(SCENARIO_TITLES));
 export const REQUIRED_TOTAL_ATTEMPTS = SCENARIO_IDS.length * REQUIRED_TRIALS_PER_SCENARIO;
+
+/**
+ * 场景 6 是设计上的预期故障路径：它的引擎级超时与缺失选择器错误属于被测能力本身，
+ * 按预期出现时记为「预期项」，不计入头条（非预期）超时/错误率，但原始计数与原始口径数值同时输出。
+ */
+export const EXPECTED_FAULT_SCENARIO_ID = 'timeout-error-path';
+
+/** Q3/年末 0.70x/0.50x 比较基准：剔除合成超时场景后的 5 场景 × 30 = 150 次。 */
+export const COMPARISON_BASELINE_SCENARIO_IDS = Object.freeze(
+  SCENARIO_IDS.filter(id => id !== EXPECTED_FAULT_SCENARIO_ID),
+);
+export const REQUIRED_COMPARISON_BASELINE_ATTEMPTS = COMPARISON_BASELINE_SCENARIO_IDS.length * REQUIRED_TRIALS_PER_SCENARIO;
+
+/** 每次超时/错误的原始文本保留上限（超出部分显式标注截断）。 */
+export const RAW_TEXT_LIMIT = 2000;
 
 /**
  * 汇总尝试记录。失败/超时/错误全部保留在分母中。
@@ -182,6 +223,26 @@ export function summarizeAttempts(attempts, { scenarioIds = SCENARIO_IDS } = {})
     if (typeof latencyMs !== 'number' || !Number.isFinite(latencyMs) || latencyMs < 0) {
       throw new BaselineValidationError('MALFORMED_ATTEMPT', `${where}.latencyMs must be a finite number >= 0.`);
     }
+    for (const flag of ['expectedTimeout', 'expectedError']) {
+      if (typeof attempt[flag] !== 'boolean') {
+        throw new BaselineValidationError('MALFORMED_ATTEMPT', `${where}.${flag} must be a boolean.`);
+      }
+      if (attempt[flag] === true && scenarioId !== EXPECTED_FAULT_SCENARIO_ID) {
+        throw new BaselineValidationError('UNEXPECTED_FAULT_FLAG', `${where}.${flag} may only be true on scenario ${EXPECTED_FAULT_SCENARIO_ID}.`);
+      }
+    }
+    for (const textKey of ['timeoutText', 'errorText']) {
+      const value = attempt[textKey];
+      if (value !== null && (typeof value !== 'string' || value.length === 0)) {
+        throw new BaselineValidationError('MALFORMED_ATTEMPT', `${where}.${textKey} must be null or a non-empty string.`);
+      }
+    }
+    if ((status === 'timeout' || attempt.expectedTimeout === true) && !attempt.timeoutText) {
+      throw new BaselineValidationError('RAW_TEXT_MISSING', `${where} observed a timeout but kept no timeoutText.`);
+    }
+    if ((status === 'error' || attempt.expectedError === true) && !attempt.errorText) {
+      throw new BaselineValidationError('RAW_TEXT_MISSING', `${where} observed an error but kept no errorText.`);
+    }
     const key = `${scenarioId}#${ordinal}`;
     if (seen.has(key)) {
       throw new BaselineValidationError('DUPLICATE_ATTEMPT', `${where} duplicates ${key}.`);
@@ -209,15 +270,38 @@ export function summarizeAttempts(attempts, { scenarioIds = SCENARIO_IDS } = {})
   const ok = countBy(attempts, 'ok');
   const timeout = countBy(attempts, 'timeout');
   const error = countBy(attempts, 'error');
+  const expectedTimeout = countFlag(attempts, 'expectedTimeout');
+  const expectedError = countFlag(attempts, 'expectedError');
+  const unexpectedTimeout = attempts.filter(attempt => attempt.status === 'timeout' && attempt.expectedTimeout !== true).length;
+  const unexpectedError = attempts.filter(attempt => attempt.status === 'error' && attempt.expectedError !== true).length;
+  const rawTimeoutCount = countUnion(attempts, 'timeout', 'expectedTimeout');
+  const rawErrorCount = countUnion(attempts, 'error', 'expectedError');
+  const comparisonScenarioIds = scenarioIds.filter(id => COMPARISON_BASELINE_SCENARIO_IDS.includes(id));
+  const comparisonAttempts = attempts.filter(attempt => comparisonScenarioIds.includes(attempt.scenarioId));
   return {
     totalAttempts: total,
     ok,
     timeout,
     error,
+    expectedTimeout,
+    expectedError,
+    unexpectedTimeout,
+    unexpectedError,
+    rawTimeoutCount,
+    rawErrorCount,
     successRate: rate(ok, total),
-    timeoutRate: rate(timeout, total),
-    errorRate: rate(error, total),
+    unexpectedTimeoutRate: rate(unexpectedTimeout, total),
+    unexpectedErrorRate: rate(unexpectedError, total),
+    rawTimeoutRate: rate(rawTimeoutCount, total),
+    rawErrorRate: rate(rawErrorCount, total),
     latencyMs: latencyStats(attempts.map(attempt => attempt.latencyMs)),
+    comparisonBaseline: {
+      scenarioIds: comparisonScenarioIds,
+      excludedScenarioIds: scenarioIds.filter(id => !COMPARISON_BASELINE_SCENARIO_IDS.includes(id)),
+      excludedReason: '场景 6 为合成 300ms 引擎超时，延迟由超时常数主导；剔除后用于 Q3/年末 0.70x/0.50x 比较基准',
+      attempts: comparisonAttempts.length,
+      latencyMs: latencyStats(comparisonAttempts.map(attempt => attempt.latencyMs)),
+    },
     perScenario,
   };
 }
@@ -226,6 +310,7 @@ export function summarizeAttempts(attempts, { scenarioIds = SCENARIO_IDS } = {})
 export function assertCompleteCoverage(summary, {
   requiredTrialsPerScenario = REQUIRED_TRIALS_PER_SCENARIO,
   requiredTotalAttempts = REQUIRED_TOTAL_ATTEMPTS,
+  requiredComparisonAttempts = REQUIRED_COMPARISON_BASELINE_ATTEMPTS,
   expectedScenarioIds = SCENARIO_IDS,
 } = {}) {
   if (!summary || typeof summary !== 'object' || !Array.isArray(summary.perScenario)) {
@@ -245,6 +330,15 @@ export function assertCompleteCoverage(summary, {
     if (entry.ok + entry.timeout + entry.error !== entry.attempts) {
       throw new BaselineValidationError('COUNT_MISMATCH', `scenario ${entry.scenarioId} status counts do not add up to its denominator.`);
     }
+    if (entry.rawTimeoutCount !== entry.unexpectedTimeout + entry.expectedTimeout) {
+      throw new BaselineValidationError('COUNT_MISMATCH', `scenario ${entry.scenarioId} raw timeout count must equal unexpected + expected.`);
+    }
+    if (entry.rawErrorCount !== entry.unexpectedError + entry.expectedError) {
+      throw new BaselineValidationError('COUNT_MISMATCH', `scenario ${entry.scenarioId} raw error count must equal unexpected + expected.`);
+    }
+    if (entry.rawTimeoutCount > entry.attempts || entry.rawErrorCount > entry.attempts) {
+      throw new BaselineValidationError('COUNT_MISMATCH', `scenario ${entry.scenarioId} raw counts must never exceed its denominator.`);
+    }
   }
   if (summary.totalAttempts !== summary.perScenario.reduce((total, entry) => total + entry.attempts, 0)) {
     throw new BaselineValidationError('COUNT_MISMATCH', 'totalAttempts does not equal the sum of per-scenario denominators.');
@@ -254,6 +348,37 @@ export function assertCompleteCoverage(summary, {
   }
   if (summary.latencyMs?.sampleCount !== summary.totalAttempts) {
     throw new BaselineValidationError('COUNT_MISMATCH', 'latency sample count must equal the total denominator (failures included).');
+  }
+  if (summary.rawTimeoutCount !== summary.unexpectedTimeout + summary.expectedTimeout) {
+    throw new BaselineValidationError('COUNT_MISMATCH', 'raw timeout count must equal unexpected + expected.');
+  }
+  if (summary.rawErrorCount !== summary.unexpectedError + summary.expectedError) {
+    throw new BaselineValidationError('COUNT_MISMATCH', 'raw error count must equal unexpected + expected.');
+  }
+  const baseline = summary.comparisonBaseline;
+  if (!baseline || typeof baseline !== 'object' || !Array.isArray(baseline.scenarioIds)) {
+    throw new BaselineValidationError('SUMMARY_INVALID', 'summary.comparisonBaseline must carry a scenarioIds array.');
+  }
+  if (stableStringify(baseline.scenarioIds) !== stableStringify([...COMPARISON_BASELINE_SCENARIO_IDS])) {
+    throw new BaselineValidationError('SCENARIO_SET_MISMATCH', `comparisonBaseline must cover exactly ${COMPARISON_BASELINE_SCENARIO_IDS.join(', ')}.`);
+  }
+  if (stableStringify(baseline.excludedScenarioIds) !== stableStringify([EXPECTED_FAULT_SCENARIO_ID])) {
+    throw new BaselineValidationError('SCENARIO_SET_MISMATCH', `comparisonBaseline must exclude exactly ${EXPECTED_FAULT_SCENARIO_ID}.`);
+  }
+  if (!Number.isInteger(baseline.attempts) || baseline.attempts <= 0) {
+    throw new BaselineValidationError('EMPTY_DENOMINATOR', 'comparisonBaseline denominator can never be zero.');
+  }
+  if (baseline.attempts < requiredComparisonAttempts) {
+    throw new BaselineValidationError('INSUFFICIENT_DENOMINATOR', `comparison baseline has ${baseline.attempts} attempts, fewer than the required ${requiredComparisonAttempts}.`);
+  }
+  if (baseline.latencyMs?.sampleCount !== baseline.attempts) {
+    throw new BaselineValidationError('COUNT_MISMATCH', 'comparison baseline latency samples must equal its denominator.');
+  }
+  const includedAttempts = summary.perScenario
+    .filter(entry => COMPARISON_BASELINE_SCENARIO_IDS.includes(entry.scenarioId))
+    .reduce((total, entry) => total + entry.attempts, 0);
+  if (baseline.attempts !== includedAttempts) {
+    throw new BaselineValidationError('COUNT_MISMATCH', 'comparison baseline denominator must equal the sum of its included scenarios.');
   }
   return summary;
 }
@@ -532,6 +657,11 @@ export function buildBaselineReport({
       percentileMethod: 'nearest-rank（与 mcp/browser_task/benchmarks/run.mjs 一致）',
       attemptDeadlineMs: ATTEMPT_DEADLINE_MS,
       statuses: [...STATUSES],
+      expectedFaultScenarioId: EXPECTED_FAULT_SCENARIO_ID,
+      headlineRates: 'unexpectedTimeoutRate / unexpectedErrorRate 仅统计非预期失败（场景 6 设计上的预期超时/错误不计入）',
+      rawRates: 'rawTimeoutCount / rawErrorCount / rawTimeoutRate / rawErrorRate 为含预期项的原始口径，与头条口径同时输出',
+      rawTextRetention: `每次超时/错误都保留原文（timeoutText / errorText，上限 ${RAW_TEXT_LIMIT} 字符，超出显式标注截断）`,
+      comparisonBaseline: 'summary.comparisonBaseline：剔除合成超时场景后的 5 场景 × 30 = 150 次，是 Q3/年末 0.70x/0.50x 的唯一比较基准',
     },
     environment,
     coverage: {
@@ -677,9 +807,27 @@ function describeError(error) {
   return String(error?.message ?? error ?? 'unknown error').slice(0, 400);
 }
 
+function rawErrorText(error) {
+  return String(error?.message ?? error ?? 'unknown error');
+}
+
+/** 保留超时/错误原始文本；超长时显式标注截断，不静默丢弃。 */
+export function clipText(value, limit = RAW_TEXT_LIMIT) {
+  const text = String(value ?? '');
+  return text.length > limit ? `${text.slice(0, limit)}…[truncated]` : text;
+}
+
+/**
+ * 超时分类：只认显式超时码/超时语义消息。
+ * CDP 的裸 `Internal error` 协议错误**不**再按消息归为超时——只有在本次请求显式带了引擎级
+ * `timeout` 参数（`engineTimeoutRequested`）时，它才是 V8 强中断超时在协议层的表现。
+ */
 export function isTimeoutError(error) {
-  if (error?.code === 'CDP_TIMEOUT' || error?.code === 'ATTEMPT_DEADLINE' || error?.probeTimeout === true) return true;
-  return /timed?\s*out|timeout|deadline|internal error/i.test(describeError(error));
+  if (error?.code === 'CDP_TIMEOUT' || error?.code === 'ATTEMPT_DEADLINE' || error?.code === 'PROBE_TIMEOUT') return true;
+  if (error?.probeTimeout === true) return true;
+  const message = describeError(error);
+  if (error?.engineTimeoutRequested === true && /internal error/i.test(message)) return true;
+  return /timed?\s*out|timeout|deadline/i.test(message);
 }
 
 async function withDeadline(promise, ms, code) {
@@ -768,7 +916,10 @@ function createCdpClient(webSocketUrl, { guardMs = 15_000 } = {}) {
     pending.delete(message.id);
     clearTimeout(entry.timer);
     if (message.error) {
-      entry.reject(Object.assign(new Error(String(message.error.message ?? 'CDP protocol error')), { code: 'CDP_PROTOCOL_ERROR' }));
+      entry.reject(Object.assign(new Error(String(message.error.message ?? 'CDP protocol error')), {
+        code: 'CDP_PROTOCOL_ERROR',
+        engineTimeoutRequested: Number.isFinite(entry.params?.timeout),
+      }));
     } else {
       entry.resolve(message.result);
     }
@@ -791,7 +942,7 @@ function createCdpClient(webSocketUrl, { guardMs = 15_000 } = {}) {
         pending.delete(id);
         reject(Object.assign(new Error(`CDP_TIMEOUT: ${method} exceeded ${timeoutMs}ms`), { code: 'CDP_TIMEOUT' }));
       }, timeoutMs);
-      pending.set(id, { resolve, reject, timer });
+      pending.set(id, { resolve, reject, timer, params });
       socket.send(JSON.stringify({ id, method, params }));
     });
   };
@@ -1056,7 +1207,6 @@ function buildScenarioRunners({ mapModule, healModule }) {
     },
     'timeout-error-path': async ctx => {
       let timeoutObserved = false;
-      let timeoutDetail = null;
       try {
         await ctx.probe(PROBE_CODES.busyLoop, { timeoutMs: 300 });
       } catch (error) {
@@ -1064,13 +1214,13 @@ function buildScenarioRunners({ mapModule, healModule }) {
           throw Object.assign(new Error(`超时路径未表现为超时：${describeError(error)}`), { code: 'SCENARIO_ASSERTION_FAILED' });
         }
         timeoutObserved = true;
-        timeoutDetail = describeError(error);
+        ctx.signals.expectedTimeout = true;
+        ctx.signals.timeoutText = clipText(rawErrorText(error));
       }
       if (!timeoutObserved) {
         throw Object.assign(new Error('超时路径未触发引擎级超时'), { code: 'SCENARIO_ASSERTION_FAILED' });
       }
       let errorObserved = false;
-      let errorDetail = null;
       try {
         await ctx.probe(PROBE_CODES.missingSelector, { timeoutMs: 3_000 });
       } catch (error) {
@@ -1078,12 +1228,13 @@ function buildScenarioRunners({ mapModule, healModule }) {
           throw Object.assign(new Error(`错误路径返回了非预期错误：${describeError(error)}`), { code: 'SCENARIO_ASSERTION_FAILED' });
         }
         errorObserved = true;
-        errorDetail = describeError(error);
+        ctx.signals.expectedError = true;
+        ctx.signals.errorText = clipText(rawErrorText(error));
       }
       if (!errorObserved) {
         throw Object.assign(new Error('错误路径未抛出缺失选择器错误'), { code: 'SCENARIO_ASSERTION_FAILED' });
       }
-      return { timeoutObserved, timeoutDetail, errorObserved, errorDetail };
+      return { timeoutObserved, errorObserved };
     },
   };
 }
@@ -1114,15 +1265,21 @@ function compactDetail(scenarioId, payload) {
 
 async function runScenarioAttempts({ pageClient, pageAdapter, fixtureUrl, probeModule, runners, trials }) {
   const attempts = [];
+  const signals = { expectedTimeout: false, expectedError: false, timeoutText: null, errorText: null };
   const ctx = {
     cdp: pageClient,
     page: pageAdapter,
     probe: (code, options) => probeModule.executeReadOnlyProbe(pageAdapter, code, options),
+    signals,
   };
   for (const scenarioId of SCENARIO_IDS) {
     const runner = runners[scenarioId];
     const validate = SCENARIO_VALIDATORS[scenarioId];
     for (let ordinal = 1; ordinal <= trials; ordinal += 1) {
+      signals.expectedTimeout = false;
+      signals.expectedError = false;
+      signals.timeoutText = null;
+      signals.errorText = null;
       const record = {
         scenarioId,
         attempt: ordinal,
@@ -1132,6 +1289,10 @@ async function runScenarioAttempts({ pageClient, pageAdapter, fixtureUrl, probeM
         latencyMs: 0,
         errorCode: null,
         errorMessage: null,
+        expectedTimeout: false,
+        expectedError: false,
+        timeoutText: null,
+        errorText: null,
         detail: null,
       };
       const wallStart = performance.now();
@@ -1156,7 +1317,17 @@ async function runScenarioAttempts({ pageClient, pageAdapter, fixtureUrl, probeM
         record.errorCode = error?.code ?? 'UNKNOWN_ERROR';
         record.errorMessage = describeError(error);
         record.detail = null;
+        const rawText = clipText(rawErrorText(error));
+        if (record.status === 'timeout') {
+          if (!signals.timeoutText) signals.timeoutText = rawText;
+        } else if (!signals.errorText) {
+          signals.errorText = rawText;
+        }
       }
+      record.expectedTimeout = signals.expectedTimeout;
+      record.expectedError = signals.expectedError;
+      record.timeoutText = signals.timeoutText;
+      record.errorText = signals.errorText;
       attempts.push(record);
     }
   }
@@ -1270,17 +1441,21 @@ async function runBaseline({ command }) {
 }
 
 function formatSummary(report) {
+  const baseline = report.summary.comparisonBaseline;
   const lines = [
     `schema: ${report.schema}`,
     `git: ${report.environment.gitCommit} (dirty=${report.environment.gitDirty})`,
     `chrome: ${report.environment.chromeProduct} | node: ${report.environment.node} | ${report.environment.platform}/${report.environment.arch}`,
     `denominator: ${report.summary.totalAttempts}（${report.coverage.browser.scenarios} 场景 × ${report.coverage.browser.trialsPerScenario}）`,
-    `success/timeout/error: ${report.summary.successRate} / ${report.summary.timeoutRate} / ${report.summary.errorRate}`,
-    `latency ms p50/p95/max: ${report.summary.latencyMs.p50} / ${report.summary.latencyMs.p95} / ${report.summary.latencyMs.max}`,
+    `success/unexpected-timeout/unexpected-error: ${report.summary.successRate} / ${report.summary.unexpectedTimeoutRate} / ${report.summary.unexpectedErrorRate}`,
+    `raw timeout/error（含场景 6 预期项）: ${report.summary.rawTimeoutCount} / ${report.summary.rawErrorCount}（${report.summary.rawTimeoutRate} / ${report.summary.rawErrorRate}）`,
+    `latency ms p50/p95/max（全 ${report.summary.totalAttempts} 次）: ${report.summary.latencyMs.p50} / ${report.summary.latencyMs.p95} / ${report.summary.latencyMs.max}`,
+    `comparison baseline ms p50/p95/max（${baseline.attempts} 次，剔除 ${baseline.excludedScenarioIds.join(',')}）: ${baseline.latencyMs.p50} / ${baseline.latencyMs.p95} / ${baseline.latencyMs.max}`,
   ];
   for (const entry of report.summary.perScenario) {
     lines.push(
       `- ${entry.scenarioId}: n=${entry.attempts} ok=${entry.ok} timeout=${entry.timeout} error=${entry.error} `
+      + `expectedTimeout=${entry.expectedTimeout} expectedError=${entry.expectedError} `
       + `p50=${entry.latencyMs.p50} p95=${entry.latencyMs.p95} max=${entry.latencyMs.max}`,
     );
   }
@@ -1293,13 +1468,31 @@ function formatSummary(report) {
  * 自检（纯函数，不启动浏览器）
  * ------------------------------------------------------------------ */
 
-function syntheticAttempts({ trials = REQUIRED_TRIALS_PER_SCENARIO, failing = 0, timingOut = 0 } = {}) {
+function syntheticAttempts({ trials = REQUIRED_TRIALS_PER_SCENARIO, failing = 0, timingOut = 0, expectedFaults = true } = {}) {
   const attempts = [];
   for (const scenarioId of SCENARIO_IDS) {
     for (let ordinal = 1; ordinal <= trials; ordinal += 1) {
       const index = attempts.length;
       const status = index < failing ? 'error' : (index < failing + timingOut ? 'timeout' : 'ok');
-      attempts.push({ scenarioId, attempt: ordinal, status, latencyMs: round2(10 + index) });
+      const record = {
+        scenarioId,
+        attempt: ordinal,
+        status,
+        latencyMs: round2(10 + index),
+        expectedTimeout: false,
+        expectedError: false,
+        timeoutText: null,
+        errorText: null,
+      };
+      if (status === 'timeout') record.timeoutText = `synthetic timeout #${index}`;
+      if (status === 'error') record.errorText = `synthetic error #${index}`;
+      if (expectedFaults && scenarioId === EXPECTED_FAULT_SCENARIO_ID && status === 'ok') {
+        record.expectedTimeout = true;
+        record.timeoutText = 'Internal error';
+        record.expectedError = true;
+        record.errorText = 'PROBE_SELECTOR_MISSING: #missing-control';
+      }
+      attempts.push(record);
     }
   }
   return attempts;
@@ -1336,22 +1529,91 @@ export function runSelfTest() {
     if (summary.timeout !== 2 || summary.error !== 3) throw new Error('failure counts mismatch');
     if (summary.successRate !== round6((REQUIRED_TOTAL_ATTEMPTS - 5) / REQUIRED_TOTAL_ATTEMPTS)) throw new Error('success rate mismatch');
     if (summary.latencyMs.sampleCount !== REQUIRED_TOTAL_ATTEMPTS) throw new Error('latency samples must include failures');
+    if (summary.expectedTimeout !== REQUIRED_TRIALS_PER_SCENARIO) throw new Error('expected timeout count mismatch');
+    if (summary.expectedError !== REQUIRED_TRIALS_PER_SCENARIO) throw new Error('expected error count mismatch');
+    if (summary.unexpectedTimeout !== 2 || summary.unexpectedError !== 3) throw new Error('unexpected counts must equal status failures');
+    if (summary.rawTimeoutCount !== 2 + REQUIRED_TRIALS_PER_SCENARIO) throw new Error('raw timeout count mismatch');
+    if (summary.rawErrorCount !== 3 + REQUIRED_TRIALS_PER_SCENARIO) throw new Error('raw error count mismatch');
+    if (summary.unexpectedTimeoutRate !== round6(2 / REQUIRED_TOTAL_ATTEMPTS)) throw new Error('headline timeout rate mismatch');
+    if (summary.rawTimeoutRate !== round6((2 + REQUIRED_TRIALS_PER_SCENARIO) / REQUIRED_TOTAL_ATTEMPTS)) throw new Error('raw timeout rate mismatch');
+    const faultEntry = summary.perScenario.find(entry => entry.scenarioId === EXPECTED_FAULT_SCENARIO_ID);
+    if (faultEntry.unexpectedTimeout !== 0 || faultEntry.unexpectedError !== 0) throw new Error('expected faults must not count as unexpected');
+    if (faultEntry.rawTimeoutCount !== REQUIRED_TRIALS_PER_SCENARIO) throw new Error('fault scenario raw count mismatch');
+  });
+
+  check('comparison baseline excludes the synthetic timeout scenario', () => {
+    const summary = summarizeAttempts(syntheticAttempts());
+    const baseline = summary.comparisonBaseline;
+    if (baseline.attempts !== REQUIRED_COMPARISON_BASELINE_ATTEMPTS) throw new Error('comparison denominator mismatch');
+    if (baseline.scenarioIds.includes(EXPECTED_FAULT_SCENARIO_ID)) throw new Error('comparison baseline must exclude the fault scenario');
+    if (stableStringify(baseline.excludedScenarioIds) !== stableStringify([EXPECTED_FAULT_SCENARIO_ID])) throw new Error('comparison baseline must exclude exactly the fault scenario');
+    if (baseline.latencyMs.sampleCount !== REQUIRED_COMPARISON_BASELINE_ATTEMPTS) throw new Error('comparison latency samples mismatch');
+    if (summary.latencyMs.sampleCount !== REQUIRED_TOTAL_ATTEMPTS) throw new Error('global latency must keep every sample');
+    const missing = JSON.parse(JSON.stringify(summary));
+    delete missing.comparisonBaseline;
+    throws(() => assertCompleteCoverage(missing), 'SUMMARY_INVALID');
+    const wrongSet = JSON.parse(JSON.stringify(summary));
+    wrongSet.comparisonBaseline.scenarioIds = [...SCENARIO_IDS];
+    throws(() => assertCompleteCoverage(wrongSet), 'SCENARIO_SET_MISMATCH');
+    const shrunkSamples = JSON.parse(JSON.stringify(summary));
+    shrunkSamples.comparisonBaseline.latencyMs.sampleCount = 149;
+    throws(() => assertCompleteCoverage(shrunkSamples), 'COUNT_MISMATCH');
+    const brokenIdentity = JSON.parse(JSON.stringify(summary));
+    brokenIdentity.rawTimeoutCount = brokenIdentity.unexpectedTimeout + brokenIdentity.expectedTimeout + 1;
+    throws(() => assertCompleteCoverage(brokenIdentity), 'COUNT_MISMATCH');
+  });
+
+  check('timeout classification is context aware', () => {
+    if (!isTimeoutError(Object.assign(new Error('Internal error'), { code: 'CDP_PROTOCOL_ERROR', engineTimeoutRequested: true }))) {
+      throw new Error('engine-level timeout must classify as timeout');
+    }
+    if (isTimeoutError(Object.assign(new Error('Internal error'), { code: 'CDP_PROTOCOL_ERROR' }))) {
+      throw new Error('bare Internal error must not classify as timeout');
+    }
+    if (!isTimeoutError(Object.assign(new Error('CDP_TIMEOUT: Runtime.evaluate exceeded 15000ms'), { code: 'CDP_TIMEOUT' }))) {
+      throw new Error('CDP_TIMEOUT must classify as timeout');
+    }
+    if (!isTimeoutError(Object.assign(new Error('ATTEMPT_DEADLINE: exceeded 30000ms'), { code: 'ATTEMPT_DEADLINE' }))) {
+      throw new Error('ATTEMPT_DEADLINE must classify as timeout');
+    }
+    if (isTimeoutError(new Error('Cannot find context with specified id'))) {
+      throw new Error('generic protocol error must not classify as timeout');
+    }
+    if (!clipText('x'.repeat(RAW_TEXT_LIMIT + 10)).endsWith('[truncated]')) {
+      throw new Error('clipText must mark truncation');
+    }
   });
 
   check('empty and malformed input fails closed', () => {
+    const base = { expectedTimeout: false, expectedError: false, timeoutText: null, errorText: null };
     throws(() => summarizeAttempts([]), 'EMPTY_DENOMINATOR');
     throws(() => summarizeAttempts(null), 'EMPTY_DENOMINATOR');
     throws(() => percentile([], 50), 'EMPTY_DENOMINATOR');
-    throws(() => summarizeAttempts([{ scenarioId: 'ax-tree-structure', attempt: 1, status: 'weird', latencyMs: 5 }]), 'MALFORMED_ATTEMPT');
-    throws(() => summarizeAttempts([{ scenarioId: 'ax-tree-structure', attempt: 1, status: 'ok', latencyMs: Number.NaN }]), 'MALFORMED_ATTEMPT');
+    throws(() => summarizeAttempts([{ ...base, scenarioId: 'ax-tree-structure', attempt: 1, status: 'weird', latencyMs: 5 }]), 'MALFORMED_ATTEMPT');
+    throws(() => summarizeAttempts([{ ...base, scenarioId: 'ax-tree-structure', attempt: 1, status: 'ok', latencyMs: Number.NaN }]), 'MALFORMED_ATTEMPT');
     throws(() => summarizeAttempts([{ scenarioId: 'nope', attempt: 1, status: 'ok', latencyMs: 5 }]), 'UNKNOWN_SCENARIO');
     throws(() => summarizeAttempts([
-      { scenarioId: 'ax-tree-structure', attempt: 1, status: 'ok', latencyMs: 5 },
-      { scenarioId: 'ax-tree-structure', attempt: 1, status: 'ok', latencyMs: 6 },
+      { ...base, scenarioId: 'ax-tree-structure', attempt: 1, status: 'ok', latencyMs: 5 },
+      { ...base, scenarioId: 'ax-tree-structure', attempt: 1, status: 'ok', latencyMs: 6 },
     ]), 'DUPLICATE_ATTEMPT');
     throws(() => summarizeAttempts([
-      { scenarioId: 'ax-tree-structure', attempt: 2, status: 'ok', latencyMs: 5 },
+      { ...base, scenarioId: 'ax-tree-structure', attempt: 2, status: 'ok', latencyMs: 5 },
     ]), 'MISSING_ATTEMPT');
+    throws(() => summarizeAttempts([
+      { ...base, scenarioId: 'ax-tree-structure', attempt: 1, status: 'ok', latencyMs: 5, expectedTimeout: 'yes' },
+    ]), 'MALFORMED_ATTEMPT');
+    throws(() => summarizeAttempts([
+      { ...base, scenarioId: 'ax-tree-structure', attempt: 1, status: 'ok', latencyMs: 5, expectedError: true, errorText: 'x' },
+    ]), 'UNEXPECTED_FAULT_FLAG');
+    throws(() => summarizeAttempts([
+      { ...base, scenarioId: EXPECTED_FAULT_SCENARIO_ID, attempt: 1, status: 'ok', latencyMs: 5, expectedTimeout: true },
+    ]), 'RAW_TEXT_MISSING');
+    throws(() => summarizeAttempts([
+      { ...base, scenarioId: 'ax-tree-structure', attempt: 1, status: 'timeout', latencyMs: 5 },
+    ]), 'RAW_TEXT_MISSING');
+    throws(() => summarizeAttempts([
+      { ...base, scenarioId: 'ax-tree-structure', attempt: 1, status: 'error', latencyMs: 5 },
+    ]), 'RAW_TEXT_MISSING');
   });
 
   check('insufficient denominator fails closed', () => {
@@ -1377,8 +1639,11 @@ export function runSelfTest() {
     });
     validateBaselineReport(report);
     const tampered = JSON.parse(JSON.stringify(report));
-    tampered.summary.timeoutRate = 0;
+    tampered.summary.unexpectedTimeoutRate = 0;
     throws(() => validateBaselineReport(tampered), 'SUMMARY_MISMATCH');
+    const tamperedRaw = JSON.parse(JSON.stringify(report));
+    tamperedRaw.summary.rawErrorCount = 0;
+    throws(() => validateBaselineReport(tamperedRaw), 'SUMMARY_MISMATCH');
     const shrunk = JSON.parse(JSON.stringify(report));
     shrunk.attempts = shrunk.attempts.slice(0, 179);
     throws(() => validateBaselineReport(shrunk), 'INSUFFICIENT_DENOMINATOR');

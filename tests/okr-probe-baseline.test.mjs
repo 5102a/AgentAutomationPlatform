@@ -6,9 +6,13 @@ import test from 'node:test';
 import {
   ATTEMPT_DEADLINE_MS,
   BaselineValidationError,
+  COMPARISON_BASELINE_SCENARIO_IDS,
   DESKTOP_AX_BLOCKED,
+  EXPECTED_FAULT_SCENARIO_ID,
   FIXTURE_METRICS,
   PROBE_CODES,
+  RAW_TEXT_LIMIT,
+  REQUIRED_COMPARISON_BASELINE_ATTEMPTS,
   REQUIRED_TOTAL_ATTEMPTS,
   REQUIRED_TRIALS_PER_SCENARIO,
   SCENARIO_IDS,
@@ -17,10 +21,12 @@ import {
   assertCompleteCoverage,
   buildBaselineReport,
   buildFixtureFiles,
+  clipText,
   fixtureHash,
   isTimeoutError,
   parseCliArgs,
   percentile,
+  round6,
   runSelfTest,
   scenarioSetHash,
   stableStringify,
@@ -53,17 +59,42 @@ function syntheticCleanup(overrides = {}) {
   return { browserClosed: true, childExited: true, profileRemoved: true, residualProcesses: 0, ...overrides };
 }
 
-function syntheticAttempts({ trials = REQUIRED_TRIALS_PER_SCENARIO, failing = 0, timingOut = 0 } = {}) {
+function syntheticAttempts({ trials = REQUIRED_TRIALS_PER_SCENARIO, failing = 0, timingOut = 0, expectedFaults = true } = {}) {
   const attempts = [];
   for (const scenarioId of SCENARIO_IDS) {
     for (let ordinal = 1; ordinal <= trials; ordinal += 1) {
       const index = attempts.length;
       const status = index < failing ? 'error' : (index < failing + timingOut ? 'timeout' : 'ok');
-      attempts.push({ scenarioId, attempt: ordinal, status, latencyMs: 10 + index });
+      const record = {
+        scenarioId,
+        attempt: ordinal,
+        status,
+        latencyMs: 10 + index,
+        expectedTimeout: false,
+        expectedError: false,
+        timeoutText: null,
+        errorText: null,
+      };
+      if (status === 'timeout') record.timeoutText = `synthetic timeout #${index}`;
+      if (status === 'error') record.errorText = `synthetic error #${index}`;
+      if (expectedFaults && scenarioId === EXPECTED_FAULT_SCENARIO_ID && status === 'ok') {
+        record.expectedTimeout = true;
+        record.timeoutText = 'Internal error';
+        record.expectedError = true;
+        record.errorText = 'PROBE_SELECTOR_MISSING: #missing-control';
+      }
+      attempts.push(record);
     }
   }
   return attempts;
 }
+
+const BASE_ATTEMPT = Object.freeze({
+  expectedTimeout: false,
+  expectedError: false,
+  timeoutText: null,
+  errorText: null,
+});
 
 function expectCode(fn, code) {
   assert.throws(fn, error => error instanceof BaselineValidationError && error.code === code);
@@ -88,30 +119,101 @@ test('失败、超时与错误全部留在分母里', () => {
   assert.equal(summary.timeout, 3);
   assert.equal(summary.error, 7);
   assert.equal(summary.latencyMs.sampleCount, REQUIRED_TOTAL_ATTEMPTS);
-  assert.equal(summary.successRate + summary.timeoutRate + summary.errorRate > 0.999, true);
   assert.equal(summary.perScenario.length, SCENARIO_IDS.length);
   for (const entry of summary.perScenario) {
     assert.equal(entry.ok + entry.timeout + entry.error, entry.attempts);
   }
 });
 
+test('预期故障不稀释头条口径，但原始口径同时可见', () => {
+  const summary = summarizeAttempts(syntheticAttempts({ failing: 7, timingOut: 3 }));
+  assert.equal(summary.expectedTimeout, REQUIRED_TRIALS_PER_SCENARIO);
+  assert.equal(summary.expectedError, REQUIRED_TRIALS_PER_SCENARIO);
+  assert.equal(summary.unexpectedTimeout, 3);
+  assert.equal(summary.unexpectedError, 7);
+  assert.equal(summary.rawTimeoutCount, 3 + REQUIRED_TRIALS_PER_SCENARIO);
+  assert.equal(summary.rawErrorCount, 7 + REQUIRED_TRIALS_PER_SCENARIO);
+  assert.equal(summary.unexpectedTimeoutRate, round6(3 / REQUIRED_TOTAL_ATTEMPTS));
+  assert.equal(summary.unexpectedErrorRate, round6(7 / REQUIRED_TOTAL_ATTEMPTS));
+  assert.equal(summary.rawTimeoutRate, round6((3 + REQUIRED_TRIALS_PER_SCENARIO) / REQUIRED_TOTAL_ATTEMPTS));
+  assert.equal(summary.rawErrorRate, round6((7 + REQUIRED_TRIALS_PER_SCENARIO) / REQUIRED_TOTAL_ATTEMPTS));
+  assert.equal(summary.rawTimeoutCount, summary.unexpectedTimeout + summary.expectedTimeout);
+  assert.equal(summary.rawErrorCount, summary.unexpectedError + summary.expectedError);
+  const faultEntry = summary.perScenario.find(entry => entry.scenarioId === EXPECTED_FAULT_SCENARIO_ID);
+  assert.equal(faultEntry.ok, REQUIRED_TRIALS_PER_SCENARIO);
+  assert.equal(faultEntry.unexpectedTimeout, 0);
+  assert.equal(faultEntry.unexpectedError, 0);
+  assert.equal(faultEntry.rawTimeoutCount, REQUIRED_TRIALS_PER_SCENARIO);
+  assert.equal(faultEntry.rawErrorCount, REQUIRED_TRIALS_PER_SCENARIO);
+});
+
+test('比较基准剔除合成超时场景并单独出分位数', () => {
+  const summary = summarizeAttempts(syntheticAttempts());
+  const baseline = summary.comparisonBaseline;
+  assert.equal(baseline.attempts, REQUIRED_COMPARISON_BASELINE_ATTEMPTS);
+  assert.equal(baseline.attempts, 150);
+  assert.deepEqual(baseline.scenarioIds, [...COMPARISON_BASELINE_SCENARIO_IDS]);
+  assert.equal(baseline.scenarioIds.includes(EXPECTED_FAULT_SCENARIO_ID), false);
+  assert.deepEqual(baseline.excludedScenarioIds, [EXPECTED_FAULT_SCENARIO_ID]);
+  assert.equal(baseline.latencyMs.sampleCount, REQUIRED_COMPARISON_BASELINE_ATTEMPTS);
+  assert.equal(summary.latencyMs.sampleCount, REQUIRED_TOTAL_ATTEMPTS);
+  assertCompleteCoverage(summary);
+
+  const missing = JSON.parse(JSON.stringify(summary));
+  delete missing.comparisonBaseline;
+  expectCode(() => assertCompleteCoverage(missing), 'SUMMARY_INVALID');
+
+  const wrongSet = JSON.parse(JSON.stringify(summary));
+  wrongSet.comparisonBaseline.scenarioIds = [...SCENARIO_IDS];
+  expectCode(() => assertCompleteCoverage(wrongSet), 'SCENARIO_SET_MISMATCH');
+
+  const shortSamples = JSON.parse(JSON.stringify(summary));
+  shortSamples.comparisonBaseline.latencyMs.sampleCount = 149;
+  expectCode(() => assertCompleteCoverage(shortSamples), 'COUNT_MISMATCH');
+
+  const brokenIdentity = JSON.parse(JSON.stringify(summary));
+  brokenIdentity.rawTimeoutCount += 1;
+  expectCode(() => assertCompleteCoverage(brokenIdentity), 'COUNT_MISMATCH');
+});
+
 test('畸形与空输入一律 fail closed', () => {
   expectCode(() => summarizeAttempts([]), 'EMPTY_DENOMINATOR');
   expectCode(() => summarizeAttempts(undefined), 'EMPTY_DENOMINATOR');
   expectCode(() => summarizeAttempts([null]), 'MALFORMED_ATTEMPT');
-  expectCode(() => summarizeAttempts([{ scenarioId: 'ax-tree-structure', attempt: 1, status: 'done', latencyMs: 5 }]), 'MALFORMED_ATTEMPT');
-  expectCode(() => summarizeAttempts([{ scenarioId: 'ax-tree-structure', attempt: 0, status: 'ok', latencyMs: 5 }]), 'MALFORMED_ATTEMPT');
-  expectCode(() => summarizeAttempts([{ scenarioId: 'ax-tree-structure', attempt: 1, status: 'ok', latencyMs: -1 }]), 'MALFORMED_ATTEMPT');
-  expectCode(() => summarizeAttempts([{ scenarioId: 'ax-tree-structure', attempt: 1, status: 'ok', latencyMs: Number.POSITIVE_INFINITY }]), 'MALFORMED_ATTEMPT');
+  expectCode(() => summarizeAttempts([{ ...BASE_ATTEMPT, scenarioId: 'ax-tree-structure', attempt: 1, status: 'done', latencyMs: 5 }]), 'MALFORMED_ATTEMPT');
+  expectCode(() => summarizeAttempts([{ ...BASE_ATTEMPT, scenarioId: 'ax-tree-structure', attempt: 0, status: 'ok', latencyMs: 5 }]), 'MALFORMED_ATTEMPT');
+  expectCode(() => summarizeAttempts([{ ...BASE_ATTEMPT, scenarioId: 'ax-tree-structure', attempt: 1, status: 'ok', latencyMs: -1 }]), 'MALFORMED_ATTEMPT');
+  expectCode(() => summarizeAttempts([{ ...BASE_ATTEMPT, scenarioId: 'ax-tree-structure', attempt: 1, status: 'ok', latencyMs: Number.POSITIVE_INFINITY }]), 'MALFORMED_ATTEMPT');
   expectCode(() => summarizeAttempts([{ scenarioId: 'unknown-scenario', attempt: 1, status: 'ok', latencyMs: 5 }]), 'UNKNOWN_SCENARIO');
   expectCode(() => summarizeAttempts([
-    { scenarioId: 'ax-tree-structure', attempt: 1, status: 'ok', latencyMs: 5 },
-    { scenarioId: 'ax-tree-structure', attempt: 1, status: 'error', latencyMs: 6 },
+    { ...BASE_ATTEMPT, scenarioId: 'ax-tree-structure', attempt: 1, status: 'ok', latencyMs: 5 },
+    { ...BASE_ATTEMPT, scenarioId: 'ax-tree-structure', attempt: 1, status: 'error', latencyMs: 6, errorText: 'boom' },
   ]), 'DUPLICATE_ATTEMPT');
   expectCode(() => summarizeAttempts([
-    { scenarioId: 'ax-tree-structure', attempt: 1, status: 'ok', latencyMs: 5 },
-    { scenarioId: 'ax-tree-structure', attempt: 3, status: 'ok', latencyMs: 6 },
+    { ...BASE_ATTEMPT, scenarioId: 'ax-tree-structure', attempt: 1, status: 'ok', latencyMs: 5 },
+    { ...BASE_ATTEMPT, scenarioId: 'ax-tree-structure', attempt: 3, status: 'ok', latencyMs: 6 },
   ]), 'MISSING_ATTEMPT');
+});
+
+test('预期故障标记与原始文本缺失一律 fail closed', () => {
+  expectCode(() => summarizeAttempts([
+    { ...BASE_ATTEMPT, scenarioId: 'ax-tree-structure', attempt: 1, status: 'ok', latencyMs: 5, expectedTimeout: 'yes' },
+  ]), 'MALFORMED_ATTEMPT');
+  expectCode(() => summarizeAttempts([
+    { ...BASE_ATTEMPT, scenarioId: 'ax-tree-structure', attempt: 1, status: 'ok', latencyMs: 5, expectedError: true, errorText: 'boom' },
+  ]), 'UNEXPECTED_FAULT_FLAG');
+  expectCode(() => summarizeAttempts([
+    { ...BASE_ATTEMPT, scenarioId: EXPECTED_FAULT_SCENARIO_ID, attempt: 1, status: 'ok', latencyMs: 5, expectedTimeout: true },
+  ]), 'RAW_TEXT_MISSING');
+  expectCode(() => summarizeAttempts([
+    { ...BASE_ATTEMPT, scenarioId: 'ax-tree-structure', attempt: 1, status: 'timeout', latencyMs: 5 },
+  ]), 'RAW_TEXT_MISSING');
+  expectCode(() => summarizeAttempts([
+    { ...BASE_ATTEMPT, scenarioId: 'ax-tree-structure', attempt: 1, status: 'error', latencyMs: 5 },
+  ]), 'RAW_TEXT_MISSING');
+  expectCode(() => summarizeAttempts([
+    { ...BASE_ATTEMPT, scenarioId: 'ax-tree-structure', attempt: 1, status: 'ok', latencyMs: 5, timeoutText: '' },
+  ]), 'MALFORMED_ATTEMPT');
 });
 
 test('分母不足或场景集合不一致时拒绝出报告', () => {
@@ -151,8 +253,12 @@ test('完整报告可校验，被篡改的报告一律拒绝', () => {
   assert.equal(report.measurement.attemptDeadlineMs, ATTEMPT_DEADLINE_MS);
 
   const tamperedSummary = JSON.parse(JSON.stringify(report));
-  tamperedSummary.summary.timeoutRate = 0;
+  tamperedSummary.summary.unexpectedTimeoutRate = 0;
   expectCode(() => validateBaselineReport(tamperedSummary), 'SUMMARY_MISMATCH');
+
+  const tamperedRaw = JSON.parse(JSON.stringify(report));
+  tamperedRaw.summary.rawErrorCount = 0;
+  expectCode(() => validateBaselineReport(tamperedRaw), 'SUMMARY_MISMATCH');
 
   const shrunk = JSON.parse(JSON.stringify(report));
   shrunk.attempts = shrunk.attempts.slice(0, REQUIRED_TOTAL_ATTEMPTS - 1);
@@ -261,10 +367,21 @@ test('AX 树摘要保持纯函数语义', () => {
 test('超时分类只认超时语义', () => {
   assert.equal(isTimeoutError(Object.assign(new Error('x'), { code: 'CDP_TIMEOUT' })), true);
   assert.equal(isTimeoutError(Object.assign(new Error('x'), { code: 'ATTEMPT_DEADLINE' })), true);
-  assert.equal(isTimeoutError(new Error('Internal error')), true);
+  assert.equal(isTimeoutError(Object.assign(new Error('x'), { code: 'PROBE_TIMEOUT' })), true);
   assert.equal(isTimeoutError(new Error('Script evaluation timed out')), true);
   assert.equal(isTimeoutError(new Error('PROBE_SELECTOR_MISSING: #absent-control')), false);
   assert.equal(isTimeoutError(Object.assign(new Error('x'), { code: 'SCENARIO_ASSERTION_FAILED' })), false);
+});
+
+test('裸 Internal error 不再被误判为超时', () => {
+  assert.equal(isTimeoutError(new Error('Internal error')), false);
+  assert.equal(isTimeoutError(Object.assign(new Error('Internal error'), { code: 'CDP_PROTOCOL_ERROR' })), false);
+  assert.equal(
+    isTimeoutError(Object.assign(new Error('Internal error'), { code: 'CDP_PROTOCOL_ERROR', engineTimeoutRequested: true })),
+    true,
+  );
+  assert.equal(clipText('x'.repeat(RAW_TEXT_LIMIT + 10)).endsWith('[truncated]'), true);
+  assert.equal(clipText('short text'), 'short text');
 });
 
 test('CLI 参数解析对未知与缺值参数 fail closed', () => {
@@ -285,7 +402,7 @@ test('CLI 参数解析对未知与缺值参数 fail closed', () => {
 
 test('自检覆盖统计、闸门与哈希', () => {
   const results = runSelfTest();
-  assert.equal(results.length, 9);
+  assert.equal(results.length, 11);
 });
 
 test('探查代码全部通过只读静态校验，凭证读取被拦截', async () => {
@@ -300,7 +417,7 @@ test('探查代码全部通过只读静态校验，凭证读取被拦截', async
   );
 });
 
-test('CLI 对非法参数与自检给出真实退出码', () => {
+test('CLI 对非法参数 fail closed 并给出真实退出码', () => {
   const bad = spawnSync(process.execPath, [SCRIPT_PATH, '--trials', '5'], { encoding: 'utf8', windowsHide: true });
   assert.equal(bad.status, 2);
   assert.match(bad.stderr, /参数错误/);
@@ -308,9 +425,9 @@ test('CLI 对非法参数与自检给出真实退出码', () => {
   const missingOut = spawnSync(process.execPath, [SCRIPT_PATH, '--out'], { encoding: 'utf8', windowsHide: true });
   assert.equal(missingOut.status, 2);
 
-  const selfTest = spawnSync(process.execPath, [SCRIPT_PATH, '--self-test'], { encoding: 'utf8', windowsHide: true });
-  assert.equal(selfTest.status, 0);
-  assert.match(selfTest.stdout, /self-test ok/);
+  const help = spawnSync(process.execPath, [SCRIPT_PATH, '--help'], { encoding: 'utf8', windowsHide: true });
+  assert.equal(help.status, 0);
+  assert.match(help.stdout, /--self-test/);
 });
 
 test('stableStringify 与摘要口径可复现', () => {
