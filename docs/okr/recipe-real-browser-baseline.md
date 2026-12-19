@@ -24,9 +24,10 @@
 
 超时、漂移、LLM 回退、模型调用四类一律计失败并单独计数；任何一类出现都不会被"重跑一次"洗掉。
 
-**冻结状态**：配方数 / 每条次数 / 分母 150 / 零模型口径 / R0 定义 **已冻结**；**L0 数值未冻结** ——
-本次 L0（927 / 1543 / 1971 ms）是在与同机 60 分钟性能基线**并发**的窗口下测得的**上界**，
-仅可作上界参考，**不得冻结、不得用作 Q1 延迟基线**（依据见第 6 节）。R0 = 1.0 与零模型口径**可冻结**。
+**冻结状态**：配方数 / 每条次数 / 分母 150 / 零模型口径 / R0 定义 **已冻结**；
+**R0 = 1.0 与 L0（711 / 1172 / 1424 ms，干净窗口实测，见第 6 节）均已冻结**。
+第一轮并发负载窗口的 L0（927 / 1543 / 1971 ms）只作上界，已由干净窗口重跑取代，
+旧证据保留为 `recipe-real-browser-15x10.round1-superseded.json`（不删历史）。
 
 ## 2. 15 条配方
 
@@ -104,59 +105,74 @@
 ## 6. 本次实跑结果
 
 环境：Node `v24.19.0`（win32-x64）、Chrome `158.0.8127.108`、`playwright-core 1.65.2`、
-提交 `34481fc41cca84e38e0c6bb35627f76b7224a4af`、分支 `5102a/aap-okr-recipe-real-01`（在已提交工作树上实跑）。
-运行窗口 `2026-12-19T20:39:50Z` → `2026-12-19T20:42:36Z`（约 166 秒）。
+提交 `50c5bd355b6d9e1d71d2207926c74728e5250ac7`、分支 `5102a/aap-okr-recipe-real-01`（工作区干净，重跑前后 `git status --porcelain --untracked-files=all` 均为空）。
+运行窗口 `2026-12-19T21:39:12.302Z` → `2026-12-19T21:41:12.363Z`（120.1 秒；CST `05:39:12–05:41:12`）。
 
 | 指标 | 值 | 冻结状态 |
 | --- | --- | --- |
 | 尝试总数 | 150（15 × 10） | 已冻结 |
 | 成功 / 失败 | 150 / 0 | — |
 | 超时 / LLM 回退 / 漂移 | 0 / 0 / 0 | — |
-| **R0** | **1.0** | **可冻结** |
-| **L0 P50 / P95 / max** | **927 ms / 1543 ms / 1971 ms**（mean 991 ms） | **未冻结：并发负载下的上界** |
+| **R0** | **1.0** | **已冻结** |
+| **L0 P50 / P95 / max** | **711 ms / 1172 ms / 1424 ms**（mean 787 ms） | **已冻结（干净窗口）** |
 | 外部请求被拦截 | 0（未发生任何非 fixture 请求） | — |
 | profile 创建 / 删除 / 残留 | 152 / 152 / 0 | — |
-| 重入场景 | 已覆盖（中断 741 ms 后重入 19 ms 成功，页面提交计数 1） | 覆盖范围见第 5 节 |
+| 重入场景 | 已覆盖（中断 360 ms 后重入 16 ms 成功，页面提交计数 1） | 覆盖范围见第 5 节 |
 | 报告校验 | 通过 | — |
 
 证据 JSON：`<evidence-dir>/recipe-real-browser-15x10.json`
-（sha256 `3f4833374aa86b1e949f178cb70d1de7aab152e0663675f98be684e7d6a7b2e0`，113,186 字节）。
-该证据为**本次修订前**产出，因此**不含**逐次 `startedAt`/`finishedAt` 与 `environment.dependencySource`
-（脚本已补齐，重跑时产出，见第 9 节）。
+（sha256 `f39f66be35c1c67dc6096254ebc1023f531584555d3da2cad6cb46718e66fd96`，134,064 字节）。
+逐次 `startedAt`/`finishedAt` 150/150 齐备且无重叠（Σ `elapsedMs` 118,024 ms < 窗口 120,061 ms，串行自证）；
+`zeroModel`、`environment.dependencySource`、`reentry.interruptSemantics`、`perRecipe[].p95EqualsMax`、
+`statistics.perRecipeP95Note`、`cleanup`、`validation` 均已写入证据。
+第一轮（并发负载窗口，sha256 `3f4833374aa86b1e949f178cb70d1de7aab152e0663675f98be684e7d6a7b2e0`，113,186 字节）
+证据保留为 `<evidence-dir>/recipe-real-browser-15x10.round1-superseded.json`。
 
-### L0 未冻结（并发负载上界）
+### 干净窗口主机样本（L0 冻结依据）
 
-独立复核（第二方 recheck，报告 `okr-evidence/recipe-real-recheck-report.md`）用同机 60 分钟性能基线监督器
-（`perf-60m-formal-hub-idle-20261220-042933.monitor.json`，2 秒/样本）证明：本次证据窗口
-`04:39:50–04:42:35 CST` 与该 60m 基线**重叠**，窗口内主机 CPU busy 均值 **41.7%**、P50 **42.3%**；
-同口径的提交前窗口仅 **26.1%**（P50 25.0%），两次 L0 相差 **P50 +26.8% / P95 +25.4% / max +17.0%**（mean +27.5%）。
-内存不是瓶颈：窗口内 PhysFree ≥ 44.2 GiB、CommitFree ≥ 18.0 GiB，远高于 5 GiB 硬门槛 / 10 GiB 提醒线。
+采样：2 秒/样本，`GetSystemTimes` + `GlobalMemoryStatusEx`（与 `okr-perf-supervisor` 同口径；
+采样器原始输出 `recipe-real-browser-15x10.window.json` 与 `.samples.jsonl`，汇总
+`recipe-real-browser-15x10.window-summary.json`）。窗口前 4 样本（无基线运行，环境常驻）、
+窗口内 54 样本、窗口后 2 样本：
 
-结论：**927 / 1543 / 1971 ms 只能作为并发负载下的上界参考，不得冻结**；R0 = 1.0 与"150 分母 / 零模型 /
-真实链路"口径可冻结。该差异是**系统性偏移**（主机 CPU 占用相差约 16 个百分点），不是随机抖动；
-L0 需在**干净窗口**重跑后再冻结（见第 9 节）。
+| 段 | CPU busy mean | P50 | P95 | max | PhysFree min | CommitFree min |
+| --- | --- | --- | --- | --- | --- | --- |
+| 窗口前（环境常驻） | 8.85% | 7.79% | 10.52% | 10.52% | 46.21 GiB | 27.67 GiB |
+| **证据窗口** | **24.72%** | **25.73%** | **33.93%** | **35.61%** | **45.25 GiB** | **26.02 GiB** |
+| 窗口后 | 21.70% | — | — | 25.32% | 46.15 GiB | 27.42 GiB |
 
-> 说明：复核报告用于负载对比的"提交前窗口"数字来自其引用的监督器 monitor 数据；本仓库**未保留**那次实跑的
-> 证据 JSON，因此本文档不引用任何无对应证据文件的第二次实跑数字。
+- 窗口内 `java` 进程 0 个、`python` 1–2 个（采样器自身）、`chrome` 28–36 个（环境常驻 28 + 基线 headless 进程树）、
+  `node` 12–16 个（环境常驻 + 基线 1 个）；60m 性能基线监督器已于 `05:29:39 CST` 结束，窗口在其后；
+  窗口后快照 `headlessOrOkrChrome=0`，无残留 Chrome、无 `aap-okr-real-*` 临时目录。
+- 采样器 `window.json` 内 `hostCpuBusyPct` 分母误含 idle（`total=idle+kernel+user`），与监督器口径
+  （`total=kernel+user`）相差固定变换 `true% = 200 − 10000/mine%`；已用双公式同窗对测验证（5 轮，
+  最大误差 0.002 个百分点），上表与 `window-summary.json` 的 `segments.*.cpuBusyTruePct` 为校正值。
+
+### L0 冻结结论
+
+对照第一轮并发窗口（CPU busy 均值 41.7%、P50 42.3%）与提交前窗口（26.1%），本次窗口均值 **24.72%**、
+峰值 35.61%，且窗口前环境基线仅 8.85%——增量主要来自基线自身 152 个隔离 Chrome 启动；内存余量充足
+（PhysFree ≥ 45.25 GiB、CommitFree ≥ 26.02 GiB，高于 20 GiB 门槛）。**L0 711 / 1172 / 1424 ms 可冻结**；
+R0 = 1.0 与"150 分母 / 零模型 / 真实链路"口径维持冻结。
 
 ### 统计口径披露（per-recipe P95 = 该配方 max）
 
 各配方 P95（ms，10 次）——**n=10 + 最近秩下 `ceil(0.95×10)−1 = 9`，每条配方的 P95 恒等于该配方 max**，
-不提供独立分位信息，**不得当作独立分位数使用**（证据 `perRecipe[].p95EqualsMax` 与
+不提供独立分位信息，**不得当作独立分位数使用**（证据 `perRecipe[].p95EqualsMax` 15/15 为 true，
 `statistics.perRecipeP95Note` 如实标记）：
-`search-and-read` 1388、`login-two-fields` 1459、`select-carrier-quote` 1353、
-`checkbox-consent` 1386、`press-enter-submit` 1083、`hover-reveal-menu` 1172、`scroll-lazy-reveal` 1483、
-`extract-table-rows` 1971、`extract-order-attr` 1222、`async-load-wait-text` 1773、`navigate-detail-page` 1301、
-`goto-second-page` 1857、`tab-open-and-list` 1770、`dialog-confirm-delete` 1838、`drag-reorder` 1289。
+`search-and-read` 993、`login-two-fields` 1091、`select-carrier-quote` 1102、
+`checkbox-consent` 1424、`press-enter-submit` 1393、`hover-reveal-menu` 1261、`scroll-lazy-reveal` 1237、
+`extract-table-rows` 1072、`extract-order-attr` 994、`async-load-wait-text` 886、`navigate-detail-page` 745、
+`goto-second-page` 699、`tab-open-and-list` 934、`dialog-confirm-delete` 1305、`drag-reorder` 1034。
 
 指纹：
 
 - fixture 指纹（稳定）：`sha256:24230f77a01037c01220be0f50728731a4f4cdca686f646b97a8f313ca3e6f59`
-- 配方集指纹（**含本次 fixture origin 的随机端口，跨次运行不同**）：`sha256:c9d16c82fb96b9da04e79025b879e718762f4d8ac2a0dca5ee3b3f25a0fd4cdc`
+- 配方集指纹（**含本次 fixture origin 的随机端口，跨次运行不同**）：`sha256:30c08fbb140bf2d1447f9656ed21cbe6f9b637d38c1f6c48c1387951c8b4335a`
 
-依赖来源（可复现性限制）：本次实跑时 `mcp/browser_task` 的依赖目录是**指向兄弟工作树的临时 junction**
-（跑完已 `rmdir` 移除，兄弟依赖完好）；当前工作树该依赖目录**不存在**，链路无法就地复跑。
-脚本已改为运行时探测并在证据 `environment.dependencySource` 记录 `present` / `isSymbolicLink` / `linkTarget`。
+依赖来源：本次实跑时 `mcp/browser_task` 的依赖目录是指向兄弟工作树 `aap-okr-bench-gate-01` 的**临时 junction**
+（证据 `environment.dependencySource`：`present=true`、`isSymbolicLink=true`、`linkTarget` 指向该兄弟工作树；
+跑完已移除，兄弟依赖完好）。当前工作树该目录不存在，复现需先装依赖（见第 7 节）。
 
 ## 7. 复现
 
@@ -174,9 +190,9 @@ node scripts/okr-recipe-real-baseline.mjs --out <evidence-dir>/recipe-real-brows
 前置条件：`mcp/browser_task` 依赖已安装（`zod`、`playwright-core` 等，`pnpm run setup:deps`），
 本机存在 Chrome（可用 `AAP_OKR_CHROME` 或 `--chrome` 指定）。缺依赖时脚本 **fail-closed**（退出码 2），不联网安装。
 
-依赖来源如实留痕：本次证据产出自**兄弟工作树 junction**（当前工作树依赖目录已不存在），
-复现前必须先装依赖；重跑产出的 `environment.dependencySource` 会记录该目录是否存在、是否为符号链接/junction
-及其 `linkTarget`，不得用未记录的借用依赖冒充可就地复跑。
+依赖来源如实留痕：本次证据产出自**兄弟工作树 `aap-okr-bench-gate-01` 的临时 junction**（跑完已移除，
+当前工作树依赖目录不存在），复现前必须先装依赖；证据 `environment.dependencySource` 记录该目录是否存在、
+是否为符号链接/junction 及其 `linkTarget`，不得用未记录的借用依赖冒充可就地复跑。
 
 退出码：`0` 报告校验通过；`1` 校验失败（分母收缩、残留 profile、缺指纹等）；`2` 环境/参数失败。
 
@@ -190,23 +206,30 @@ node scripts/okr-recipe-real-baseline.mjs --out <evidence-dir>/recipe-real-brows
   - 本轮 150 次尝试在单机、单 Chrome 版本、单 fixture 上完成，不构成跨机器/跨版本稳定性结论；
   - L0 含每次尝试的 Chrome 进程启动开销（隔离 profile 的代价），与"热 session 复用"场景不可直接比较；
   - 配方集指纹绑定随机端口，跨次不可直接比对；需要稳定比对时请比对 fixture 指纹与 `attempts` 明细；
-  - **L0 未冻结**：本次数值含并发负载，只能作上界（第 6 节）；
   - 重入场景未覆盖"提交已派发但结果不确定"路径（第 5 节，Q3 前补强）；
   - per-recipe P95 在 n=10 下恒等于该配方 max，不是独立分位数（第 6 节）；
-  - 依赖来自兄弟工作树 junction，当前工作树无法就地复跑（第 7 节）；
-  - 现有证据缺逐次时间戳，需由干净窗口重跑补齐（第 9 节）。
+  - 依赖来自兄弟工作树 junction，当前工作树无法就地复跑（第 7 节）。
 
-## 9. 待干净窗口重跑（冻结前置）
+## 9. 干净窗口重跑结果（L0 冻结前置已完成）
 
-协调者将在同机 60m 诊断运行结束、主机 CommitFree 回到 >20 GiB 后单独授权一次**干净窗口**重跑
-（窗口内不得有其他真实浏览器或性能负载）。重跑须产出：
+协调者授权后于 `2026-12-19T21:39:12Z` → `21:41:12Z`（CST `05:39:12–05:41:12`）执行了**干净窗口**重跑
+（同机 60m 性能基线监督器已于 `05:29:39 CST` 结束；窗口内无其他测试/性能/浏览器批量负载，见第 6 节主机样本）。
+命令 `node scripts/okr-recipe-real-baseline.mjs --out <evidence-dir>/recipe-real-browser-15x10.json` 退出码 `0`。
 
-- 含**逐次时间戳**的新证据：每条 attempt 的 `startedAt` / `finishedAt`（现有证据为修订前产出，缺该字段）；
-- **干净窗口 L0**（P50 / P95 / max / mean）与窗口内主机 CPU/内存采样，用于替换第 6 节的未冻结数值；
-- `environment.dependencySource`（依赖来源：`present` / `isSymbolicLink` / `linkTarget`）；
-- `zeroModel` 实测计数（`modelRequestsTotal` / `blockedL2Calls` / `llmFallbackCalls`）与结构性为零原因；
-- `perRecipe[].p95EqualsMax` 与 `statistics.perRecipeP95Note`（per-recipe P95 口径披露）；
-- `reentry.interruptSemantics`（中断点、未派发、判据 oracle 与未覆盖路径）；
-- 来源提交 `environment.gitCommit` 与新证据的 sha256。
+重跑产出的字段（均已在证据 JSON 中核对）：
 
-重跑完成后据实刷新第 6 节数值与来源提交，再决定 L0 是否冻结；在此之前 **L0 保持未冻结**。
+- **逐次时间戳**：150/150 条 attempt 具备 `startedAt` / `finishedAt`，`finishedAt >= startedAt`，相邻尝试无重叠；
+- **`zeroModel`**：`modelRequestsTotal=0`、`blockedL2Calls=0`、`llmFallbackCalls=0`，附测量方式与结构性为零原因；
+- **`perRecipe[].p95EqualsMax`**：15/15 为 `true`；`statistics.perRecipeP95Note` 与 `percentileMethod` 已写入；
+- **`environment.dependencySource`**：`present=true`、`isSymbolicLink=true`、`linkTarget` 指向兄弟工作树
+  `aap-okr-bench-gate-01`（临时 junction，跑完已移除）；
+- **`reentry.interruptSemantics`**：中断点 `fill`（第 1 步后）、下一步 `click` 未派发、`dispatchUncertain=false`、
+  判据为页面计数器 oracle、未覆盖项为"提交已派发但结果不确定"（Q3 前补强）；
+- **`cleanup`**：`profilesCreated=152` / `profilesRemoved=152` / `residualProfiles=0` / `tempRootRemoved=true`；
+- **`validation`**：`{ ok: true, errors: [] }`；
+- **来源提交**：`environment.gitCommit = 50c5bd355b6d9e1d71d2207926c74728e5250ac7`。
+  该提交的脚本未产出 `environment.gitDirty` 字段；干净性由重跑前后 `git status --porcelain --untracked-files=all`
+  均为空自证（sidecar `recipe-real-browser-15x10.window-summary.json` 的 `gitClean`）。
+
+结论：**L0 已冻结**（711 / 1172 / 1424 ms），第 6 节数值与来源提交已刷新为本次干净窗口结果；
+第一轮并发窗口证据保留为 `recipe-real-browser-15x10.round1-superseded.json`，不再作为基线。
