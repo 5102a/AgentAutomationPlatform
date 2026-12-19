@@ -1,11 +1,23 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { access, mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 
 const moduleUrl = new URL('../scripts/okr-perf-baseline.mjs', import.meta.url).href;
+const freezeGateUrl = new URL('../scripts/okr-perf-freeze-gate.mjs', import.meta.url).href;
+const GIB = 1024 ** 3;
+
+type FreezeGateModule = {
+  detectCpuContaminationWindows(
+    samples: Array<{ elapsedSeconds: number; hostCpuBusyPct: number; at?: string }>,
+    options?: { windowSeconds?: number; meanPct?: number },
+  ): Array<{ startElapsedSeconds: number; endElapsedSeconds: number; sampleCount: number; maxWindowMeanCpuPct: number }>;
+  evaluateFreezeEligibility(args: { result: any; monitor: any; runMeta?: any; resultBuffer?: Buffer | null }): { eligible: boolean; reasons: string[] };
+  evaluatePrefix(prefix: string): Promise<{ eligible: boolean; reasons: string[] }>;
+};
 
 type Snapshot = {
   rssBytes: number;
@@ -52,6 +64,7 @@ type PerfModule = {
     logicalCpuCount: number;
   }): Promise<any>;
   computeExitCode(result: any): number;
+  computeFreezeEligibility(result: any): { eligible: boolean; reasons: string[] };
   LineRpcSampler: new (child: any, platform: string, options?: { cleanupDir?: string | null }) => {
     request(payload: unknown, timeoutMs?: number, options?: { rpcId?: string | null }): Promise<any>;
     snapshot(rootPid: number): Promise<Snapshot>;
@@ -487,4 +500,587 @@ test('computeExitCode rejects incomplete idle windows and cleanup failures', asy
   assert.equal(perf.computeExitCode({ ...healthy, idle: { ...healthy.idle, completed: false } }), 1);
   assert.equal(perf.computeExitCode({ ...healthy, idle: { ...healthy.idle, errorCode: 'OUT_OF_MEMORY' } }), 1);
   assert.equal(perf.computeExitCode({ ...healthy, cleanup: { ...healthy.cleanup, removed: false, remaining: true } }), 1);
+});
+
+// ---- Rectification tests (recheck Major-1/2/4 + thresholds/preflight) ----
+
+async function loadFreezeGate(): Promise<FreezeGateModule> {
+  return await import(freezeGateUrl) as FreezeGateModule;
+}
+
+type CommandResult = { code: number | null; stdout: string; stderr: string };
+
+function runCommand(file: string, args: string[], options: { cwd?: string; env?: NodeJS.ProcessEnv } = {}): Promise<CommandResult> {
+  return new Promise(resolve => {
+    const child = spawn(file, args, {
+      cwd: options.cwd ?? process.cwd(),
+      env: options.env ?? process.env,
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (chunk: Buffer) => { stdout += chunk.toString('utf8'); });
+    child.stderr.on('data', (chunk: Buffer) => { stderr += chunk.toString('utf8'); });
+    child.on('error', error => resolve({ code: null, stdout, stderr: `${stderr}${String(error)}` }));
+    child.on('close', code => resolve({ code, stdout, stderr }));
+  });
+}
+
+async function fileExists(path: string): Promise<boolean> {
+  try { await access(path); return true; } catch { return false; }
+}
+
+async function writeStubRepo(root: string, script: string): Promise<string> {
+  const repo = join(root, 'stub-repo');
+  await mkdir(join(repo, 'scripts'), { recursive: true });
+  await writeFile(join(repo, 'scripts', 'okr-perf-baseline.mjs'), script, 'utf8');
+  return repo;
+}
+
+const STUB_FINISH_SCRIPT = [
+  "import { writeFileSync } from 'node:fs';",
+  'const args = process.argv.slice(2);',
+  'const get = name => args[args.indexOf(name) + 1];',
+  'const finish = () => {',
+  '_writeResult();',
+  '};',
+  'function _writeResult() {',
+  '  const payload = JSON.stringify({ stub: true, runMode: get("--run-mode") });',
+  '  writeFileSync(get("--output-path"), payload);',
+  '  writeFileSync(get("--progress-path"), JSON.stringify({ partial: false, phase: "finished" }));',
+  '  process.exit(0);',
+  '}',
+  'const delay = Number(process.env.STUB_DELAY_MS || "0");',
+  'if (delay > 0) setTimeout(finish, delay); else finish();',
+].join('\n');
+
+const STUB_SLEEP_SCRIPT = 'setInterval(() => {}, 1000);\n';
+
+async function writeSupervisorWrapper(root: string): Promise<string> {
+  const wrapper = join(root, 'run_supervisor.py');
+  await writeFile(wrapper, [
+    'import importlib.util, json, os, sys',
+    'spec = importlib.util.spec_from_file_location("okr_perf_supervisor", sys.argv[1])',
+    'mod = importlib.util.module_from_spec(spec)',
+    'spec.loader.exec_module(mod)',
+    'phys_seq = os.environ.get("AAP_TEST_PHYS_BYTES_SEQ")',
+    'if phys_seq:',
+    '    values = [int(v) for v in phys_seq.split(",") if v]',
+    '    commit_bytes = int(os.environ.get("AAP_TEST_COMMIT_BYTES", str(30 * 1024 ** 3)))',
+    '    phys_state = {"i": 0}',
+    '    def fake_memory_snapshot():',
+    '        idx = min(phys_state["i"], len(values) - 1)',
+    '        phys_state["i"] += 1',
+    '        return {"totalPhysBytes": 64 * 1024 ** 3, "availPhysBytes": values[idx], "totalPageFileBytes": 128 * 1024 ** 3, "availPageFileBytes": commit_bytes, "memoryLoadPct": 20.0}',
+    '    mod.memory_snapshot = fake_memory_snapshot',
+    'cpu_busy = os.environ.get("AAP_TEST_CPU_BUSY_PCT")',
+    'if cpu_busy:',
+    '    busy = float(cpu_busy)',
+    '    cpu_state = {"n": 0}',
+    '    def fake_cpu_times():',
+    '        cpu_state["n"] += 1',
+    '        total = 1_000_000 * cpu_state["n"]',
+    '        busy_units = int(total * busy / 100.0)',
+    '        return (total - busy_units, 0, busy_units)',
+    '    mod.system_cpu_times = fake_cpu_times',
+    'sys.exit(mod.main(sys.argv[2:]))',
+  ].join('\n'), 'utf8');
+  return wrapper;
+}
+
+async function runSupervisor(root: string, args: string[], env: Record<string, string> = {}): Promise<CommandResult> {
+  const wrapper = await writeSupervisorWrapper(root);
+  const supervisorPath = join(process.cwd(), 'scripts', 'okr-perf-supervisor.py');
+  const python = process.env.AAP_PERF_TEST_PYTHON || 'python';
+  // -B keeps the repository free of scripts/__pycache__ bytecode artifacts.
+  return await runCommand(python, ['-B', wrapper, supervisorPath, ...args], { env: { ...process.env, ...env } });
+}
+
+function healthyPerfResult() {
+  return {
+    runMode: 'formal',
+    freezeEligible: true,
+    freezeReasons: [] as string[],
+    exitCode: 0,
+    fatalError: null,
+    fatalErrorCode: null,
+    contamination: { detected: false },
+    residual: { processCount: 0, alivePidsFromLastIdleSnapshot: [] as number[], leaseFilesRemaining: 0 },
+    cleanup: { attempted: true, removed: true, remaining: false },
+  };
+}
+
+function healthyMonitor() {
+  const samples = Array.from({ length: 25 }, (_, index) => ({
+    elapsedSeconds: 2 + index * 2,
+    at: new Date(Date.UTC(2026, 11, 20, 0, 0, index * 2)).toISOString(),
+    hostCpuBusyPct: 10,
+  }));
+  return {
+    schema: 'aap.okr.perf-supervisor',
+    schemaVersion: 4,
+    scope: 'formal-60m-hub-idle-baseline',
+    runMode: 'formal',
+    freezeEligible: true,
+    freezeReasons: [] as string[],
+    contamination: {
+      detected: false,
+      reasons: [] as string[],
+      windows: [] as Array<unknown>,
+      rule: { rollingCpuWindowSeconds: 30, rollingCpuMeanPct: 40 },
+    },
+    thresholds: { physFreeStopBelowBytes: 5 * GIB, physFreeWarnBelowBytes: 10 * GIB },
+    status: 'completed',
+    exitCode: 0,
+    exitCodeSource: 'child-process',
+    supervisorTriggeredStop: false,
+    jobObjectAttached: true,
+    summary: { warningSampleCount: 0, stopTriggered: false },
+    resultJson: { bytes: 0, sha256: '' },
+    samples,
+    processSamples: [{ sequence: 1 }],
+  };
+}
+
+function bufferOf(value: unknown): Buffer {
+  return Buffer.from(JSON.stringify(value), 'utf8');
+}
+
+test('computeFreezeEligibility rejects diagnostic, contaminated and dirty runs', async () => {
+  const perf = await loadPerfModule();
+  const clean = healthyPerfResult();
+  assert.deepEqual(perf.computeFreezeEligibility(clean), { eligible: true, reasons: [] });
+  const diagnostic = perf.computeFreezeEligibility({ ...clean, runMode: 'diagnostic' });
+  assert.equal(diagnostic.eligible, false);
+  assert.ok(diagnostic.reasons.includes('run_mode_diagnostic'));
+  const contaminated = perf.computeFreezeEligibility({ ...clean, contamination: { detected: true } });
+  assert.equal(contaminated.eligible, false);
+  assert.ok(contaminated.reasons.includes('contamination_detected'));
+  const dirty = perf.computeFreezeEligibility({
+    ...clean,
+    exitCode: 1,
+    residual: { processCount: 2, alivePidsFromLastIdleSnapshot: [1], leaseFilesRemaining: 1 },
+    cleanup: { attempted: true, removed: false, remaining: true },
+  });
+  assert.equal(dirty.eligible, false);
+  for (const reason of ['non_zero_exit_code', 'residual_processes', 'lease_files_remaining', 'cleanup_incomplete']) {
+    assert.ok(dirty.reasons.includes(reason), `missing reason ${reason}`);
+  }
+});
+
+test('freeze gate accepts only clean formal evidence and rejects mislabeled or contaminated runs', async () => {
+  const gate = await loadFreezeGate();
+  const result = healthyPerfResult();
+  const resultBuffer = bufferOf(result);
+  const monitor = healthyMonitor();
+  monitor.resultJson = {
+    bytes: resultBuffer.length,
+    sha256: createHash('sha256').update(resultBuffer).digest('hex'),
+  };
+
+  const clean = gate.evaluateFreezeEligibility({ result, monitor, resultBuffer });
+  assert.equal(clean.eligible, true, `unexpected reasons: ${clean.reasons.join(', ')}`);
+
+  // Diagnostic run mode (even if everything else looks clean).
+  const diagnostic = gate.evaluateFreezeEligibility({
+    result: { ...result, runMode: 'diagnostic', freezeEligible: false, freezeReasons: ['run_mode_diagnostic'] },
+    monitor: { ...monitor, runMode: 'diagnostic', scope: 'diagnostic-run', freezeEligible: false, freezeReasons: ['run_mode_diagnostic'] },
+    resultBuffer,
+  });
+  assert.equal(diagnostic.eligible, false);
+  assert.ok(diagnostic.reasons.includes('result_run_mode_diagnostic'));
+  assert.ok(diagnostic.reasons.includes('monitor_run_mode_diagnostic'));
+
+  // Legacy evidence: monitor has no runMode/contamination but scope claims formal -> fail closed.
+  const legacyMonitor = { ...monitor, runMode: undefined, contamination: undefined, scope: 'formal-60m-hub-idle-baseline' };
+  const legacy = gate.evaluateFreezeEligibility({ result: { ...result, runMode: undefined }, monitor: legacyMonitor, resultBuffer });
+  assert.equal(legacy.eligible, false);
+  assert.ok(legacy.reasons.includes('monitor_run_mode_missing'));
+  assert.ok(legacy.reasons.includes('monitor_scope_claims_formal'));
+  assert.ok(legacy.reasons.includes('monitor_contamination_missing'));
+
+  // Hot CPU window in raw samples is rejected even when the monitor claims clean.
+  const hotSamples = monitor.samples.map((sample, index) => (
+    index >= 5 && index <= 20 ? { ...sample, hostCpuBusyPct: 90 } : sample
+  ));
+  const hot = gate.evaluateFreezeEligibility({ result, monitor: { ...monitor, samples: hotSamples }, resultBuffer });
+  assert.equal(hot.eligible, false);
+  assert.ok(hot.reasons.includes('independent_cpu_contamination'));
+  assert.ok(gate.detectCpuContaminationWindows(hotSamples).length >= 1);
+  assert.equal(gate.detectCpuContaminationWindows(monitor.samples).length, 0);
+
+  // Relaxed thresholds are rejected.
+  const relaxed = gate.evaluateFreezeEligibility({
+    result,
+    monitor: { ...monitor, thresholds: { physFreeStopBelowBytes: GIB, physFreeWarnBelowBytes: 2 * GIB } },
+    resultBuffer,
+  });
+  assert.ok(relaxed.reasons.includes('thresholds_stop_not_5gib'));
+  assert.ok(relaxed.reasons.includes('thresholds_warn_not_10gib'));
+
+  // Result JSON hash mismatch is rejected.
+  const tamperedBuffer = bufferOf({ ...result, marked: true });
+  const tampered = gate.evaluateFreezeEligibility({ result, monitor, resultBuffer: tamperedBuffer });
+  assert.ok(tampered.reasons.includes('result_json_sha_mismatch'));
+
+  // Sidecar marking the run diagnostic rejects the prefix on disk.
+  const root = await mkdtemp(join(tmpdir(), 'aap-okr-gate-test-'));
+  try {
+    const prefix = join(root, 'formal-looking-run');
+    const onDiskResult = bufferOf(result);
+    await writeFile(`${prefix}.json`, onDiskResult, 'utf8');
+    await writeFile(`${prefix}.monitor.json`, JSON.stringify({
+      ...monitor,
+      resultJson: { bytes: onDiskResult.length, sha256: createHash('sha256').update(onDiskResult).digest('hex') },
+    }), 'utf8');
+    await writeFile(`${prefix}.runmeta.json`, JSON.stringify({ runMode: 'diagnostic', freezeEligible: false }), 'utf8');
+    const verdict = await gate.evaluatePrefix(prefix);
+    assert.equal(verdict.eligible, false);
+    assert.ok(verdict.reasons.includes('run_meta_run_mode_diagnostic'));
+    assert.ok(verdict.reasons.includes('run_meta_freeze_ineligible'));
+
+    // Removing the diagnostic sidecar yields an eligible verdict for the same on-disk evidence.
+    await rm(`${prefix}.runmeta.json`, { force: true });
+    const withoutMeta = await gate.evaluatePrefix(prefix);
+    assert.equal(withoutMeta.eligible, true, `unexpected reasons: ${withoutMeta.reasons.join(', ')}`);
+  } finally {
+    await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test('supervisor propagates a failing child exit code and records matching evidence', { skip: process.platform !== 'win32' }, async () => {
+  const root = await mkdtemp(join(tmpdir(), 'aap-okr-sup-exit-'));
+  try {
+    const stubRepo = await writeStubRepo(root, 'process.exit(7);\n');
+    const prefix = join(root, 'exit7');
+    const run = await runSupervisor(root, [
+      '--prefix', prefix,
+      '--repo', stubRepo,
+      '--node', process.execPath,
+      '--runs', '1',
+      '--idle-seconds', '0',
+      '--sample-interval', '0.1',
+      '--process-sample-interval', '100',
+      '--monitor-write-interval', '0.1',
+    ]);
+    assert.equal(run.code, 7, `stderr=${run.stderr}`);
+    assert.equal((await readFile(`${prefix}.exitcode.txt`, 'utf8')).trim(), '7');
+    const monitor = JSON.parse(await readFile(`${prefix}.monitor.json`, 'utf8'));
+    assert.equal(monitor.exitCode, 7);
+    assert.equal(monitor.exitCodeSource, 'child-process');
+    assert.equal(monitor.runMode, 'diagnostic');
+    assert.equal(monitor.freezeEligible, false);
+    assert.ok(monitor.freezeReasons.includes('run_mode_diagnostic'));
+    assert.ok(monitor.freezeReasons.includes('non_zero_exit_code'));
+    assert.equal(monitor.thresholds.physFreeStopBelowBytes, 5 * GIB);
+    assert.equal(monitor.thresholds.physFreeWarnBelowBytes, 10 * GIB);
+    assert.equal(monitor.contamination.rule.rollingCpuMeanPct, 40);
+    assert.equal(monitor.contamination.rule.rollingCpuWindowSeconds, 30);
+  } finally {
+    await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test('supervisor exits zero for a clean diagnostic child and records result hash', { skip: process.platform !== 'win32' }, async () => {
+  const root = await mkdtemp(join(tmpdir(), 'aap-okr-sup-ok-'));
+  try {
+    const stubRepo = await writeStubRepo(root, STUB_FINISH_SCRIPT);
+    const prefix = join(root, 'diag-ok');
+    const run = await runSupervisor(root, [
+      '--prefix', prefix,
+      '--repo', stubRepo,
+      '--node', process.execPath,
+      '--runs', '1',
+      '--idle-seconds', '0',
+      '--sample-interval', '0.1',
+      '--process-sample-interval', '100',
+      '--monitor-write-interval', '0.1',
+    ], { STUB_DELAY_MS: '450' });
+    assert.equal(run.code, 0, `stderr=${run.stderr}`);
+    assert.equal((await readFile(`${prefix}.exitcode.txt`, 'utf8')).trim(), '0');
+    const monitor = JSON.parse(await readFile(`${prefix}.monitor.json`, 'utf8'));
+    assert.equal(monitor.status, 'completed');
+    assert.equal(monitor.exitCode, 0);
+    assert.equal(monitor.exitCodeSource, 'child-process');
+    assert.equal(monitor.runMode, 'diagnostic');
+    assert.equal(monitor.freezeEligible, false);
+    assert.ok(monitor.freezeReasons.includes('run_mode_diagnostic'));
+    assert.equal(monitor.contamination.detected, false);
+    const resultBytes = await readFile(`${prefix}.json`);
+    assert.equal(monitor.resultJson.bytes, resultBytes.length);
+    assert.equal(monitor.resultJson.sha256, createHash('sha256').update(resultBytes).digest('hex'));
+    assert.equal(monitor.samples.length > 0, true);
+  } finally {
+    await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test('supervisor warns below 10 GiB and hard-stops below 5 GiB with exit code 124', { skip: process.platform !== 'win32' }, async () => {
+  const root = await mkdtemp(join(tmpdir(), 'aap-okr-sup-stop-'));
+  try {
+    const stubRepo = await writeStubRepo(root, STUB_SLEEP_SCRIPT);
+    const prefix = join(root, 'threshold');
+    const run = await runSupervisor(root, [
+      '--prefix', prefix,
+      '--repo', stubRepo,
+      '--node', process.execPath,
+      '--runs', '1',
+      '--idle-seconds', '0',
+      '--sample-interval', '0.1',
+      '--process-sample-interval', '100',
+      '--monitor-write-interval', '0.05',
+    ], {
+      AAP_TEST_PHYS_BYTES_SEQ: [12 * GIB, 12 * GIB, 9 * GIB, 9 * GIB, 4 * GIB].join(','),
+      AAP_TEST_COMMIT_BYTES: String(30 * GIB),
+    });
+    assert.equal(run.code, 124, `stderr=${run.stderr}`);
+    assert.equal((await readFile(`${prefix}.exitcode.txt`, 'utf8')).trim(), '124');
+    const monitor = JSON.parse(await readFile(`${prefix}.monitor.json`, 'utf8'));
+    assert.equal(monitor.status, 'stopped-memory-threshold-missing-result-json');
+    assert.equal(monitor.exitCode, 124);
+    assert.equal(monitor.exitCodeSource, 'supervisor-threshold-124');
+    assert.equal(monitor.supervisorTriggeredStop, true);
+    assert.equal(monitor.trigger.reason, 'phys_free_below_5GiB');
+    assert.ok(monitor.summary.warningSampleCount >= 1, 'expected a below-10-GiB warning sample');
+    assert.ok(monitor.samples.some((sample: any) => sample.belowWarnThreshold === true));
+    assert.ok(monitor.samples.some((sample: any) => sample.belowStopThreshold === true));
+    assert.equal(monitor.contamination.detected, true);
+    assert.ok(monitor.contamination.reasons.includes('phys_free_below_warn_threshold'));
+    assert.ok(monitor.contamination.reasons.includes('phys_free_below_stop_threshold'));
+    assert.equal(monitor.freezeEligible, false);
+    assert.ok(monitor.freezeReasons.includes('supervisor_triggered_stop'));
+    assert.ok(monitor.freezeReasons.includes('result_json_missing'));
+    assert.ok(monitor.childPid > 0);
+    let alive = true;
+    try { process.kill(monitor.childPid, 0); } catch { alive = false; }
+    assert.equal(alive, false, 'threshold stop must terminate the measured child');
+  } finally {
+    await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test('supervisor formal preflight refuses to start when memory gates are not met', { skip: process.platform !== 'win32' }, async () => {
+  const root = await mkdtemp(join(tmpdir(), 'aap-okr-sup-pre-'));
+  try {
+    const stubRepo = await writeStubRepo(root, STUB_SLEEP_SCRIPT);
+    const prefix = join(root, 'preflight-fail');
+    const run = await runSupervisor(root, [
+      '--prefix', prefix,
+      '--repo', stubRepo,
+      '--node', process.execPath,
+      '--run-mode', 'formal',
+      '--runs', '1',
+      '--idle-seconds', '0',
+      '--sample-interval', '0.1',
+      '--process-sample-interval', '100',
+    ], {
+      AAP_TEST_PHYS_BYTES_SEQ: [14 * GIB, 14 * GIB].join(','),
+      AAP_TEST_COMMIT_BYTES: String(30 * GIB),
+    });
+    assert.equal(run.code, 3, `stderr=${run.stderr}`);
+    assert.match(run.stderr, /formal preflight failed/);
+    assert.equal((await readFile(`${prefix}.exitcode.txt`, 'utf8')).trim(), '3');
+    const monitor = JSON.parse(await readFile(`${prefix}.monitor.json`, 'utf8'));
+    assert.equal(monitor.status, 'preflight-failed');
+    assert.equal(monitor.exitCode, 3);
+    assert.equal(monitor.runMode, 'formal');
+    assert.equal(monitor.preflight.required, true);
+    assert.equal(monitor.preflight.passed, false);
+    assert.equal(monitor.preflight.gates.physFreeAboveMin, false);
+    assert.equal(monitor.preflight.gates.commitFreeAboveMin, true);
+    assert.equal(monitor.childPid, null);
+    assert.equal(monitor.jobObjectAttached, false);
+    assert.equal(monitor.freezeEligible, false);
+    assert.equal(await fileExists(`${prefix}.supervisor.pid.txt`), false);
+    assert.equal(await fileExists(`${prefix}.stderr.txt`), false);
+  } finally {
+    await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test('supervisor marks a formal run contaminated when host CPU stays hot', { skip: process.platform !== 'win32' }, async () => {
+  const root = await mkdtemp(join(tmpdir(), 'aap-okr-sup-hot-'));
+  try {
+    const stubRepo = await writeStubRepo(root, STUB_FINISH_SCRIPT);
+    const prefix = join(root, 'formal-hot');
+    const run = await runSupervisor(root, [
+      '--prefix', prefix,
+      '--repo', stubRepo,
+      '--node', process.execPath,
+      '--run-mode', 'formal',
+      '--runs', '1',
+      '--idle-seconds', '0',
+      '--sample-interval', '0.1',
+      '--process-sample-interval', '100',
+      '--monitor-write-interval', '0.1',
+      '--contamination-window-seconds', '0.5',
+      '--contamination-cpu-mean-pct', '40',
+    ], {
+      STUB_DELAY_MS: '1600',
+      AAP_TEST_PHYS_BYTES_SEQ: [30 * GIB, 30 * GIB].join(','),
+      AAP_TEST_COMMIT_BYTES: String(30 * GIB),
+      AAP_TEST_CPU_BUSY_PCT: '90',
+    });
+    assert.equal(run.code, 0, `stderr=${run.stderr}`);
+    const monitor = JSON.parse(await readFile(`${prefix}.monitor.json`, 'utf8'));
+    assert.equal(monitor.status, 'completed');
+    assert.equal(monitor.runMode, 'formal');
+    assert.equal(monitor.freezeEligible, false);
+    assert.ok(monitor.freezeReasons.includes('contamination_detected'));
+    assert.ok(monitor.freezeReasons.includes('host_cpu_rolling_mean_above_threshold'));
+    assert.equal(monitor.contamination.detected, true);
+    assert.ok(monitor.contamination.windows.length >= 1);
+    assert.ok(monitor.contamination.windows[0].maxWindowMeanCpuPct >= 40);
+  } finally {
+    await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test('supervisor marks a clean formal run as freeze-eligible', { skip: process.platform !== 'win32' }, async () => {
+  const root = await mkdtemp(join(tmpdir(), 'aap-okr-sup-formal-'));
+  try {
+    const stubRepo = await writeStubRepo(root, STUB_FINISH_SCRIPT);
+    const prefix = join(root, 'formal-clean');
+    const run = await runSupervisor(root, [
+      '--prefix', prefix,
+      '--repo', stubRepo,
+      '--node', process.execPath,
+      '--run-mode', 'formal',
+      '--runs', '1',
+      '--idle-seconds', '0',
+      '--sample-interval', '0.1',
+      '--process-sample-interval', '100',
+      '--monitor-write-interval', '0.1',
+      '--contamination-window-seconds', '0.5',
+      '--contamination-cpu-mean-pct', '40',
+    ], {
+      STUB_DELAY_MS: '900',
+      AAP_TEST_PHYS_BYTES_SEQ: [30 * GIB, 30 * GIB].join(','),
+      AAP_TEST_COMMIT_BYTES: String(30 * GIB),
+      AAP_TEST_CPU_BUSY_PCT: '10',
+    });
+    assert.equal(run.code, 0, `stderr=${run.stderr}`);
+    const monitor = JSON.parse(await readFile(`${prefix}.monitor.json`, 'utf8'));
+    assert.equal(monitor.status, 'completed');
+    assert.equal(monitor.runMode, 'formal');
+    assert.equal(monitor.preflight.passed, true);
+    assert.equal(monitor.freezeEligible, true, `freezeReasons=${JSON.stringify(monitor.freezeReasons)}`);
+    assert.deepEqual(monitor.freezeReasons, []);
+    assert.equal(monitor.contamination.detected, false);
+    assert.equal(monitor.samples.length > 0, true);
+  } finally {
+    await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test('supervisor detach fails visibly with non-zero exit when it cannot become ready', { skip: process.platform !== 'win32' }, async () => {
+  const root = await mkdtemp(join(tmpdir(), 'aap-okr-sup-detach-'));
+  try {
+    const stubRepo = await writeStubRepo(root, STUB_SLEEP_SCRIPT);
+    const prefix = join(root, 'detach-blocked');
+    await writeFile(`${prefix}.json`, '{}', 'utf8');
+    const run = await runSupervisor(root, [
+      '--prefix', prefix,
+      '--repo', stubRepo,
+      '--node', process.execPath,
+      '--runs', '1',
+      '--idle-seconds', '0',
+      '--sample-interval', '0.1',
+      '--process-sample-interval', '100',
+      '--detach',
+      '--detach-ready-timeout', '5',
+    ]);
+    assert.equal(run.code, 3, `stdout=${run.stdout} stderr=${run.stderr}`);
+    const payload = JSON.parse(run.stderr.trim().split('\n').at(-1) ?? '{}');
+    assert.equal(payload.detached, true);
+    assert.equal(payload.ready, false);
+    assert.match(String(payload.reason), /exited before becoming ready|timed out/);
+    assert.equal(run.stdout.includes('"ready": true'), false);
+  } finally {
+    await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test('supervisor helper logic: contamination windows, freeze reasons, preflight and detach readiness', { skip: process.platform !== 'win32' }, async () => {
+  const root = await mkdtemp(join(tmpdir(), 'aap-okr-sup-helpers-'));
+  try {
+    const checker = join(root, 'check_helpers.py');
+    await writeFile(checker, [
+      'import importlib.util, json, pathlib, shutil, sys, tempfile, time',
+      'spec = importlib.util.spec_from_file_location("okr_perf_supervisor", sys.argv[1])',
+      'mod = importlib.util.module_from_spec(spec)',
+      'spec.loader.exec_module(mod)',
+      'GIB = 1024 ** 3',
+      '# 1. contamination windows: calm samples produce none, hot trailing mean produces one window.',
+      'calm = [{"elapsedSeconds": index * 2.0, "hostCpuBusyPct": 10.0, "at": f"t{index}"} for index in range(40)]',
+      'assert mod.contamination_windows(calm, 30.0, 40.0) == []',
+      'hot = [{"elapsedSeconds": index * 2.0, "hostCpuBusyPct": 90.0 if 5 <= index <= 30 else 10.0, "at": f"t{index}"} for index in range(40)]',
+      'windows = mod.contamination_windows(hot, 30.0, 40.0)',
+      'assert len(windows) == 1, windows',
+      'assert windows[0]["maxWindowMeanCpuPct"] >= 40.0',
+      'assert windows[0]["startElapsedSeconds"] > 10.0',
+      '# 2. freeze reasons.',
+      'clean_contamination = mod.build_contamination([], [], False, 30.0, 40.0)',
+      'assert clean_contamination["detected"] is False',
+      'assert mod.evaluate_freeze_reasons("formal", "completed", 0, False, True, True, clean_contamination) == []',
+      'diag = mod.evaluate_freeze_reasons("diagnostic", "completed", 0, False, True, True, clean_contamination)',
+      'assert "run_mode_diagnostic" in diag',
+      'hot_contamination = mod.build_contamination(hot, [], False, 30.0, 40.0)',
+      'assert hot_contamination["detected"] is True',
+      'formal_hot = mod.evaluate_freeze_reasons("formal", "completed", 0, False, True, True, hot_contamination)',
+      'assert "contamination_detected" in formal_hot and "host_cpu_rolling_mean_above_threshold" in formal_hot',
+      'stopped = mod.evaluate_freeze_reasons("formal", "stopped-memory-threshold", 124, True, True, True, clean_contamination)',
+      'assert "supervisor_triggered_stop" in stopped and "non_zero_exit_code" in stopped',
+      '# 3. formal preflight thresholds are fixed and strict.',
+      'class Args:',
+      '    run_mode = "formal"',
+      'seq = {"phys": 15 * GIB, "commit": 20 * GIB}',
+      'def fake_mem():',
+      '    return {"totalPhysBytes": 64 * GIB, "availPhysBytes": seq["phys"], "totalPageFileBytes": 128 * GIB, "availPageFileBytes": seq["commit"], "memoryLoadPct": 1.0}',
+      'mod.memory_snapshot = fake_mem',
+      'assert mod.run_preflight(Args())["passed"] is False  # equal to the boundary is not enough',
+      'seq["phys"] = 15 * GIB + 1',
+      'assert mod.run_preflight(Args())["passed"] is False',
+      'seq["commit"] = 20 * GIB + 1',
+      'assert mod.run_preflight(Args())["passed"] is True',
+      'class DiagArgs:',
+      '    run_mode = "diagnostic"',
+      'seq["phys"] = 1 * GIB; seq["commit"] = 1 * GIB',
+      'assert mod.run_preflight(DiagArgs())["passed"] is True',
+      '# 4. detach readiness with synthetic files (no WMI).',
+      'tmp = pathlib.Path(tempfile.mkdtemp(prefix="aap-okr-ready-"))',
+      'try:',
+      '    pid_path = tmp / "x.supervisor.pid.txt"',
+      '    mon_path = tmp / "x.monitor.json"',
+      '    exit_path = tmp / "x.exitcode.txt"',
+      '    pid_path.write_text("4242\\n")',
+      '    mon_path.write_text(json.dumps({"supervisorPid": 4242, "jobObjectAttached": True, "childPid": 99, "status": "running"}))',
+      '    ok = mod.wait_for_detach_ready(4242, pid_path, mon_path, exit_path, 0.5, poll_interval=0.01, alive_check=lambda pid: True, sleep=time.sleep)',
+      '    assert ok["ready"] is True and ok["childPid"] == 99, ok',
+      '    mon_path.write_text(json.dumps({"supervisorPid": 4242, "jobObjectAttached": False, "childPid": None, "status": "running"}))',
+      '    died = mod.wait_for_detach_ready(4242, pid_path, mon_path, exit_path, 0.5, poll_interval=0.01, alive_check=lambda pid: False, sleep=time.sleep)',
+      '    assert died["ready"] is False and "exited before becoming ready" in died["reason"], died',
+      '    mon_path.write_text(json.dumps({"supervisorPid": 4242, "jobObjectAttached": False, "childPid": None, "status": "preflight-failed"}))',
+      '    pre = mod.wait_for_detach_ready(4242, pid_path, mon_path, exit_path, 0.5, poll_interval=0.01, alive_check=lambda pid: True, sleep=time.sleep)',
+      '    assert pre["ready"] is False and "preflight" in pre["reason"], pre',
+      '    tick = {"n": 0.0}',
+      '    def fake_mono():',
+      '        tick["n"] += 0.1',
+      '        return tick["n"]',
+      '    mon_path.write_text(json.dumps({"supervisorPid": 4242, "jobObjectAttached": False, "childPid": None, "status": "running"}))',
+      '    slow = mod.wait_for_detach_ready(4242, pid_path, mon_path, exit_path, 0.2, poll_interval=0.01, alive_check=lambda pid: True, monotonic=fake_mono, sleep=lambda _: None)',
+      '    assert slow["ready"] is False and "timed out" in slow["reason"], slow',
+      'finally:',
+      '    shutil.rmtree(tmp, ignore_errors=True)',
+      'print("supervisor-helpers-ok")',
+    ].join('\n'), 'utf8');
+    const python = process.env.AAP_PERF_TEST_PYTHON || 'python';
+    const supervisorPath = join(process.cwd(), 'scripts', 'okr-perf-supervisor.py');
+    const run = await runCommand(python, ['-B', checker, supervisorPath], { env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' } });
+    assert.equal(run.code, 0, `stdout=${run.stdout}\nstderr=${run.stderr}`);
+    assert.match(run.stdout, /supervisor-helpers-ok/);
+  } finally {
+    await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
 });

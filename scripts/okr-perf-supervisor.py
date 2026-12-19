@@ -16,6 +16,13 @@ Design goals (AAP-OKR-PERF-60M-01 recovery):
   and adds a per-minute process-tree Commit/RSS plus vmmemWSL and host top
   commit consumers snapshot.
 * Hard stop when PhysFree < 5 GiB (exit code 124), warning below 10 GiB.
+* Formal runs (``--run-mode formal``) refuse to start unless PhysFree > 15 GiB and
+  CommitFree > 20 GiB at preflight; diagnostic runs can never be frozen as the
+  Q1 baseline. Monitor records ``runMode``/``freezeEligible``/``contamination``.
+* ``--detach`` waits for the pid file and Job Object readiness of the detached
+  supervisor and returns non-zero when it never becomes ready.
+* ``main()`` propagates the real final exit code (child failure, threshold stop
+  124, missing result JSON 126, supervisor exception 125).
 """
 
 import argparse
@@ -50,6 +57,16 @@ INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
 
 STOP_BYTES = 5 * GIB
 WARN_BYTES = 10 * GIB
+FORMAL_MIN_PHYS_FREE_BYTES = 15 * GIB
+FORMAL_MIN_COMMIT_FREE_BYTES = 20 * GIB
+DEFAULT_CONTAMINATION_WINDOW_SECONDS = 30.0
+DEFAULT_CONTAMINATION_CPU_MEAN_PCT = 40.0
+STILL_ACTIVE = 259
+EXIT_CODE_PREFLIGHT_FAILED = 3
+EXIT_CODE_DETACH_NOT_READY = 3
+EXIT_CODE_MISSING_RESULT_JSON = 126
+EXIT_CODE_SUPERVISOR_EXCEPTION = 125
+EXIT_CODE_THRESHOLD_STOP = 124
 
 
 class MEMORYSTATUSEX(ctypes.Structure):
@@ -426,6 +443,204 @@ def supervisor_in_job():
     return bool(in_job.value)
 
 
+def process_is_running(pid):
+    """Return True/False, or None when the process exists but cannot be inspected."""
+    handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, int(pid))
+    if not handle:
+        error = ctypes.get_last_error()
+        if error == 5:  # ERROR_ACCESS_DENIED: process exists but is not inspectable
+            return None
+        return False
+    try:
+        code = ctypes.c_uint32(0)
+        if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+            return False
+        return int(code.value) == STILL_ACTIVE
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def contamination_windows(samples, window_seconds=DEFAULT_CONTAMINATION_WINDOW_SECONDS,
+                          mean_cpu_pct=DEFAULT_CONTAMINATION_CPU_MEAN_PCT):
+    """Merge samples where the trailing host CPU busy mean reaches ``mean_cpu_pct``.
+
+    Pure function over monitor samples (``elapsedSeconds``, ``hostCpuBusyPct``, ``at``).
+    A window only starts once the trailing span covers ``window_seconds`` so a short
+    run cannot be flagged from a single hot sample.
+    """
+    points = [
+        (float(sample["elapsedSeconds"]), float(sample["hostCpuBusyPct"]), sample.get("at"))
+        for sample in samples
+        if sample.get("hostCpuBusyPct") is not None and sample.get("elapsedSeconds") is not None
+    ]
+    windows = []
+    current = None
+    left = 0
+    total = 0.0
+    for index, (t, cpu, at) in enumerate(points):
+        total += cpu
+        while left < index and points[left][0] < t - window_seconds:
+            total -= points[left][1]
+            left += 1
+        count = index - left + 1
+        span = t - points[left][0]
+        mean = total / count if count else 0.0
+        if span >= window_seconds - 1e-9 and mean >= mean_cpu_pct:
+            if current is None:
+                current = {
+                    "startElapsedSeconds": t,
+                    "endElapsedSeconds": t,
+                    "startAt": at,
+                    "endAt": at,
+                    "sampleCount": 0,
+                    "maxWindowMeanCpuPct": round(mean, 3),
+                    "maxCpuPct": round(cpu, 3),
+                    "windowSamples": count,
+                }
+            current["endElapsedSeconds"] = t
+            current["endAt"] = at
+            current["sampleCount"] += 1
+            current["maxWindowMeanCpuPct"] = max(current["maxWindowMeanCpuPct"], round(mean, 3))
+            current["maxCpuPct"] = max(current["maxCpuPct"], round(cpu, 3))
+            current["windowSamples"] = count
+        elif current is not None:
+            windows.append(current)
+            current = None
+    if current is not None:
+        windows.append(current)
+    return windows
+
+
+def build_contamination(samples, warnings, triggered_stop, window_seconds, mean_cpu_pct):
+    windows = contamination_windows(samples, window_seconds, mean_cpu_pct)
+    reasons = []
+    if windows:
+        reasons.append("host_cpu_rolling_mean_above_threshold")
+    if warnings:
+        reasons.append("phys_free_below_warn_threshold")
+    if triggered_stop:
+        reasons.append("phys_free_below_stop_threshold")
+    return {
+        "detected": bool(reasons),
+        "reasons": reasons,
+        "windows": windows,
+        "rule": {
+            "rollingCpuWindowSeconds": window_seconds,
+            "rollingCpuMeanPct": mean_cpu_pct,
+            "physFreeWarnBelowBytes": WARN_BYTES,
+            "physFreeWarnBelowGiB": gi(WARN_BYTES),
+            "physFreeStopBelowBytes": STOP_BYTES,
+            "physFreeStopBelowGiB": gi(STOP_BYTES),
+            "note": "A sample is hot when the trailing host CPU busy mean over window_seconds reaches mean_cpu_pct; hot windows or threshold warnings make a run ineligible for formal freeze.",
+        },
+    }
+
+
+def evaluate_freeze_reasons(run_mode, status, final_exit_code, triggered_stop, job_attached,
+                            result_json_present, contamination):
+    reasons = []
+    if run_mode != "formal":
+        reasons.append(f"run_mode_{run_mode}")
+    if contamination.get("detected"):
+        reasons.append("contamination_detected")
+        for reason in contamination.get("reasons", []):
+            if reason not in reasons:
+                reasons.append(reason)
+    if triggered_stop:
+        reasons.append("supervisor_triggered_stop")
+    if final_exit_code != 0:
+        reasons.append("non_zero_exit_code")
+    if status != "completed":
+        reasons.append(f"status_{status}")
+    if not job_attached:
+        reasons.append("job_object_not_attached")
+    if not result_json_present:
+        reasons.append("result_json_missing")
+    return reasons
+
+
+def run_preflight(args):
+    """Formal runs require PhysFree > 15 GiB and CommitFree > 20 GiB before starting."""
+    mem = memory_snapshot()
+    required = args.run_mode == "formal"
+    gates = {
+        "physFreeAboveMin": int(mem["availPhysBytes"]) > FORMAL_MIN_PHYS_FREE_BYTES,
+        "commitFreeAboveMin": int(mem["availPageFileBytes"]) > FORMAL_MIN_COMMIT_FREE_BYTES,
+    }
+    passed = (not required) or (gates["physFreeAboveMin"] and gates["commitFreeAboveMin"])
+    return {
+        "required": required,
+        "checkedAt": iso_now(),
+        "passed": passed,
+        "availPhysBytes": int(mem["availPhysBytes"]),
+        "availPhysGiB": gi(mem["availPhysBytes"]),
+        "availCommitBytes": int(mem["availPageFileBytes"]),
+        "availCommitGiB": gi(mem["availPageFileBytes"]),
+        "minPhysFreeBytes": FORMAL_MIN_PHYS_FREE_BYTES,
+        "minPhysFreeGiB": gi(FORMAL_MIN_PHYS_FREE_BYTES),
+        "minCommitFreeBytes": FORMAL_MIN_COMMIT_FREE_BYTES,
+        "minCommitFreeGiB": gi(FORMAL_MIN_COMMIT_FREE_BYTES),
+        "gates": gates,
+        "note": "Fixed preflight gate for formal runs; it is not overridable from the command line.",
+    }
+
+
+def wait_for_detach_ready(supervisor_pid, pid_path, monitor_path, exit_path, timeout,
+                          poll_interval=0.1, alive_check=None, monotonic=None, sleep=None):
+    """Wait until a detached supervisor is really running its measured child.
+
+    Ready means: the pid file names ``supervisor_pid``, the monitor reports the
+    same supervisor pid, ``jobObjectAttached`` is true and a ``childPid`` exists.
+    """
+    alive_check = alive_check or process_is_running
+    monotonic = monotonic or time.monotonic
+    sleep = sleep or time.sleep
+    deadline = monotonic() + max(0.0, float(timeout))
+
+    def read_monitor():
+        if not monitor_path.is_file():
+            return None
+        try:
+            return json.loads(monitor_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+
+    while True:
+        pid_file_ok = False
+        try:
+            pid_file_ok = pid_path.is_file() and pid_path.read_text(encoding="utf-8").strip() == str(supervisor_pid)
+        except OSError:
+            pid_file_ok = False
+        monitor = read_monitor()
+        info = {"pidFile": pid_file_ok, "monitor": monitor is not None}
+        if monitor is not None and monitor.get("supervisorPid") == supervisor_pid:
+            status = monitor.get("status")
+            if status == "supervisor-error":
+                return {"ready": False, "reason": "detached supervisor reported supervisor-error", **info}
+            if status == "preflight-failed":
+                return {"ready": False, "reason": "detached supervisor failed the formal preflight gate", **info}
+            if pid_file_ok and monitor.get("jobObjectAttached") is True and monitor.get("childPid"):
+                return {"ready": True, "childPid": monitor.get("childPid"), "status": status, **info}
+        if alive_check(supervisor_pid) is False:
+            monitor = read_monitor()
+            if (monitor is not None and monitor.get("supervisorPid") == supervisor_pid
+                    and monitor.get("jobObjectAttached") is True and monitor.get("childPid")):
+                return {"ready": True, "childPid": monitor.get("childPid"),
+                        "status": monitor.get("status"), "pidFile": pid_file_ok, "monitor": True}
+            reason = f"detached supervisor process {supervisor_pid} exited before becoming ready"
+            if exit_path.is_file():
+                try:
+                    code = exit_path.read_text(encoding="utf-8").strip()
+                except OSError:
+                    code = ""
+                if code:
+                    reason += f" (exit code {code})"
+            return {"ready": False, "reason": reason, **info}
+        if monotonic() >= deadline:
+            return {"ready": False, "reason": f"timed out after {timeout}s waiting for detached supervisor readiness", **info}
+        sleep(poll_interval)
+
+
 def start_child_in_job(argv, cwd, json_file, stderr_file):
     job = kernel32.CreateJobObjectW(None, None)
     if not job:
@@ -522,6 +737,7 @@ def build_argv(args):
         "--progress-path", str(Path(str(args.prefix) + ".progress.json")),
         "--progress-interval-ms", str(args.progress_interval_ms),
         "--output-path", str(Path(str(args.prefix) + ".json")),
+        "--run-mode", str(args.run_mode),
     ]
     if args.hub_path:
         argv.extend(["--hub-path", args.hub_path])
@@ -543,6 +759,14 @@ def parse_args(argv):
     parser.add_argument("--sample-interval", type=float, default=2.0)
     parser.add_argument("--process-sample-interval", type=float, default=60.0)
     parser.add_argument("--monitor-write-interval", type=float, default=10.0)
+    parser.add_argument("--run-mode", choices=["formal", "diagnostic"], default="diagnostic",
+                        help="formal runs are preflight-gated and freeze-eligible only when uncontaminated; diagnostic runs can never be frozen")
+    parser.add_argument("--contamination-window-seconds", type=float, default=DEFAULT_CONTAMINATION_WINDOW_SECONDS,
+                        help="Trailing host CPU window used for contamination detection")
+    parser.add_argument("--contamination-cpu-mean-pct", type=float, default=DEFAULT_CONTAMINATION_CPU_MEAN_PCT,
+                        help="Trailing host CPU busy mean percentage that marks a contaminated window")
+    parser.add_argument("--detach-ready-timeout", type=float, default=30.0,
+                        help="Seconds to wait for the detached supervisor pid file and Job Object readiness")
     parser.add_argument("--detach", action="store_true", help="Re-launch detached through WMI and exit")
     return parser.parse_args(argv)
 
@@ -568,10 +792,29 @@ def main(argv):
         pythonw = Path(sys.executable).with_name("pythonw.exe")
         interpreter = str(pythonw) if pythonw.is_file() else sys.executable
         command_line = subprocess.list2cmdline([interpreter, str(Path(__file__).resolve()), *forwarded])
-        child_pid = detach_via_wmi(command_line)
+        try:
+            child_pid = detach_via_wmi(command_line)
+        except Exception as error:
+            sys.stderr.write(json.dumps({
+                "detached": False, "ready": False, "prefix": str(prefix), "reason": f"detach failed: {error}",
+            }) + "\n")
+            return EXIT_CODE_DETACH_NOT_READY
         # The detached supervisor owns every evidence file, including its own pid
-        # file; writing here would race with its existence check.
-        print(json.dumps({"detached": True, "supervisorPid": child_pid, "prefix": str(prefix)}))
+        # file; this process only waits for its readiness proof.
+        readiness = wait_for_detach_ready(
+            child_pid, pid_path, monitor_path, exit_path, args.detach_ready_timeout,
+        )
+        if not readiness.get("ready"):
+            sys.stderr.write(json.dumps({
+                "detached": True, "ready": False, "supervisorPid": child_pid,
+                "prefix": str(prefix), "reason": readiness.get("reason"),
+                "pidFile": readiness.get("pidFile"), "monitor": readiness.get("monitor"),
+            }) + "\n")
+            return EXIT_CODE_DETACH_NOT_READY
+        print(json.dumps({
+            "detached": True, "ready": True, "supervisorPid": child_pid,
+            "childPid": readiness.get("childPid"), "prefix": str(prefix),
+        }))
         return 0
 
     for target in (json_path, stderr_path, exit_path, monitor_path, error_path, progress_path, pid_path):
@@ -579,12 +822,11 @@ def main(argv):
             sys.stderr.write(f"refusing to overwrite existing evidence target: {target}\n")
             return 2
 
-    write_text_atomic(pid_path, f"{os.getpid()}\n")
-
     started_at = iso_now()
     started_mono = time.monotonic()
     baseline_mem = memory_snapshot()
     child_argv = build_argv(args)
+    preflight = None
     job = process = None
     samples = []
     process_samples = []
@@ -606,10 +848,23 @@ def main(argv):
     def build_monitor():
         min_phys = min(samples, key=lambda item: item["availPhysBytes"]) if samples else None
         min_commit = min(samples, key=lambda item: item["availPageFileBytes"]) if samples else None
+        contamination = build_contamination(
+            samples, warnings, triggered_stop,
+            args.contamination_window_seconds, args.contamination_cpu_mean_pct,
+        )
+        freeze_reasons = evaluate_freeze_reasons(
+            args.run_mode, status, final_exit_code, triggered_stop, job_attached,
+            json_path.is_file(), contamination,
+        )
         return {
             "schema": "aap.okr.perf-supervisor",
-            "schemaVersion": 3,
+            "schemaVersion": 4,
             "scope": args.label,
+            "runMode": args.run_mode,
+            "freezeEligible": not freeze_reasons,
+            "freezeReasons": freeze_reasons,
+            "contamination": contamination,
+            "preflight": preflight,
             "idleSeconds": args.idle_seconds,
             "runs": args.runs,
             "detached": True,
@@ -678,6 +933,23 @@ def main(argv):
         if force or now - last_monitor_write >= args.monitor_write_interval:
             write_json_atomic(monitor_path, build_monitor())
             last_monitor_write = now
+
+    preflight = run_preflight(args)
+    if preflight["required"] and not preflight["passed"]:
+        status = "preflight-failed"
+        finished_at = iso_now()
+        final_exit_code = EXIT_CODE_PREFLIGHT_FAILED
+        exit_code_source = "supervisor-preflight-failed"
+        write_text_atomic(exit_path, f"{final_exit_code}\n")
+        write_monitor(force=True)
+        sys.stderr.write(
+            "formal preflight failed: "
+            f"PhysFree {preflight['availPhysGiB']} GiB (need > {preflight['minPhysFreeGiB']} GiB), "
+            f"CommitFree {preflight['availCommitGiB']} GiB (need > {preflight['minCommitFreeGiB']} GiB)\n"
+        )
+        return EXIT_CODE_PREFLIGHT_FAILED
+
+    write_text_atomic(pid_path, f"{os.getpid()}\n")
 
     try:
         # The child writes its own result JSON atomically via --output-path, so
@@ -772,11 +1044,14 @@ def main(argv):
                 kernel32.TerminateJobObject(job, 1)
                 kernel32.WaitForSingleObject(process, 5000)
             observed_exit_code = process_exit_code(process)
-            final_exit_code = 124 if stop_requested else observed_exit_code
+            final_exit_code = EXIT_CODE_THRESHOLD_STOP if stop_requested else observed_exit_code
             exit_code_source = "supervisor-threshold-124" if stop_requested else "child-process"
             status = "stopped-memory-threshold" if stop_requested else "completed"
             if not json_path.is_file():
                 status = f"{status}-missing-result-json"
+                if final_exit_code == 0:
+                    final_exit_code = EXIT_CODE_MISSING_RESULT_JSON
+                    exit_code_source = "supervisor-missing-result-json"
             finished_at = iso_now()
             write_text_atomic(exit_path, f"{final_exit_code}\n")
             write_monitor(force=True)
@@ -788,7 +1063,7 @@ def main(argv):
             write_text_atomic(error_path, error_text)
         except Exception:
             pass
-        final_exit_code = 125
+        final_exit_code = EXIT_CODE_SUPERVISOR_EXCEPTION
         exit_code_source = "supervisor-exception"
         try:
             if job:
@@ -805,7 +1080,7 @@ def main(argv):
             pass
         if sys.stderr is not None:
             sys.stderr.write(error_text)
-        return 125
+        return EXIT_CODE_SUPERVISOR_EXCEPTION
     finally:
         try:
             if process:
@@ -818,7 +1093,7 @@ def main(argv):
         except Exception:
             pass
 
-    return 0
+    return final_exit_code
 
 
 if __name__ == "__main__":

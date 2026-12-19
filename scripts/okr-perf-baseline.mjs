@@ -19,7 +19,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { performance } from 'node:perf_hooks';
 
-const SCRIPT_VERSION = '1.2.0';
+const SCRIPT_VERSION = '1.3.0';
 const SCHEMA = 'aap.okr.perf-baseline';
 const SCHEMA_VERSION = 1;
 const REPO_ROOT = path.resolve(fileURLToPath(new URL('../', import.meta.url)));
@@ -168,8 +168,13 @@ function waitForDelayOrExit(delayMs, child, hasExited) {
 
 async function writeAtomicJsonFile(filePath, payload) {
   const tmp = `${filePath}.tmp-${process.pid}`;
-  await writeFile(tmp, `${JSON.stringify(payload, null, 2)}\n`, 'utf8');
-  await rename(tmp, filePath);
+  try {
+    await writeFile(tmp, `${JSON.stringify(payload, null, 2)}\n`, 'utf8');
+    await rename(tmp, filePath);
+  } catch (error) {
+    try { await rm(tmp, { force: true }); } catch { /* best-effort temp cleanup */ }
+    throw error;
+  }
 }
 
 function isInside(parent, child) {
@@ -194,6 +199,9 @@ Options:
   --progress-path <path>         Atomically write partial progress JSON (for external supervision).
   --progress-interval-ms <ms>    Progress write interval (default: 10000, minimum: 500).
   --output-path <path>           Atomically write the final result JSON (independent of stdout).
+  --run-mode <formal|diagnostic> Run mode recorded in the result JSON (default: diagnostic).
+                                 Only formal runs with no contamination and no failures can be
+                                 frozen as the Q1 baseline (see scripts/okr-perf-freeze-gate.mjs).
   --self-test                    Run offline fixture checks and print JSON.
   --help, -h                     Show this help.
 
@@ -225,6 +233,7 @@ function parseArgs(argv) {
     progressPath: null,
     progressIntervalMs: 10000,
     outputPath: null,
+    runMode: 'diagnostic',
   };
   const valueFlags = new Set([
     '--runs',
@@ -236,6 +245,7 @@ function parseArgs(argv) {
     '--progress-path',
     '--progress-interval-ms',
     '--output-path',
+    '--run-mode',
   ]);
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index];
@@ -270,6 +280,13 @@ function parseArgs(argv) {
     }
     if (flag === '--output-path') {
       config.outputPath = path.resolve(process.cwd(), value);
+      continue;
+    }
+    if (flag === '--run-mode') {
+      if (value !== 'formal' && value !== 'diagnostic') {
+        throw new Error(`--run-mode must be "formal" or "diagnostic", got "${value}"`);
+      }
+      config.runMode = value;
       continue;
     }
     if (flag === '--runs') config.runs = parsePositiveNumber(flag, value, { integer: true, min: 1 });
@@ -1779,6 +1796,7 @@ export async function runIdle({
       scriptVersion: SCRIPT_VERSION,
       partial: true,
       phase,
+      runMode: config.runMode ?? 'diagnostic',
       updatedAt: new Date().toISOString(),
       elapsedMs: round(performance.now() - startedAt),
       expectedDurationMs,
@@ -2409,6 +2427,16 @@ function createBaseResult(config, startedAt) {
     scriptVersion: SCRIPT_VERSION,
     collectedAt: startedAt,
     durationMs: null,
+    runMode: config.runMode,
+    freezeEligible: false,
+    freezeReasons: [],
+    contamination: {
+      detected: false,
+      reasons: [],
+      windows: [],
+      evaluatedBy: 'baseline-script',
+      note: 'Host CPU/load contamination is evaluated from supervisor monitor samples by the supervisor and by scripts/okr-perf-freeze-gate.mjs; this block only records what the baseline script itself observed.',
+    },
     target: {
       hubPath: displayPath(config.hubPath, REPO_ROOT),
       repoRoot: REPO_ROOT,
@@ -2517,6 +2545,20 @@ function createBaseResult(config, startedAt) {
   };
 }
 
+export function computeFreezeEligibility(result) {
+  const reasons = [];
+  if (result.runMode !== 'formal') reasons.push(`run_mode_${result.runMode ?? 'missing'}`);
+  if (result.contamination?.detected) reasons.push('contamination_detected');
+  if (result.exitCode !== 0) reasons.push('non_zero_exit_code');
+  if (result.fatalError || result.fatalErrorCode) reasons.push('fatal_error');
+  if ((result.residual?.processCount ?? 0) > 0 || (result.residual?.alivePidsFromLastIdleSnapshot?.length ?? 0) > 0) {
+    reasons.push('residual_processes');
+  }
+  if ((result.residual?.leaseFilesRemaining ?? 0) > 0) reasons.push('lease_files_remaining');
+  if (!result.cleanup?.attempted || !result.cleanup?.removed || result.cleanup?.remaining) reasons.push('cleanup_incomplete');
+  return { eligible: reasons.length === 0, reasons };
+}
+
 async function main() {
   const config = parseArgs(process.argv.slice(2));
   if (config.help) {
@@ -2559,6 +2601,7 @@ async function main() {
           scriptVersion: SCRIPT_VERSION,
           partial: true,
           phase: 'cold-start-complete',
+          runMode: config.runMode,
           updatedAt: new Date().toISOString(),
           target: result.target,
           coldStart: {
@@ -2640,6 +2683,7 @@ async function main() {
           scriptVersion: SCRIPT_VERSION,
           partial: true,
           phase: 'fatal',
+          runMode: config.runMode,
           updatedAt: new Date().toISOString(),
           fatalError: result.fatalError,
           fatalErrorCode: error?.code || 'BASELINE_FATAL',
@@ -2682,6 +2726,9 @@ async function main() {
   result.durationMs = round(performance.now() - wallStart);
   result.failures.cleanupFailed = Boolean(result.cleanup.attempted && (!result.cleanup.removed || result.cleanup.remaining));
   result.exitCode = computeExitCode(result);
+  const freeze = computeFreezeEligibility(result);
+  result.freezeEligible = freeze.eligible;
+  result.freezeReasons = freeze.reasons;
   process.exitCode = result.exitCode;
   if (config.outputPath) {
     try {
@@ -2703,6 +2750,9 @@ async function main() {
         scriptVersion: SCRIPT_VERSION,
         partial: false,
         phase: 'finished',
+        runMode: result.runMode,
+        freezeEligible: result.freezeEligible,
+        freezeReasons: result.freezeReasons,
         updatedAt: new Date().toISOString(),
         exitCode: result.exitCode,
         durationMs: result.durationMs,
