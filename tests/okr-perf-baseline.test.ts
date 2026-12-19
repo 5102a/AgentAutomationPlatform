@@ -11,11 +11,21 @@ const freezeGateUrl = new URL('../scripts/okr-perf-freeze-gate.mjs', import.meta
 const GIB = 1024 ** 3;
 
 type FreezeGateModule = {
+  SAMPLE_AT_TOLERANCE_MS: number;
   detectCpuContaminationWindows(
-    samples: Array<{ elapsedSeconds: number; hostCpuBusyPct: number; at?: string }>,
+    samples: Array<{ elapsedSeconds: number; hostCpuBusyPct: any; at?: string }>,
     options?: { windowSeconds?: number; meanPct?: number },
   ): Array<{ startElapsedSeconds: number; endElapsedSeconds: number; sampleCount: number; maxWindowMeanCpuPct: number }>;
-  evaluateFreezeEligibility(args: { result: any; monitor: any; runMeta?: any; resultBuffer?: Buffer | null }): { eligible: boolean; reasons: string[] };
+  evaluateFreezeEligibility(args: { result: any; monitor: any; runMeta?: any; resultBuffer?: Buffer | null }): {
+    eligible: boolean;
+    reasons: string[];
+    checks: {
+      sampleCount: number;
+      cpuSampleCount: number;
+      cpuUnavailableSampleCount: number;
+      sampleAtDriftMaxMs: number | null;
+    };
+  };
   evaluatePrefix(prefix: string): Promise<{ eligible: boolean; reasons: string[] }>;
 };
 
@@ -578,7 +588,12 @@ async function writeSupervisorWrapper(root: string): Promise<string> {
     '        phys_state["i"] += 1',
     '        return {"totalPhysBytes": 64 * 1024 ** 3, "availPhysBytes": values[idx], "totalPageFileBytes": 128 * 1024 ** 3, "availPageFileBytes": commit_bytes, "memoryLoadPct": 20.0}',
     '    mod.memory_snapshot = fake_memory_snapshot',
-    'cpu_busy = os.environ.get("AAP_TEST_CPU_BUSY_PCT")',
+    'cpu_zero = os.environ.get("AAP_TEST_CPU_ZERO_DELTA")',
+  'if cpu_zero:',
+  '    def fake_cpu_times_zero():',
+  '        return (1_000_000, 0, 0)',
+  '    mod.system_cpu_times = fake_cpu_times_zero',
+  'cpu_busy = os.environ.get("AAP_TEST_CPU_BUSY_PCT")',
     'if cpu_busy:',
     '    busy = float(cpu_busy)',
     '    cpu_state = {"n": 0}',
@@ -637,9 +652,13 @@ function healthyPerfResult(): any {
 }
 
 function healthyMonitor(): any {
-  const samples = Array.from({ length: 1801 }, (_, index) => ({
+  // Samples are anchored to monitor.startedAt (23:59:50Z) and cover the whole
+  // monitor window up to finishedAt (01:00:20Z), including the result window
+  // [00:00:00Z, 01:00:15Z].
+  const startedAtMs = Date.UTC(2026, 11, 19, 23, 59, 50);
+  const samples = Array.from({ length: 1816 }, (_, index) => ({
     elapsedSeconds: index * 2,
-    at: new Date(Date.UTC(2026, 11, 20, 0, 0, 0) + index * 2000).toISOString(),
+    at: new Date(startedAtMs + index * 2000).toISOString(),
     hostCpuBusyPct: 10,
   }));
   return {
@@ -822,6 +841,25 @@ test('freeze gate recomputes contamination with the fixed rule and rejects decla
   assert.ok(calmRelaxed.reasons.includes('contamination_rule_not_fixed'));
   assert.equal(calmRelaxed.reasons.includes('independent_cpu_contamination'), false);
 
+  // Same numbers as the fixed rule but fixed !== true is still not the fixed rule.
+  const unfixedRule = { rollingCpuWindowSeconds: 30, rollingCpuMeanPct: 40, fixed: false };
+  const declaredUnfixed = gate.evaluateFreezeEligibility({
+    result,
+    monitor: { ...monitor, contamination: { ...monitor.contamination, rule: unfixedRule } },
+    resultBuffer,
+  });
+  assert.equal(declaredUnfixed.eligible, false);
+  assert.ok(declaredUnfixed.reasons.includes('contamination_rule_not_fixed'));
+  const unfixedResult = { ...result, contamination: { ...result.contamination, rule: unfixedRule } };
+  const unfixedResultBuffer = bufferOf(unfixedResult);
+  const unfixedResultVerdict = gate.evaluateFreezeEligibility({
+    result: unfixedResult,
+    monitor: monitorForResult(monitor, unfixedResultBuffer),
+    resultBuffer: unfixedResultBuffer,
+  });
+  assert.equal(unfixedResultVerdict.eligible, false);
+  assert.ok(unfixedResultVerdict.reasons.includes('result_contamination_rule_not_fixed'));
+
   // A missing rule declaration is rejected too.
   const missingRule = gate.evaluateFreezeEligibility({
     result,
@@ -851,6 +889,191 @@ test('freeze gate recomputes contamination with the fixed rule and rejects decla
     resultBuffer: resultDetectedBuffer,
   });
   assert.ok(resultDetectedVerdict.reasons.includes('result_contamination_detected'));
+});
+
+test('freeze gate rejects missing, non-numeric, sparse or out-of-range host CPU samples', async () => {
+  const gate = await loadFreezeGate();
+  const result = healthyPerfResult();
+  const resultBuffer = bufferOf(result);
+  const monitor = monitorForResult(healthyMonitor(), resultBuffer);
+
+  const clean = gate.evaluateFreezeEligibility({ result, monitor, resultBuffer });
+  assert.equal(clean.eligible, true, `unexpected reasons: ${clean.reasons.join(', ')}`);
+  assert.equal(clean.checks.cpuSampleCount, monitor.samples.length);
+  assert.equal(clean.checks.cpuUnavailableSampleCount, 0);
+
+  const expectCpuReason = (samples: any[], reason = 'monitor_cpu_samples_invalid', extra: string[] = []) => {
+    const verdict = gate.evaluateFreezeEligibility({ result, monitor: { ...monitor, samples }, resultBuffer });
+    assert.equal(verdict.eligible, false, `expected ${reason}`);
+    assert.ok(verdict.reasons.includes(reason), `missing ${reason}; got ${verdict.reasons.join(', ')}`);
+    for (const token of extra) assert.ok(verdict.reasons.includes(token), `missing ${token}; got ${verdict.reasons.join(', ')}`);
+    return verdict;
+  };
+
+  // A single null CPU sample (supervisor total CPU delta <= 0) fails closed.
+  const oneNull = monitor.samples.map((sample: any, index: number) => (
+    index === 500 ? { ...sample, hostCpuBusyPct: null } : sample
+  ));
+  const oneNullVerdict = expectCpuReason(oneNull);
+  assert.equal(oneNullVerdict.checks.cpuUnavailableSampleCount, 1);
+
+  // Non-numeric, missing, NaN, Infinity and out-of-range values are rejected.
+  expectCpuReason(monitor.samples.map((sample: any, index: number) => (
+    index === 0 ? { ...sample, hostCpuBusyPct: 'n/a' } : sample
+  )));
+  expectCpuReason(monitor.samples.map((sample: any, index: number) => {
+    if (index !== 0) return sample;
+    const copy = { ...sample };
+    delete copy.hostCpuBusyPct;
+    return copy;
+  }));
+  expectCpuReason(monitor.samples.map((sample: any, index: number) => (
+    index === 0 ? { ...sample, hostCpuBusyPct: Number.NaN } : sample
+  )));
+  expectCpuReason(monitor.samples.map((sample: any, index: number) => (
+    index === 0 ? { ...sample, hostCpuBusyPct: Number.POSITIVE_INFINITY } : sample
+  )));
+  expectCpuReason(monitor.samples.map((sample: any, index: number) => (
+    index === 0 ? { ...sample, hostCpuBusyPct: 150 } : sample
+  )));
+  expectCpuReason(monitor.samples.map((sample: any, index: number) => (
+    index === 0 ? { ...sample, hostCpuBusyPct: -1 } : sample
+  )));
+
+  // Sparse coverage: one hot sample in ten with the rest missing must not bypass detection.
+  const sparse = monitor.samples.map((sample: any, index: number) => (
+    index % 10 === 0 ? { ...sample, hostCpuBusyPct: 95 } : { ...sample, hostCpuBusyPct: null }
+  ));
+  const sparseVerdict = expectCpuReason(sparse);
+  assert.ok(sparseVerdict.checks.cpuSampleCount < sparseVerdict.checks.sampleCount);
+
+  // Valid CPU samples that span less than one fixed 30 s window fail closed too.
+  const narrowCpu = Array.from({ length: 11 }, (_, index) => ({
+    elapsedSeconds: index * 2,
+    at: new Date(Date.UTC(2026, 11, 19, 23, 59, 50) + index * 2000).toISOString(),
+    hostCpuBusyPct: 10,
+  }));
+  expectCpuReason(narrowCpu, 'monitor_cpu_coverage_insufficient');
+});
+
+test('freeze gate binds sample timestamps to the monitor clock and the result window', async () => {
+  const gate = await loadFreezeGate();
+  const result = healthyPerfResult();
+  const resultBuffer = bufferOf(result);
+  const monitor = monitorForResult(healthyMonitor(), resultBuffer);
+
+  const clean = gate.evaluateFreezeEligibility({ result, monitor, resultBuffer });
+  assert.equal(clean.eligible, true, `unexpected reasons: ${clean.reasons.join(', ')}`);
+  assert.notEqual(clean.checks.sampleAtDriftMaxMs, null);
+  assert.ok((clean.checks.sampleAtDriftMaxMs ?? Number.POSITIVE_INFINITY) <= gate.SAMPLE_AT_TOLERANCE_MS);
+
+  const expectReason = (monitorVariant: any, reason: string) => {
+    const verdict = gate.evaluateFreezeEligibility({ result, monitor: monitorVariant, resultBuffer });
+    assert.equal(verdict.eligible, false, `expected ${reason}`);
+    assert.ok(verdict.reasons.includes(reason), `missing ${reason}; got ${verdict.reasons.join(', ')}`);
+    return verdict;
+  };
+
+  // Shift the wall clock by +3600 s: elapsedSeconds no longer matches `at`.
+  const shifted = {
+    ...monitor,
+    samples: monitor.samples.map((sample: any) => ({
+      ...sample,
+      at: new Date(Date.parse(sample.at) + 3_600_000).toISOString(),
+    })),
+  };
+  const shiftedVerdict = expectReason(shifted, 'monitor_sample_at_drift_exceeds_tolerance');
+  assert.ok(shiftedVerdict.reasons.includes('monitor_sample_at_outside_window'));
+  assert.ok(shiftedVerdict.reasons.includes('monitor_samples_not_covering_result_window'));
+
+  // Zero overlap: monitor window still contains the result window, but the monitor's
+  // samples end 65 minutes before the result window starts.
+  const lateResult = { ...result, collectedAt: '2026-12-20T01:00:00.000Z' };
+  const lateResultBuffer = bufferOf(lateResult);
+  const zeroOverlap = gate.evaluateFreezeEligibility({
+    result: lateResult,
+    monitor: monitorForResult({ ...monitor, finishedAt: '2026-12-20T02:05:00.000Z' }, lateResultBuffer),
+    resultBuffer: lateResultBuffer,
+  });
+  assert.equal(zeroOverlap.eligible, false);
+  assert.ok(zeroOverlap.reasons.includes('monitor_samples_not_covering_result_window'), `got ${zeroOverlap.reasons.join(', ')}`);
+  assert.equal(zeroOverlap.reasons.includes('result_window_outside_monitor_window'), false);
+  assert.equal(zeroOverlap.reasons.includes('monitor_sample_at_drift_exceeds_tolerance'), false);
+
+  // Out-of-order wall-clock samples.
+  const outOfOrder = monitor.samples.map((sample: any, index: number) => {
+    if (index === 20) return { ...sample, at: monitor.samples[21].at };
+    if (index === 21) return { ...sample, at: monitor.samples[20].at };
+    return sample;
+  });
+  expectReason({ ...monitor, samples: outOfOrder }, 'monitor_sample_at_not_increasing');
+
+  // Duplicate wall-clock timestamps.
+  const duplicated = monitor.samples.map((sample: any, index: number) => (
+    index === 20 ? { ...sample, at: monitor.samples[19].at } : sample
+  ));
+  expectReason({ ...monitor, samples: duplicated }, 'monitor_sample_at_not_increasing');
+
+  // Unparseable wall-clock timestamp.
+  const invalidAt = monitor.samples.map((sample: any, index: number) => (
+    index === 5 ? { ...sample, at: 'not-a-timestamp' } : sample
+  ));
+  expectReason({ ...monitor, samples: invalidAt }, 'monitor_sample_at_invalid');
+});
+
+test('freeze gate validates result durationMs and idle sample continuity', async () => {
+  const gate = await loadFreezeGate();
+  const result = healthyPerfResult();
+  const monitor = monitorForResult(healthyMonitor(), bufferOf(result));
+
+  const expectResultReason = (resultVariant: any, reason: string) => {
+    const buffer = bufferOf(resultVariant);
+    const verdict = gate.evaluateFreezeEligibility({
+      result: resultVariant,
+      monitor: monitorForResult(monitor, buffer),
+      resultBuffer: buffer,
+    });
+    assert.equal(verdict.eligible, false, `expected ${reason}`);
+    assert.ok(verdict.reasons.includes(reason), `missing ${reason}; got ${verdict.reasons.join(', ')}`);
+    return verdict;
+  };
+
+  // R1: durationMs of 1 s cannot pass even though the window clocks stay self-consistent.
+  const r1 = expectResultReason({ ...result, durationMs: 1000 }, 'result_duration_too_short');
+  assert.ok(r1.reasons.includes('result_duration_shorter_than_idle'));
+  // durationMs below the idle sampler's own measured duration.
+  expectResultReason({ ...result, durationMs: 3_600_000 }, 'result_duration_shorter_than_idle');
+
+  // R2: idle samples packed into the first seconds plus one final sample leave a huge gap.
+  const r2Samples = [...IDLE_SAMPLES.slice(0, 6), { elapsedMs: 3_600_500 }];
+  const r2 = {
+    ...result,
+    idle: { ...result.idle, samples: r2Samples, sampleCount: r2Samples.length },
+  };
+  expectResultReason(r2, 'result_idle_sample_gap_exceeds_tolerance');
+
+  // Non-increasing and non-numeric idle elapsed values are rejected.
+  const nonIncreasing = IDLE_SAMPLES.map((sample, index) => (
+    index === 10 ? { elapsedMs: IDLE_SAMPLES[9].elapsedMs } : sample
+  ));
+  expectResultReason(
+    { ...result, idle: { ...result.idle, samples: nonIncreasing } },
+    'result_idle_sample_times_not_increasing',
+  );
+  const nonNumeric = IDLE_SAMPLES.map((sample, index) => (
+    index === 10 ? { elapsedMs: 'oops' } : sample
+  ));
+  expectResultReason(
+    { ...result, idle: { ...result.idle, samples: nonNumeric } },
+    'result_idle_sample_times_invalid',
+  );
+
+  // First idle sample arrives later than the tolerance.
+  const lateSamples = IDLE_SAMPLES.map(sample => ({ elapsedMs: sample.elapsedMs + 20_000 }));
+  expectResultReason(
+    { ...result, idle: { ...result.idle, samples: lateSamples } },
+    'result_idle_first_sample_too_late',
+  );
 });
 
 test('freeze gate rejects runs that are not a full 60 minute 15 cold-start formal baseline', async () => {
@@ -1281,6 +1504,110 @@ test('supervisor refuses to relax the contamination rule in formal mode', { skip
   }
 });
 
+test('supervisor records unavailable host CPU samples and blocks formal freeze', { skip: process.platform !== 'win32' }, async () => {
+  const root = await mkdtemp(join(tmpdir(), 'aap-okr-sup-nocpu-'));
+  try {
+    const stubRepo = await writeStubRepo(root, STUB_FINISH_SCRIPT);
+    const prefix = join(root, 'formal-nocpu');
+    const run = await runSupervisor(root, [
+      '--prefix', prefix,
+      '--repo', stubRepo,
+      '--node', process.execPath,
+      '--run-mode', 'formal',
+      '--runs', '1',
+      '--idle-seconds', '0',
+      '--sample-interval', '0.1',
+      '--process-sample-interval', '100',
+      '--monitor-write-interval', '0.1',
+    ], {
+      STUB_DELAY_MS: '500',
+      AAP_TEST_PHYS_BYTES_SEQ: [30 * GIB, 30 * GIB].join(','),
+      AAP_TEST_COMMIT_BYTES: String(30 * GIB),
+      AAP_TEST_CPU_ZERO_DELTA: '1',
+    });
+    assert.equal(run.code, 0, `stderr=${run.stderr}`);
+    const monitor = JSON.parse(await readFile(`${prefix}.monitor.json`, 'utf8'));
+    assert.equal(monitor.samples.length > 0, true);
+    assert.ok(monitor.samples.every((sample: any) => sample.hostCpuBusyPct === null));
+    assert.equal(monitor.summary.cpuUnavailableSampleCount, monitor.samples.length);
+    assert.equal(monitor.freezeEligible, false);
+    assert.ok(monitor.freezeReasons.includes('host_cpu_sample_unavailable'));
+    const gate = await loadFreezeGate();
+    const verdict = await gate.evaluatePrefix(prefix);
+    assert.equal(verdict.eligible, false);
+    assert.ok(verdict.reasons.includes('monitor_cpu_samples_invalid'));
+  } finally {
+    await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test('supervisor rejects non-finite contamination parameters before writing evidence', { skip: process.platform !== 'win32' }, async () => {
+  const root = await mkdtemp(join(tmpdir(), 'aap-okr-sup-nan-'));
+  try {
+    const stubRepo = await writeStubRepo(root, STUB_FINISH_SCRIPT);
+    const variants: Array<[string, string]> = [
+      ['--contamination-cpu-mean-pct', 'nan'],
+      ['--contamination-window-seconds', 'inf'],
+    ];
+    for (let index = 0; index < variants.length; index += 1) {
+      const [flag, value] = variants[index];
+      const prefix = join(root, `nan-${index}`);
+      const run = await runSupervisor(root, [
+        '--prefix', prefix,
+        '--repo', stubRepo,
+        '--node', process.execPath,
+        '--runs', '1',
+        '--idle-seconds', '0',
+        '--sample-interval', '0.1',
+        flag, value,
+      ]);
+      assert.equal(run.code, 2, `stderr=${run.stderr}`);
+      assert.match(run.stderr, /finite number/);
+      assert.equal(await fileExists(`${prefix}.monitor.json`), false);
+      assert.equal(await fileExists(`${prefix}.exitcode.txt`), false);
+      assert.equal(await fileExists(`${prefix}.json`), false);
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test('supervisor propagates formal contamination rule refusal through --detach with exit code 4', { skip: process.platform !== 'win32' }, async () => {
+  const root = await mkdtemp(join(tmpdir(), 'aap-okr-sup-detach-refuse-'));
+  try {
+    const stubRepo = await writeStubRepo(root, STUB_SLEEP_SCRIPT);
+    const prefix = join(root, 'detach-refused');
+    const run = await runSupervisor(root, [
+      '--prefix', prefix,
+      '--repo', stubRepo,
+      '--node', process.execPath,
+      '--run-mode', 'formal',
+      '--runs', '1',
+      '--idle-seconds', '0',
+      '--sample-interval', '0.1',
+      '--process-sample-interval', '100',
+      '--contamination-cpu-mean-pct', '99',
+      '--detach',
+      '--detach-ready-timeout', '10',
+    ]);
+    assert.equal(run.code, 4, `stdout=${run.stdout} stderr=${run.stderr}`);
+    const payload = JSON.parse(run.stderr.trim().split('\n').at(-1) ?? '{}');
+    assert.equal(payload.detached, true);
+    assert.equal(payload.ready, false);
+    assert.equal(payload.refused, true);
+    assert.match(String(payload.reason), /refused/);
+    const monitor = JSON.parse(await readFile(`${prefix}.monitor.json`, 'utf8'));
+    assert.equal(monitor.status, 'formal-contamination-rule-refused');
+    assert.equal(monitor.exitCode, 4);
+    for (let attempt = 0; attempt < 40 && !(await fileExists(`${prefix}.exitcode.txt`)); attempt += 1) {
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    assert.equal((await readFile(`${prefix}.exitcode.txt`, 'utf8')).trim(), '4');
+  } finally {
+    await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
 test('supervisor detach fails visibly with non-zero exit when it cannot become ready', { skip: process.platform !== 'win32' }, async () => {
   const root = await mkdtemp(join(tmpdir(), 'aap-okr-sup-detach-'));
   try {
@@ -1371,8 +1698,27 @@ test('supervisor helper logic: contamination windows, freeze reasons, preflight 
 '    contamination_window_seconds = 2.0',
 '    contamination_cpu_mean_pct = 99.0',
 'assert mod.formal_contamination_override_reason(DiagRuleArgs()) is None',
-'assert mod.build_contamination([], [], False, 30.0, 40.0)["rule"]["fixed"] is True',
-'assert mod.build_contamination([], [], False, 2.0, 99.0)["rule"]["fixed"] is False',
+      'assert mod.build_contamination([], [], False, 30.0, 40.0)["rule"]["fixed"] is True',
+      'assert mod.build_contamination([], [], False, 2.0, 99.0)["rule"]["fixed"] is False',
+      '# 3c. unavailable CPU samples produce a formal freeze reason; JSON forbids NaN.',
+      'assert "host_cpu_sample_unavailable" in mod.evaluate_freeze_reasons("formal", "completed", 0, False, True, True, clean_contamination, 1)',
+      'assert "host_cpu_sample_unavailable" not in mod.evaluate_freeze_reasons("formal", "completed", 0, False, True, True, clean_contamination)',
+      'tmp_json = pathlib.Path(tempfile.mkdtemp(prefix="aap-okr-json-"))',
+      'try:',
+      '    try:',
+      '        mod.write_json_atomic(tmp_json / "nan.json", {"x": float("nan")})',
+      '        raise AssertionError("NaN must not be serialized")',
+      '    except ValueError:',
+      '        pass',
+      '    assert mod.finite_or_none(float("nan")) is None and mod.finite_or_none(float("inf")) is None and mod.finite_or_none("2.5") == 2.5',
+      '    for bad in (["--prefix", "x", "--contamination-cpu-mean-pct", "nan"], ["--prefix", "x", "--contamination-window-seconds", "inf"]):',
+      '        try:',
+      '            mod.parse_args(bad)',
+      '            raise AssertionError("non-finite params must be rejected")',
+      '        except SystemExit as exc:',
+      '            assert exc.code == 2, exc',
+      'finally:',
+      '    shutil.rmtree(tmp_json, ignore_errors=True)',
       '# 4. detach readiness with synthetic files (no WMI).',
       'tmp = pathlib.Path(tempfile.mkdtemp(prefix="aap-okr-ready-"))',
       'try:',
@@ -1389,6 +1735,11 @@ test('supervisor helper logic: contamination windows, freeze reasons, preflight 
       '    mon_path.write_text(json.dumps({"supervisorPid": 4242, "jobObjectAttached": False, "childPid": None, "status": "preflight-failed"}))',
       '    pre = mod.wait_for_detach_ready(4242, pid_path, mon_path, exit_path, 0.5, poll_interval=0.01, alive_check=lambda pid: True, sleep=time.sleep)',
       '    assert pre["ready"] is False and "preflight" in pre["reason"], pre',
+      '    mon_path.write_text(json.dumps({"supervisorPid": 4242, "jobObjectAttached": False, "childPid": None, "status": "formal-contamination-rule-refused"}))',
+      '    refused = mod.wait_for_detach_ready(4242, pid_path, mon_path, exit_path, 0.5, poll_interval=0.01, alive_check=lambda pid: True, sleep=time.sleep)',
+      '    assert refused["ready"] is False and refused.get("refused") is True and refused.get("exitCode") == 4, refused',
+      '    dead_refused = mod.wait_for_detach_ready(4242, pid_path, mon_path, exit_path, 0.5, poll_interval=0.01, alive_check=lambda pid: False, sleep=time.sleep)',
+      '    assert dead_refused["ready"] is False and dead_refused.get("refused") is True and dead_refused.get("exitCode") == 4, dead_refused',
       '    tick = {"n": 0.0}',
       '    def fake_mono():',
       '        tick["n"] += 0.1',

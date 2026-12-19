@@ -10,9 +10,20 @@
 //   * the monitor's own host samples show no trailing 30 s CPU mean >= 40%,
 //     recomputed with the FIXED rule below (producer-declared rules are never
 //     used, and a declaration that differs from the fixed rule is a failure);
+//   * every host sample carries a finite numeric hostCpuBusyPct in [0, 100]
+//     (a missing/unmeasurable sample is a failure, never "no contamination"),
+//     and the CPU samples span at least one 30 s window;
+//   * every host sample has a valid ISO `at` timestamp that is strictly
+//     increasing, tracks startedAt + elapsedSeconds*1000 within
+//     SAMPLE_AT_TOLERANCE_MS, stays inside the monitor window, has no wall gap
+//     above MAX_SAMPLE_GAP_SECONDS + 2*SAMPLE_AT_TOLERANCE_MS, and the samples
+//     cover the result window [collectedAt, collectedAt + durationMs] within
+//     WINDOW_CLOCK_TOLERANCE_MS;
 //   * monitor.idleSeconds === 3600, monitor.runs === 15, result config/cold
-//     start/idle agree, monitor samples cover the whole window without gaps
-//     above the tolerance, and the result window sits inside the monitor window;
+//     start/idle agree; result durationMs >= 3600000 and >= idle sampling
+//     duration; idle samples are strictly increasing, start within
+//     MAX_IDLE_FIRST_SAMPLE_MS, end >= 3600000 ms and have no gap above
+//     IDLE_SAMPLE_GAP_TOLERANCE_MS;
 //   * monitor.schemaVersion === 4 and result.scriptVersion === 1.3.0;
 //   * the result JSON hash recorded by the monitor matches the file on disk.
 //
@@ -39,6 +50,9 @@ export const REQUIRED_RUNS = 15;
 export const MAX_SAMPLE_GAP_SECONDS = 10;
 export const MAX_FIRST_SAMPLE_SECONDS = 10;
 export const WINDOW_CLOCK_TOLERANCE_MS = 5000;
+export const SAMPLE_AT_TOLERANCE_MS = 2000;
+export const MAX_IDLE_FIRST_SAMPLE_MS = 10000;
+export const IDLE_SAMPLE_GAP_TOLERANCE_MS = 5000;
 export const REQUIRED_MONITOR_SCHEMA_VERSION = 4;
 export const REQUIRED_RESULT_SCRIPT_VERSION = '1.3.0';
 const SCHEMA = 'aap.okr.perf-freeze-gate';
@@ -52,8 +66,12 @@ export function detectCpuContaminationWindows(samples, {
   meanPct = DEFAULT_MEAN_PCT,
 } = {}) {
   const points = (samples ?? [])
-    .filter(sample => sample && sample.hostCpuBusyPct != null && sample.elapsedSeconds != null)
-    .map(sample => ({ t: Number(sample.elapsedSeconds), cpu: Number(sample.hostCpuBusyPct), at: sample.at ?? null }))
+    .map(sample => ({
+      t: Number(sample?.elapsedSeconds),
+      cpu: typeof sample?.hostCpuBusyPct === 'number' ? sample.hostCpuBusyPct : Number.NaN,
+      at: sample?.at ?? null,
+    }))
+    .filter(point => Number.isFinite(point.t) && Number.isFinite(point.cpu))
     .sort((a, b) => a.t - b.t);
   const windows = [];
   let current = null;
@@ -108,8 +126,13 @@ function sha256(buffer) {
 
 function ruleMatchesFixed(rule) {
   if (!rule || typeof rule !== 'object') return false;
-  return Number(rule.rollingCpuWindowSeconds) === FIXED_CONTAMINATION_RULE.rollingCpuWindowSeconds
+  return rule.fixed === true
+    && Number(rule.rollingCpuWindowSeconds) === FIXED_CONTAMINATION_RULE.rollingCpuWindowSeconds
     && Number(rule.rollingCpuMeanPct) === FIXED_CONTAMINATION_RULE.rollingCpuMeanPct;
+}
+
+function isFiniteCpuPct(value) {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 100;
 }
 
 function validateRunShape({ result, monitor, add }) {
@@ -119,56 +142,164 @@ function validateRunShape({ result, monitor, add }) {
   if (result.config?.runs !== REQUIRED_RUNS) add('result_runs_not_15');
   if (result.coldStart?.attempts !== REQUIRED_RUNS) add('result_cold_start_attempts_not_15');
 
-  const idle = result.idle;
-  if (!idle || typeof idle !== 'object') {
-    add('result_idle_missing');
-  } else {
-    if (idle.completed !== true) add('result_idle_not_completed');
-    if (idle.durationSeconds !== REQUIRED_IDLE_SECONDS) add('result_idle_duration_not_3600');
-    if (!(Number(idle.actualSamplingDurationMs) >= REQUIRED_IDLE_SECONDS * 1000)) {
-      add('result_idle_sampling_too_short');
-    }
-    const idleSamples = Array.isArray(idle.samples) ? idle.samples : [];
-    if (idleSamples.length === 0) {
-      add('result_idle_samples_missing');
-    } else {
-      const lastElapsedMs = idleSamples.reduce(
-        (max, sample) => Math.max(max, Number(sample?.elapsedMs ?? Number.NEGATIVE_INFINITY)),
-        Number.NEGATIVE_INFINITY,
-      );
-      if (!(lastElapsedMs >= REQUIRED_IDLE_SECONDS * 1000)) add('result_idle_samples_not_covering_window');
-      if (Number(idle.sampleCount) !== idleSamples.length) add('result_idle_sample_count_mismatch');
-    }
-  }
-
-  const shape = { firstSampleSeconds: null, lastSampleSeconds: null, maxGapSeconds: null, sampleCount: 0 };
-  const samples = Array.isArray(monitor.samples) ? monitor.samples : [];
-  if (samples.length > 0) {
-    const times = samples.map(sample => Number(sample?.elapsedSeconds));
-    if (times.some(value => !Number.isFinite(value))) {
-      add('monitor_sample_times_invalid');
-    } else {
-      times.sort((a, b) => a - b);
-      shape.sampleCount = times.length;
-      shape.firstSampleSeconds = times[0];
-      shape.lastSampleSeconds = times[times.length - 1];
-      let maxGap = 0;
-      for (let index = 1; index < times.length; index += 1) {
-        maxGap = Math.max(maxGap, times[index] - times[index - 1]);
-      }
-      shape.maxGapSeconds = maxGap;
-      if (times[0] > MAX_FIRST_SAMPLE_SECONDS) add('monitor_first_sample_too_late');
-      if (times[times.length - 1] < REQUIRED_IDLE_SECONDS) add('monitor_samples_not_covering_window');
-      if (maxGap > MAX_SAMPLE_GAP_SECONDS) add('monitor_sample_gap_exceeds_tolerance');
-    }
-  }
+  const shape = {
+    firstSampleSeconds: null,
+    lastSampleSeconds: null,
+    maxGapSeconds: null,
+    sampleCount: 0,
+    cpuSampleCount: 0,
+    cpuUnavailableSampleCount: 0,
+    sampleAtDriftMaxMs: null,
+  };
 
   const startedAt = Date.parse(monitor.startedAt ?? '');
   const finishedAt = Date.parse(monitor.finishedAt ?? '');
   const collectedAt = Date.parse(result.collectedAt ?? '');
   const durationMs = Number(result.durationMs);
-  if (!Number.isFinite(startedAt) || !Number.isFinite(finishedAt)
-    || !Number.isFinite(collectedAt) || !Number.isFinite(durationMs)) {
+  const clockOk = Number.isFinite(startedAt) && Number.isFinite(finishedAt)
+    && Number.isFinite(collectedAt) && Number.isFinite(durationMs);
+
+  // Result-level duration must cover the full idle window and agree with idle sampling.
+  const idle = result.idle;
+  const idleDurationMs = Number(idle?.actualSamplingDurationMs);
+  if (!(Number.isFinite(durationMs) && durationMs >= REQUIRED_IDLE_SECONDS * 1000)) add('result_duration_too_short');
+  if (!(Number.isFinite(durationMs) && Number.isFinite(idleDurationMs) && durationMs >= idleDurationMs)) {
+    add('result_duration_shorter_than_idle');
+  }
+
+  if (!idle || typeof idle !== 'object') {
+    add('result_idle_missing');
+  } else {
+    if (idle.completed !== true) add('result_idle_not_completed');
+    if (idle.durationSeconds !== REQUIRED_IDLE_SECONDS) add('result_idle_duration_not_3600');
+    if (!(idleDurationMs >= REQUIRED_IDLE_SECONDS * 1000)) add('result_idle_sampling_too_short');
+    const idleSamples = Array.isArray(idle.samples) ? idle.samples : [];
+    if (idleSamples.length === 0) {
+      add('result_idle_samples_missing');
+    } else {
+      let minIdle = Number.POSITIVE_INFINITY;
+      let maxIdle = Number.NEGATIVE_INFINITY;
+      let previousIdle = Number.NEGATIVE_INFINITY;
+      let maxIdleGapMs = 0;
+      let idleTimesIncreasing = true;
+      let invalidIdleTimes = false;
+      for (const sample of idleSamples) {
+        const elapsedMs = Number(sample?.elapsedMs);
+        if (!Number.isFinite(elapsedMs)) {
+          invalidIdleTimes = true;
+          continue;
+        }
+        minIdle = Math.min(minIdle, elapsedMs);
+        maxIdle = Math.max(maxIdle, elapsedMs);
+        if (!(elapsedMs > previousIdle)) {
+          idleTimesIncreasing = false;
+        } else if (Number.isFinite(previousIdle)) {
+          maxIdleGapMs = Math.max(maxIdleGapMs, elapsedMs - previousIdle);
+        }
+        previousIdle = elapsedMs;
+      }
+      if (invalidIdleTimes) add('result_idle_sample_times_invalid');
+      if (!idleTimesIncreasing) add('result_idle_sample_times_not_increasing');
+      if (!(minIdle <= MAX_IDLE_FIRST_SAMPLE_MS)) add('result_idle_first_sample_too_late');
+      if (!(maxIdle >= REQUIRED_IDLE_SECONDS * 1000)) add('result_idle_samples_not_covering_window');
+      if (maxIdleGapMs > IDLE_SAMPLE_GAP_TOLERANCE_MS) add('result_idle_sample_gap_exceeds_tolerance');
+      if (Number(idle.sampleCount) !== idleSamples.length) add('result_idle_sample_count_mismatch');
+    }
+  }
+
+  const samples = Array.isArray(monitor.samples) ? monitor.samples : [];
+  if (samples.length > 0) {
+    const elapsedList = [];
+    const atList = [];
+    const cpuTimes = [];
+    let cpuInvalidCount = 0;
+    for (const sample of samples) {
+      const elapsed = Number(sample?.elapsedSeconds);
+      if (Number.isFinite(elapsed)) elapsedList.push(elapsed);
+      else add('monitor_sample_times_invalid');
+      if (isFiniteCpuPct(sample?.hostCpuBusyPct)) {
+        if (Number.isFinite(elapsed)) cpuTimes.push(elapsed);
+      } else {
+        cpuInvalidCount += 1;
+      }
+      const at = Date.parse(sample?.at ?? '');
+      if (Number.isFinite(at)) atList.push(at);
+      else add('monitor_sample_at_invalid');
+    }
+    shape.sampleCount = samples.length;
+    shape.cpuSampleCount = samples.length - cpuInvalidCount;
+    shape.cpuUnavailableSampleCount = cpuInvalidCount;
+    if (cpuInvalidCount > 0) add('monitor_cpu_samples_invalid');
+
+    if (elapsedList.length === samples.length) {
+      const sorted = [...elapsedList].sort((a, b) => a - b);
+      shape.firstSampleSeconds = sorted[0];
+      shape.lastSampleSeconds = sorted[sorted.length - 1];
+      let maxGap = 0;
+      for (let index = 1; index < sorted.length; index += 1) {
+        maxGap = Math.max(maxGap, sorted[index] - sorted[index - 1]);
+      }
+      shape.maxGapSeconds = maxGap;
+      if (sorted[0] > MAX_FIRST_SAMPLE_SECONDS) add('monitor_first_sample_too_late');
+      if (sorted[sorted.length - 1] < REQUIRED_IDLE_SECONDS) add('monitor_samples_not_covering_window');
+      if (maxGap > MAX_SAMPLE_GAP_SECONDS) add('monitor_sample_gap_exceeds_tolerance');
+    }
+
+    // CPU samples must span at least one fixed rolling window.
+    if (cpuTimes.length < 2) {
+      add('monitor_cpu_coverage_insufficient');
+    } else {
+      const minCpu = Math.min(...cpuTimes);
+      const maxCpu = Math.max(...cpuTimes);
+      if (maxCpu - minCpu < FIXED_CONTAMINATION_RULE.rollingCpuWindowSeconds - 1e-9) {
+        add('monitor_cpu_coverage_insufficient');
+      }
+    }
+
+    if (atList.length === samples.length) {
+      let notIncreasing = false;
+      let minAt = Number.POSITIVE_INFINITY;
+      let maxAt = Number.NEGATIVE_INFINITY;
+      let maxDriftMs = 0;
+      let maxWallGapMs = 0;
+      let previousAt = Number.NEGATIVE_INFINITY;
+      for (let index = 0; index < atList.length; index += 1) {
+        const at = atList[index];
+        if (!(at > previousAt)) {
+          notIncreasing = true;
+        } else if (Number.isFinite(previousAt)) {
+          maxWallGapMs = Math.max(maxWallGapMs, at - previousAt);
+        }
+        previousAt = at;
+        minAt = Math.min(minAt, at);
+        maxAt = Math.max(maxAt, at);
+        if (clockOk && elapsedList.length === samples.length) {
+          maxDriftMs = Math.max(maxDriftMs, Math.abs(at - (startedAt + elapsedList[index] * 1000)));
+        }
+      }
+      shape.sampleAtDriftMaxMs = round3(maxDriftMs);
+      if (notIncreasing) add('monitor_sample_at_not_increasing');
+      if (clockOk) {
+        if (maxDriftMs > SAMPLE_AT_TOLERANCE_MS) add('monitor_sample_at_drift_exceeds_tolerance');
+        if (minAt < startedAt - WINDOW_CLOCK_TOLERANCE_MS || maxAt > finishedAt + WINDOW_CLOCK_TOLERANCE_MS) {
+          add('monitor_sample_at_outside_window');
+        }
+        if (elapsedList.length === samples.length
+          && maxWallGapMs > MAX_SAMPLE_GAP_SECONDS * 1000 + 2 * SAMPLE_AT_TOLERANCE_MS) {
+          add('monitor_sample_at_gap_exceeds_tolerance');
+        }
+        if (Number.isFinite(collectedAt) && Number.isFinite(durationMs)) {
+          const resultEnd = collectedAt + durationMs;
+          if (minAt > collectedAt + WINDOW_CLOCK_TOLERANCE_MS
+            || maxAt < resultEnd - WINDOW_CLOCK_TOLERANCE_MS) {
+            add('monitor_samples_not_covering_result_window');
+          }
+        }
+      }
+    }
+  }
+
+  if (!clockOk) {
     add('window_clock_missing');
   } else {
     if (finishedAt - startedAt < REQUIRED_IDLE_SECONDS * 1000) add('monitor_window_too_short');
@@ -320,6 +451,9 @@ export function evaluateFreezeEligibility({
       firstSampleSeconds: shape.firstSampleSeconds,
       lastSampleSeconds: shape.lastSampleSeconds,
       maxGapSeconds: shape.maxGapSeconds,
+      cpuSampleCount: shape.cpuSampleCount,
+      cpuUnavailableSampleCount: shape.cpuUnavailableSampleCount,
+      sampleAtDriftMaxMs: shape.sampleAtDriftMaxMs,
     },
   };
 }

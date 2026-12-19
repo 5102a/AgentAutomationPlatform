@@ -28,12 +28,21 @@ Design goals (AAP-OKR-PERF-60M-01 recovery):
   supervisor and returns non-zero when it never becomes ready.
 * ``main()`` propagates the real final exit code (child failure, threshold stop
   124, missing result JSON 126, supervisor exception 125).
+* Formal runs with a non-default contamination rule are refused before any
+  measurement with exit code 4; the refusal is propagated through ``--detach``
+  (exit code 4, not the generic detach-not-ready code 3). Non-finite
+  ``--contamination-*`` parameters are rejected as usage errors (exit code 2)
+  before any evidence file is written, and every emitted JSON forbids NaN.
+* Samples whose host CPU delta is unmeasurable are recorded with
+  ``hostCpuBusyPct: null``; formal freeze reasons then include
+  ``host_cpu_sample_unavailable`` (the freeze gate rejects such evidence too).
 """
 
 import argparse
 import ctypes
 import hashlib
 import json
+import math
 import msvcrt
 import os
 import subprocess
@@ -412,7 +421,7 @@ def process_snapshot(root_pid):
 def write_json_atomic(path, payload):
     tmp = Path(str(path) + ".tmp")
     with open(tmp, "w", encoding="utf-8", newline="\n") as handle:
-        json.dump(payload, handle, ensure_ascii=False, separators=(",", ":"))
+        json.dump(payload, handle, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
         handle.write("\n")
         handle.flush()
         os.fsync(handle.fileno())
@@ -562,9 +571,20 @@ def formal_contamination_override_reason(args):
     )
 
 
+def finite_or_none(value):
+    """Return a JSON-safe float, or None for non-finite values (never emit NaN)."""
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
 def refuse_formal_contamination_override(args, monitor_path, exit_path, reason):
     """Fail hard before any measurement when a formal run relaxes the rule."""
     now = iso_now()
+    requested_window = finite_or_none(args.contamination_window_seconds)
+    requested_mean = finite_or_none(args.contamination_cpu_mean_pct)
     payload = {
         "schema": "aap.okr.perf-supervisor",
         "schemaVersion": 4,
@@ -583,8 +603,8 @@ def refuse_formal_contamination_override(args, monitor_path, exit_path, reason):
                 "note": "Fixed rule for formal runs; the requested override was refused.",
             },
             "requestedRule": {
-                "rollingCpuWindowSeconds": float(args.contamination_window_seconds),
-                "rollingCpuMeanPct": float(args.contamination_cpu_mean_pct),
+                "rollingCpuWindowSeconds": requested_window,
+                "rollingCpuMeanPct": requested_mean,
             },
         },
         "status": "formal-contamination-rule-refused",
@@ -592,8 +612,8 @@ def refuse_formal_contamination_override(args, monitor_path, exit_path, reason):
         "exitCodeSource": "supervisor-formal-contamination-rule-refused",
         "refusal": {
             "reason": reason,
-            "requestedWindowSeconds": float(args.contamination_window_seconds),
-            "requestedMeanPct": float(args.contamination_cpu_mean_pct),
+            "requestedWindowSeconds": requested_window,
+            "requestedMeanPct": requested_mean,
             "fixedWindowSeconds": DEFAULT_CONTAMINATION_WINDOW_SECONDS,
             "fixedMeanPct": DEFAULT_CONTAMINATION_CPU_MEAN_PCT,
         },
@@ -632,7 +652,7 @@ def refuse_formal_contamination_override(args, monitor_path, exit_path, reason):
 
 
 def evaluate_freeze_reasons(run_mode, status, final_exit_code, triggered_stop, job_attached,
-                            result_json_present, contamination):
+                            result_json_present, contamination, cpu_unavailable_count=0):
     reasons = []
     if run_mode != "formal":
         reasons.append(f"run_mode_{run_mode}")
@@ -641,6 +661,8 @@ def evaluate_freeze_reasons(run_mode, status, final_exit_code, triggered_stop, j
         for reason in contamination.get("reasons", []):
             if reason not in reasons:
                 reasons.append(reason)
+    if cpu_unavailable_count > 0:
+        reasons.append("host_cpu_sample_unavailable")
     if triggered_stop:
         reasons.append("supervisor_triggered_stop")
     if final_exit_code != 0:
@@ -708,16 +730,32 @@ def wait_for_detach_ready(supervisor_pid, pid_path, monitor_path, exit_path, tim
             pid_file_ok = False
         monitor = read_monitor()
         info = {"pidFile": pid_file_ok, "monitor": monitor is not None}
+
+        def refusal_result():
+            return {
+                "ready": False,
+                "refused": True,
+                "exitCode": EXIT_CODE_CONTAMINATION_RULE_RELAXED,
+                "reason": "detached supervisor refused the formal contamination rule override",
+                **info,
+            }
+
         if monitor is not None and monitor.get("supervisorPid") == supervisor_pid:
             status = monitor.get("status")
             if status == "supervisor-error":
                 return {"ready": False, "reason": "detached supervisor reported supervisor-error", **info}
             if status == "preflight-failed":
                 return {"ready": False, "reason": "detached supervisor failed the formal preflight gate", **info}
+            if status == "formal-contamination-rule-refused":
+                return refusal_result()
             if pid_file_ok and monitor.get("jobObjectAttached") is True and monitor.get("childPid"):
                 return {"ready": True, "childPid": monitor.get("childPid"), "status": status, **info}
         if alive_check(supervisor_pid) is False:
             monitor = read_monitor()
+            if monitor is not None and monitor.get("supervisorPid") == supervisor_pid:
+                if monitor.get("status") == "formal-contamination-rule-refused":
+                    info["monitor"] = True
+                    return refusal_result()
             if (monitor is not None and monitor.get("supervisorPid") == supervisor_pid
                     and monitor.get("jobObjectAttached") is True and monitor.get("childPid")):
                 return {"ready": True, "childPid": monitor.get("childPid"),
@@ -863,7 +901,12 @@ def parse_args(argv):
     parser.add_argument("--detach-ready-timeout", type=float, default=30.0,
                         help="Seconds to wait for the detached supervisor pid file and Job Object readiness")
     parser.add_argument("--detach", action="store_true", help="Re-launch detached through WMI and exit")
-    return parser.parse_args(argv)
+    parsed = parser.parse_args(argv)
+    if not math.isfinite(parsed.contamination_window_seconds):
+        parser.error("--contamination-window-seconds must be a finite number")
+    if not math.isfinite(parsed.contamination_cpu_mean_pct):
+        parser.error("--contamination-cpu-mean-pct must be a finite number")
+    return parsed
 
 
 def main(argv):
@@ -904,7 +947,10 @@ def main(argv):
                 "detached": True, "ready": False, "supervisorPid": child_pid,
                 "prefix": str(prefix), "reason": readiness.get("reason"),
                 "pidFile": readiness.get("pidFile"), "monitor": readiness.get("monitor"),
+                "refused": bool(readiness.get("refused")),
             }) + "\n")
+            if readiness.get("refused"):
+                return EXIT_CODE_CONTAMINATION_RULE_RELAXED
             return EXIT_CODE_DETACH_NOT_READY
         print(json.dumps({
             "detached": True, "ready": True, "supervisorPid": child_pid,
@@ -932,6 +978,7 @@ def main(argv):
     warnings = []
     triggered_stop = False
     trigger = None
+    cpu_unavailable_count = 0
     job_terminate_return = None
     last_monitor_write = 0.0
     last_process_sample = -10 ** 9
@@ -953,7 +1000,7 @@ def main(argv):
         )
         freeze_reasons = evaluate_freeze_reasons(
             args.run_mode, status, final_exit_code, triggered_stop, job_attached,
-            json_path.is_file(), contamination,
+            json_path.is_file(), contamination, cpu_unavailable_count,
         )
         return {
             "schema": "aap.okr.perf-supervisor",
@@ -1012,6 +1059,7 @@ def main(argv):
             },
             "summary": {
                 "sampleCount": len(samples),
+                "cpuUnavailableSampleCount": cpu_unavailable_count,
                 "processSampleCount": len(process_samples),
                 "minAvailPhysSample": min_phys,
                 "minAvailCommitSample": min_commit,
@@ -1094,6 +1142,8 @@ def main(argv):
                     "belowStopThreshold": mem["availPhysBytes"] < STOP_BYTES,
                 }
                 samples.append(sample)
+                if cpu_busy_pct is None:
+                    cpu_unavailable_count += 1
                 if sample["belowWarnThreshold"]:
                     warnings.append({
                         "sequence": sample["sequence"],

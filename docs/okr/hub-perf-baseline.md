@@ -26,7 +26,9 @@
 
 - monitor `thresholds` 必须恰为 PhysFree 硬停 5 GiB、告警 10 GiB（放宽即拒绝）；
 - 从 `monitor.samples` 用**固定规则**独立复算 30 s 滚动主机 CPU 均值 ≥ 40% 的污染窗口，必须为空；
-- producer 声明的污染规则必须与固定规则一致，否则 `contamination_rule_not_fixed` / `result_contamination_rule_not_fixed`；
+- 每个 monitor 样本必须带有限数值 `hostCpuBusyPct ∈ [0, 100]`（缺失 / `null` / 非数值 / NaN / 越界一律 `monitor_cpu_samples_invalid`，fail-closed，理由见 §2.1），有效 CPU 样本跨度必须 ≥ 30 s（`monitor_cpu_coverage_insufficient`）；
+- 每个 monitor 样本的 `at` 必须是可解析时间戳（`monitor_sample_at_invalid`）、按样本顺序严格递增（`monitor_sample_at_not_increasing`）、与 `monitor.startedAt + elapsedSeconds*1000` 偏差 ≤ 2 s（`monitor_sample_at_drift_exceeds_tolerance`）、落在 monitor 窗口 ±5 s 内（`monitor_sample_at_outside_window`）、墙上相邻间隔 ≤ `10 s + 2×2 s`（`monitor_sample_at_gap_exceeds_tolerance`），且首末样本覆盖 result 窗口 ±5 s（`monitor_samples_not_covering_result_window`）；
+- producer 声明的污染规则必须与固定规则一致且显式 `fixed=true`，否则 `contamination_rule_not_fixed` / `result_contamination_rule_not_fixed`；
 - `warningSampleCount=0`、`stopTriggered=false`、`exitCode=0`、`exitCodeSource=child-process`、`jobObjectAttached=true`；
 - `monitor.resultJson.bytes` / `sha256` 与磁盘上的结果 JSON 一致；
 - 无 fatal、无 `testOverride`、残留与清理全零、进程采样无 error；
@@ -39,9 +41,13 @@
 
 以 30 s trailing 主机 CPU 忙均值 ≥ 40% 判定污染窗口，窗口必须覆盖 ≥ 窗口长度，避免短运行被单个热样本误判。出现任意污染窗口、<10 GiB 告警样本或 5 GiB 硬停，该运行即不可冻结。**运行不会被自动中止**：只标记，由闸门拒绝。
 
+CPU 样本有效性是硬门槛（C1）：监督器在主机 CPU 计数增量 `total_delta <= 0` 时无法测量，写 `hostCpuBusyPct=null`（不伪造 0）并计入 `summary.cpuUnavailableSampleCount`，formal 模式的 `freezeReasons` 追加 `host_cpu_sample_unavailable`；闸门对任意无效（缺失 / `null` / 非数值 / NaN / Infinity / 不在 `[0, 100]`）样本一律拒绝（`monitor_cpu_samples_invalid`）。**零容忍理由**：污染判定依赖连续样本形成的 30 s 窗口，若允许缺失样本被跳过，稀疏样本（如每 10 个仅 1 个有效且为热值）就能让有效样本间距超过 30 s 而不构成任何窗口，从而绕过污染检出；与其设定可被稀疏化的缺失容忍上限，不如要求每个样本可用——遇到不可测量样本的运行须在干净窗口重跑。
+
 规则本身固定为 30 s / 40%，两个层面都不可放宽：
 
-- **监督器**：`--run-mode formal` 下传入 `--contamination-window-seconds` / `--contamination-cpu-mean-pct` 且不等于 30.0 / 40.0 时，在 preflight、pid 文件与子进程之前**硬失败**（退出码 `4`），stderr 说明原因，并写 `<前缀>.monitor.json`（`status=formal-contamination-rule-refused`、`freezeEligible=false`、`freezeReasons=['formal_contamination_rule_override_refused']`、`refusal.requested*` / `refusal.fixed*`、`samples=[]`、`childPid=null`）与 `<前缀>.exitcode.txt`（`4`）。诊断模式仍可用其他取值并把实际取值与 `rule.fixed=false` 标注进 monitor。
+- **监督器**：`--run-mode formal` 下传入 `--contamination-window-seconds` / `--contamination-cpu-mean-pct` 且不等于 30.0 / 40.0 时，在 preflight、pid 文件与子进程之前**硬失败**（退出码 `4`，经 `--detach` 启动时调用方同样收到退出码 `4`），stderr 说明原因，并写 `<前缀>.monitor.json`（`status=formal-contamination-rule-refused`、`freezeEligible=false`、`freezeReasons=['formal_contamination_rule_override_refused']`、`refusal.requested*` / `refusal.fixed*`、`samples=[]`、`childPid=null`）与 `<前缀>.exitcode.txt`（`4`）。诊断模式仍可用其他取值并把实际取值与 `rule.fixed=false` 标注进 monitor。
+- **非有限参数**：`--contamination-window-seconds` / `--contamination-cpu-mean-pct` 解析后若非有限（`nan` / `inf`）直接按参数错误退出（退出码 `2`），不写任何证据文件；监督器所有 JSON 落盘使用 `json.dump(..., allow_nan=False)`，杜绝裸 `NaN`。
+- **闸门**：monitor（及 result 若声明）的 `contamination.rule` 必须 `fixed === true` 且数值恰为 30 / 40，同数值但 `fixed !== true` 仍按 `contamination_rule_not_fixed` 拒绝。
 - **闸门**：污染复算只用固定常量 `FIXED_CONTAMINATION_RULE`，**从不读取 producer 声明的阈值**；声明缺失记 `monitor_contamination_rule_missing`，声明与固定规则不一致记 `contamination_rule_not_fixed`（result 侧为 `result_contamination_rule_not_fixed`）。因此即使监督器被放宽、声明“干净”，29/29 热样本的 formal 证据也会被 `independent_cpu_contamination` 拒绝。
 
 ### 2.2 运行形态（闸门强制）
@@ -50,8 +56,10 @@
 
 - `monitor.idleSeconds=3600`、`monitor.runs=15`；`result.config.idleSeconds=3600`、`result.config.runs=15`、`result.coldStart.attempts=15`；
 - `result.idle.completed=true`、`result.idle.durationSeconds=3600`、`actualSamplingDurationMs ≥ 3,600,000`，`sampleCount` 与 `samples.length` 一致，末样本 `elapsedMs ≥ 3,600,000`；
+- result 内部一致性（C3）：`result.durationMs` 必须有限且 ≥ 3,600,000（`result_duration_too_short`）、≥ `result.idle.actualSamplingDurationMs`（`result_duration_shorter_than_idle`）；`result.idle.samples` 的 `elapsedMs` 必须有限（`result_idle_sample_times_invalid`）、严格递增（`result_idle_sample_times_not_increasing`）、首样本 ≤ 10,000 ms（`result_idle_first_sample_too_late`）、末样本 ≥ 3,600,000 ms（`result_idle_samples_not_covering_window`）、相邻间隔 ≤ 5,000 ms（`result_idle_sample_gap_exceeds_tolerance`，真实 60m 诊断最大间隔 1,128 ms）；
 - monitor 主机样本覆盖整个窗口：首样本 ≤ 10 s、末样本 ≥ 3600 s、相邻间隔 ≤ 10 s（`monitor_first_sample_too_late` / `monitor_samples_not_covering_window` / `monitor_sample_gap_exceeds_tolerance`）；
-- 窗口时钟自洽：monitor `startedAt`→`finishedAt` 跨度 ≥ 3600 s，且 result `[collectedAt, collectedAt+durationMs]` 落在 monitor 窗口内（容差 5 s）。
+- monitor 时间轴绑定（C2，`at` 是真实墙上时间，`elapsedSeconds` 是监督器单调时钟）：`|Date.parse(at) − (Date.parse(startedAt) + elapsedSeconds×1000)| ≤ 2000 ms`（`monitor_sample_at_drift_exceeds_tolerance`，真实 60m 诊断最大偏差 10 ms）；`at` 严格递增且墙间隔 ≤ `10 s + 2×2 s`；全部 `at` 落在 `[startedAt − 5 s, finishedAt + 5 s]`；首样本 `at ≤ collectedAt + 5 s` 且末样本 `at ≥ result 结束 − 5 s`（`monitor_samples_not_covering_result_window`；真实 60m 诊断首样本 −39 ms、末样本 −802 ms，末样本早于 result 结束是因为监督器在子进程退出前写最后一个样本）；
+- 窗口时钟自洽：monitor `startedAt`→`finishedAt` 跨度 ≥ 3600 s，且 result `[collectedAt, collectedAt+durationMs]` 落在 monitor 窗口内（容差 5 s）。result 窗口定义为 Node 测量窗口 `[collectedAt, collectedAt+durationMs]`（基线启动时刻 + 实测时长）。
 
 形态由闸门强制，监督器不重复强制，以保持 producer 与闸门职责分离。
 
@@ -62,11 +70,11 @@
 | PhysFree 硬停 | < 5 GiB → 终止 Job Object 进程树，退出码 124，monitor `status=stopped-memory-threshold` |
 | PhysFree 告警 | < 10 GiB → 记 warning 样本并进入污染原因 |
 
-监督器退出码：`0` 成功；`124` 阈值硬停；`125` 监督器异常；`126` 子进程成功但缺结果 JSON；`4` formal 污染规则放宽被拒（测量前硬失败）；`3` formal preflight 失败或 detach 未就绪；`2` 拒绝覆盖既有证据前缀。被测子进程的退出码原样传播（`exitCodeSource=child-process`），同一码写入 `<prefix>.exitcode.txt`。
+监督器退出码：`0` 成功；`124` 阈值硬停；`125` 监督器异常；`126` 子进程成功但缺结果 JSON；`4` formal 污染规则放宽被拒（测量前硬失败，`--detach` 调用方同样得到 `4`）；`3` formal preflight 失败或 detach 未就绪；`2` 拒绝覆盖既有证据前缀或 `--contamination-*` 参数非有限（用法错误，不写证据）。被测子进程的退出码原样传播（`exitCodeSource=child-process`），同一码写入 `<prefix>.exitcode.txt`。
 
 ## 4. detach 就绪确认
 
-`--detach` 经 WMI 启动 windowless pythonw 监督器后，调用方必须拿到就绪证明才返回 0：pid 文件写明 supervisor pid、monitor 的 `supervisorPid` 一致、`jobObjectAttached=true` 且已有 `childPid`。未就绪（进程提前退出、preflight 失败、超时）时向 stderr 输出 JSON 原因并返回 3，不会静默返回 0。
+`--detach` 经 WMI 启动 windowless pythonw 监督器后，调用方必须拿到就绪证明才返回 0：pid 文件写明 supervisor pid、monitor 的 `supervisorPid` 一致、`jobObjectAttached=true` 且已有 `childPid`。未就绪（进程提前退出、preflight 失败、超时）时向 stderr 输出 JSON 原因并返回 3，不会静默返回 0。若脱离的监督器因 formal 污染规则放宽拒绝（`status=formal-contamination-rule-refused` / `exitcode=4`），调用方返回 `4` 并在 stderr JSON 标注 `refused=true`，不再折叠为通用的 3。
 
 ## 5. 闸门用法
 
@@ -87,7 +95,8 @@ node scripts/okr-perf-freeze-gate.mjs --prefix <证据前缀>
 - 必须用当前代码重跑：基线 `scriptVersion=1.3.0`、监督器 monitor `schemaVersion=4`，否则闸门按版本 fail-closed 拒绝；
 - 必须走 `--run-mode formal` 且**不得**传 `--contamination-window-seconds` / `--contamination-cpu-mean-pct`（传了即退出码 4）；
 - 必须满足 formal preflight（PhysFree > 15 GiB 且 CommitFree > 20 GiB）并在干净窗口运行；
-- 重跑后闸门必须 rc=0（形态、版本、固定污染规则、哈希全部通过）才可冻结。
+- 重跑产物必须全部样本带有效 `hostCpuBusyPct`（任一 `null` 样本即不可冻结，需重跑）、时间戳与 `startedAt + elapsedSeconds` 偏差 ≤ 2 s 且覆盖 result 窗口；
+- 重跑后闸门必须 rc=0（形态、版本、固定污染规则、CPU 有效性、时间轴、哈希全部通过）才可冻结。
 
 ### 6.2 第二轮复核 Minor 处置
 
@@ -99,12 +108,25 @@ node scripts/okr-perf-freeze-gate.mjs --prefix <证据前缀>
 | m4 | docs 用例计数与命令不准确 | 本节 §7 已按实跑口径更新，已闭环 |
 | m5 | producer 版本未被校验 | 闸门新增 `monitor_schema_version_not_4` / `result_script_version_missing` / `result_script_version_mismatch`，已闭环 |
 
+### 6.3 第三轮复核 Major / Minor 处置
+
+| 项 | 内容 | 处置 |
+| --- | --- | --- |
+| C1（Major） | CPU 样本缺失/非数值/稀疏 fail-open | 闸门要求每个样本 `hostCpuBusyPct` 为 `[0,100]` 有限数值（`monitor_cpu_samples_invalid`）且有效样本跨度 ≥ 30 s（`monitor_cpu_coverage_insufficient`）；监督器计数 `cpuUnavailableSampleCount` 并在 formal 加 `host_cpu_sample_unavailable`；已闭环 |
+| C2（Major） | 样本时间轴未绑定 | 闸门校验 `at` 有效、严格递增、与 `startedAt + elapsedSeconds×1000` 偏差 ≤ 2 s、落在 monitor 窗口、墙间隔上限、首末样本覆盖 result 窗口 ±5 s；已闭环 |
+| C3（Minor） | result `durationMs` 与 idle 样本连续性未校验 | 闸门新增 `result_duration_too_short` / `result_duration_shorter_than_idle` 与 idle 样本时间严格递增、首样本/末样本/间隔容差校验；已闭环 |
+| C4（Minor） | 规则声明只看数值不看 `fixed` | `ruleMatchesFixed` 同时要求 `fixed === true`（monitor 与 result 两侧）；已闭环 |
+| C5（Minor） | 非有限 `--contamination-*` 写出裸 `NaN` | 非有限参数按用法错误退出 2 且不写证据；`write_json_atomic` 加 `allow_nan=False`；拒绝载荷请求值经 `finite_or_none` 序列化为 `null`；已闭环 |
+| C6（Minor） | detach 把 formal 拒绝折叠为退出码 3 | `wait_for_detach_ready` 识别拒绝状态，`--detach` 调用方返回 4 并标注 `refused=true`；已闭环 |
+| C7（Minor） | 热 CPU 监督器用例为 diagnostic 形态 | 保持该用例（1 s 级合成运行无法自然形成 30 s 窗口）；formal 热路径由 helper 用例（`contamination_windows` + `evaluate_freeze_reasons` 固定 30/40）与闸门热样本用例覆盖，属可接受测试形态，非阻塞 |
+| C8（Minor） | sidecar `formalFreezeRequires` 未同步新规则 | 已同步固定规则拒绝、60m/15 次形态、版本、CPU 有效性、时间轴与 result 一致性要求，并重算文件哈希表 |
+
 ## 7. 验证命令
 
 - `node --check scripts/okr-perf-baseline.mjs`
 - `node --check scripts/okr-perf-freeze-gate.mjs`
 - `python -B -c "import ast,pathlib;ast.parse(pathlib.Path('scripts/okr-perf-supervisor.py').read_text(encoding='utf-8'))"`
 - `node scripts/run-node-test.mjs --test-skip-pattern "self-test exits zero|baseline writes its final result JSON atomically" tests/okr-perf-baseline.test.ts`
-  - 该文件共 23 个用例；`self-test exits zero with explicit failure paths preserved` 与 `baseline writes its final result JSON atomically to --output-path` 会真实运行基线，按当前禁令用 `--test-skip-pattern` 排除，其余 21 个用例全绿。
+  - 该文件共 29 个用例；`self-test exits zero with explicit failure paths preserved` 与 `baseline writes its final result JSON atomically to --output-path` 会真实运行基线，按当前禁令用 `--test-skip-pattern` 排除，其余 27 个用例全绿。
 - `node scripts/check-docs.mjs` 与 `node scripts/check-harness.mjs`
 - `pnpm run check`（tsc）与 `pnpm run build`
