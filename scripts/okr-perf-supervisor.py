@@ -344,7 +344,6 @@ def process_snapshot(root_pid):
         tree_commit += metrics["commitBytes"]
         tree_cpu += metrics["cpuTimeMs"] or 0
         tree_pids.append(pid)
-        measured.append((metrics["commitBytes"], pid, row["name"], metrics["rssBytes"]))
     if tree_pids:
         snapshot["tree"] = {
             "processCount": len(tree_pids),
