@@ -586,8 +586,28 @@ export function createAapHub({
       };
 
       const dispatch = extraAuth => invokeDownstream(domain, name, buildDownstreamArgs(extraAuth), { ...ctx, timeoutMs: requestedTimeout });
-      const initialRes = await dispatch();
-      const resolved = await maybeConfirmViaElicitation(initialRes, auth => dispatch(auth), ctx.hubTrace);
+      let resolved;
+      try {
+        const initialRes = await dispatch();
+        resolved = await maybeConfirmViaElicitation(initialRes, auth => dispatch(auth), ctx.hubTrace);
+      } catch (err) {
+        if (recipeFallback?.operationId) {
+          try { kernel.transitionOperation(recipeFallback.operationId, { state: 'dispatching', effect: 'unknown' }); } catch {}
+          const message = String(err?.message || err);
+          return errJson(
+            'RECONCILIATION_REQUIRED',
+            `Recipe fallback dispatch outcome is unknown (${recipeFallback.operationId}): ${message}`,
+            {
+              recipe: recipeFallback.recipe,
+              operationId: recipeFallback.operationId,
+              effect: 'unknown',
+              recipeFallback,
+              error: { code: 'RECONCILIATION_REQUIRED', message, effect: 'unknown' },
+            },
+          );
+        }
+        throw err;
+      }
       if (recipeFallback) {
         const finalized = finalizeRecipeFallbackResponse({ kernel, recipeFallback, resolved });
         if (finalized) return finalized;

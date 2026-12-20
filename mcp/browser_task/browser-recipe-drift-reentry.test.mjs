@@ -698,6 +698,35 @@ test('browser_batch selector conflict fails closed, duplicate names are ambiguou
   assert.equal(newInput.value, '');
 });
 
+test('humanize fill semantic rebind reports driftDetected', async () => {
+  const dom = createFakeDom('http://127.0.0.1:9/form');
+  const reboundInput = dom.add('input', { id: 'name-new', name: 'name-new', type: 'text', placeholder: '姓名' });
+  const page = makeFakePage(dom);
+  const humanize = {
+    config: { enabled: true, cursor: false, scrolling: false, typing: true },
+    async pressAndReleaseAt() {},
+    async typeViaCdp(value) { reboundInput.value = value; },
+    async postActionPause() {},
+  };
+  const result = await runBrowserBatch(
+    page,
+    [{ op: 'fill', selector: '#name', target: { role: 'textbox', placeholder: '姓名' }, value: 'Alice', timeoutMs: 300 }],
+    'http://127.0.0.1:9/form',
+    new AbortController().signal,
+    { humanize },
+  );
+  assert.equal(reboundInput.value, 'Alice');
+  assert.equal(result.steps[0].matchedBy, 'semantic');
+  assert.equal(result.steps[0].resolvedSelector, '#name-new');
+  assert.equal(result.driftDetected?.length, 1);
+  assert.deepEqual(result.driftDetected[0], {
+    stepIndex: 1,
+    op: 'fill',
+    oldSelector: '#name',
+    resolvedSelector: '#name-new',
+  });
+});
+
 // ---------------------------------------------------------------------------
 // Test 2: raw-coordinate recipes are refused before dispatch (fail closed / L2 fallback).
 // ---------------------------------------------------------------------------
@@ -955,10 +984,11 @@ test('browser recipe fallback keeps the derived replay ledger across L2 handoff'
   const { kernel } = await withTempAapEnv(t, 'aap-kr12-fallback-ledger-');
   const calls = [];
   let l2Mode = 'ok';
+  let batchMode = 'drift';
   const hub = createHub({
     kernel,
     calls,
-    l2Handler: async () => {
+    l2Handler: async args => {
       if (l2Mode === 'uncertain') {
         const payload = {
           ok: false,
@@ -968,10 +998,44 @@ test('browser recipe fallback keeps the derived replay ledger across L2 handoff'
         };
         return { isError: true, content: [{ type: 'text', text: JSON.stringify(payload) }], structuredContent: payload };
       }
-      const payload = { ok: true, completed: true, answer: 'L2 fallback', sources: ['https://app.example.test/orders'] };
+      if (l2Mode === 'throw') {
+        throw new Error('Downstream MCP timeout for tools/call');
+      }
+      if (l2Mode === 'approval') {
+        const payload = {
+          status: 'approval_required',
+          traceId: 'trace-approval',
+          operationId: 'op_l2_approval_1',
+          approvalId: 'approval_1',
+          actionHash: 'hash-approval',
+          message: 'Approval required',
+        };
+        return { content: [{ type: 'text', text: JSON.stringify(payload) }], structuredContent: payload };
+      }
+      if (l2Mode === 'rejected') {
+        const payload = { ok: false, error: { code: 'APPROVAL_REJECTED_BY_USER', message: 'Approval rejected by user.' } };
+        return { isError: true, content: [{ type: 'text', text: JSON.stringify(payload) }], structuredContent: payload };
+      }
+      const payload = {
+        ok: true,
+        completed: true,
+        answer: 'L2 fallback',
+        sources: ['https://app.example.test/orders'],
+        ...(args.approvalId ? { approvedBy: args.approvalId } : {}),
+      };
       return { content: [{ type: 'text', text: JSON.stringify(payload) }], structuredContent: payload };
     },
     browserBatchHandler: async () => {
+      if (batchMode === 'ok') {
+        const payload = {
+          ok: true,
+          completed: true,
+          completedSteps: 1,
+          steps: [{ op: 'fill' }],
+          finalUrl: 'https://app.example.test/orders',
+        };
+        return { content: [{ type: 'text', text: JSON.stringify(payload) }], structuredContent: payload };
+      }
       const payload = {
         ok: false,
         effect: 'not_dispatched',
@@ -983,7 +1047,7 @@ test('browser recipe fallback keeps the derived replay ledger across L2 handoff'
   });
   t.after(async () => { await hub.close(); });
 
-  for (const name of ['fallback-ok', 'fallback-uncertain']) {
+  for (const name of ['fallback-ok', 'fallback-uncertain', 'fallback-throw', 'fallback-approval', 'fallback-rejected']) {
     await hub.callTool('aap_recipe', {
       op: 'save',
       name,
@@ -1037,6 +1101,142 @@ test('browser recipe fallback keeps the derived replay ledger across L2 handoff'
   assert.equal(blocked.structuredContent.error.code, 'RECONCILIATION_REQUIRED');
   assert.equal(blocked.structuredContent.operationId, uncertainOpId);
   assert.equal(calls.length, 2, 'uncertain L2 fallback must not be replayed');
+
+  // 3) L2 dispatch throws: ledger must stay dispatching/unknown with an operationId, and replay is blocked.
+  l2Mode = 'throw';
+  calls.length = 0;
+  const throwArgs = {
+    goal: 'Submit form',
+    startUrl: 'https://app.example.test/orders',
+    advanced: { recipe: 'fallback-throw', recipeParams: { name: 'Grace' } },
+  };
+  const throwRes = await hub.callTool('browser_task', throwArgs);
+  assert.equal(throwRes.isError, true);
+  assert.equal(throwRes.structuredContent.effect, 'unknown');
+  assert.equal(throwRes.structuredContent.error.code, 'RECONCILIATION_REQUIRED');
+  const throwOpId = throwRes.structuredContent.operationId;
+  assert.match(throwOpId, /^recipe_replay_[a-f0-9]{24}$/);
+  assert.deepEqual(calls.map(call => call.toolName), ['browser_batch', 'browser_task']);
+  const throwStatus = await hub.callTool('aap_resume', { op: 'status', operationId: throwOpId });
+  assert.equal(throwStatus.structuredContent.operation.effect, 'unknown');
+  assert.notEqual(throwStatus.structuredContent.operation.state, 'not_dispatched');
+  const throwReplay = await hub.callTool('browser_task', throwArgs);
+  assert.equal(throwReplay.isError, true);
+  assert.equal(throwReplay.structuredContent.error.code, 'RECONCILIATION_REQUIRED');
+  assert.equal(throwReplay.structuredContent.operationId, throwOpId);
+  assert.equal(calls.length, 2, 'L2 exception fallback must not be replayed');
+
+  // 4) approval_required is not dispatched: ledger not_dispatched, L2 ids preserved, retry works.
+  l2Mode = 'approval';
+  calls.length = 0;
+  const approvalArgs = {
+    goal: 'Submit form',
+    startUrl: 'https://app.example.test/orders',
+    advanced: { recipe: 'fallback-approval', recipeParams: { name: 'Heidi' } },
+  };
+  const approvalRes = await hub.callTool('browser_task', approvalArgs);
+  assert.equal(approvalRes.isError, undefined);
+  assert.equal(approvalRes.structuredContent.status, 'approval_required');
+  assert.equal(approvalRes.structuredContent.operationId, 'op_l2_approval_1');
+  assert.equal(approvalRes.structuredContent.approvalId, 'approval_1');
+  assert.notEqual(approvalRes.structuredContent.executionPath, 'l2_after_recipe_fallback');
+  const approvalReplayOpId = approvalRes.structuredContent.recipeReplayOperationId;
+  assert.match(approvalReplayOpId, /^recipe_replay_[a-f0-9]{24}$/);
+  const approvalStatus = await hub.callTool('aap_resume', { op: 'status', operationId: approvalReplayOpId });
+  assert.equal(approvalStatus.structuredContent.operation.effect, 'not_dispatched');
+  batchMode = 'ok';
+  const approvedRes = await hub.callTool('browser_task', { ...approvalArgs, approvalId: 'approval_1' });
+  assert.equal(approvedRes.isError, undefined, JSON.stringify(approvedRes.structuredContent));
+  assert.equal(calls.at(-1).args.approvalId, 'approval_1');
+  const approvedStatus = await hub.callTool('aap_resume', { op: 'status', operationId: approvalReplayOpId });
+  assert.equal(approvedStatus.structuredContent.operation.state, 'applied');
+  batchMode = 'drift';
+
+  // 5) Pre-dispatch rejection is recorded as not_dispatched and remains retryable.
+  l2Mode = 'rejected';
+  calls.length = 0;
+  const rejectedArgs = {
+    goal: 'Submit form',
+    startUrl: 'https://app.example.test/orders',
+    advanced: { recipe: 'fallback-rejected', recipeParams: { name: 'Ivan' } },
+  };
+  const rejectedRes = await hub.callTool('browser_task', rejectedArgs);
+  assert.equal(rejectedRes.isError, true);
+  assert.equal(rejectedRes.structuredContent.error.code, 'APPROVAL_REJECTED_BY_USER');
+  const rejectedOpId = rejectedRes.structuredContent.operationId;
+  assert.match(rejectedOpId, /^recipe_replay_[a-f0-9]{24}$/);
+  const rejectedStatus = await hub.callTool('aap_resume', { op: 'status', operationId: rejectedOpId });
+  assert.equal(rejectedStatus.structuredContent.operation.effect, 'not_dispatched');
+  l2Mode = 'ok';
+  const retriedRejected = await hub.callTool('browser_task', rejectedArgs);
+  assert.equal(retriedRejected.isError, undefined, JSON.stringify(retriedRejected.structuredContent));
+});
+
+test('recipe replay operation id is invariant to parameter and attachTab key order', async t => {
+  const { kernel } = await withTempAapEnv(t, 'aap-kr12-key-order-');
+  const calls = [];
+  const hub = createHub({
+    kernel,
+    calls,
+    browserBatchHandler: async () => {
+      const payload = {
+        ok: true,
+        completed: true,
+        completedSteps: 1,
+        steps: [{ op: 'click' }],
+        finalUrl: 'https://app.example.test/orders',
+      };
+      return { content: [{ type: 'text', text: JSON.stringify(payload) }], structuredContent: payload };
+    },
+  });
+  t.after(async () => { await hub.close(); });
+
+  await hub.callTool('aap_recipe', {
+    op: 'save',
+    name: 'key-order-recipe',
+    domain: 'browser',
+    description: 'Key order replay recipe',
+    steps: [{ op: 'click', selector: '#submit' }],
+  });
+
+  const firstArgs = {
+    goal: 'Submit form',
+    startUrl: 'https://app.example.test/orders',
+    advanced: { recipe: 'key-order-recipe', recipeParams: { a: '1', b: { c: 2, d: 3 } }, fallbackToL2: false },
+  };
+  const first = await hub.callTool('browser_task', firstArgs);
+  assert.equal(first.isError, undefined, JSON.stringify(first.structuredContent));
+  const firstOpId = first.structuredContent.operationId;
+  assert.match(firstOpId, /^recipe_replay_[a-f0-9]{24}$/);
+  assert.equal(calls.length, 1);
+  const reordered = await hub.callTool('browser_task', {
+    ...firstArgs,
+    advanced: { recipe: 'key-order-recipe', recipeParams: { b: { d: 3, c: 2 }, a: '1' }, fallbackToL2: false },
+  });
+  assert.equal(reordered.isError, true);
+  assert.equal(reordered.structuredContent.error.code, 'OPERATION_ALREADY_APPLIED');
+  assert.equal(reordered.structuredContent.operationId, firstOpId);
+  assert.equal(calls.length, 1, 'reordered params must resolve to the same ledger key');
+
+  const tabFirst = await hub.callTool('browser_task', {
+    goal: 'Submit form',
+    startUrl: 'https://app.example.test/orders',
+    attachTab: { tabId: 42, active: true },
+    advanced: { recipe: 'key-order-recipe', recipeParams: { name: 'Tab' }, fallbackToL2: false },
+  });
+  assert.equal(tabFirst.isError, undefined, JSON.stringify(tabFirst.structuredContent));
+  const tabOpId = tabFirst.structuredContent.operationId;
+  assert.equal(calls.length, 2);
+  const tabReordered = await hub.callTool('browser_task', {
+    goal: 'Submit form',
+    startUrl: 'https://app.example.test/orders',
+    attachTab: { active: true, tabId: 42 },
+    advanced: { recipe: 'key-order-recipe', recipeParams: { name: 'Tab' }, fallbackToL2: false },
+  });
+  assert.equal(tabReordered.isError, true);
+  assert.equal(tabReordered.structuredContent.error.code, 'OPERATION_ALREADY_APPLIED');
+  assert.equal(tabReordered.structuredContent.operationId, tabOpId);
+  assert.equal(calls.length, 2, 'reordered attachTab must resolve to the same ledger key');
 });
 
 // ---------------------------------------------------------------------------

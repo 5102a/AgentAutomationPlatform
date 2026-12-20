@@ -43,14 +43,23 @@ function isRawCoordinateRecipeStep(step) {
   if (!step || typeof step !== 'object') return false;
   return RAW_COORDINATE_RECIPE_OPS.has(step.op) || (step.op === 'tap' && !step.selector);
 }
+function canonicalizeForHash(value) {
+  if (Array.isArray(value)) return value.map(canonicalizeForHash);
+  if (value && typeof value === 'object') {
+    const out = {};
+    for (const key of Object.keys(value).sort()) out[key] = canonicalizeForHash(value[key]);
+    return out;
+  }
+  return value;
+}
 function deriveRecipeReplayOperationId({ recipeName, recipeParams, startUrl, sessionId, attachTab }) {
   const canonical = JSON.stringify({
     v: 1,
     recipe: String(recipeName || ''),
-    params: recipeParams && typeof recipeParams === 'object' ? recipeParams : {},
+    params: recipeParams && typeof recipeParams === 'object' ? canonicalizeForHash(recipeParams) : {},
     startUrl: String(startUrl || ''),
     sessionId: String(sessionId || ''),
-    attachTab: attachTab ?? null,
+    attachTab: attachTab === undefined ? null : canonicalizeForHash(attachTab),
   });
   return `recipe_replay_${createHash('sha256').update(canonical, 'utf8').digest('hex').slice(0, 24)}`;
 }
@@ -206,6 +215,47 @@ export function computeDownstreamTimeoutMs(requestedMs, { defaultMs = 130_000 } 
   return defaultMs;
 }
 
+function resolveFallbackReplayEffect(sc, isError) {
+  if (sc?.status === 'approval_required') return 'not_dispatched';
+  if (!isError) return 'applied';
+  const fallbackEffect = sc?.effect ?? sc?.error?.effect ?? sc?.batch?.effect;
+  const fallbackUncertain = sc?.dispatchUncertain === true
+    || fallbackEffect === 'unknown'
+    || sc?.batch?.effect === 'unknown'
+    || sc?.batch?.dispatchUncertain === true
+    || sc?.error?.code === 'RECONCILIATION_REQUIRED'
+    || sc?.code === 'RECONCILIATION_REQUIRED';
+  if (fallbackUncertain) return 'unknown';
+  if (fallbackEffect === 'applied' || fallbackEffect === 'not_dispatched') return fallbackEffect;
+  const errCode = sc?.error?.code || sc?.code || '';
+  const knownPreDispatch = NON_FALLBACK_NON_PENALTY_CODES.has(errCode)
+    && errCode !== 'BATCH_TIMEOUT_OR_CANCELLED'
+    && errCode !== 'TASK_CANCELLED'
+    && errCode !== 'RECONCILIATION_REQUIRED';
+  return knownPreDispatch ? 'not_dispatched' : 'unknown';
+}
+function annotateFallbackPayload(sc, recipeFallback, { preserveExecutionPath = false } = {}) {
+  const annotated = { ...sc };
+  if (recipeFallback.operationId) {
+    if (!annotated.operationId) annotated.operationId = recipeFallback.operationId;
+    else if (annotated.operationId !== recipeFallback.operationId) annotated.recipeReplayOperationId = recipeFallback.operationId;
+  }
+  if (!preserveExecutionPath && !annotated.executionPath) annotated.executionPath = 'l2_after_recipe_fallback';
+  annotated.recipeFallback = recipeFallback;
+  return annotated;
+}
+function replaceFallbackContent(resolved, annotated, { append = false } = {}) {
+  const content = Array.isArray(resolved.content) ? [...resolved.content] : [];
+  if (!append && content[0]?.type === 'text' && typeof content[0].text === 'string') {
+    try {
+      JSON.parse(content[0].text);
+      content[0] = { ...content[0], text: JSON.stringify(annotated) };
+      return content;
+    } catch {}
+  }
+  content.push({ type: 'text', text: JSON.stringify(annotated) });
+  return content;
+}
 export function finalizeRecipeFallbackResponse({ kernel, recipeFallback, resolved }) {
   if (!recipeFallback || !resolved) return null;
   const sc = parseStructuredPayload(resolved);
@@ -213,43 +263,34 @@ export function finalizeRecipeFallbackResponse({ kernel, recipeFallback, resolve
     try {
       const existing = kernel.getOperation(recipeFallback.operationId);
       if (existing) {
-        const fallbackEffect = sc?.effect ?? sc?.error?.effect ?? sc?.batch?.effect;
-        const fallbackUncertain = sc?.dispatchUncertain === true
-          || fallbackEffect === 'unknown'
-          || sc?.batch?.effect === 'unknown'
-          || sc?.batch?.dispatchUncertain === true
-          || sc?.error?.code === 'RECONCILIATION_REQUIRED';
-        const nextEffect = !resolved.isError
-          ? 'applied'
-          : fallbackUncertain
-            ? 'unknown'
-            : fallbackEffect === 'applied' || fallbackEffect === 'not_dispatched'
-              ? fallbackEffect
-              : 'unknown';
+        const nextEffect = resolveFallbackReplayEffect(sc, resolved.isError);
         kernel.transitionOperation(recipeFallback.operationId, { state: nextEffect, effect: nextEffect });
       }
     } catch {}
   }
   if (!sc || typeof sc !== 'object') return null;
-  if (resolved.isError) {
-    if (!recipeFallback.operationId || sc.operationId === recipeFallback.operationId) return null;
-    const annotated = { ...sc, operationId: recipeFallback.operationId };
+  if (sc.status === 'approval_required') {
+    const annotated = annotateFallbackPayload(sc, recipeFallback, { preserveExecutionPath: true });
     return {
       ...resolved,
       structuredContent: annotated,
-      content: [...(resolved.content ?? []), { type: 'text', text: JSON.stringify(annotated) }],
+      content: replaceFallbackContent(resolved, annotated),
     };
   }
-  const annotated = {
-    ...sc,
-    ...(recipeFallback.operationId ? { operationId: recipeFallback.operationId } : {}),
-    executionPath: 'l2_after_recipe_fallback',
-    recipeFallback,
-  };
+  if (resolved.isError) {
+    if (!recipeFallback.operationId || sc.operationId === recipeFallback.operationId) return null;
+    const annotated = annotateFallbackPayload(sc, recipeFallback, { preserveExecutionPath: true });
+    return {
+      ...resolved,
+      structuredContent: annotated,
+      content: replaceFallbackContent(resolved, annotated, { append: true }),
+    };
+  }
+  const annotated = annotateFallbackPayload(sc, recipeFallback);
   return {
     ...resolved,
     structuredContent: annotated,
-    content: [{ type: 'text', text: JSON.stringify(annotated) }, ...(resolved.content?.slice(1) ?? [])],
+    content: replaceFallbackContent(resolved, annotated),
   };
 }
 
@@ -1201,6 +1242,7 @@ export async function tryBrowserRecipeFastPath({
     if (!canFallback) {
       return { response: annotateReplayResponse(res, replayOperationId) };
     }
+    markReplayOutcome('dispatching', 'unknown');
     return {
       fallback: {
         recipe: rec.name,
@@ -1248,6 +1290,7 @@ export async function tryBrowserRecipeFastPath({
           }),
         };
       }
+      markReplayOutcome('dispatching', 'unknown');
       return {
         fallback: {
           recipe: rec.name,

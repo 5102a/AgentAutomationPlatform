@@ -1909,6 +1909,14 @@ export async function runBrowserBatch(
                 ...(syncRes?.matchedBy === 'semantic' ? { matchedBy: 'semantic' } : {}),
                 ...(syncRes?.resolvedSelector ? { resolvedSelector: syncRes.resolvedSelector } : {}),
               };
+              if (syncRes?.matchedBy === 'semantic' && step.selector) {
+                driftDetected.push({
+                  stepIndex: index + 1,
+                  op: 'fill',
+                  oldSelector: step.selector,
+                  ...(syncRes?.resolvedSelector ? { resolvedSelector: syncRes.resolvedSelector } : {}),
+                });
+              }
               output.push(stepOut);
               await emitStep({
                 stepIndex: index + 1,
