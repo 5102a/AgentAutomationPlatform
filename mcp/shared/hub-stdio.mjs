@@ -2,6 +2,7 @@
  * AAP Hub 下游 stdio MCP 子进程通道、进度/取消透传与按需高级参数手册（纯 node:* 零外部依赖）。
  */
 import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
@@ -32,10 +33,49 @@ const FALLBACK_ELIGIBLE_DRIFT_CODES = new Set([
   'BATCH_TARGET_MISSING',
   'BATCH_TARGET_AMBIGUOUS',
   'BATCH_TARGET_BLOCKED',
+  'BATCH_TARGET_CHANGED',
   'RECIPE_ASSERTION_FAILED',
   'RECIPE_NOT_FOUND',
   'RECIPE_DISABLED',
 ]);
+const RAW_COORDINATE_RECIPE_OPS = new Set(['pointer_click', 'pointer_drag', 'pointer_wheel', 'swipe']);
+function isRawCoordinateRecipeStep(step) {
+  if (!step || typeof step !== 'object') return false;
+  return RAW_COORDINATE_RECIPE_OPS.has(step.op) || (step.op === 'tap' && !step.selector);
+}
+function deriveRecipeReplayOperationId({ recipeName, recipeParams, startUrl, sessionId, attachTab }) {
+  const canonical = JSON.stringify({
+    v: 1,
+    recipe: String(recipeName || ''),
+    params: recipeParams && typeof recipeParams === 'object' ? recipeParams : {},
+    startUrl: String(startUrl || ''),
+    sessionId: String(sessionId || ''),
+    attachTab: attachTab ?? null,
+  });
+  return `recipe_replay_${createHash('sha256').update(canonical, 'utf8').digest('hex').slice(0, 24)}`;
+}
+function normalizeReplayEffect(effect) {
+  if (effect === 'applied') return 'applied';
+  if (effect === 'unknown') return 'unknown';
+  return 'not_dispatched';
+}
+function annotateReplayResponse(response, operationId) {
+  if (!operationId || !response || typeof response !== 'object') return response;
+  const sc = response.structuredContent;
+  if (!sc || typeof sc !== 'object' || sc.operationId === operationId) return response;
+  const annotated = { ...sc, operationId };
+  const content = Array.isArray(response.content) ? [...response.content] : [];
+  let replacedJson = false;
+  if (content[0]?.type === 'text' && typeof content[0].text === 'string') {
+    try {
+      JSON.parse(content[0].text);
+      content[0] = { ...content[0], text: JSON.stringify(annotated) };
+      replacedJson = true;
+    } catch {}
+  }
+  if (!replacedJson) content.push({ type: 'text', text: JSON.stringify(annotated) });
+  return { ...response, structuredContent: annotated, content };
+}
 const NON_FALLBACK_NON_PENALTY_CODES = new Set([
   'APPROVAL_REJECTED_BY_USER',
   'HUMAN_CHANNEL_REQUIRED',
@@ -164,6 +204,53 @@ export function computeDownstreamTimeoutMs(requestedMs, { defaultMs = 130_000 } 
     return Math.min(330_000, Math.max(15_000, Math.round(numeric) + slackMs));
   }
   return defaultMs;
+}
+
+export function finalizeRecipeFallbackResponse({ kernel, recipeFallback, resolved }) {
+  if (!recipeFallback || !resolved) return null;
+  const sc = parseStructuredPayload(resolved);
+  if (recipeFallback.operationId && typeof kernel?.getOperation === 'function') {
+    try {
+      const existing = kernel.getOperation(recipeFallback.operationId);
+      if (existing) {
+        const fallbackEffect = sc?.effect ?? sc?.error?.effect ?? sc?.batch?.effect;
+        const fallbackUncertain = sc?.dispatchUncertain === true
+          || fallbackEffect === 'unknown'
+          || sc?.batch?.effect === 'unknown'
+          || sc?.batch?.dispatchUncertain === true
+          || sc?.error?.code === 'RECONCILIATION_REQUIRED';
+        const nextEffect = !resolved.isError
+          ? 'applied'
+          : fallbackUncertain
+            ? 'unknown'
+            : fallbackEffect === 'applied' || fallbackEffect === 'not_dispatched'
+              ? fallbackEffect
+              : 'unknown';
+        kernel.transitionOperation(recipeFallback.operationId, { state: nextEffect, effect: nextEffect });
+      }
+    } catch {}
+  }
+  if (!sc || typeof sc !== 'object') return null;
+  if (resolved.isError) {
+    if (!recipeFallback.operationId || sc.operationId === recipeFallback.operationId) return null;
+    const annotated = { ...sc, operationId: recipeFallback.operationId };
+    return {
+      ...resolved,
+      structuredContent: annotated,
+      content: [...(resolved.content ?? []), { type: 'text', text: JSON.stringify(annotated) }],
+    };
+  }
+  const annotated = {
+    ...sc,
+    ...(recipeFallback.operationId ? { operationId: recipeFallback.operationId } : {}),
+    executionPath: 'l2_after_recipe_fallback',
+    recipeFallback,
+  };
+  return {
+    ...resolved,
+    structuredContent: annotated,
+    content: [{ type: 'text', text: JSON.stringify(annotated) }, ...(resolved.content?.slice(1) ?? [])],
+  };
 }
 
 export function parseStructuredPayload(res) {
@@ -925,6 +1012,95 @@ export async function tryBrowserRecipeFastPath({
   const effSessionId = args.sessionId ?? adv?.sessionId;
   const effKeepSession = args.keepSession ?? adv?.keepSession;
   const effSessionTtlMs = args.sessionTtlMs ?? adv?.sessionTtlMs;
+  const readOnlyRecipe = isBrowserStepsReadOnly(renderedSteps);
+  const dryRunRequested = Boolean(args.dryRun ?? adv?.dryRun);
+  const explicitOperationId = args.operationId || adv?.operation?.id || '';
+  // Write recipes without an explicit operationId get a deterministic replay ledger key so a
+  // lost receipt / timeout / same-parameter retry cannot duplicate side effects.
+  const replayOperationId = !readOnlyRecipe && !explicitOperationId && !dryRunRequested
+    ? deriveRecipeReplayOperationId({
+      recipeName: rec.name,
+      recipeParams,
+      startUrl: args.startUrl,
+      sessionId: effSessionId,
+      attachTab: effAttachTab,
+    })
+    : '';
+  const beginReplayLedger = () => {
+    if (!replayOperationId) return null;
+    const existing = kernel.getOperation(replayOperationId);
+    if (existing) {
+      if (existing.state === 'dispatching' || existing.state === 'cleanup_unverified' || existing.effect === 'unknown') {
+        return errJson(
+          'RECONCILIATION_REQUIRED',
+          `Write recipe "${rec.name}" has an unresolved earlier dispatch (${replayOperationId}); reconcile the operation status before replaying.`,
+          { recipe: rec.name, operationId: replayOperationId, operation: existing, effect: 'unknown' },
+        );
+      }
+      if (existing.state === 'applied' || existing.effect === 'applied') {
+        return errJson(
+          'OPERATION_ALREADY_APPLIED',
+          `Write recipe "${rec.name}" already applied under ${replayOperationId}; duplicate replay suppressed.`,
+          { recipe: rec.name, operationId: replayOperationId, operation: existing, effect: 'applied' },
+        );
+      }
+    }
+    const reserved = kernel.reserveOperation({ operationId: replayOperationId, domain: 'browser', target: String(args.startUrl || ''), bindingHash: '' });
+    if (!reserved.ok) {
+      const code = reserved.code || 'RECONCILIATION_REQUIRED';
+      return errJson(code, `Write recipe "${rec.name}" replay blocked (${code}).`, {
+        recipe: rec.name,
+        operationId: replayOperationId,
+        operation: reserved.operation,
+      });
+    }
+    kernel.transitionOperation(replayOperationId, { state: 'dispatching', effect: 'unknown' });
+    return null;
+  };
+  const markReplayOutcome = (state, effect) => {
+    if (!replayOperationId) return;
+    try { kernel.transitionOperation(replayOperationId, { state, effect }); } catch {}
+  };
+
+  // Raw-coordinate steps cannot be replayed safely after a layout/control drift; fail closed or hand to L2.
+  const unsafeCoordinateIndex = renderedSteps.findIndex(isRawCoordinateRecipeStep);
+  if (unsafeCoordinateIndex >= 0) {
+    const unsafeStep = renderedSteps[unsafeCoordinateIndex];
+    const updated = kernel.recordRecipeOutcome(rec.name, false);
+    const canFallback = fallbackToL2 && !protectedBatch;
+    await ctx.hubTrace?.record('recipe_fast_path_fallback', {
+      recipe: rec.name,
+      reason: 'RECIPE_UNSAFE_COORDINATE_STEP',
+      effect: 'not_dispatched',
+      uncertainWrite: false,
+      fallbackAllowed: canFallback,
+      disabled: Boolean(updated?.disabled),
+    }).catch(() => {});
+    if (!canFallback) {
+      return {
+        response: errJson(
+          'RECIPE_UNSAFE_COORDINATE_STEP',
+          `Browser recipe "${rec.name}" contains raw-coordinate step ${unsafeCoordinateIndex + 1} (${unsafeStep.op}) that cannot be replayed safely; re-record it with locators or run L2.`,
+          { recipe: rec.name, stepIndex: unsafeCoordinateIndex, op: unsafeStep.op, effect: 'not_dispatched', disabled: Boolean(updated?.disabled) },
+        ),
+      };
+    }
+    const ledgerError = beginReplayLedger();
+    if (ledgerError) return { response: ledgerError };
+    return {
+      fallback: {
+        recipe: rec.name,
+        reason: 'RECIPE_UNSAFE_COORDINATE_STEP',
+        failedStep: unsafeCoordinateIndex,
+        disabled: Boolean(updated?.disabled),
+        ...(replayOperationId ? { operationId: replayOperationId } : {}),
+      },
+    };
+  }
+
+  const replayLedgerError = beginReplayLedger();
+  if (replayLedgerError) return { response: replayLedgerError };
+
   const buildBatchArgs = extraAuth => ({
     ...(args.startUrl ? { startUrl: args.startUrl } : {}),
     ...(effAttachTab !== undefined ? { attachTab: effAttachTab } : {}),
@@ -953,11 +1129,31 @@ export async function tryBrowserRecipeFastPath({
     traceCtx: { ...(ctx.traceCtx || {}), recipeName: rec.name },
     timeoutMs: adv?.timeoutMs,
   });
-  let res = await dispatchBatch();
-  res = await maybeConfirmViaElicitation(res, auth => dispatchBatch(auth), ctx.hubTrace);
+  let res;
+  try {
+    res = await dispatchBatch();
+    res = await maybeConfirmViaElicitation(res, auth => dispatchBatch(auth), ctx.hubTrace);
+  } catch (err) {
+    if (!replayOperationId) throw err;
+    const detail = String(err?.message || err);
+    markReplayOutcome('unknown', 'unknown');
+    return {
+      response: errJson(
+        'RECONCILIATION_REQUIRED',
+        `Write recipe "${rec.name}" dispatch outcome is unknown (${replayOperationId}); reconcile before replaying: ${detail}`,
+        {
+          recipe: rec.name,
+          operationId: replayOperationId,
+          effect: 'unknown',
+          error: { code: 'RECONCILIATION_REQUIRED', message: detail, effect: 'unknown' },
+        },
+      ),
+    };
+  }
   const sc = parseStructuredPayload(res);
 
   if (sc?.status === 'approval_required') {
+    markReplayOutcome('not_dispatched', 'not_dispatched');
     return { response: res };
   }
 
@@ -965,15 +1161,30 @@ export async function tryBrowserRecipeFastPath({
     sc?.dispatchUncertain === true
     || sc?.effect === 'unknown'
     || sc?.error?.effect === 'unknown'
-    || sc?.error?.code === 'RECONCILIATION_REQUIRED',
+    || sc?.batch?.effect === 'unknown'
+    || sc?.batch?.dispatchUncertain === true
+    || sc?.error?.code === 'RECONCILIATION_REQUIRED'
+    || sc?.code === 'RECONCILIATION_REQUIRED',
   );
 
   if (res?.isError) {
     const errCode = sc?.error?.code || sc?.code || 'RECIPE_BATCH_FAILED';
+    const effect = sc?.effect ?? sc?.error?.effect ?? sc?.batch?.effect ?? (isUncertainWrite ? 'unknown' : undefined);
+    const knownPreDispatch = NON_FALLBACK_NON_PENALTY_CODES.has(errCode)
+      && errCode !== 'BATCH_TIMEOUT_OR_CANCELLED'
+      && errCode !== 'TASK_CANCELLED'
+      && errCode !== 'RECONCILIATION_REQUIRED';
+    const replayEffect = isUncertainWrite
+      ? 'unknown'
+      : effect === 'applied' || effect === 'not_dispatched'
+        ? effect
+        : knownPreDispatch
+          ? 'not_dispatched'
+          : 'unknown';
+    markReplayOutcome(replayEffect, replayEffect);
     if (NON_FALLBACK_NON_PENALTY_CODES.has(errCode)) {
-      return { response: res };
+      return { response: annotateReplayResponse(res, replayOperationId) };
     }
-    const effect = sc?.effect ?? sc?.error?.effect ?? (isUncertainWrite ? 'unknown' : undefined);
     const canFallback = fallbackToL2 && !protectedBatch
       && !isUncertainWrite
       && FALLBACK_ELIGIBLE_DRIFT_CODES.has(errCode)
@@ -988,7 +1199,7 @@ export async function tryBrowserRecipeFastPath({
       disabled: Boolean(updated?.disabled),
     }).catch(() => {});
     if (!canFallback) {
-      return { response: res };
+      return { response: annotateReplayResponse(res, replayOperationId) };
     }
     return {
       fallback: {
@@ -996,6 +1207,7 @@ export async function tryBrowserRecipeFastPath({
         reason: errCode,
         failedStep: sc?.failedStep,
         disabled: Boolean(updated?.disabled),
+        ...(replayOperationId ? { operationId: replayOperationId } : {}),
       },
     };
   }
@@ -1013,7 +1225,9 @@ export async function tryBrowserRecipeFastPath({
     await ctx.hubTrace?.record('recipe_assertion', { recipe: rec.name, ok: check.ok, failedCount: check.failed?.length ?? 0 }).catch(() => {});
     if (!check.ok) {
       const updated = kernel.recordRecipeOutcome(rec.name, false);
-      const assertionEffect = sc?.effect ?? (isBrowserStepsReadOnly(renderedSteps) ? 'not_dispatched' : 'applied');
+      const assertionEffect = sc?.effect ?? (readOnlyRecipe ? 'not_dispatched' : 'applied');
+      const replayAssertionEffect = normalizeReplayEffect(isUncertainWrite ? 'unknown' : assertionEffect);
+      markReplayOutcome(replayAssertionEffect, replayAssertionEffect);
       const canFallback = fallbackToL2 && !protectedBatch && !isUncertainWrite && assertionEffect === 'not_dispatched';
       await ctx.hubTrace?.record('recipe_fast_path_fallback', {
         recipe: rec.name,
@@ -1027,6 +1241,7 @@ export async function tryBrowserRecipeFastPath({
         return {
           response: errJson('RECIPE_ASSERTION_FAILED', `Browser recipe "${rec.name}" failed post-execution assertions.`, {
             recipe: rec.name,
+            ...(replayOperationId ? { operationId: replayOperationId } : {}),
             failedAssertions: check.failed,
             disabled: Boolean(updated?.disabled),
             result: sc,
@@ -1039,11 +1254,13 @@ export async function tryBrowserRecipeFastPath({
           reason: 'RECIPE_ASSERTION_FAILED',
           failedAssertions: check.failed,
           disabled: Boolean(updated?.disabled),
+          ...(replayOperationId ? { operationId: replayOperationId } : {}),
         },
       };
     }
   }
 
+  markReplayOutcome('applied', 'applied');
   const updated = kernel.recordRecipeOutcome(rec.name, true);
   await ctx.hubTrace?.record('recipe_fast_path_hit', {
     recipe: rec.name,
@@ -1057,6 +1274,7 @@ export async function tryBrowserRecipeFastPath({
     completed: true,
     executionPath: 'recipe_fast_path',
     recipe: rec.name,
+    ...(replayOperationId ? { operationId: replayOperationId, effect: 'applied' } : {}),
     healthScore: updated?.healthScore,
     sources: Array.isArray(sc?.sources) && sc.sources.length > 0 ? sc.sources : [sc?.finalUrl || args.startUrl],
   };
