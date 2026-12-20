@@ -3,11 +3,14 @@ import { mkdir, open, readFile, rm } from 'node:fs/promises';
 import path from 'node:path';
 import { MACOS_AX_DEPTH, getDesktopPlatformCapabilities } from './platform.mjs';
 import {
+  BACKGROUND_SAFE_PERFORM_ACTIONS,
   HUMAN_INTERRUPT_THRESHOLD_PX,
   checkFocusScope,
   checkSensitiveWindow,
   checkWindowGuard,
+  createBackgroundForegroundRequiredError,
   detectHumanTakeover,
+  evaluateBackgroundAction,
   findOwnedForegroundWindow,
   isAppRestrictionEnabled,
   matchesAppName,
@@ -304,11 +307,34 @@ export async function runDesktopAgentTask({
   onProgress,
   onBeforeFirstMutation,
 }) {
+  const backgroundErrorForVerdict = verdict => {
+    const err = new Error(verdict.message);
+    err.code = verdict.code;
+    err.action = verdict.action;
+    err.reason = verdict.reason;
+    err.category = verdict.category;
+    err.foregroundOnly = true;
+    err.effect = 'not_dispatched';
+    return err;
+  };
+
   // Move the ledger to dispatching only after scope and argument checks, at the helper boundary.
   let dispatchStarted = false;
   const helper = {
     onEvent: client.onEvent?.bind(client),
     async call(method, params, options) {
+      if (background && method === 'perform_action') {
+        const action = params?.action;
+        const safeAction = BACKGROUND_SAFE_PERFORM_ACTIONS.has(action);
+        const verdict = safeAction ? evaluateBackgroundAction(action, params) : { ok: false };
+        if (!verdict.ok) {
+          throw createBackgroundForegroundRequiredError(
+            action || 'perform_action',
+            'helper boundary blocked a non-background action in strict background mode',
+            { reason: action || 'perform_action', category: 'foreground_only' },
+          );
+        }
+      }
       if (!dispatchStarted && method === 'perform_action'
         && !['clipboard_read', 'wait', 'wait_for_visual', 'wait_for_settle'].includes(params.action)) {
         onBeforeFirstMutation?.();
@@ -322,6 +348,15 @@ export async function runDesktopAgentTask({
     recordVideo,
     path.join(config.stateDir || path.dirname(config.screenshotRoot), 'recordings'),
   );
+  if (background && (guideMode !== 'off' || recConfig)) {
+    const feature = guideMode !== 'off' ? `guideMode="${guideMode}"` : 'recordVideo';
+    throw createBackgroundForegroundRequiredError(
+      feature,
+      `strict background mode does not support guide overlays or video recording (${feature})`,
+      { reason: 'foreground_only_feature', category: guideMode !== 'off' ? 'guide_overlay' : 'screen_recording' },
+    );
+  }
+  const effectiveShowIndicator = background ? false : showIndicator;
 
   const startedAt = performance.now();
   const userAbortController = new AbortController();
@@ -896,12 +931,17 @@ export async function runDesktopAgentTask({
 
   /**
    * 执行单步动作（供 click/type_text/hotkey/scroll/wait 与 act_batch 共享）。
-   * - background=true 时优先 L1 后台 AX（零焦点/鼠标干扰）；
-   * - 回退物理键鼠时自动开启 L2 微借用（动作前记用户前景 PID 与光标，若 borrowContext 未托管则动作后自动归还）。
+   * - background=true 为严格零干扰模式：仅允许已通过 evaluateBackgroundAction 的后台 UIA 语义动作，
+   *   AX 失败或前台专属动作 fail-closed，绝不回退物理键鼠；
+   * - background=false 执行物理动作前按需聚焦目标窗口（前台模式）。
    */
-  const executeSingleAction = async (actType, rawActInput, stepNum, borrowCtx = null, prefetchedWinSnap = null) => {
+  const executeSingleAction = async (actType, rawActInput, stepNum, prefetchedWinSnap = null) => {
     const actInput = normalizeDesktopActionItem(rawActInput, actType);
     actType = actInput.type || actType;
+    if (background) {
+      const backgroundVerdict = evaluateBackgroundAction(actType, actInput);
+      if (!backgroundVerdict.ok) throw backgroundErrorForVerdict(backgroundVerdict);
+    }
     const isA11yId = typeof actInput.elementId === 'string' && actInput.elementId.startsWith('e');
     const canAxClick = isA11yId
       && actType === 'click'
@@ -912,108 +952,60 @@ export async function runDesktopAgentTask({
       && !actInput.submit;
 
     const runWithMicroBorrow = async fn => {
-      if (!background) {
-        if (targetApp || effectiveWindowId !== undefined) {
-          const snap = prefetchedWinSnap || latestWinSnap || await helper.call('list_windows', {}, { signal: deadline });
-          const scopeCheck = checkFocusScope(snap, {
-            targetApp: allowedApps.length ? allowedApps : undefined,
-            targetWindowId: effectiveWindowId,
-          });
-          const needsExactWindowFocus = effectiveWindowId !== undefined && snap.focusedWindowId !== effectiveWindowId;
-          if (!scopeCheck.ok || needsExactWindowFocus) {
-            const matched = resolveMatchingWindow(snap);
-            if (needsExactWindowFocus || (matched && (matched.windowId !== undefined || matched.appName || matched.pid))) {
-              if (needsExactWindowFocus) {
-                await helper.call('perform_action', {
-                  action: 'focus_app',
-                  windowId: effectiveWindowId,
-                }, { signal: deadline }).catch(async err => {
-                  if (isElevatedFocusLockError(err)) throw err;
-                  if (matched?.windowId !== undefined || matched?.appName) {
-                    await helper.call('perform_action', {
-                      action: 'focus_app',
-                      ...(matched.windowId !== undefined ? { windowId: matched.windowId } : {}),
-                      ...(matched.appName ? { appName: matched.appName } : {}),
-                    }, { signal: deadline });
-                  }
-                });
-              } else if (matched.windowId !== undefined || matched.appName) {
-                await helper.call('perform_action', {
-                  action: 'focus_app',
-                  ...(matched.windowId !== undefined ? { windowId: matched.windowId } : {}),
-                  ...(matched.appName ? { appName: matched.appName } : {}),
-                }, { signal: deadline });
-              } else if (matched.pid) {
-                await helper.call('perform_action', { action: 'focus_pid', pid: matched.pid }, { signal: deadline });
-              }
-              await new Promise(r => setTimeout(r, 35));
-              const refocusedSnap = await helper.call('list_windows', {}, { signal: deadline });
-              latestWinSnap = refocusedSnap;
-              const postGuard = checkWindowGuard(refocusedSnap, {
-                targetApp: allowedApps.length ? allowedApps : undefined,
-                targetWindowId: effectiveWindowId,
+      if (background) {
+        throw createBackgroundForegroundRequiredError(
+          'physical_input',
+          'strict background mode refuses foreground focus, physical input, and cursor restoration',
+          { reason: 'micro_borrow_blocked', category: 'physical_input' },
+        );
+      }
+      if (targetApp || effectiveWindowId !== undefined) {
+        const snap = prefetchedWinSnap || latestWinSnap || await helper.call('list_windows', {}, { signal: deadline });
+        const scopeCheck = checkFocusScope(snap, {
+          targetApp: allowedApps.length ? allowedApps : undefined,
+          targetWindowId: effectiveWindowId,
+        });
+        const needsExactWindowFocus = effectiveWindowId !== undefined && snap.focusedWindowId !== effectiveWindowId;
+        if (!scopeCheck.ok || needsExactWindowFocus) {
+          const matched = resolveMatchingWindow(snap);
+          if (needsExactWindowFocus || (matched && (matched.windowId !== undefined || matched.appName || matched.pid))) {
+            if (needsExactWindowFocus) {
+              await helper.call('perform_action', {
+                action: 'focus_app',
+                windowId: effectiveWindowId,
+              }, { signal: deadline }).catch(async err => {
+                if (isElevatedFocusLockError(err)) throw err;
+                if (matched?.windowId !== undefined || matched?.appName) {
+                  await helper.call('perform_action', {
+                    action: 'focus_app',
+                    ...(matched.windowId !== undefined ? { windowId: matched.windowId } : {}),
+                    ...(matched.appName ? { appName: matched.appName } : {}),
+                  }, { signal: deadline });
+                }
               });
-              if (!postGuard.ok && (postGuard.code === 'SENSITIVE_WINDOW_BLOCKED' || isAppRestrictionEnabled(process.env))) {
-                throw Object.assign(new Error(postGuard.message), { code: postGuard.code });
-              }
+            } else if (matched.windowId !== undefined || matched.appName) {
+              await helper.call('perform_action', {
+                action: 'focus_app',
+                ...(matched.windowId !== undefined ? { windowId: matched.windowId } : {}),
+                ...(matched.appName ? { appName: matched.appName } : {}),
+              }, { signal: deadline });
+            } else if (matched.pid) {
+              await helper.call('perform_action', { action: 'focus_pid', pid: matched.pid }, { signal: deadline });
+            }
+            await new Promise(r => setTimeout(r, 35));
+            const refocusedSnap = await helper.call('list_windows', {}, { signal: deadline });
+            latestWinSnap = refocusedSnap;
+            const postGuard = checkWindowGuard(refocusedSnap, {
+              targetApp: allowedApps.length ? allowedApps : undefined,
+              targetWindowId: effectiveWindowId,
+            });
+            if (!postGuard.ok && (postGuard.code === 'SENSITIVE_WINDOW_BLOCKED' || isAppRestrictionEnabled(process.env))) {
+              throw Object.assign(new Error(postGuard.message), { code: postGuard.code });
             }
           }
         }
-        return await fn();
       }
-      if (borrowCtx) {
-        if (!borrowCtx.borrowed) {
-          const snap = prefetchedWinSnap || await helper.call('list_windows', {}, { signal: deadline });
-          const matched = resolveMatchingWindow(snap);
-          borrowCtx.prevPid = snap.focusedPid;
-          borrowCtx.prevCursor = snap.cursor;
-          borrowCtx.borrowed = true;
-          const targetWinId = effectiveWindowId ?? matched?.windowId;
-          const needsWinFocus = targetWinId !== undefined && snap.focusedWindowId !== targetWinId;
-          if (needsWinFocus) {
-            await helper.call('perform_action', { action: 'focus_app', windowId: targetWinId }, { signal: deadline }).catch(async err => {
-              if (isElevatedFocusLockError(err)) throw err;
-              if (matched && snap.focusedPid && matched.pid !== snap.focusedPid) {
-                await helper.call('perform_action', { action: 'focus_pid', pid: matched.pid }, { signal: deadline });
-              }
-            });
-          } else if (matched && snap.focusedPid && matched.pid !== snap.focusedPid) {
-            await helper.call('perform_action', { action: 'focus_pid', pid: matched.pid }, { signal: deadline });
-          }
-        }
-        return await fn();
-      }
-      // Single-action micro-borrow: borrow and immediately restore
-      const snap = prefetchedWinSnap || await helper.call('list_windows', {}, { signal: deadline });
-      const matched = resolveMatchingWindow(snap);
-      const prevPid = snap.focusedPid;
-      const prevCursor = snap.cursor;
-      const targetWinId = effectiveWindowId ?? matched?.windowId;
-      const needsWinFocus = targetWinId !== undefined && snap.focusedWindowId !== targetWinId;
-      const switchedPid = Boolean(matched && prevPid && matched.pid !== prevPid);
-      const switched = switchedPid || needsWinFocus;
-      if (needsWinFocus) {
-        await helper.call('perform_action', { action: 'focus_app', windowId: targetWinId }, { signal: deadline }).catch(async err => {
-          if (isElevatedFocusLockError(err)) throw err;
-          if (switchedPid) {
-            await helper.call('perform_action', { action: 'focus_pid', pid: matched.pid }, { signal: deadline });
-          }
-        });
-      } else if (switchedPid) {
-        await helper.call('perform_action', { action: 'focus_pid', pid: matched.pid }, { signal: deadline });
-      }
-      try {
-        return await fn();
-      } finally {
-        if (!revokedByHuman) {
-          if (prevCursor) {
-            await helper.call('perform_action', { action: 'move', x: prevCursor.x, y: prevCursor.y, isRestore: true }, { timeoutMs: 2000 }).catch(() => {});
-          }
-          if (switched && prevPid) {
-            await helper.call('perform_action', { action: 'focus_pid', pid: prevPid, isRestore: true }, { timeoutMs: 2000 }).catch(() => {});
-          }
-        }
-      }
+      return await fn();
     };
 
     const AX_NON_PRESSABLE_ROLES = new Set(['text_field', 'text_area', 'static_text', 'scroll_bar', 'window', 'pane', 'group', 'image']);
@@ -1051,6 +1043,14 @@ export async function runDesktopAgentTask({
         });
         return res;
       } catch (axErr) {
+        if (background && ['A11Y_ACTION_UNSUPPORTED', 'A11Y_ELEMENT_NOT_FOUND'].includes(axErr?.code)) {
+          await trace.record('background_ax_fallback_blocked', { step: stepNum, action: explicitAxAction, elementId: actInput.elementId, reason: axErr.code }).catch(() => {});
+          throw createBackgroundForegroundRequiredError(
+            explicitAxAction,
+            `UIA action failed (${axErr.code}); silent physical fallback is disabled in strict background mode`,
+            { reason: axErr.code, category: 'background_ax' },
+          );
+        }
         if (!['A11Y_ACTION_UNSUPPORTED', 'A11Y_ELEMENT_NOT_FOUND'].includes(axErr?.code) || !el.center) {
           throw axErr;
         }
@@ -1167,6 +1167,17 @@ export async function runDesktopAgentTask({
       const targetRole = String(latestA11y?.elements?.find(item => item.id === actInput.elementId)?.role || '').toLowerCase();
       let axPressToggleFallback = false;
       let axFallbackWindowId = effectiveWindowId;
+      if (background) {
+        const targetEl = latestA11y?.elements?.find(item => item.id === actInput.elementId);
+        if (!targetEl) throw new Error(`Element "${actInput.elementId}" not found in latest accessibility snapshot.`);
+        if (AX_NON_PRESSABLE_ROLES.has(targetRole)) {
+          throw createBackgroundForegroundRequiredError(
+            actType,
+            `accessibility element "${actInput.elementId}" has role "${targetRole}" without a background UIA press pattern; physical fallback is disabled`,
+            { reason: 'non_pressable_role', category: 'background_ax' },
+          );
+        }
+      }
       if (canAxClick && !AX_NON_PRESSABLE_ROLES.has(targetRole)) {
         const el = latestA11y?.elements?.find(item => item.id === actInput.elementId);
         if (!el) throw new Error(`Element "${actInput.elementId || '(missing)'}" not found in latest accessibility snapshot (got keys: [${Object.keys(actInput).join(', ')}]).`);
@@ -1203,12 +1214,27 @@ export async function runDesktopAgentTask({
           });
           return res;
         } catch (axErr) {
+          if (background && ['A11Y_ACTION_UNSUPPORTED', 'A11Y_ELEMENT_NOT_FOUND'].includes(axErr?.code)) {
+            await trace.record('background_ax_fallback_blocked', { step: stepNum, action: 'ax_press', elementId: actInput.elementId, reason: axErr.code }).catch(() => {});
+            throw createBackgroundForegroundRequiredError(
+              'ax_press',
+              `UIA press failed (${axErr.code}); silent physical click fallback is disabled in strict background mode`,
+              { reason: axErr.code, category: 'background_ax' },
+            );
+          }
           if (!['A11Y_ACTION_UNSUPPORTED', 'A11Y_ELEMENT_NOT_FOUND'].includes(axErr?.code)) throw axErr;
           if (axErr?.code === 'A11Y_ACTION_UNSUPPORTED' && el.toggleState && (targetRole === 'list_item' || targetRole === 'tree_item')) {
             axPressToggleFallback = true;
           }
           await trace.record('ax_fallback_physical', { step: stepNum, elementId: actInput.elementId, reason: axErr.message });
         }
+      }
+      if (background) {
+        throw createBackgroundForegroundRequiredError(
+          actType,
+          'strict background mode refuses the physical mouse click fallback path',
+          { reason: 'physical_path_blocked', category: 'physical_input' },
+        );
       }
       let logicalPt;
       let targeting = 'raw_coord';
@@ -1387,9 +1413,24 @@ export async function runDesktopAgentTask({
           });
           return res;
         } catch (axErr) {
+          if (background && ['A11Y_ACTION_UNSUPPORTED', 'A11Y_ELEMENT_NOT_FOUND'].includes(axErr?.code)) {
+            await trace.record('background_ax_fallback_blocked', { step: stepNum, action: 'ax_set_value', elementId: actInput.elementId, reason: axErr.code }).catch(() => {});
+            throw createBackgroundForegroundRequiredError(
+              'ax_set_value',
+              `UIA value set failed (${axErr.code}); physical typing fallback is disabled in strict background mode`,
+              { reason: axErr.code, category: 'background_ax' },
+            );
+          }
           if (!['A11Y_ACTION_UNSUPPORTED', 'A11Y_ELEMENT_NOT_FOUND'].includes(axErr?.code)) throw axErr;
           await trace.record('ax_fallback_physical', { step: stepNum, elementId: actInput.elementId, reason: axErr.message });
         }
+      }
+      if (background) {
+        throw createBackgroundForegroundRequiredError(
+          actType,
+          'strict background mode refuses physical keyboard typing fallback',
+          { reason: 'physical_path_blocked', category: 'physical_input' },
+        );
       }
       if (actInput.elementId && !focusTargetEl?.center) {
         throw new Error(`Element "${actInput.elementId}" has no clickable bounds for physical text entry.`);
@@ -1666,6 +1707,18 @@ export async function runDesktopAgentTask({
         allowedApps.push(existingMatch.appName);
       }
     } else {
+      if (background) {
+        await trace.record('blocked', {
+          code: 'BACKGROUND_FOREGROUND_REQUIRED',
+          reason: 'background_target_window_missing',
+          targetApp,
+        }).catch(() => {});
+        throw createBackgroundForegroundRequiredError(
+          'focus_app',
+          `targetApp "${targetApp}" has no existing visible window; launching or focusing it requires foreground mode`,
+          { reason: 'target_window_missing', category: 'foreground_focus' },
+        );
+      }
       const candidates = resolveDesktopAppCandidates(targetApp, beforeFocus.platform || process.platform);
       let focused = false;
       let lastFocusErr = null;
@@ -1739,7 +1792,7 @@ export async function runDesktopAgentTask({
     });
   fullTools = filterPlatformTools(fullTools);
   activeTools = filterPlatformTools(activeTools);
-  if (showIndicator && platformCaps.overlayAnnotations) {
+  if (effectiveShowIndicator && platformCaps.overlayAnnotations) {
     const ovRes = await helper.call('overlay_show', {
       title: 'AAP Computer Use 运行中',
       detail: `${goal.slice(0, 42)} · Ctrl+Alt+F12 退出`,
@@ -1965,7 +2018,7 @@ export async function runDesktopAgentTask({
       const previousCount = stagnantCount;
       stagnantCount = 0;
       stepCount += 1;
-      if (showIndicator && overlayShownByTask) {
+      if (effectiveShowIndicator && overlayShownByTask) {
         void helper.call('overlay_update', {
           detail: `Step ${stepCount}/${maxSteps}: ${call.name} · Ctrl+Alt+F12 退出`,
         }).catch(() => {});
@@ -2025,6 +2078,15 @@ export async function runDesktopAgentTask({
       }
 
       try {
+        if (background) {
+          const backgroundTool = call.name === 'clipboard'
+            ? (input.action === 'read' ? 'clipboard_read' : 'clipboard_write')
+            : call.name;
+          const backgroundVerdict = ['list_windows', 'observe', 'switch_display', 'wait', 'wait_for', 'annotate', 'finish', 'act_batch'].includes(backgroundTool)
+            ? { ok: true }
+            : evaluateBackgroundAction(backgroundTool, input);
+          if (!backgroundVerdict.ok) throw backgroundErrorForVerdict(backgroundVerdict);
+        }
         if (preActionWinSnap && ownedWindowAnchorId !== undefined && effectiveWindowId !== undefined &&
             !preActionWinSnap.windows?.some(window => window.windowId === effectiveWindowId)) {
           throw Object.assign(new Error('The owned window closed before this action was dispatched.'), { code: 'WINDOW_NOT_FOUND' });
@@ -2124,37 +2186,25 @@ export async function runDesktopAgentTask({
             && checks.every(check => typeof check?.text === 'string' && check.text.trim()
               && (check.title === undefined || (typeof check.title === 'string' && check.title.trim())));
           const changedChecks = hasChecks && latestA11y && checks.some(check => !matchesResult(latestA11y, check));
-          const borrowCtx = { borrowed: false, prevPid: null, prevCursor: null };
           const completedInBatch = [];
           const batchNotes = [];
           let batchError = null;
           let failedIndex = -1;
-          try {
-            for (let i = 0; i < batch.length; i++) {
-              const item = normalizeDesktopActionItem(batch[i]);
-              batch[i] = item;
-              try {
-                await narrateAction(item.type, item, stepCount);
-                const stepRes = await executeSingleAction(item.type, item, stepCount, borrowCtx, i === 0 ? preActionWinSnap : null);
-                completedInBatch.push(`${item.type}${item.elementId ? `(${item.elementId})` : item.appName ? `(${item.appName})` : ''}`);
-                if (item.type === 'clipboard_read' && stepRes?.text !== undefined) {
-                  batchNotes.push(`Clipboard text: ${JSON.stringify(stepRes.text)}`);
-                }
-              } catch (err) {
-                if (isElevatedFocusLockError(err)) throw err;
-                batchError = err;
-                failedIndex = i;
-                break;
+          for (let i = 0; i < batch.length; i++) {
+            const item = normalizeDesktopActionItem(batch[i]);
+            batch[i] = item;
+            try {
+              await narrateAction(item.type, item, stepCount);
+              const stepRes = await executeSingleAction(item.type, item, stepCount, i === 0 ? preActionWinSnap : null);
+              completedInBatch.push(`${item.type}${item.elementId ? `(${item.elementId})` : item.appName ? `(${item.appName})` : ''}`);
+              if (item.type === 'clipboard_read' && stepRes?.text !== undefined) {
+                batchNotes.push(`Clipboard text: ${JSON.stringify(stepRes.text)}`);
               }
-            }
-          } finally {
-            if (borrowCtx.borrowed && !revokedByHuman) {
-              if (borrowCtx.prevCursor) {
-                await helper.call('perform_action', { action: 'move', x: borrowCtx.prevCursor.x, y: borrowCtx.prevCursor.y, isRestore: true }, { timeoutMs: 2000 }).catch(() => {});
-              }
-              if (borrowCtx.prevPid) {
-                await helper.call('perform_action', { action: 'focus_pid', pid: borrowCtx.prevPid, isRestore: true }, { timeoutMs: 2000 }).catch(() => {});
-              }
+            } catch (err) {
+              if (isElevatedFocusLockError(err)) throw err;
+              batchError = err;
+              failedIndex = i;
+              break;
             }
           }
           if (batchError) {
@@ -2812,7 +2862,7 @@ export async function runDesktopAgentTask({
             ? (latestA11y.elements.find(item => item.id === input.elementId) ?? null)
             : null;
           const beforeStateSig = compactA11yStateSignature(latestA11y);
-          await executeSingleAction(call.name, input, stepCount, null, preActionWinSnap);
+          await executeSingleAction(call.name, input, stepCount, preActionWinSnap);
           const useA11yFirstSingleFollowup = process.env.AAP_DESKTOP_A11Y_FIRST === '1'
             && taskRoute.skipFollowupImages
             && lastActionErrorStreak === 0

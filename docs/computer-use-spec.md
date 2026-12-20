@@ -8,7 +8,7 @@
 
 核心设计原则（对齐 Browser Use 演进路线）：
 1. **无头/零编译工具链原生后端**：Node.js MCP 协议层 + 常驻 NDJSON over stdio 原生 Helper（Windows 使用内置 `.NET Framework 4.x csc.exe` 编译 [DesktopHelper.cs](../mcp/computer_use/helper-win/DesktopHelper.cs)；macOS 使用 Rust Helper [protocol.rs](../mcp/computer_use/helper/src/protocol.rs)；Linux 沿用同一协议契约）。
-2. **后台优先、语义优先**：优先基于 UI Automation / Accessibility 语义树读取控件状态（`toggleState`、`isSelected`、`expandCollapseState`、`rangeValue`、`automationId`）并用 `ax_press` / `ax_set_value`（含 `RangeValuePattern`）静默驱动，必要时再回退物理键鼠。
+2. **后台优先、语义优先**：优先基于 UI Automation / Accessibility 语义树读取控件状态（`toggleState`、`isSelected`、`expandCollapseState`、`rangeValue`、`automationId`）并用 `ax_press` / `ax_set_value`（含 `RangeValuePattern`）静默驱动；需要物理键鼠的前台动作仅在显式前台模式执行，严格后台模式不回退而是 fail-closed。
 3. **平台感知**：自动识别 `win32` / `darwin` / `linux`，在系统提示词与快捷键示例上区分 `ctrl` 与 `cmd`。
 4. **验收产物齐备**：支持 `desktop_inspect` / `annotate` 编号 UI 缺陷标注 PNG、归一化 `region` ROI 局部裁剪，以及 `recordVideo` 窗口/区域动态录屏（整段恒定倍速 MP4/HTML 回放 + 同帧同步虚拟光标/点击光圈 + 可配置操作/按键 HUD）。
 5. **全链路统一 Trace 回捞**：`desktop_windows`、`desktop_inspect`、`desktop_act`、`desktop_batch`、`desktop_task`、`desktop_guide` 统一落盘明细 `.jsonl` 并通过 `mcp/shared/trace-index.mjs` 追加写入 `traces/index.jsonl`，支持 `desktop_trace` 按 `traceId` 读取或省略 `traceId` 按工具/失败筛选回捞。
@@ -45,6 +45,16 @@
 自报写入、仅凭标注确认的其他写入和中断后的未确认写入均为 `effect=unknown`，先核对目标，禁止盲重试。重复使用相同 operationId 会要求对账。未派发写入为 not_dispatched。只有已派发且目标或批次的前后观测证明状态变化时才标记 applied。例如将显示值设为 7，从 0 变到 7 可标记 applied，原本就是 7 时只确认最终状态，效果仍为 unknown。
 
 模型主动结束但未完成返回 MODEL_INCOMPLETE。提醒后仍未调用 finish 返回 NO_FINISH_TOOL_CALL。只有实际耗尽预算且无法结束时返回 MAX_STEPS_REACHED。连续两次相同请求明确失败后，第三次在派发前以 NO_PROGRESS 停止。无障碍摘要未变或短暂采样未见变化时，只升级观察，避免截断方向键、绘图等操作。对应 stopReason 使用小写。可在 Windows、macOS 及 Linux 上用合成 Helper 与本地模拟网关复验，真实目标校验依赖桌面原生 Helper 和无障碍权限。
+
+### 严格后台零干扰模式（`desktop_task background:true`）
+
+`desktop_task` 默认 `background: false`（前台/常规模式，必要时可聚焦目标窗口）。显式传 `background: true` 启用下列严格后台契约：
+
+- **允许的动作**：只读观察与等待（`list_windows`、`observe`、`accessibility_tree`、`capture`、`wait`、`wait_for`、`switch_display`、`annotate` 保存本地标注图），以及针对**已存在可见窗口**的后台无障碍语义动作：`click` / `type_text` 必须带 `e#` 形式的 Accessibility `elementId`（`click` 仅单击左键，走 UIA `ax_press`；`type_text` 不得 `submit: true`，走 UIA `ax_set_value`；`axAction` 支持 `expand`/`collapse`/`toggle`/`select`），`act_batch` 中的 `ax_expand` / `ax_collapse` / `ax_toggle` / `ax_select` 与等价 `click` / `type_text` 同样允许。
+- **前台专属动作显式拒绝（fail-closed）**：物理输入（裸坐标或 OCR `t#` 点击、双击/右键/中键、无 `e#` 或 `submit:true` 的 `type_text`、`hotkey`、`scroll`、`drag`、`drag_path`、`key_hold`、`mouse_move_relative`、`key_press`）、焦点/启动（`focus_app`、`focus_pid`、`open_app`）、共享剪贴板（`clipboard_read`、`clipboard_write`）、窗口管理（`window_manage`）、`show_desktop`，以及 `guideMode` 浮层与 `recordVideo` 录屏，均以稳定错误码 `BACKGROUND_FOREGROUND_REQUIRED` 拒绝；返回信息声明未派发动作（`No action was dispatched.`），`act_batch` 在首个被拒动作处停止且不执行其余步骤。`background:true` 下即使传入 `showIndicator:true` 也不会显示顶部状态浮窗，`targetApp` 没有现存可见窗口时也不会自动启动/聚焦应用。
+- **无静默物理回退**：后台 `ax_*` / `ax_press` / `ax_set_value` 遇到 `A11Y_ACTION_UNSUPPORTED` 或 `A11Y_ELEMENT_NOT_FOUND` 时不再回退物理鼠标/键盘，而是返回 `BACKGROUND_FOREGROUND_REQUIRED`。Node Helper 客户端边界另有防御性白名单，仅放行后台 `perform_action` 允许集合。
+- **与 `desktop_act` / `desktop_batch` 的边界**：显式动作 `ax_press` / `ax_set_value` / `ax_expand` / `ax_collapse` / `ax_toggle` / `ax_select` 走后台 UIA 路径、绕过自动焦点守卫且不自动 `focus_app`；其余物理、剪贴板、窗口管理、`show_desktop` 等动作属于显式前台能力（带可见副作用），由调用方自行选择，不在 `desktop_task background:true` 的零干扰保证内。
+- **残余风险与真机边界**：后台 UIA 模式不是安全沙箱；目标应用自身的回调副作用（例如触发新窗口或修改自身内容）不由本契约约束。Windows `DesktopHelper.Input.cs` 的 `ax_*` 分支不调用前台聚焦、`SendInput`、剪贴板、窗口激活或应用启动 API；其中 `ax_toggle` 在 UIA TogglePattern 不可用时的兜底仅为向目标窗口 `hostHwnd` 发送 `PostMessage` 的 `VK_SPACE` 窗口消息（非全局物理 `SendInput`）。合成测试覆盖 Node 策略、后台动作路径与 Windows Helper 源码静态边界；真实桌面 Helper 与原生 UIA/截图可用性仍需在 Windows 交互式桌面做真机回归，不在离线合成测试内执行。
 
 ### macOS 桌面权限
 
