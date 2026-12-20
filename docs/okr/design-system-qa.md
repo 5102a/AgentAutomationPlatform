@@ -12,8 +12,8 @@
 
 ## 2. 证据路径（仓库外临时目录）
 
-- 修复前报告与 24 张 2x 截图：`C:/Users/lc5102a/AppData/Roaming/orca/acp-temp/antigravity/run-jrfmMh/aap-ds-qa-050d8754/qa-report.json`
-- 修复后复验报告与 26 张 2x 截图：`C:/Users/lc5102a/AppData/Roaming/orca/acp-temp/antigravity/run-jrfmMh/aap-ds-qa-81f110c0/qa-report.json`
+- 修复前报告与 24 张 2x 截图：`<临时 QA 目录>/aap-ds-qa-050d8754/qa-report.json`
+- 修复后复验报告与 26 张 2x 截图：`<临时 QA 目录>/aap-ds-qa-81f110c0/qa-report.json`
   - 真实扩展加载截图：`real-ext-dark.png`、`real-ext-light.png`
   - 下拉浮层复验：`dark-02-dropdown.png`、`light-02-dropdown.png`
 
