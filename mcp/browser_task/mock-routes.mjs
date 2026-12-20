@@ -805,7 +805,8 @@ export function createMockRouteEvaluator(routes, { timeoutMs = defaultMockHandle
           }
         } catch (error) {
           return {
-            action: 'continue',
+            action: 'fail',
+            failReason: 'Failed',
             handlerError: String(error?.message || error).slice(0, 500),
             matchedPattern: entry.route.urlPattern,
             routeIndex: i,
