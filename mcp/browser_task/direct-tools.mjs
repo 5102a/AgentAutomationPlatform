@@ -1956,6 +1956,7 @@ export function registerDirectBrowserTools({
         let snap = null;
         let snapshotMs = 0;
         let placed = [];
+        let missingAnnotations = [];
         let overlayMs = 0;
         let captureMs = 0;
         let writeMs = 0;
@@ -1969,6 +1970,7 @@ export function registerDirectBrowserTools({
           finalUrl = session.page.url();
           assertAllowedPage(finalUrl);
           placed = [];
+          missingAnnotations = [];
           overlayMs = 0;
           captureMs = 0;
           writeMs = 0;
@@ -2037,7 +2039,7 @@ export function registerDirectBrowserTools({
           if (annotations.length > 0) {
             const tOverlay = performance.now();
             assertAllowedPage(session.page.url());
-            placed = await session.page.evaluate(renderAnnotationsInPage, {
+            const rendered = await session.page.evaluate(renderAnnotationsInPage, {
               containerId: ANNOTATE_CONTAINER_ID,
               items: annotations.map(item => ({
                 ...(item.selector ? { selector: item.selector } : {}),
@@ -2049,6 +2051,8 @@ export function registerDirectBrowserTools({
               fullPage: Boolean(fullPage || precomputedClipBox),
               spotlight,
             });
+            placed = Array.isArray(rendered) ? rendered : (rendered?.placed || []);
+            missingAnnotations = Array.isArray(rendered?.missing) ? rendered.missing : [];
             overlayMs = Math.round(performance.now() - tOverlay);
           }
 
@@ -2201,6 +2205,7 @@ export function registerDirectBrowserTools({
               ...(clipSelector ? { clipSelector } : {}),
               ...(clip ? { clip } : {}),
               annotations: placed,
+              ...(missingAnnotations.length ? { annotationsMissing: missingAnnotations } : {}),
             },
           }),
           ...(auditReport && !auditReport.error ? { audit: auditReport } : {}),
