@@ -33,9 +33,12 @@ Design goals (AAP-OKR-PERF-60M-01 recovery):
   (exit code 4, not the generic detach-not-ready code 3). Non-finite
   ``--contamination-*`` parameters are rejected as usage errors (exit code 2)
   before any evidence file is written, and every emitted JSON forbids NaN.
-* Samples whose host CPU delta is unmeasurable are recorded with
-  ``hostCpuBusyPct: null``; formal freeze reasons then include
-  ``host_cpu_sample_unavailable`` (the freeze gate rejects such evidence too).
+* Host CPU sampling warms the ``GetSystemTimes`` counters up before the first
+  recorded sample and retries a delta-less read a bounded number of times, so a
+  normal run never records a null CPU value. Only a delta that stays
+  unmeasurable after those retries is recorded as ``hostCpuBusyPct: null``;
+  formal freeze reasons then include ``host_cpu_sample_unavailable`` (the freeze
+  gate rejects such evidence too).
 """
 
 import argparse
@@ -75,6 +78,12 @@ FORMAL_MIN_PHYS_FREE_BYTES = 15 * GIB
 FORMAL_MIN_COMMIT_FREE_BYTES = 20 * GIB
 DEFAULT_CONTAMINATION_WINDOW_SECONDS = 30.0
 DEFAULT_CONTAMINATION_CPU_MEAN_PCT = 40.0
+# GetSystemTimes only advances on system timer ticks (~15.6 ms), so a read taken
+# right after the previous one can yield a zero delta. Warm-up is capped at
+# 3 x 0.05 s; per-sample retries are capped at 20 x 0.05 s (> 60 ticks).
+CPU_WARMUP_RETRY_LIMIT = 3
+CPU_DELTA_RETRY_LIMIT = 20
+CPU_DELTA_RETRY_INTERVAL_SECONDS = 0.05
 STILL_ACTIVE = 259
 EXIT_CODE_PREFLIGHT_FAILED = 3
 EXIT_CODE_DETACH_NOT_READY = 3
@@ -284,6 +293,58 @@ def system_cpu_times():
     if not kernel32.GetSystemTimes(ctypes.byref(idle), ctypes.byref(kernel), ctypes.byref(user)):
         raise ctypes.WinError(ctypes.get_last_error())
     return idle.value, kernel.value, user.value
+
+
+def cpu_delta(previous_cpu, current_cpu):
+    """Return (idle_delta, total_delta) between two GetSystemTimes readings.
+
+    ``GetSystemTimes`` reports kernel time inclusive of idle time, so the busy
+    share is ``(total_delta - idle_delta) / total_delta``.
+    """
+    idle_delta = current_cpu[0] - previous_cpu[0]
+    total_delta = (current_cpu[1] + current_cpu[2]) - (previous_cpu[1] + previous_cpu[2])
+    return idle_delta, total_delta
+
+
+def warm_up_cpu_counters(previous_cpu, retry_limit=CPU_WARMUP_RETRY_LIMIT,
+                         retry_interval=CPU_DELTA_RETRY_INTERVAL_SECONDS, sleep=time.sleep):
+    """Consume one positive CPU delta before the first recorded sample.
+
+    Without this, the baseline read and the first sample read can fall inside
+    the same system timer tick, the delta is zero and the first sample records
+    ``hostCpuBusyPct: null`` — which alone makes an otherwise clean formal run
+    unfreezable. Returns the latest reading to use as the next baseline.
+    """
+    baseline = previous_cpu
+    for _ in range(retry_limit):
+        sleep(retry_interval)
+        current = system_cpu_times()
+        if cpu_delta(baseline, current)[1] > 0:
+            return current
+        baseline = current
+    return system_cpu_times()
+
+
+def read_host_cpu_busy_pct(previous_cpu, retry_limit=CPU_DELTA_RETRY_LIMIT,
+                           retry_interval=CPU_DELTA_RETRY_INTERVAL_SECONDS, sleep=time.sleep):
+    """Return ``(busy_pct_or_None, current_cpu)`` for one sampling interval.
+
+    A zero total delta means the counters have not advanced yet, not that the
+    host CPU is unmeasurable: retry a bounded number of times instead of
+    recording null. Only a delta that is still zero after the retries yields
+    ``None`` (counted as an unavailable sample by the caller).
+    """
+    current = system_cpu_times()
+    idle_delta, total_delta = cpu_delta(previous_cpu, current)
+    attempt = 0
+    while total_delta <= 0 and attempt < retry_limit:
+        attempt += 1
+        sleep(retry_interval)
+        current = system_cpu_times()
+        idle_delta, total_delta = cpu_delta(previous_cpu, current)
+    if total_delta <= 0:
+        return None, current
+    return round(100.0 * (total_delta - idle_delta) / total_delta, 3), current
 
 
 def read_process_table():
@@ -1108,6 +1169,9 @@ def main(argv):
             write_monitor(force=True)
 
             stop_requested = False
+            # Consume one CPU delta first so the first recorded sample always
+            # carries a finite hostCpuBusyPct.
+            previous_cpu = warm_up_cpu_counters(previous_cpu)
             next_tick = time.monotonic()
             while True:
                 if kernel32.WaitForSingleObject(process, 0) == WAIT_OBJECT_0:
@@ -1121,13 +1185,7 @@ def main(argv):
                     next_tick = now_mono + args.sample_interval
 
                 mem = memory_snapshot()
-                idle_now, kernel_now, user_now = system_cpu_times()
-                idle_delta = idle_now - previous_cpu[0]
-                total_delta = (kernel_now + user_now) - (previous_cpu[1] + previous_cpu[2])
-                cpu_busy_pct = None
-                if total_delta > 0:
-                    cpu_busy_pct = round(100.0 * (total_delta - idle_delta) / total_delta, 3)
-                previous_cpu = (idle_now, kernel_now, user_now)
+                cpu_busy_pct, previous_cpu = read_host_cpu_busy_pct(previous_cpu)
 
                 sample = {
                     "sequence": len(samples) + 1,

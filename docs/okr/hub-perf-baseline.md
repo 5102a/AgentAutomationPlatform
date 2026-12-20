@@ -96,6 +96,8 @@ node scripts/okr-perf-freeze-gate.mjs --prefix <证据前缀>
 - 必须走 `--run-mode formal` 且**不得**传 `--contamination-window-seconds` / `--contamination-cpu-mean-pct`（传了即退出码 4）；
 - 必须满足 formal preflight（PhysFree > 15 GiB 且 CommitFree > 20 GiB）并在干净窗口运行；
 - 重跑产物必须全部样本带有效 `hostCpuBusyPct`（任一 `null` 样本即不可冻结，需重跑）、时间戳与 `startedAt + elapsedSeconds` 偏差 ≤ 2 s 且覆盖 result 窗口；
+- 监督器必须包含首样本 CPU 预热与零增量重试（见 §6.4），否则首个样本 `hostCpuBusyPct: null` 会独立触发 `monitor_cpu_samples_invalid`；
+- 启动前必须实测主机 30 s 滚动 CPU 均值并确认无其它重型会话：声明的安静窗口不足以保证无负载（§6.4 的正式尝试在声明窗口内仍出现 20 个热窗口）；
 - 重跑后闸门必须 rc=0（形态、版本、固定污染规则、CPU 有效性、时间轴、哈希全部通过）才可冻结。
 
 ### 6.2 第二轮复核 Minor 处置
@@ -121,12 +123,23 @@ node scripts/okr-perf-freeze-gate.mjs --prefix <证据前缀>
 | C7（Minor） | 热 CPU 监督器用例为 diagnostic 形态 | 保持该用例（1 s 级合成运行无法自然形成 30 s 窗口）；formal 热路径由 helper 用例（`contamination_windows` + `evaluate_freeze_reasons` 固定 30/40）与闸门热样本用例覆盖，属可接受测试形态，非阻塞 |
 | C8（Minor） | sidecar `formalFreezeRequires` 未同步新规则 | 已同步固定规则拒绝、60m/15 次形态、版本、CPU 有效性、时间轴与 result 一致性要求，并重算文件哈希表 |
 
+### 6.4 2026-12-20 正式 60m 尝试（受污染，**不得作为正式基线**）
+
+- 证据前缀：`formal-60m-hub-idle-baseline-20261220-0815`（位于 `C:/Users/lc5102a/.orca/bots/aap/okr-evidence/`，含 result、monitor、sidecar `*.runmeta.json` 与运行回执 `*.run-report.md`）。
+- 运行形态：detached `origin/main b0bd01b9abe920bd579f44ce0117d5026a64966a`，`--run-mode formal --idle-seconds 3600 --runs 15 --detach`，未传 `--contamination-*`；窗口 08:12:32 → 09:12:41 CST（result `collectedAt 2026-12-20T00:12:32.286Z`、`durationMs 3,608,264.773`）；preflight PhysFree 46.67 GiB / CommitFree 26.009 GiB。
+- 运行结果：exitcode `0`、冷启动 15/15、idle 3574 样本（首 130.019 ms、末 3,600,023.172 ms、最大间隔 1,034.487 ms）、监督器 1805 样本（最大间隔 2.125 s、`at` 偏差最大 15 ms）、进程快照 61、PhysFree min 39.394 GiB、CommitFree min 17.405 GiB、告警 0、硬停未触发、临时目录已删除、residual 进程 0 / 租约文件 0。
+- 主机 CPU：`hostCpuBusyPct` min 5.984 / mean 25.395 / max 99.373；固定 30 s / 40 % 规则下共 **20 个热窗口**，最高窗口均值 **77.039 %**，时段 08:27、08:51–08:53、09:00–09:01、09:11–09:12 CST。
+- 闸门：rc=1、`eligible=false`，reasons 为 `monitor_not_freeze_eligible`、`monitor_freeze_reasons`、`monitor_contamination_detected`、`independent_cpu_contamination`、`monitor_cpu_samples_invalid`（sidecar 存在时另加 `run_meta_freeze_ineligible`）；**未冻结、未重跑、未修改任何历史证据**。
+- 干扰来源：61 次进程快照的 `topCommitConsumers` 显示主机同时存在非 AAP 负载——`rustc.exe`（峰值 2.750 GiB commit）、`java.exe`（1.940 GiB）、`ffmpeg.exe`（1.674 GiB，22 次快照）、`node.exe`（1.635 GiB）、`chrome.exe`（1.538 GiB）、`omp.exe`（1.163 GiB）；被测 AAP 进程树 commit 峰值约 160 MiB（`167813120` 字节）。
+- 缺陷与修复：首个样本 `hostCpuBusyPct=null`（`sequence=1`，08:12:32.247 CST）单独即可让任何正式运行不可冻结。监督器已在分支 `fix/okr-perf-first-sample-cpu` 修复——记录首样本前先预热 CPU 计数器（上限 3 × 0.05 s），采样读数为零增量时重试（上限 20 × 0.05 s），仍不可测才记 `null` 并保留 `cpuUnavailableSampleCount` 与 formal 的 `host_cpu_sample_unavailable`；闸门 fail-closed 判定未放宽。
+- **本次运行不得作为正式基线**；正式基线必须在满足 §6.1 的新干净窗口重跑并通过闸门后才可冻结。
+
 ## 7. 验证命令
 
 - `node --check scripts/okr-perf-baseline.mjs`
 - `node --check scripts/okr-perf-freeze-gate.mjs`
 - `python -B -c "import ast,pathlib;ast.parse(pathlib.Path('scripts/okr-perf-supervisor.py').read_text(encoding='utf-8'))"`
 - `node scripts/run-node-test.mjs --test-skip-pattern "self-test exits zero|baseline writes its final result JSON atomically" tests/okr-perf-baseline.test.ts`
-  - 该文件共 29 个用例；`self-test exits zero with explicit failure paths preserved` 与 `baseline writes its final result JSON atomically to --output-path` 会真实运行基线，按当前禁令用 `--test-skip-pattern` 排除，其余 27 个用例全绿。
+  - 该文件共 31 个用例；`self-test exits zero with explicit failure paths preserved` 与 `baseline writes its final result JSON atomically to --output-path` 会真实运行基线，按当前禁令用 `--test-skip-pattern` 排除，其余 29 个用例全绿（含首样本 CPU 有限值与零增量重试两个新用例）。
 - `node scripts/check-docs.mjs` 与 `node scripts/check-harness.mjs`
 - `pnpm run check`（tsc）与 `pnpm run build`

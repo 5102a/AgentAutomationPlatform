@@ -589,19 +589,23 @@ async function writeSupervisorWrapper(root: string): Promise<string> {
     '        return {"totalPhysBytes": 64 * 1024 ** 3, "availPhysBytes": values[idx], "totalPageFileBytes": 128 * 1024 ** 3, "availPageFileBytes": commit_bytes, "memoryLoadPct": 20.0}',
     '    mod.memory_snapshot = fake_memory_snapshot',
     'cpu_zero = os.environ.get("AAP_TEST_CPU_ZERO_DELTA")',
-  'if cpu_zero:',
-  '    def fake_cpu_times_zero():',
-  '        return (1_000_000, 0, 0)',
-  '    mod.system_cpu_times = fake_cpu_times_zero',
-  'cpu_busy = os.environ.get("AAP_TEST_CPU_BUSY_PCT")',
-    'if cpu_busy:',
-    '    busy = float(cpu_busy)',
+    'if cpu_zero:',
+    '    def fake_cpu_times_zero():',
+    '        return (1_000_000, 1_000_000, 0)',
+    '    mod.system_cpu_times = fake_cpu_times_zero',
+    'cpu_busy = os.environ.get("AAP_TEST_CPU_BUSY_PCT")',
+    'cpu_stuck_reads = int(os.environ.get("AAP_TEST_CPU_STUCK_READS", "0") or 0)',
+    'if cpu_busy or cpu_stuck_reads:',
+    '    busy = float(cpu_busy or "10")',
     '    cpu_state = {"n": 0}',
     '    def fake_cpu_times():',
     '        cpu_state["n"] += 1',
+    '        if cpu_state["n"] <= cpu_stuck_reads:',
+    '            return (1_000_000, 1_000_000, 0)',
     '        total = 1_000_000 * cpu_state["n"]',
     '        busy_units = int(total * busy / 100.0)',
-    '        return (total - busy_units, 0, busy_units)',
+    '        # GetSystemTimes reports kernel time inclusive of idle time.',
+    '        return (total - busy_units, total, 0)',
     '    mod.system_cpu_times = fake_cpu_times',
     'sys.exit(mod.main(sys.argv[2:]))',
   ].join('\n'), 'utf8');
@@ -1527,6 +1531,8 @@ test('supervisor records unavailable host CPU samples and blocks formal freeze',
     });
     assert.equal(run.code, 0, `stderr=${run.stderr}`);
     const monitor = JSON.parse(await readFile(`${prefix}.monitor.json`, 'utf8'));
+    // Bounded retries must not stall the run: it still completes and records samples.
+    assert.equal(monitor.status, 'completed');
     assert.equal(monitor.samples.length > 0, true);
     assert.ok(monitor.samples.every((sample: any) => sample.hostCpuBusyPct === null));
     assert.equal(monitor.summary.cpuUnavailableSampleCount, monitor.samples.length);
@@ -1536,6 +1542,86 @@ test('supervisor records unavailable host CPU samples and blocks formal freeze',
     const verdict = await gate.evaluatePrefix(prefix);
     assert.equal(verdict.eligible, false);
     assert.ok(verdict.reasons.includes('monitor_cpu_samples_invalid'));
+  } finally {
+    await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test('supervisor records a finite host CPU value on the first sample', { skip: process.platform !== 'win32' }, async () => {
+  const root = await mkdtemp(join(tmpdir(), 'aap-okr-sup-firstcpu-'));
+  try {
+    const stubRepo = await writeStubRepo(root, STUB_FINISH_SCRIPT);
+    const prefix = join(root, 'formal-first-cpu');
+    const run = await runSupervisor(root, [
+      '--prefix', prefix,
+      '--repo', stubRepo,
+      '--node', process.execPath,
+      '--run-mode', 'formal',
+      '--runs', '1',
+      '--idle-seconds', '0',
+      '--sample-interval', '0.1',
+      '--process-sample-interval', '100',
+      '--monitor-write-interval', '0.1',
+    ], {
+      STUB_DELAY_MS: '900',
+      AAP_TEST_PHYS_BYTES_SEQ: [30 * GIB, 30 * GIB].join(','),
+      AAP_TEST_COMMIT_BYTES: String(30 * GIB),
+      AAP_TEST_CPU_BUSY_PCT: '10',
+    });
+    assert.equal(run.code, 0, `stderr=${run.stderr}`);
+    const monitor = JSON.parse(await readFile(`${prefix}.monitor.json`, 'utf8'));
+    assert.equal(monitor.samples.length > 0, true);
+    const first = monitor.samples[0];
+    assert.equal(first.sequence, 1);
+    assert.equal(typeof first.hostCpuBusyPct, 'number');
+    assert.ok(Number.isFinite(first.hostCpuBusyPct), `first sample CPU=${first.hostCpuBusyPct}`);
+    assert.ok(first.hostCpuBusyPct >= 0 && first.hostCpuBusyPct <= 100, `first sample CPU=${first.hostCpuBusyPct}`);
+    assert.equal(monitor.summary.cpuUnavailableSampleCount, 0);
+    assert.equal(monitor.freezeReasons.includes('host_cpu_sample_unavailable'), false, JSON.stringify(monitor.freezeReasons));
+    const gate = await loadFreezeGate();
+    const verdict = await gate.evaluatePrefix(prefix);
+    assert.equal(verdict.reasons.includes('monitor_cpu_samples_invalid'), false, JSON.stringify(verdict.reasons));
+  } finally {
+    await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test('supervisor retries a delta-less host CPU read instead of recording null', { skip: process.platform !== 'win32' }, async () => {
+  const root = await mkdtemp(join(tmpdir(), 'aap-okr-sup-stuckcpu-'));
+  try {
+    const stubRepo = await writeStubRepo(root, STUB_FINISH_SCRIPT);
+    const prefix = join(root, 'formal-stuck-cpu');
+    const run = await runSupervisor(root, [
+      '--prefix', prefix,
+      '--repo', stubRepo,
+      '--node', process.execPath,
+      '--run-mode', 'formal',
+      '--runs', '1',
+      '--idle-seconds', '0',
+      '--sample-interval', '0.1',
+      '--process-sample-interval', '100',
+      '--monitor-write-interval', '0.1',
+    ], {
+      STUB_DELAY_MS: '900',
+      AAP_TEST_PHYS_BYTES_SEQ: [30 * GIB, 30 * GIB].join(','),
+      AAP_TEST_COMMIT_BYTES: String(30 * GIB),
+      AAP_TEST_CPU_BUSY_PCT: '10',
+      // The first reads fall inside one timer tick (zero delta); the counters
+      // advance afterwards, so no sample may record null.
+      AAP_TEST_CPU_STUCK_READS: '3',
+    });
+    assert.equal(run.code, 0, `stderr=${run.stderr}`);
+    const monitor = JSON.parse(await readFile(`${prefix}.monitor.json`, 'utf8'));
+    assert.equal(monitor.samples.length > 0, true);
+    assert.ok(monitor.samples.every((sample: any) => typeof sample.hostCpuBusyPct === 'number'
+      && Number.isFinite(sample.hostCpuBusyPct)
+      && sample.hostCpuBusyPct >= 0 && sample.hostCpuBusyPct <= 100),
+    `samples=${JSON.stringify(monitor.samples.map((sample: any) => sample.hostCpuBusyPct))}`);
+    assert.equal(monitor.summary.cpuUnavailableSampleCount, 0);
+    assert.equal(monitor.freezeReasons.includes('host_cpu_sample_unavailable'), false, JSON.stringify(monitor.freezeReasons));
+    const gate = await loadFreezeGate();
+    const verdict = await gate.evaluatePrefix(prefix);
+    assert.equal(verdict.reasons.includes('monitor_cpu_samples_invalid'), false, JSON.stringify(verdict.reasons));
   } finally {
     await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
@@ -1749,6 +1835,27 @@ test('supervisor helper logic: contamination windows, freeze reasons, preflight 
       '    assert slow["ready"] is False and "timed out" in slow["reason"], slow',
       'finally:',
       '    shutil.rmtree(tmp, ignore_errors=True)',
+      '# 5. CPU sampling: warm-up consumes a delta, a delta-less read retries, stuck counters yield None.',
+      'reads = {"n": 0}',
+      'def stuck_then_advancing():',
+      '    reads["n"] += 1',
+      '    if reads["n"] <= 2:',
+      '        return (1_000_000, 1_000_000, 0)',
+      '    total = 1_000_000 * reads["n"]',
+      '    return (total - total // 10, total, 0)',
+      'mod.system_cpu_times = stuck_then_advancing',
+      'baseline = mod.system_cpu_times()',
+      'warmed = mod.warm_up_cpu_counters(baseline, retry_limit=5, retry_interval=0.0, sleep=lambda _: None)',
+      'assert mod.cpu_delta(baseline, warmed)[1] > 0',
+      'busy, _ = mod.read_host_cpu_busy_pct(warmed, retry_limit=5, retry_interval=0.0, sleep=lambda _: None)',
+      'assert busy is not None and 0.0 <= busy <= 100.0, busy',
+      'stuck_reads = {"n": 0}',
+      'def stuck():',
+      '    stuck_reads["n"] += 1',
+      '    return (1_000_000, 1_000_000, 0)',
+      'mod.system_cpu_times = stuck',
+      'assert mod.read_host_cpu_busy_pct((1_000_000, 1_000_000, 0), retry_limit=3, retry_interval=0.0, sleep=lambda _: None)[0] is None',
+      'assert stuck_reads["n"] == 4, stuck_reads  # one read plus three bounded retries',
       'print("supervisor-helpers-ok")',
     ].join('\n'), 'utf8');
     const python = process.env.AAP_PERF_TEST_PYTHON || 'python';
