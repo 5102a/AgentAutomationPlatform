@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
-import { mkdtemp, readdir, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { registerHooks } from 'node:module';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -252,6 +253,35 @@ test('background policy explicitly declares allowed Accessibility actions and re
   assert.equal(safetyGuard.BACKGROUND_FOREGROUND_ONLY_ACTIONS.hotkey.category, 'physical_input');
 });
 
+test('background helper RPC boundary predicate blocks non-allowlisted perform_action and accepts strict AX/wait calls', () => {
+  assert.equal(typeof safetyGuard.evaluateBackgroundHelperCall, 'function', 'safety-guard must export evaluateBackgroundHelperCall');
+  for (const params of [
+    { action: 'focus_app', appName: 'Notes' },
+    { action: 'click', x: 10, y: 20 },
+    { action: 'clipboard_read' },
+    { action: 'hotkey', keys: ['ctrl', 's'] },
+    { action: 'ax_press' },
+    {},
+  ]) {
+    const verdict = safetyGuard.evaluateBackgroundHelperCall('perform_action', params);
+    assert.equal(verdict.ok, false, `perform_action ${JSON.stringify(params)} must be blocked at helper boundary`);
+    assert.equal(verdict.code, 'BACKGROUND_FOREGROUND_REQUIRED');
+  }
+  for (const params of [
+    { action: 'ax_press', elementId: 'e1' },
+    { action: 'ax_set_value', elementId: 'e2', text: 'abc' },
+    { action: 'ax_expand', elementId: 'e3' },
+    { action: 'wait', durationMs: 1 },
+    { action: 'wait_for_visual' },
+  ]) {
+    const verdict = safetyGuard.evaluateBackgroundHelperCall('perform_action', params);
+    assert.equal(verdict.ok, true, `perform_action ${JSON.stringify(params)} must pass helper boundary`);
+  }
+  assert.equal(safetyGuard.evaluateBackgroundHelperCall('list_windows', {}).ok, true);
+  assert.equal(safetyGuard.evaluateBackgroundHelperCall('accessibility_tree', { windowId: 1 }).ok, true);
+  assert.equal(safetyGuard.evaluateBackgroundHelperCall('capture', {}).ok, true);
+});
+
 test('background mode system prompt explicitly declares foreground-only restrictions', () => {
   for (const prompt of [
     buildDesktopSystemPrompt({ background: true, platform: 'win32' }),
@@ -443,6 +473,107 @@ test('background targetApp without an existing visible window fails closed inste
   assert.equal(scenario.performActions.length, 0, `no focus/open action may be dispatched: ${JSON.stringify(scenario.performActions)}`);
   assert.equal(scenario.gateway.requests.length, 0, 'fail-closed target check must happen before VLM requests');
   assert.equal(scenario.helper.state.focusedWindowId, 10);
+});
+
+test('server desktop_task rejects background guideMode and recordVideo before helper spawn or model dispatch', async t => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'aap-cu-server-bg-'));
+  const marker = path.join(dir, 'helper-spawned.marker');
+  const fakeHelper = path.join(dir, 'fake-helper.mjs');
+  const configPath = path.join(dir, 'local.json');
+  await writeFile(fakeHelper, "import { writeFileSync } from 'node:fs';\nwriteFileSync(process.env.AAP_BG_FAKE_HELPER_MARKER || '', 'spawned');\nprocess.exit(0);\n", 'utf8');
+  await writeFile(configPath, JSON.stringify({ gatewayUrl: 'http://127.0.0.1:1', model: 'test-model' }), 'utf8');
+
+  const prevConfig = process.env.AAP_COMPUTER_USE_CONFIG;
+  const prevHelper = process.env.AAP_COMPUTER_HELPER_BIN;
+  const prevMarker = process.env.AAP_BG_FAKE_HELPER_MARKER;
+  process.env.AAP_COMPUTER_USE_CONFIG = configPath;
+  process.env.AAP_COMPUTER_HELPER_BIN = fakeHelper;
+  process.env.AAP_BG_FAKE_HELPER_MARKER = marker;
+
+  const tools = new Map();
+  const registryKey = '__aapBgServerTestTools';
+  globalThis[registryKey] = tools;
+  const hooks = registerHooks({
+    resolve(specifier, context, nextResolve) {
+      if (specifier === '@modelcontextprotocol/sdk/server/mcp.js') return { url: 'aap-bg-test:mcp-server', shortCircuit: true };
+      if (specifier === '@modelcontextprotocol/sdk/server/stdio.js') return { url: 'aap-bg-test:mcp-stdio', shortCircuit: true };
+      if (specifier === 'zod') return { url: 'aap-bg-test:zod', shortCircuit: true };
+      return nextResolve(specifier, context);
+    },
+    load(url, context, nextLoad) {
+      if (url === 'aap-bg-test:mcp-server') {
+        return {
+          format: 'module',
+          shortCircuit: true,
+          source: `export class McpServer {
+  registerTool(name, schema, handler) { globalThis['${registryKey}'].set(name, { schema, handler }); }
+  async connect() {}
+}`,
+        };
+      }
+      if (url === 'aap-bg-test:mcp-stdio') {
+        return { format: 'module', shortCircuit: true, source: 'export class StdioServerTransport {}' };
+      }
+      if (url === 'aap-bg-test:zod') {
+        return {
+          format: 'module',
+          shortCircuit: true,
+          source: `const makeNode = () => new Proxy(function () {}, {
+  get(_target, prop) {
+    if (prop === 'then') return undefined;
+    if (prop === Symbol.toPrimitive) return () => '';
+    if (prop === 'toString') return () => '';
+    return makeNode();
+  },
+  apply() { return makeNode(); },
+});
+const z = new Proxy(function () {}, {
+  get(_target, prop) {
+    if (prop === 'then') return undefined;
+    return makeNode();
+  },
+  apply() { return makeNode(); },
+});
+export { z };`,
+        };
+      }
+      return nextLoad(url, context);
+    },
+  });
+
+  t.after(async () => {
+    hooks.deregister();
+    delete globalThis[registryKey];
+    if (prevConfig === undefined) delete process.env.AAP_COMPUTER_USE_CONFIG;
+    else process.env.AAP_COMPUTER_USE_CONFIG = prevConfig;
+    if (prevHelper === undefined) delete process.env.AAP_COMPUTER_HELPER_BIN;
+    else process.env.AAP_COMPUTER_HELPER_BIN = prevHelper;
+    if (prevMarker === undefined) delete process.env.AAP_BG_FAKE_HELPER_MARKER;
+    else process.env.AAP_BG_FAKE_HELPER_MARKER = prevMarker;
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const serverUrl = new URL('../server.mjs', import.meta.url);
+  serverUrl.searchParams.set('bg-server-test', '1');
+  await import(serverUrl.href);
+  const registered = tools.get('desktop_task');
+  assert.ok(registered?.handler, 'server must register desktop_task handler');
+
+  for (const input of [
+    { background: true, goal: 'test guide rejection', guideMode: 'narrate' },
+    { background: true, goal: 'test recording rejection', recordVideo: { mode: 'manual', enabled: true } },
+  ]) {
+    const result = await registered.handler(input, {});
+    assert.equal(result.isError, true, `${JSON.stringify(input)} must return an error result`);
+    const payload = result.structuredContent;
+    assert.equal(payload.error.code, 'BACKGROUND_FOREGROUND_REQUIRED');
+    assert.equal(payload.effect, 'not_dispatched');
+    assert.equal(payload.recovery.mode, 'agent');
+    assert.match(payload.error.message, /No action was dispatched\./);
+    if (input.guideMode) assert.match(payload.error.message, /guideMode="narrate"/);
+    if (input.recordVideo) assert.match(payload.error.message, /recordVideo/);
+  }
+  await assert.rejects(readFile(marker), { code: 'ENOENT' }, 'background rejection must not spawn the desktop helper');
 });
 
 test('helper spawn options and compiler options are windowsHide zero-console contracts', () => {

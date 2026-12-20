@@ -3,7 +3,6 @@ import { mkdir, open, readFile, rm } from 'node:fs/promises';
 import path from 'node:path';
 import { MACOS_AX_DEPTH, getDesktopPlatformCapabilities } from './platform.mjs';
 import {
-  BACKGROUND_SAFE_PERFORM_ACTIONS,
   HUMAN_INTERRUPT_THRESHOLD_PX,
   checkFocusScope,
   checkSensitiveWindow,
@@ -11,6 +10,7 @@ import {
   createBackgroundForegroundRequiredError,
   detectHumanTakeover,
   evaluateBackgroundAction,
+  evaluateBackgroundHelperCall,
   findOwnedForegroundWindow,
   isAppRestrictionEnabled,
   matchesAppName,
@@ -324,10 +324,9 @@ export async function runDesktopAgentTask({
     onEvent: client.onEvent?.bind(client),
     async call(method, params, options) {
       if (background && method === 'perform_action') {
-        const action = params?.action;
-        const safeAction = BACKGROUND_SAFE_PERFORM_ACTIONS.has(action);
-        const verdict = safeAction ? evaluateBackgroundAction(action, params) : { ok: false };
+        const verdict = evaluateBackgroundHelperCall(method, params);
         if (!verdict.ok) {
+          const action = params?.action;
           throw createBackgroundForegroundRequiredError(
             action || 'perform_action',
             'helper boundary blocked a non-background action in strict background mode',

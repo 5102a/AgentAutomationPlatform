@@ -474,6 +474,23 @@ export function evaluateBackgroundAction(action, input = {}) {
   return denyBackgroundAction(act, 'not_allowlisted', 'foreground_only', 'action is not in the strict background allowlist');
 }
 
+/**
+ * helper RPC 边界的防御性判定：后台模式下 perform_action 只允许后台白名单内的动作，
+ * 其余方法（list_windows / accessibility_tree / capture 等）由上层工具预检约束。
+ */
+export function evaluateBackgroundHelperCall(method, params = {}) {
+  if (method !== 'perform_action') return { ok: true };
+  const action = params?.action;
+  if (!BACKGROUND_SAFE_PERFORM_ACTIONS.has(action)) {
+    return {
+      ok: false,
+      code: BACKGROUND_FOREGROUND_REQUIRED_CODE,
+      action: action || 'perform_action',
+    };
+  }
+  return evaluateBackgroundAction(action, params);
+}
+
 export function createBackgroundForegroundRequiredError(action, detail = '', { reason, category = 'foreground_only' } = {}) {
   const act = String(action ?? 'desktop_action');
   const why = detail || BACKGROUND_FOREGROUND_ONLY_ACTIONS[act]?.reason || 'foreground-only desktop capability';
