@@ -90,6 +90,7 @@ function makeFakeSession(targetUrl = 'http://127.0.0.1:8080/page') {
         if (typeof fn === 'string') return { currentUrl: targetUrl, readyState: 'complete', hasMainContent: true };
         return targetUrl;
       },
+      snapshot: async () => ({ formattedTree: '' }),
       sendCDP: async () => ({}),
       screenshot: async () => Buffer.from(''),
     },
@@ -241,7 +242,12 @@ async function createWorkerProfile(t, {
   const rules = new Map(initialRules.map(rule => [rule.id, plain(rule)]));
   const storage = manualStore ? { aapHeaderProfilesV1: plain(manualStore) } : {};
   const messages = [];
-  const state = { manualUpdateDelayMs: 0, updateFailureForTabId: null };
+  const state = {
+    manualUpdateDelayMs: 0,
+    scopedRemoveDelayMs: 0,
+    scopedRemoveFailures: 0,
+    updateFailureForTabId: null,
+  };
   const listeners = {
     onCreated: [],
     onRemoved: [],
@@ -255,6 +261,14 @@ async function createWorkerProfile(t, {
     declarativeNetRequest: {
       getSessionRules: async () => [...rules.values()].map(plain),
       updateSessionRules: async ({ addRules = [], removeRuleIds = [] }) => {
+        const removesScoped = removeRuleIds.some(id => id >= 1_000_000_000);
+        if (removesScoped && state.scopedRemoveDelayMs > 0) {
+          await delay(state.scopedRemoveDelayMs);
+        }
+        if (removesScoped && state.scopedRemoveFailures > 0) {
+          state.scopedRemoveFailures -= 1;
+          throw new Error('Simulated scoped lane rule removal failure.');
+        }
         const touchesManual = removeRuleIds.includes(200_000_000)
           || addRules.some(rule => rule.id === 200_000_000);
         if (touchesManual && state.manualUpdateDelayMs > 0) {
@@ -440,6 +454,102 @@ test('direct-tools rejects a lane preset provider conflict on attachTab before l
   assert.equal(result.structuredContent?.code, 'LANE_PROVIDER_CONFLICT', JSON.stringify(result.structuredContent));
   assert.equal(ctx.mock.listCalls.length, 0, 'conflict must be detected before enumerating tabs');
   assert.equal(ctx.mock.connectCalls.length, 0, 'conflict must be detected before connecting');
+});
+
+function attachedTabListing(config) {
+  return {
+    ok: true,
+    provider: config.name,
+    focusedWindowId: 1,
+    tabs: [{
+      tabId: 42,
+      windowId: 1,
+      index: 0,
+      active: true,
+      inFocusedWindow: true,
+      title: 'Attached',
+      url: 'http://127.0.0.1:8080/attached',
+      attachable: true,
+      attachedByAap: false,
+      debuggerAttached: false,
+    }],
+  };
+}
+
+test('attachTab with a Header Profile lane preset connects and forwards the resolved lane headers', async t => {
+  const ctx = await setupDirectTools(t, {
+    browserProviders: [
+      makeProvider('profile-a', 'Profile A', true),
+      makeProvider('profile-b', 'Profile B'),
+    ],
+    listTabs: async config => attachedTabListing(config),
+  });
+  const storeB = normalizeHeaderStore({
+    provider: 'profile-b',
+    masterEnabled: true,
+    activeProfileId: 'p-header-b',
+    profiles: [{
+      id: 'p-header-b',
+      name: 'header-b',
+      headers: [{ id: 'h-header-b', name: 'x-header-preset', value: 'from-profile-b', enabled: true }],
+    }],
+  }, { provider: 'profile-b' });
+  await writeProviderHeaderStore(ctx.configFile, 'profile-b', storeB);
+
+  const inspect = toolArgs(ctx, 'browser_inspect');
+  const result = await inspect({
+    attachTab: { tabId: 42 },
+    lanePreset: 'header-b',
+    captureScreenshot: false,
+  });
+  assert.notEqual(result.isError, true, JSON.stringify(result.structuredContent ?? result.content));
+  assert.equal(ctx.mock.listCalls.length, 1, 'attachTab must enumerate the resolved profile once');
+  assert.equal(ctx.mock.listCalls[0].config.name, 'profile-b');
+  assert.equal(ctx.mock.connectCalls.length, 1, 'attachTab must connect exactly once');
+  const connected = ctx.mock.connectCalls[0];
+  assert.equal(connected.name, 'profile-b');
+  assert.equal(connected.lanePreset, 'header-b');
+  assert.deepEqual(connected.laneHeaders, { 'x-header-preset': 'from-profile-b' });
+  assert.equal(connected.attachTab?.tabId, 42);
+  assert.equal(result.structuredContent?.provider, 'profile-b');
+  assert.equal(result.structuredContent?.attachedTab?.tabId, 42);
+});
+
+test('attachTab with a legacy provider lane preset connects with implicit and explicit matching provider', async t => {
+  const ctx = await setupDirectTools(t, {
+    browserProviders: [
+      makeProvider('profile-a', 'Profile A', true),
+      makeProvider('profile-b', 'Profile B'),
+    ],
+    lanePresets: {
+      'legacy-b': {
+        provider: 'profile-b',
+        headers: { 'x-legacy-lane': 'legacy-b' },
+        urlPrefixes: ['http://127.0.0.1:8080/api-b'],
+      },
+    },
+    listTabs: async config => attachedTabListing(config),
+  });
+  const inspect = toolArgs(ctx, 'browser_inspect');
+
+  for (const [label, extra] of [['implicit provider', {}], ['explicit matching provider', { provider: 'profile-b' }]]) {
+    ctx.mock.connectCalls.length = 0;
+    const result = await inspect({
+      attachTab: { tabId: 42 },
+      lanePreset: 'legacy-b',
+      captureScreenshot: false,
+      ...extra,
+    });
+    assert.notEqual(result.isError, true, `${label}: ${JSON.stringify(result.structuredContent ?? result.content)}`);
+    assert.equal(ctx.mock.connectCalls.length, 1, `${label}: must connect once`);
+    const connected = ctx.mock.connectCalls[0];
+    assert.equal(connected.name, 'profile-b', label);
+    assert.equal(connected.lanePreset, 'legacy-b', label);
+    assert.deepEqual(connected.laneHeaders, { 'x-legacy-lane': 'legacy-b' }, label);
+    assert.deepEqual(connected.laneUrlPrefixes, ['http://127.0.0.1:8080/api-b'], label);
+  }
+  assert.equal(ctx.mock.listCalls.length, 2, 'each attachTab call must resolve the tab once');
+  assert.ok(ctx.mock.listCalls.every(call => call.config.name === 'profile-b'));
 });
 
 test('direct-tools rejects lane headers when reusing an existing sessionId without disturbing the pooled session', async t => {
@@ -717,6 +827,62 @@ test('closing a task awaits manual rule re-sync before replying so exclusions ar
     undefined,
     'close reply must not race the manual rule re-sync',
   );
+});
+
+test('failed scoped lane removal keeps the install for retry and task close cleans the rule', async t => {
+  const env = await createWorkerProfile(t, {
+    provider: 'profile-a',
+    baseTabId: 460,
+  });
+  await env.ctx.respond(env.port, {
+    id: 1,
+    task: 'task-a',
+    op: 'open',
+    laneHeaders: { 'x-lane-profile': 'lane-a' },
+    laneUrlPrefixes: ['http://127.0.0.1:8080/api-a'],
+  });
+  env.state.scopedRemoveFailures = 1;
+  env.state.updateFailureForTabId = 462;
+  await env.ctx.respond(env.port, { id: 2, task: 'task-a', op: 'open_tab', url: 'http://127.0.0.1:8080/api-a/child' });
+  assert.equal(env.scopedRules().length, 2, 'failed rule removal must leave the child rule visible for retry');
+
+  await env.ctx.respond(env.port, { id: 3, task: 'task-a', op: 'close' });
+  assert.equal(
+    env.scopedRules().length,
+    0,
+    `task close must retry and remove the retained child scoped rule; remaining=${JSON.stringify(env.scopedRules())}`,
+  );
+});
+
+test('AAP.childTabClosed is emitted only after scoped lane cleanup completes', async t => {
+  const env = await createWorkerProfile(t, {
+    provider: 'profile-a',
+    baseTabId: 470,
+    manualStore: manualProfileStorage('profile-a', 'manual-a', 'manual-a-profile', 'X-Manual-Profile', 'manual-a'),
+  });
+  await env.ctx.respond(env.port, {
+    id: 1,
+    task: 'task-a',
+    op: 'open',
+    laneHeaders: { 'x-lane-profile': 'lane-a' },
+    laneUrlPrefixes: ['http://127.0.0.1:8080/api-a'],
+  });
+  await env.ctx.respond(env.port, { id: 2, task: 'task-a', op: 'open_tab', url: 'http://127.0.0.1:8080/api-a/child' });
+  assert.equal(env.scopedRules().length, 2);
+  env.messages.length = 0;
+  env.state.scopedRemoveDelayMs = 25;
+  env.emitRemoved(472);
+
+  await delay(5);
+  const childClosedEarly = env.messages.some(message => message?.type === 'event' && message.method === 'AAP.childTabClosed');
+  assert.equal(childClosedEarly, false, 'childTabClosed must not be emitted before DNR cleanup finishes');
+
+  assert.equal(
+    await waitUntil(() => env.messages.some(message => message?.type === 'event' && message.method === 'AAP.childTabClosed')),
+    true,
+    'childTabClosed must still be emitted after cleanup',
+  );
+  assert.equal(env.scopedRules().length, 1, 'child scoped rule must be removed by the time childTabClosed is emitted');
 });
 
 test('failed open_tab removes the child scoped lane rule and manual exclusion', async t => {

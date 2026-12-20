@@ -1319,10 +1319,13 @@ function installScopedLaneHeaders(tab, tabId) {
 async function removeScopedRuleForTab(tab, tabId) {
   if (!tab?.scopedInstalls?.has(tabId)) return;
   const installation = tab.scopedInstalls.get(tabId);
-  tab.scopedInstalls.delete(tabId);
   const [settled] = await Promise.allSettled([installation]);
-  if (settled?.status !== 'fulfilled' || !Array.isArray(settled.value) || settled.value.length === 0) return;
+  if (settled?.status !== 'fulfilled' || !Array.isArray(settled.value) || settled.value.length === 0) {
+    if (tab.scopedInstalls.get(tabId) === installation) tab.scopedInstalls.delete(tabId);
+    return;
+  }
   await dnr.updateSessionRules({ removeRuleIds: settled.value });
+  if (tab.scopedInstalls.get(tabId) === installation) tab.scopedInstalls.delete(tabId);
 }
 
 async function installPausedServiceWorkerLane(target, headers, resume) {
@@ -2733,10 +2736,20 @@ chrome.tabs.onRemoved.addListener(tabId => {
     task.deviceMetricsOverrides?.delete(tabId);
     if (hadPopup) {
       void (async () => {
-        await removeScopedRuleForTab(task, tabId).catch(() => {});
+        let cleanupError = '';
+        try {
+          await removeScopedRuleForTab(task, tabId);
+        } catch (error) {
+          cleanupError = String(error?.message || error).slice(0, 160);
+        }
         await syncManualHeaderRulesIfActive().catch(() => {});
+        send({
+          type: 'event',
+          task: taskId,
+          method: 'AAP.childTabClosed',
+          params: { tabId, ...(cleanupError ? { cleanupError } : {}) },
+        });
       })();
-      send({ type: 'event', task: taskId, method: 'AAP.childTabClosed', params: { tabId } });
     }
   }
   disconnected(tabId, 'tab_removed');

@@ -446,9 +446,9 @@ export function registerDirectBrowserTools({
           probeProvider: candidate => cachedProviderProbe(candidate),
           signal,
         });
-        if (lane.provider && selected.name && lane.provider !== selected.name) {
+        if (lane.provider && resolved.selected?.name && lane.provider !== resolved.selected.name) {
           throw Object.assign(
-            new Error(`LANE_PROVIDER_CONFLICT: The resolved tab provider "${selected.name}" differs from the lane preset provider "${lane.provider}". Use a lane preset belonging to the same Chrome profile as the target tab.`),
+            new Error(`LANE_PROVIDER_CONFLICT: The resolved tab provider "${resolved.selected.name}" differs from the lane preset provider "${lane.provider}". Use a lane preset belonging to the same Chrome profile as the target tab.`),
             { code: 'LANE_PROVIDER_CONFLICT' },
           );
         }
