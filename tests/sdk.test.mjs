@@ -180,6 +180,10 @@ test('SDK target isolation: same-name tabs, focus swap, close and recreate never
   assert.equal(bound.ok, true);
 
   driver.focusTarget(second.targetId);
+  const afterFocus = sdk.getBinding(bound.bindingId);
+  assert.equal(afterFocus.ok, true);
+  assert.equal(afterFocus.binding.state, 'bound');
+  assert.equal(afterFocus.binding.identityHash, bound.identityHash);
   const ambiguous = await sdk.bindTarget({
     domain: 'browser',
     app: 'notes',
@@ -231,6 +235,19 @@ test('SDK target isolation: same-name tabs, focus swap, close and recreate never
   assert.equal(lost.error.requiresRebind, true);
   assert.equal(lost.requiresRebind, true);
   assert.equal(lost.effect, 'not_dispatched');
+
+  const refusedAfterLoss = await sdk.execute(bound.bindingId, {
+    operationId: 'iso-write-old-2',
+    action: { type: 'set_text', selector: '#note', value: 'WRONG-2' },
+  });
+  assert.equal(refusedAfterLoss.ok, false);
+  assert.equal(refusedAfterLoss.error.code, 'REBIND_REQUIRED');
+  assert.equal(refusedAfterLoss.requiresRebind, true);
+  assert.equal(refusedAfterLoss.effect, 'not_dispatched');
+  const refusedRead = await sdk.readResult('iso-write-old-2');
+  assert.equal(refusedRead.ok, false);
+  assert.equal(refusedRead.error.code, 'OPERATION_NOT_FOUND');
+  assert.ok(sdk.events({ operationId: 'iso-write-old-2' }).some(event => event.type === 'operation_refused' && event.code === 'REBIND_REQUIRED'));
 
   const after = {
     first: driver.getTargetState(first.targetId),

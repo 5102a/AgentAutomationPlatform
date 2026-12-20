@@ -50,7 +50,7 @@ Web 走查用 `aap_discover(topic="browser.review")`。Hub `browser_task` 传 `a
 
 ---
 
-## 三、极简本机运维 CLI
+## 三、极简本机运维 CLI（始终优先加 `--json`）
 
 - **MCP 接入管理**：`aap mcp list --json` / `aap mcp install aap --client all` / `aap mcp install --all --client all`。
 - **全链路体检与零运维清理**：`aap doctor --fix --gc --json`（巡检 `state/aap.db`、清理过期审批与隐式残留、回收僵死锁、按配额滚动清理旧截图/录屏/Trace，并重载在线 Chrome 扩展）。
@@ -59,4 +59,4 @@ Web 走查用 `aap_discover(topic="browser.review")`。Hub `browser_task` 传 `a
 - 桌面 `completed` 可为自报。核对 `completionStatus`，可用 `advanced.verify:[{text}]` 验证目标窗口。
 - **Trace 诊断**：`aap trace list --json` / `aap trace show <traceId> --tree --events --json` / `aap trace analyze --by-version --compare <vA>..<vB> --json` / `aap trace runtime --json`。先看 `coverage` 和 `versionComparison.comparable`。
 - **配方、审批、策略与版本**：`aap recipe list|show|save|compile-from-trace|prune|remove|policies|policy-set|approve|reconcile|policy-mode --json`；`aap version --json`。
-- SDK `agent-automation-platform/sdk`：能力/绑定/执行/读回/停止。
+- `agent-automation-platform/sdk`（docs/sdk.md）
