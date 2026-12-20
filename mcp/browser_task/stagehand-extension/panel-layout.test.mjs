@@ -70,7 +70,9 @@ test('触屏（pointer: coarse）下可见交互目标至少 24x24 CSS px', () =
 });
 
 test('响应式与触控规则不引入硬编码颜色、字重或内联样式', () => {
-  const responsive = css.slice(css.indexOf('@media (max-width:'));
+  const responsiveStart = css.indexOf('@media (max-width:');
+  assert.ok(responsiveStart >= 0, 'popup.css 必须包含窄屏 @media (max-width: ...) 规则');
+  const responsive = css.slice(responsiveStart);
   assert.doesNotMatch(responsive, /#[0-9a-f]{3,8}\b|rgba?\(/i, '响应式规则不得硬编码颜色');
   assert.doesNotMatch(responsive, /font-weight\s*:\s*(?:[7-9]\d{2}|bold|bolder)/i, '响应式规则不得使用 700+ 字重');
   assert.doesNotMatch(html, /\sstyle\s*=\s*["']/, 'pair.html 不得使用内联 style');

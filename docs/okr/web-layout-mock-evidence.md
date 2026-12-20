@@ -29,7 +29,7 @@
 
 1. 先写红测试：
    - 命令：`node --test mcp/browser_task/stagehand-extension/panel-layout.test.mjs mcp/browser_task/stagehand-extension/worker-mock-matrix.test.mjs`
-   - 首次运行退出码 `1`：10 个测试中 2 通过、8 失败；失败集中在缺少 viewport meta、`html/body/.app` 固定 420px、缺少窄屏/`pointer: coarse` 规则，以及 handler 抛错/宿主超时/Response handler 失败被静默放行。
+   - 首次运行退出码 `1`：10 个测试中 3 通过、7 失败；失败集中在缺少 viewport meta、`html/body/.app` 固定 420px、缺少窄屏/`pointer: coarse` 规则，以及 handler 抛错/宿主超时/Response handler 失败被静默放行。
 2. 最小修复后转绿：
    - 命令：`node --test mcp/browser_task/stagehand-extension/panel-layout.test.mjs mcp/browser_task/stagehand-extension/worker-mock-matrix.test.mjs mcp/browser_task/mock-routes.test.mjs mcp/browser_task/stagehand-extension/worker-mock-release.test.mjs mcp/browser_task/stagehand-extension/design-system.test.mjs`
    - 结果：31 tests / 31 pass / 0 fail，退出码 `0`。
@@ -62,9 +62,9 @@
 | 编码 handler 条件命中/跳过 | 命中返回模拟响应，跳过走原路径 | `worker-mock-matrix.test.mjs` |
 | 编码 handler 抛错 / 死循环超时 / 非法返回值 | Request 阶段 `Fetch.failRequest`（`Failed`），记录 `handlerError`，不静默走真实网络 | `mock-routes.test.mjs`、`worker-mock-matrix.test.mjs` |
 | 宿主 3000ms 超时 / 断连 / 未知 decision（Request） | fail-closed，记录 `handlerError` | `worker-mock-matrix.test.mjs` |
-| Response 阶段 handler 失败 | 用 502 JSON 替换真实响应，不泄漏真实响应体；捕获事件标记 `handlerError` | `worker-mock-matrix.test.mjs` |
+| Response 阶段 handler 失败 | 用 502 JSON 替换真实响应，不泄漏真实响应体；捕获事件标记 `action: handlerError`、`status: 502`、`failReason: Failed` | `worker-mock-matrix.test.mjs` |
 | 关闭任务 / 重新打开无 `mockRoutes` 任务 | 发送 `Fetch.disable`，不启用拦截 | `worker-mock-matrix.test.mjs` |
-| 既有 Response 阶段 `mock_eval` 超时 | 保留 `Fetch.continueResponse`（由 `worker-mock-release.test.mjs` 钉住） | `worker-mock-release.test.mjs` |
+| Response 阶段 `mock_eval` 宿主超时/断连/不可用等 catch 路径 | 仍保留 `Fetch.continueResponse`（由 `worker-mock-release.test.mjs` 钉住）；这是已知残余面 | `worker-mock-release.test.mjs` |
 
 ## 复现命令
 
@@ -86,12 +86,13 @@ node scripts/okr-panel-layout-baseline.mjs --out <仓库外临时报告.json> --
 | `node scripts/check-harness.mjs` | 退出码 `0`；103 个测试归类、3799/3800 行、反过拟合检查 144 个文件 |
 | `pnpm run build` / `pnpm run check` | 根依赖离线安装后均退出码 `0` |
 | `git diff --check` | 退出码 `0` |
-| `node scripts/check-modules.mjs` | 退出码 `1`：4 个既有模块因本机缺少 `@modelcontextprotocol/sdk` 无法加载（`browser_task/browser-agent-loop.mjs`、`browser_task/direct-tools.mjs`、`browser_task/stagehand-paired-browser.mjs`、`browser-agent-loop.mjs`）；本切片涉及的 `mock-routes.mjs`、`review-audit.mjs`、`mobile-device.mjs` 等均可加载。MCP 子包依赖未完整安装，回归时临时复用了本机已存在的 `zod`/`ws` 目录（未写入仓库）。 |
+| `node scripts/check-modules.mjs` | 退出码 `1`：原始环境实测 10 个模块、11 项失败（3 项缺 `@modelcontextprotocol/sdk`，8 项缺 `zod`）；其中 `browser-agent-loop.mjs` 在模块加载与关键导出阶段各失败一次。本切片涉及的 `mock-routes.mjs`、`review-audit.mjs`、`mobile-device.mjs` 等均可加载。MCP 子包依赖未完整安装，回归时临时复用了本机已存在的 `zod`/`ws` 目录（未写入仓库）。 |
 
 ## 遗留缺口
 
 - 未运行真实扩展 + 真实 Native Host 的端到端 CDP 链路；编码 handler 在真实 Chrome 扩展进程中的 VM/消息时序需实机验收。
 - 未连接真实测试后端验证 Mock 与真实网络共存时的行为。
 - 未在真机移动浏览器（iOS/Android）验证原生触摸、软键盘、惯性滚动、安全区与浏览器地址栏收放。
-- Response 阶段 `mock_eval` 宿主超时仍保留既有 `continueResponse` 行为（`worker-mock-release.test.mjs` 明确断言）；本切片只将 Response 阶段 handler 错误/抛错改为 502，若需 Response 阶段超时也 fail-closed，需同步修订该既有契约。
+- Response 阶段 `worker.js` 的 `catch` 仍调用 `release()`（`Fetch.continueResponse`），残余面不止 3000ms 宿主超时，还包含宿主断连/不可用与其他评估异常（`worker-mock-release.test.mjs` 明确断言该既有行为）；本切片只将 Response 阶段返回的 `handlerError`/未知 decision 改为 502，若需 Response 阶段 catch 也 fail-closed，需同步修订该既有契约。
+- `stagehand-native-host.mjs` 的 `mock_eval` 失败分支（evaluator 不可用/抛错/回执失败）目前仅由 `worker-mock-matrix.test.mjs` 的伪宿主模拟覆盖，无真实 Native Host 分支的直接测试。
 - 面板布局在 Chrome 设备模拟下通过，未覆盖 Firefox/Safari 对 `anchor()`、`100dvh`、`pointer: coarse` 的差异。

@@ -428,7 +428,8 @@ test('Response 阶段 handler 失败返回 502 且不泄漏真实响应，不静
   assert.equal(errCapture.length, 1);
   assert.equal(errCapture[0].phase, 'response');
   assert.equal(errCapture[0].action, 'handlerError');
-  assert.equal(errCapture[0].status, 0);
+  assert.equal(errCapture[0].status, 502);
+  assert.equal(errCapture[0].failReason, 'Failed');
   assert.match(errCapture[0].error || '', /response boom/i);
 
   // 合法 continue（无 override、无 handlerError）仍走 continueResponse

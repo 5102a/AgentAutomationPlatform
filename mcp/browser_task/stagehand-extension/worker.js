@@ -2416,7 +2416,7 @@ chrome.debugger.onEvent.addListener(({ tabId, sessionId }, method, params) => {
               headers: { 'content-type': 'application/json', 'x-aap-mock-error': 'handlerError' },
               body: JSON.stringify({ error: 'mock_handler_failed' }),
             },
-            { matchedPattern, status: 0, failReason: decision.failReason || 'Failed' },
+            { matchedPattern, status: 502, failReason: decision.failReason || 'Failed' },
           );
           return;
         }
