@@ -253,6 +253,37 @@ const WINDOWS_APP_ALIASES = new Map([
 const MACOS_APP_ALIASES_CI = new Map([...MACOS_APP_ALIASES.entries()].map(([k, v]) => [k.toLowerCase(), v]));
 const WINDOWS_APP_ALIASES_CI = new Map([...WINDOWS_APP_ALIASES.entries()].map(([k, v]) => [k.toLowerCase(), v]));
 
+/**
+ * Desktop helper RPC boundary. Marks dispatch only after scope/argument checks pass,
+ * and in strict background mode rejects non-background perform_action calls fail-closed.
+ */
+export function createDesktopHelperFacade(client, { background = false, onBeforeFirstMutation } = {}) {
+  let dispatchStarted = false;
+  return {
+    get dispatchStarted() { return dispatchStarted; },
+    onEvent: client.onEvent?.bind(client),
+    async call(method, params, options) {
+      if (background && method === 'perform_action') {
+        const verdict = evaluateBackgroundHelperCall(method, params);
+        if (!verdict.ok) {
+          const action = params?.action;
+          throw createBackgroundForegroundRequiredError(
+            action || 'perform_action',
+            'helper boundary blocked a non-background action in strict background mode',
+            { reason: action || 'perform_action', category: 'foreground_only' },
+          );
+        }
+      }
+      if (!dispatchStarted && method === 'perform_action'
+        && !['clipboard_read', 'wait', 'wait_for_visual', 'wait_for_settle'].includes(params.action)) {
+        onBeforeFirstMutation?.();
+        dispatchStarted = true;
+      }
+      return client.call(method, params, options);
+    },
+  };
+}
+
 export function resolveDesktopAppCandidates(appName, platform = process.platform) {
   const trimmed = String(appName ?? '').trim();
   if (!trimmed) return [];
@@ -319,29 +350,7 @@ export async function runDesktopAgentTask({
   };
 
   // Move the ledger to dispatching only after scope and argument checks, at the helper boundary.
-  let dispatchStarted = false;
-  const helper = {
-    onEvent: client.onEvent?.bind(client),
-    async call(method, params, options) {
-      if (background && method === 'perform_action') {
-        const verdict = evaluateBackgroundHelperCall(method, params);
-        if (!verdict.ok) {
-          const action = params?.action;
-          throw createBackgroundForegroundRequiredError(
-            action || 'perform_action',
-            'helper boundary blocked a non-background action in strict background mode',
-            { reason: action || 'perform_action', category: 'foreground_only' },
-          );
-        }
-      }
-      if (!dispatchStarted && method === 'perform_action'
-        && !['clipboard_read', 'wait', 'wait_for_visual', 'wait_for_settle'].includes(params.action)) {
-        onBeforeFirstMutation?.();
-        dispatchStarted = true;
-      }
-      return client.call(method, params, options);
-    },
-  };
+  const helper = createDesktopHelperFacade(client, { background, onBeforeFirstMutation });
 
   const recConfig = normalizeDesktopRecordVideo(
     recordVideo,
@@ -1617,8 +1626,8 @@ export async function runDesktopAgentTask({
     const completionStatus = payload.completed
       ? (payload.verifiedBy ? 'verified' : 'self_reported')
       : payload.actions?.some(action => !['wait', 'clipboard_read'].includes(action.tool) && action.action !== 'read')
-        ? 'partial' : dispatchStarted ? 'unknown' : 'incomplete';
-    const effect = !dispatchStarted ? 'not_dispatched'
+        ? 'partial' : helper.dispatchStarted ? 'unknown' : 'incomplete';
+    const effect = !helper.dispatchStarted ? 'not_dispatched'
       : payload.verifiedBy === 'batch' || (payload.verifiedBy === 'goal' && goalInitiallyUnmet) ? 'applied' : 'unknown';
     return {
       ...payload,
@@ -1753,7 +1762,7 @@ export async function runDesktopAgentTask({
       .some(candidate => matchesAppName(w.appName, candidate))));
   // A matching final value proves current state only. Require a comparable pre-dispatch observation for an effect.
   const before = initialObs.a11y;
-  if (verify && !dispatchStarted && goalWindow && effectiveWindowId === goalId
+  if (verify && !helper.dispatchStarted && goalWindow && effectiveWindowId === goalId
     && before?.elements?.length && !before.truncated
     && (before.windowId == null || before.windowId === goalId)
     && (before.pid == null || before.pid === goalWindow.pid)) {

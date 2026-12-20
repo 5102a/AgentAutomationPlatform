@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
-import { runDesktopAgentTask } from '../agent-loop.mjs';
+import { createDesktopHelperFacade, runDesktopAgentTask } from '../agent-loop.mjs';
 import * as helperClientModule from '../helper-client.mjs';
 import * as setupWindowsModule from '../setup-windows.mjs';
 import * as safetyGuard from '../safety-guard.mjs';
@@ -280,6 +280,54 @@ test('background helper RPC boundary predicate blocks non-allowlisted perform_ac
   assert.equal(safetyGuard.evaluateBackgroundHelperCall('list_windows', {}).ok, true);
   assert.equal(safetyGuard.evaluateBackgroundHelperCall('accessibility_tree', { windowId: 1 }).ok, true);
   assert.equal(safetyGuard.evaluateBackgroundHelperCall('capture', {}).ok, true);
+});
+
+test('background helper facade rejects foreground perform_action before calling fake helper or marking dispatch', async () => {
+  assert.equal(typeof createDesktopHelperFacade, 'function', 'agent-loop must export createDesktopHelperFacade');
+  const calls = [];
+  const fakeClient = {
+    onEvent: () => () => {},
+    async call(method, params) {
+      calls.push({ method, params: { ...params } });
+      return { ok: true };
+    },
+  };
+  let mutations = 0;
+  const helper = createDesktopHelperFacade(fakeClient, {
+    background: true,
+    onBeforeFirstMutation: () => { mutations += 1; },
+  });
+
+  for (const params of [
+    { action: 'focus_app', appName: 'Notes' },
+    { action: 'click', x: 100, y: 200 },
+    { action: 'clipboard_read' },
+    { action: 'ax_press' },
+  ]) {
+    await assert.rejects(
+      helper.call('perform_action', params),
+      err => err.code === 'BACKGROUND_FOREGROUND_REQUIRED'
+        && err.effect === 'not_dispatched'
+        && /helper boundary blocked a non-background action/.test(err.message),
+      `helper boundary must reject ${JSON.stringify(params)}`,
+    );
+  }
+  assert.equal(calls.length, 0, 'rejected perform_action calls must never reach the helper client');
+  assert.equal(mutations, 0, 'rejected perform_action calls must not mark the operation dispatched');
+  assert.equal(helper.dispatchStarted, false);
+
+  await helper.call('list_windows', {});
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].method, 'list_windows');
+  assert.equal(mutations, 0);
+  assert.equal(helper.dispatchStarted, false);
+
+  await helper.call('perform_action', { action: 'ax_press', elementId: 'e1' });
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].method, 'perform_action');
+  assert.equal(calls[1].params.action, 'ax_press');
+  assert.equal(mutations, 1);
+  assert.equal(helper.dispatchStarted, true);
 });
 
 test('background mode system prompt explicitly declares foreground-only restrictions', () => {
