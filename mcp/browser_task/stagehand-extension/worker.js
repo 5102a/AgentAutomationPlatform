@@ -1316,6 +1316,15 @@ function installScopedLaneHeaders(tab, tabId) {
   return installation;
 }
 
+async function removeScopedRuleForTab(tab, tabId) {
+  if (!tab?.scopedInstalls?.has(tabId)) return;
+  const installation = tab.scopedInstalls.get(tabId);
+  tab.scopedInstalls.delete(tabId);
+  const [settled] = await Promise.allSettled([installation]);
+  if (settled?.status !== 'fulfilled' || !Array.isArray(settled.value) || settled.value.length === 0) return;
+  await dnr.updateSessionRules({ removeRuleIds: settled.value });
+}
+
 async function installPausedServiceWorkerLane(target, headers, resume) {
   // Chrome can defer both Network replies until this Service Worker resumes.
   const networkReady = Promise.all([
@@ -1363,6 +1372,7 @@ function closeTab(task, keepOpen = false) {
       if (tab.laneUrlPrefixes) {
         try {
           const installs = await Promise.allSettled(tab.scopedInstalls.values());
+          tab.scopedInstalls.clear();
           const removeRuleIds = installs.flatMap(item => item.status === 'fulfilled' ? item.value : []);
           if (removeRuleIds.length) await dnr.updateSessionRules({ removeRuleIds });
         } catch {
@@ -1504,7 +1514,7 @@ function closeTab(task, keepOpen = false) {
       }
     } finally {
       tabs.delete(task);
-      void syncManualHeaderRulesIfActive().catch(() => {});
+      await syncManualHeaderRulesIfActive().catch(() => {});
     }
   })();
 }
@@ -2073,7 +2083,12 @@ async function respond(port, { id, op, task, method, params, sessionId, keepOpen
           if (tab.closing) throw new Error('The scoped lane task is closing.');
           if (requestedUrl) opened = await chrome.tabs.update(created.id, { url: requestedUrl });
         } catch (error) {
-          await chrome.tabs.remove(created.id);
+          tab.popups.delete(created.id);
+          tab.attachedTabs?.delete(created.id);
+          tab.networkEnabledTabs?.delete(created.id);
+          await removeScopedRuleForTab(tab, created.id).catch(() => {});
+          await syncManualHeaderRulesIfActive().catch(() => {});
+          await chrome.tabs.remove(created.id).catch(() => {});
           throw error;
         }
       }
@@ -2717,7 +2732,10 @@ chrome.tabs.onRemoved.addListener(tabId => {
     task.networkEnabledTabs?.delete(tabId);
     task.deviceMetricsOverrides?.delete(tabId);
     if (hadPopup) {
-      void syncManualHeaderRulesIfActive().catch(() => {});
+      void (async () => {
+        await removeScopedRuleForTab(task, tabId).catch(() => {});
+        await syncManualHeaderRulesIfActive().catch(() => {});
+      })();
       send({ type: 'event', task: taskId, method: 'AAP.childTabClosed', params: { tabId } });
     }
   }
