@@ -30,11 +30,11 @@
 
 ## 标注原位复验（WEB-03）
 
-- **显式缺失**：`annotate` 的页面渲染返回 `{ placed, missing }`；`missing` 逐项给出 `index`（1 起始）、`label` 与原因 `target_not_found`、`target_hidden` 或 `invalid_box`。回执保留 `annotated` 并在存在缺失时附带 `missing`；没有任何可见目标时清理已挂载层并抛出含原因的错误。配对会话结束或 `finish` 时清理保留的标注层与引导层，避免图层跨任务残留。渲染中途失败同样移除容器。
-- **原位绑定**：元素标注与引导锚点首次解析后绑定到原 DOM 节点，滚动、缩放或重排只更新该节点位置；原节点断开或不再匹配时标为 `missing` 并隐藏，不重新解析同名选择器去跟随替换元素。自由区域在非整页模式下随滚动平移，整页模式固定在全页坐标。
-- **视口与层级**：画布与几何保持 CSS 像素，不因设备像素比缩放。高缩放或可视视口偏移时，标签与引导卡片夹在 `visualViewport` 可见范围内，引导锚点离开可视区即隐藏。存在原生模态框（`dialog:modal`）或打开的 popover 时，标注层与引导层挂入弹窗所在宿主并进入 top layer。
+- **显式缺失**：`annotate` 的页面渲染返回 `{ placed, missing }`；`missing` 逐项给出 `index`（1 起始）、`label` 与原因 `target_not_found`、`target_hidden` 或 `invalid_box`，其中 `target_hidden` 覆盖零尺寸、computed `visibility:hidden/collapse`、`opacity:0` 与 `display:none`。回执保留 `annotated` 并在存在缺失时附带 `missing`；没有任何可见目标时清理已挂载层并抛出含原因的错误。直连 `browser_inspect` 沿用同一契约：部分缺失时在回执顶层与 `screenshot` 中附带 `annotationsMissing`，全缺失时无论是否截图都清理并报错。配对会话结束或 `finish` 时清理保留的标注层与引导层，避免图层跨任务残留。渲染中途失败、重建或全缺失路径同样释放旧层与监听，不残留容器。
+- **原位绑定**：元素标注与引导锚点首次解析后绑定到原 DOM 节点，滚动、缩放或重排只更新该节点位置；原节点断开、隐藏或不再匹配时标为 `missing` 并隐藏，不重新解析同名选择器去跟随替换元素。自由区域在非整页模式下随滚动平移，整页模式固定在全页坐标。
+- **视口与层级**：画布与几何保持 CSS 像素，不因设备像素比缩放。高缩放或可视视口偏移时，标签与引导卡片夹在 `visualViewport` 可见范围内，引导锚点离开可视区即隐藏；纯自由框引导监听 `visualViewport` 的滚动/缩放并在偏移变化时重新布局。存在原生模态框（`dialog:modal`）或打开的 popover 时，标注层与引导层挂入弹窗所在宿主并进入 top layer。
 - **不可比判定**：`review` 的 `verify` 在目标被遮挡时给出 `target_occluded`，在目标消失、隐藏或选择器有歧义时给出 `target_missing_hidden_or_ambiguous`；`context_changed` 同时比较 `visualViewport` 的 `scale`、`offsetLeft`、`offsetTop` 及可得的宽高。已缺失的 mark 不会在后续轮次重新绑定到替换选择器；`reviewInk` 的选择器标注同样只跟随首次绑定的原节点。不可比项保持 `needs_review` 且 `comparison.passed` 为 `null`，不得误报为已修复。
-- **验证范围**：本轮由 `mcp/browser_task/web03-annotation-recheck.test.mjs` 的无头 DOM 夹具覆盖 12 个状态（标注层 6、引导层 3、走查复验 3），并已登记到 `pnpm run test:mcp-unit`。未在本轮重跑真实无头 Chrome 或配对扩展 E2E，未在真机验证高 DPI、移动端捏合缩放与原生弹窗；历史 12 状态扩展面板矩阵的生成脚本不在仓库内，本轮未重新生成该矩阵。
+- **验证范围**：本轮由 `mcp/browser_task/web03-annotation-recheck.test.mjs` 的无头 DOM 夹具覆盖 16 个状态（标注层 8、引导层 4、走查复验 3、直连工具 1），并已登记到 `pnpm run test:mcp-unit`。未在本轮重跑真实无头 Chrome 或配对扩展 E2E，未在真机验证高 DPI、移动端捏合缩放与原生弹窗；历史 12 状态扩展面板矩阵的生成脚本不在仓库内，本轮未重新生成该矩阵。
 
 ## 浮窗与人工输入
 

@@ -1,5 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { registerHooks } from 'node:module';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import vm from 'node:vm';
 import {
   ANNOTATE_CONTAINER_ID,
@@ -33,7 +37,7 @@ function annotateEnv({
     innerWidth, innerHeight, scrollX, scrollY, devicePixelRatio: dpr,
     addEventListener(type, fn) { listeners.set(type, fn); },
     removeEventListener(type) { listeners.delete(type); },
-    getComputedStyle: () => ({ visibility: 'visible', opacity: '1' }),
+    getComputedStyle: el => el?.computedStyle || { visibility: 'visible', opacity: '1' },
   };
   if (visualViewport) {
     window.visualViewport = {
@@ -96,10 +100,11 @@ function annotateEnv({
     evaluate(xpath) { return { singleNodeValue: targets.get(xpath)?.el || null }; },
   };
   const sandbox = { window, document, XPathResult: { FIRST_ORDERED_NODE_TYPE: 9 }, Element: class {} };
-  const addTarget = (key, rect) => {
+  const addTarget = (key, rect, computedStyle = null) => {
     const state = { rect: { left: 0, top: 0, width: 0, height: 0, ...rect } };
     const el = {
       nodeType: 1, tagName: 'BUTTON', isConnected: true,
+      computedStyle,
       ownerDocument: { defaultView: window },
       getBoundingClientRect: () => {
         const r = state.rect;
@@ -132,7 +137,13 @@ function guideEnv({ innerWidth = 800, innerHeight = 600, modalOpen = false, visu
     setTimeout: fn => { listeners.set('timer', fn); return 1; },
     clearTimeout() { listeners.delete('timer'); },
   };
-  if (visualViewport) window.visualViewport = { ...visualViewport };
+  if (visualViewport) {
+    window.visualViewport = {
+      ...visualViewport,
+      addEventListener(type, fn) { listeners.set('visualViewport:' + type, fn); },
+      removeEventListener(type) { listeners.delete('visualViewport:' + type); },
+    };
+  }
   const makeNode = tag => ({
     tagName: String(tag).toUpperCase(), nodeType: 1, style: {}, children: [], attrs: {},
     offsetWidth: 239, offsetHeight: 124, isConnected: false,
@@ -598,4 +609,180 @@ test('WEB-03 state 12: review ink binds selector marks to the original node and 
   state = env.run('list');
   assert.ok(!state.marks[0].missing);
   assert.equal(state.marks[0].box.x, 30);
+});
+
+test('WEB-03 state 13: guide box anchors re-clamp when visualViewport offset changes and detach listeners', () => {
+  const env = guideEnv({
+    innerWidth: 800, innerHeight: 600,
+    visualViewport: { width: 400, height: 300, scale: 2, offsetLeft: 0, offsetTop: 0 },
+  });
+  env.render({
+    containerId: GUIDE_CONTAINER_ID,
+    themes: GUIDE_STYLE_THEME,
+    markers: [{ box: { x: 20, y: 30, width: 120, height: 40 }, step: '1', title: '自由框' }],
+  });
+  assert.equal(typeof env.listeners.get('visualViewport:scroll'), 'function');
+  assert.equal(typeof env.listeners.get('visualViewport:resize'), 'function');
+  const before = parseInt(env.nodes.card.style.left, 10);
+  assert.ok(before >= 10 && before + 239 <= 390, `initial card x ${before}`);
+  env.window.visualViewport.offsetLeft = 300;
+  env.window.visualViewport.offsetTop = 100;
+  env.listeners.get('visualViewport:scroll')();
+  const left = parseInt(env.nodes.card.style.left, 10);
+  const top = parseInt(env.nodes.card.style.top, 10);
+  assert.ok(left >= 310 && left + 239 <= 690, `offset card x ${left}`);
+  assert.ok(top >= 110 && top + 124 <= 390, `offset card y ${top}`);
+  env.clear();
+  assert.equal(env.listeners.has('visualViewport:scroll'), false);
+  assert.equal(env.listeners.has('visualViewport:resize'), false);
+});
+
+test('WEB-03 state 14: annotation visibility hidden, display none and opacity zero targets are reported missing', () => {
+  const env = annotateEnv({ innerWidth: 800, innerHeight: 600 });
+  env.addTarget('#visible', { left: 20, top: 30, width: 100, height: 40 });
+  env.addTarget('#visibility-hidden', { left: 20, top: 100, width: 100, height: 40 }, { visibility: 'hidden', opacity: '1' });
+  env.addTarget('#opacity-zero', { left: 20, top: 170, width: 100, height: 40 }, { visibility: 'visible', opacity: '0' });
+  env.addTarget('#display-none', { left: 20, top: 240, width: 100, height: 40 }, { display: 'none', visibility: 'visible', opacity: '1' });
+  const result = env.render({
+    containerId: ANNOTATE_CONTAINER_ID,
+    styles: SEVERITY_STYLES,
+    items: [
+      { selector: '#visible', label: '可见', severity: 'bug' },
+      { selector: '#visibility-hidden', label: 'visibility', severity: 'warning' },
+      { selector: '#opacity-zero', label: 'opacity', severity: 'ok' },
+      { selector: '#display-none', label: 'display', severity: 'info' },
+    ],
+  });
+  assert.equal(result.placed.length, 1);
+  assert.deepEqual(Array.from(result.missing, item => [item.index, item.reason]), [
+    [2, 'target_hidden'],
+    [3, 'target_hidden'],
+    [4, 'target_hidden'],
+  ]);
+});
+
+test('WEB-03 state 15: annotation rebuild disposes the previous overlay and all-missing renders leave no listeners', () => {
+  const env = annotateEnv({
+    innerWidth: 800, innerHeight: 600,
+    visualViewport: { width: 400, height: 300, scale: 2, offsetLeft: 0, offsetTop: 0 },
+  });
+  env.addTarget('#item', { left: 20, top: 30, width: 100, height: 40 });
+  env.render({
+    containerId: ANNOTATE_CONTAINER_ID,
+    styles: SEVERITY_STYLES,
+    items: [{ selector: '#item', label: 'A', severity: 'bug' }],
+  });
+  const first = env.byId.get(ANNOTATE_CONTAINER_ID);
+  assert.equal(typeof first.__aapDispose, 'function');
+  assert.equal(env.listeners.size, 4);
+  let disposed = 0;
+  const originalDispose = first.__aapDispose;
+  first.__aapDispose = () => { disposed += 1; originalDispose(); };
+  const empty = env.render({
+    containerId: ANNOTATE_CONTAINER_ID,
+    styles: SEVERITY_STYLES,
+    items: [{ selector: '#missing', label: '缺失', severity: 'warning' }],
+  });
+  assert.equal(empty.placed.length, 0);
+  assert.equal(empty.missing.length, 1);
+  assert.equal(disposed, 1, 'rebuild must dispose the previous overlay');
+  assert.equal(first.removed, true);
+  assert.equal(env.byId.has(ANNOTATE_CONTAINER_ID), false);
+  assert.equal(env.listeners.size, 0, 'all-missing render must not leave listeners behind');
+  env.render({
+    containerId: ANNOTATE_CONTAINER_ID,
+    styles: SEVERITY_STYLES,
+    items: [{ selector: '#missing', label: '缺失', severity: 'warning' }],
+  });
+  assert.equal(env.listeners.size, 0);
+});
+
+test('WEB-03 state 16: direct browser_inspect fails on all-missing annotations with or without screenshot capture', async t => {
+  const tempRoot = await mkdtemp(path.join(tmpdir(), 'aap-web03-inspect-'));
+  const prevDataDir = process.env.AAP_DATA_DIR;
+  const prevStateDb = process.env.AAP_STATE_DB;
+  process.env.AAP_DATA_DIR = tempRoot;
+  process.env.AAP_STATE_DB = path.join(tempRoot, 'state', 'aap.db');
+  t.after(async () => {
+    if (prevDataDir === undefined) delete process.env.AAP_DATA_DIR;
+    else process.env.AAP_DATA_DIR = prevDataDir;
+    if (prevStateDb === undefined) delete process.env.AAP_STATE_DB;
+    else process.env.AAP_STATE_DB = prevStateDb;
+    delete globalThis.__aapWeb03InspectSessionFactory;
+    await rm(tempRoot, { recursive: true, force: true });
+  });
+  const origin = 'https://example.test';
+  let screenshotCalls = 0;
+  globalThis.__aapWeb03InspectSessionFactory = () => ({
+    page: {
+      url: () => origin + '/page',
+      goto: async () => ({ status: 200 }),
+      evaluate: async (fn, arg) => {
+        if (typeof fn === 'string') return { currentUrl: origin + '/page', readyState: 'complete', hasMainContent: true };
+        if (fn?.name === 'renderAnnotationsInPage') {
+          return { placed: [], missing: [{ index: 1, label: '缺失目标', reason: 'target_not_found' }] };
+        }
+        return {};
+      },
+      snapshot: async () => ({ formattedTree: '[0-1] button' }),
+      sendCDP: async method => {
+        if (method === 'Page.captureScreenshot') screenshotCalls += 1;
+        return { data: Buffer.from('fake-png').toString('base64') };
+      },
+    },
+    getDiagnostics: async () => ({}),
+    finish: async () => ({ status: 'closed' }),
+  });
+  const hooks = registerHooks({
+    resolve(specifier, context, next) {
+      if (specifier === './stagehand-native-client.mjs' && context.parentURL?.includes('direct-tools.mjs')) {
+        const source = [
+          'export async function probeNativeProvider() { return { reachable: true }; }',
+          'export async function notifyNativeProviderHeaderSync() { return { synced: false, reason: "mock" }; }',
+          'export async function listNativeBrowserTabs() { return { ok: true, provider: "web03-test", focusedWindowId: 1, tabs: [] }; }',
+          'export async function connectStagehandNative() { return globalThis.__aapWeb03InspectSessionFactory(); }',
+        ].join('\n');
+        return { url: 'data:text/javascript,' + encodeURIComponent(source), shortCircuit: true };
+      }
+      return next(specifier, context);
+    },
+  });
+  let registerDirectBrowserTools;
+  try {
+    ({ registerDirectBrowserTools } = await import('./direct-tools.mjs?web03=1'));
+  } finally {
+    hooks.deregister();
+  }
+  const { z } = await import('zod');
+  const tools = new Map();
+  registerDirectBrowserTools({
+    server: { registerTool: (name, meta, handler) => tools.set(name, { meta, handler }) },
+    config: {
+      browserProviders: [{ name: 'web03-test', transport: 'stagehand-native', default: true, enabled: true, origins: [origin] }],
+    },
+    configFile: path.join(tempRoot, 'local.json'),
+    recoveryRoot: path.join(tempRoot, 'recovery'),
+    tasks: { signal: new AbortController().signal },
+    schemas: {
+      startUrl: z.url({ protocol: /^https?$/ }),
+      mockRouteSchema: z.object({}),
+      viewportSchema: z.object({}),
+      clipRectSchema: z.object({}),
+      colorSchemeSchema: z.enum(['light', 'dark']),
+    },
+    compactDiagnostics: d => d,
+    summarizeDiagnosticsCounts: () => null,
+  });
+  const inspect = tools.get('browser_inspect').handler;
+  for (const captureScreenshot of [false, true]) {
+    const res = await inspect({
+      startUrl: origin + '/page',
+      captureScreenshot,
+      annotations: [{ selector: '#missing', label: '缺失目标' }],
+    }, { signal: new AbortController().signal });
+    assert.equal(res.isError, true, `captureScreenshot=${captureScreenshot} must fail on all-missing annotations`);
+    assert.match(res.content[0].text, /No annotation targets were visible in the viewport/);
+    assert.match(res.content[0].text, /target_not_found/);
+  }
+  assert.equal(screenshotCalls, 0, 'all-missing annotations must not silently capture an unannotated screenshot');
 });

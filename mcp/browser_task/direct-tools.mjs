@@ -2056,6 +2056,14 @@ export function registerDirectBrowserTools({
             overlayMs = Math.round(performance.now() - tOverlay);
           }
 
+          if (annotations.length > 0 && placed.length === 0) {
+            await session.page.evaluate(clearAnnotationsInPage, ANNOTATE_CONTAINER_ID).catch(() => {});
+            const missingSummary = missingAnnotations.length
+              ? ` Missing targets: ${missingAnnotations.map(item => `#${item.index}${item.label ? ` ${item.label}` : ''} (${item.reason})`).join(', ')}.`
+              : '';
+            throw new Error(`No annotation targets were visible in the viewport.${missingSummary}`);
+          }
+
           let shouldRetrySpaNav = false;
           try {
             if (captureScreenshot || placed.length > 0) {
@@ -2197,6 +2205,7 @@ export function registerDirectBrowserTools({
           url: finalUrl,
           provider: selected.name,
           tabCleanup,
+          ...(missingAnnotations.length ? { annotationsMissing: missingAnnotations } : {}),
           ...(screenshotPath && {
             screenshot: {
               path: screenshotPath,

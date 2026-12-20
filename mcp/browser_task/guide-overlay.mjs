@@ -219,6 +219,8 @@ export function renderGuideInPage({ containerId, themes, markers, banner, intera
   let boxesValid = true;
   let layoutWidth = 0;
   let layoutHeight = 0;
+  let previousOffsetX = 0;
+  let previousOffsetY = 0;
   const layout = () => {
     const visual = window.visualViewport;
     offsetX = visual?.offsetLeft || 0;
@@ -238,6 +240,7 @@ export function renderGuideInPage({ containerId, themes, markers, banner, intera
       return { x: Math.round(r.left), y: Math.round(r.top), width: Math.round(r.width), height: Math.round(r.height) };
     });
     if (width === vw && height === vh && layoutWidth === nextLayoutWidth && layoutHeight === nextLayoutHeight
+      && previousOffsetX === offsetX && previousOffsetY === offsetY
       && rects.every((r, i) =>
         r === previous[i] || (r && previous[i] && r.x === previous[i].x && r.y === previous[i].y &&
           r.width === previous[i].width && r.height === previous[i].height))) return;
@@ -246,6 +249,8 @@ export function renderGuideInPage({ containerId, themes, markers, banner, intera
     height = vh;
     layoutWidth = nextLayoutWidth;
     layoutHeight = nextLayoutHeight;
+    previousOffsetX = offsetX;
+    previousOffsetY = offsetY;
     root.style.width = layoutWidth + 'px';
     root.style.height = layoutHeight + 'px';
     const targets = rects.filter(Boolean);
@@ -297,11 +302,15 @@ export function renderGuideInPage({ containerId, themes, markers, banner, intera
     if (timer != null) window.clearTimeout(timer);
     window.removeEventListener?.('scroll', invalidateBoxes, true);
     window.removeEventListener?.('resize', invalidateBoxes);
+    window.visualViewport?.removeEventListener?.('scroll', layout);
+    window.visualViewport?.removeEventListener?.('resize', layout);
   };
   if (anchors.some(a => a.anchor) && window.requestAnimationFrame) frameId = window.requestAnimationFrame(refresh);
   if (anchors.some(a => !a.anchor)) {
     window.addEventListener?.('scroll', invalidateBoxes, true);
     window.addEventListener?.('resize', invalidateBoxes);
+    window.visualViewport?.addEventListener?.('scroll', layout, { passive: true });
+    window.visualViewport?.addEventListener?.('resize', layout, { passive: true });
   }
   if (narrate) timer = window.setTimeout(() => {
     root.__aapDispose();

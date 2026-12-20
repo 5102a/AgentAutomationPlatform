@@ -21,7 +21,9 @@ export const SEVERITY_STYLES = {
  */
 export function renderAnnotationsInPage(payload) {
   const { containerId, items = [], styles = {}, fullPage = false, spotlight = false } = payload || {};
-  document.getElementById(containerId)?.remove();
+  const existing = document.getElementById(containerId);
+  if (typeof existing?.__aapDispose === 'function') existing.__aapDispose();
+  else existing?.remove?.();
   const root = document.createElement('div');
   root.id = containerId;
   root.setAttribute('aria-hidden', 'true');
@@ -162,6 +164,24 @@ export function renderAnnotationsInPage(payload) {
     return { x: r.left + offsetX + curScrollX, y: r.top + offsetY + curScrollY, width: r.width, height: r.height };
   };
 
+  const isElementHidden = el => {
+    if (!el || el.nodeType !== 1) return false;
+    if (typeof el.checkVisibility === 'function') {
+      try { return !el.checkVisibility({ checkVisibilityCSS: true, checkOpacity: true }); } catch {}
+    }
+    try {
+      const view = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+      if (typeof view?.getComputedStyle !== 'function') return false;
+      const style = view.getComputedStyle(el);
+      if (!style) return false;
+      if (String(style.display || '').toLowerCase() === 'none') return true;
+      const visibility = String(style.visibility || 'visible').toLowerCase();
+      if (visibility === 'hidden' || visibility === 'collapse') return true;
+      if (style.opacity !== undefined && style.opacity !== '' && Number(style.opacity) === 0) return true;
+    } catch {}
+    return false;
+  };
+
   const resolvedTargets = [];
   const missing = [];
   for (let i = 0; i < items.length; i++) {
@@ -178,7 +198,7 @@ export function renderAnnotationsInPage(payload) {
       else {
         rect = getElementTopRect(el);
         if (!rect) reason = 'target_not_found';
-        else if (!(rect.width > 0) || !(rect.height > 0)) reason = 'target_hidden';
+        else if (!(rect.width > 0) || !(rect.height > 0) || isElementHidden(el)) reason = 'target_hidden';
       }
     } else if (item.selector) {
       kind = 'element';
@@ -188,7 +208,7 @@ export function renderAnnotationsInPage(payload) {
       else {
         rect = getElementTopRect(el);
         if (!rect) reason = 'target_not_found';
-        else if (!(rect.width > 0) || !(rect.height > 0)) reason = 'target_hidden';
+        else if (!(rect.width > 0) || !(rect.height > 0) || isElementHidden(el)) reason = 'target_hidden';
       }
     } else if (item.box) {
       kind = 'box';
@@ -334,7 +354,7 @@ export function renderAnnotationsInPage(payload) {
         if (!connected || !selectorOk) targetMissing = true;
         else {
           const nextRect = getElementTopRect(el);
-          if (!nextRect || !(nextRect.width > 0) || !(nextRect.height > 0)) targetMissing = true;
+          if (!nextRect || !(nextRect.width > 0) || !(nextRect.height > 0) || isElementHidden(el)) targetMissing = true;
           else binding.rect = nextRect;
         }
       } else if (fullPage) {
@@ -410,11 +430,18 @@ export function renderAnnotationsInPage(payload) {
   root.__aapRefresh = refresh;
   root.__aapDispose = dispose;
 
+  let mounted = false;
   try {
     if (resolvedTargets.length) {
       const modal = typeof document.querySelector === 'function' ? document.querySelector('dialog:modal') : null;
       const host = modal || document.body || document.documentElement;
-      host?.append(root);
+      if (typeof host?.append === 'function') {
+        host.append(root);
+        mounted = true;
+      } else if (typeof host?.appendChild === 'function') {
+        host.appendChild(root);
+        mounted = true;
+      }
       if (typeof root.showPopover === 'function'
         && (modal || (typeof document.querySelector === 'function' && document.querySelector(':popover-open')))) {
         try {
@@ -534,6 +561,11 @@ export function renderAnnotationsInPage(payload) {
   } catch (error) {
     dispose();
     throw error;
+  }
+
+  if (!mounted) {
+    dispose();
+    return { placed, missing };
   }
 
   if (typeof window.addEventListener === 'function') {
