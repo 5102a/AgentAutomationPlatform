@@ -1627,6 +1627,54 @@ test('supervisor retries a delta-less host CPU read instead of recording null', 
   }
 });
 
+test('supervisor records null CPU for every sample when counters stay stuck past the retry limit', { skip: process.platform !== 'win32' }, async () => {
+  const root = await mkdtemp(join(tmpdir(), 'aap-okr-sup-stuckcpu-e2e-'));
+  try {
+    const stubRepo = await writeStubRepo(root, STUB_FINISH_SCRIPT);
+    const prefix = join(root, 'formal-stuck-cpu-e2e');
+    const run = await runSupervisor(root, [
+      '--prefix', prefix,
+      '--repo', stubRepo,
+      '--node', process.execPath,
+      '--run-mode', 'formal',
+      '--runs', '1',
+      '--idle-seconds', '0',
+      '--sample-interval', '0.2',
+      '--process-sample-interval', '100',
+      '--monitor-write-interval', '0.1',
+    ], {
+      STUB_DELAY_MS: '4000',
+      AAP_TEST_PHYS_BYTES_SEQ: [30 * GIB, 30 * GIB].join(','),
+      AAP_TEST_COMMIT_BYTES: String(30 * GIB),
+      AAP_TEST_CPU_BUSY_PCT: '10',
+      // Warm-up burns 4 reads and every sample burns 1 + 20 retries, so the
+      // counters must stay stuck for the whole short run for each sample to
+      // exhaust its retries and record null.
+      AAP_TEST_CPU_STUCK_READS: '100000',
+    });
+    assert.equal(run.code, 0, `stderr=${run.stderr}`);
+    const monitor = JSON.parse(await readFile(`${prefix}.monitor.json`, 'utf8'));
+    assert.equal(monitor.status, 'completed');
+    assert.ok(monitor.samples.length >= 2, `samples=${monitor.samples.length}`);
+    assert.ok(monitor.samples.every((sample: any) => sample.hostCpuBusyPct === null),
+      `samples=${JSON.stringify(monitor.samples.map((sample: any) => sample.hostCpuBusyPct))}`);
+    assert.equal(monitor.summary.cpuUnavailableSampleCount, monitor.samples.length);
+    assert.equal(monitor.freezeEligible, false);
+    assert.ok(monitor.freezeReasons.includes('host_cpu_sample_unavailable'), JSON.stringify(monitor.freezeReasons));
+    // Real gate CLI exit code, not only the in-process verdict.
+    const gateRun = await runCommand(process.execPath, [
+      join(process.cwd(), 'scripts', 'okr-perf-freeze-gate.mjs'),
+      '--prefix', prefix,
+    ]);
+    assert.notEqual(gateRun.code, 0, `stdout=${gateRun.stdout} stderr=${gateRun.stderr}`);
+    const verdict = JSON.parse(gateRun.stdout);
+    assert.equal(verdict.eligible, false);
+    assert.ok(verdict.reasons.includes('monitor_cpu_samples_invalid'), JSON.stringify(verdict.reasons));
+  } finally {
+    await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
 test('supervisor rejects non-finite contamination parameters before writing evidence', { skip: process.platform !== 'win32' }, async () => {
   const root = await mkdtemp(join(tmpdir(), 'aap-okr-sup-nan-'));
   try {
