@@ -5,7 +5,7 @@
     "plan": "kr-gap-plan-20261221.md §2 与 §4（仓库外只读盘点，2026-12-21）",
     "mainlineSnapshotId": "AAP-MAINLINE-20261220-acceptance-trace-v1",
     "baselineMainCommit": "d231375",
-    "evidenceDirNote": "okr-evidence/ 既有本地与已合并证据；复核报告文件名见各条 evidence"
+    "evidenceDirNote": "okr-evidence/ 既有本地与已合并证据、本地分支复核整改提交（rework 计数依据）；复核报告/spec 文件名见各条 evidence"
   },
   "disclosure": "本状态文件为离线/合成证据追踪：26 项均未取得真实首试或真机通过证据，status 一律为 not_passed、firstPass 一律为 false；离线/合成不作为真实通过。真实运行依赖 item 120/121 等用户授权。",
   "items": [
@@ -174,37 +174,13 @@
     {
       "id": "WEB-02",
       "status": "not_passed",
-      "statusDetail": "布局/Mock 矩阵与视觉矩阵离线证据已本地验收待合并；真实移动设备与真实后端未验证",
+      "statusDetail": "布局/Mock 矩阵与视觉矩阵离线证据已本地验收待合并（独立复核 Minor 经 7101bbf 整改）；真实移动设备与真实后端未验证",
       "runMode": "offline",
       "authorization": "not_required",
       "evidence": [
-        "7101bbf（docs/okr/web-layout-mock-evidence.md：1440/1180/360/390 竖/844 横）",
-        "54 张矩阵 @ 92e95f1"
-      ],
-      "evidenceChecklist": {
-        "requirement": true,
-        "execution": true,
-        "targetVerification": false,
-        "independentReview": false,
-        "evidenceReference": true
-      },
-      "firstPass": false,
-      "rework": 0,
-      "gaps": [
-        "真机移动/软键盘未验证",
-        "真实扩展与真实测试后端未验证",
-        "未检索到独立复核报告（evidence 目录）"
-      ],
-      "nextStep": "真实设备与真实后端联调；独立复核归档"
-    },
-    {
-      "id": "WEB-03",
-      "status": "not_passed",
-      "statusDetail": "标注与原位复验离线用例已本地验收待合并（复核 PASS）；高缩放/原生弹窗/移动视口复验未做",
-      "runMode": "offline",
-      "authorization": "not_required",
-      "evidence": [
-        "da2fd27（web03-annotation-recheck.test.mjs 12 条、paired 补 3 条；复核 PASS）"
+        "7101bbf（docs/okr/web-layout-mock-evidence.md：1440/1180/360/390 竖/844 横；address KR1.6b review minors）",
+        "54 张矩阵 @ 92e95f1",
+        "spec-review-kr16b-layout-mock-01.md"
       ],
       "evidenceChecklist": {
         "requirement": true,
@@ -214,7 +190,32 @@
         "evidenceReference": true
       },
       "firstPass": false,
-      "rework": 0,
+      "rework": 1,
+      "gaps": [
+        "真机移动/软键盘未验证",
+        "真实扩展与真实测试后端未验证"
+      ],
+      "nextStep": "真实设备与真实后端联调"
+    },
+    {
+      "id": "WEB-03",
+      "status": "not_passed",
+      "statusDetail": "标注与原位复验离线用例已本地验收待合并（复核 PASS）；高缩放/原生弹窗/移动视口复验未做",
+      "runMode": "offline",
+      "authorization": "not_required",
+      "evidence": [
+        "da2fd27（web03-annotation-recheck.test.mjs 12 条、paired 补 3 条；复核 PASS）",
+        "spec-review-kr14-annotation-01.md（复核后 da2fd27 整改 recheck findings）"
+      ],
+      "evidenceChecklist": {
+        "requirement": true,
+        "execution": true,
+        "targetVerification": false,
+        "independentReview": true,
+        "evidenceReference": true
+      },
+      "firstPass": false,
+      "rework": 1,
       "gaps": [
         "高缩放/原生弹窗/移动视口标注复验未做（L8）",
         "真实配对扩展 E2E 未重跑"
@@ -224,12 +225,12 @@
     {
       "id": "WEB-04",
       "status": "not_passed",
-      "statusDetail": "真实 headless 双临时 Profile E2E 离线已本地验收待合并；真实用户 Profile/站点未触，KR2.4 交互未做",
+      "statusDetail": "真实 headless 双临时 Profile E2E 离线已本地验收待合并（复核 Minor 经 def62c0 整改）；真实用户 Profile/站点未触，KR2.4 交互未做",
       "runMode": "offline",
       "authorization": "not_required",
       "evidence": [
         "def62c0（真实 headless 双临时 Profile E2E 4/4、20/20、crossLineLeaks 0）",
-        "review-kr16-e2e-20261221.md"
+        "review-kr16-e2e-20261221.md（PASS_WITH_NOTES；def62c0 整改 Minor）"
       ],
       "evidenceChecklist": {
         "requirement": true,
@@ -239,7 +240,7 @@
         "evidenceReference": true
       },
       "firstPass": false,
-      "rework": 0,
+      "rework": 1,
       "gaps": [
         "真实用户 Profile/站点未触",
         "KR2.4 300 交互 + 60 重连未做（item 116）"
@@ -254,7 +255,7 @@
       "authorization": "not_required",
       "evidence": [
         "def62c0（headerAssertions 52/52、dnrResiduals 0、临时规则清理）",
-        "review-kr16-e2e-20261221.md"
+        "review-kr16-e2e-20261221.md（PASS_WITH_NOTES；def62c0 整改 Minor）"
       ],
       "evidenceChecklist": {
         "requirement": true,
@@ -264,7 +265,7 @@
         "evidenceReference": true
       },
       "firstPass": false,
-      "rework": 0,
+      "rework": 1,
       "gaps": [
         "跨源/第三方域、运行时切换/provider/单条启停未测（已披露）",
         "KR2.4 面板交互未做"
@@ -274,25 +275,25 @@
     {
       "id": "WEB-06",
       "status": "not_passed",
-      "statusDetail": "Mock 状态矩阵与 CDP 离线用例已本地验收待合并；真实测试后端联调与多泳道联动未做",
+      "statusDetail": "Mock 状态矩阵与 CDP 离线用例已本地验收待合并（独立复核 Minor 经 7101bbf 整改）；真实测试后端联调与多泳道联动未做",
       "runMode": "offline",
       "authorization": "not_required",
       "evidence": [
-        "7101bbf（mock 状态矩阵、worker-mock-matrix、fail-closed 502/204）"
+        "7101bbf（mock 状态矩阵、worker-mock-matrix、fail-closed 502/204；address KR1.6b review minors）",
+        "spec-review-kr16b-layout-mock-01.md"
       ],
       "evidenceChecklist": {
         "requirement": true,
         "execution": true,
         "targetVerification": false,
-        "independentReview": false,
+        "independentReview": true,
         "evidenceReference": true
       },
       "firstPass": false,
-      "rework": 0,
+      "rework": 1,
       "gaps": [
         "真实测试后端联调未验证",
-        "多泳道联动原位复验未做（L9）",
-        "未检索到独立复核报告（evidence 目录）"
+        "多泳道联动原位复验未做（L9）"
       ],
       "nextStep": "L9 多泳道联动原位复验"
     },
@@ -587,14 +588,14 @@
     {
       "id": "REMOTE-01",
       "status": "not_passed",
-      "statusDetail": "离线适配样例已本地验收待合并（REMOTE-01 2/2）；真实 AD 联调与真实浏览器/串流未验（pending_user）",
+      "statusDetail": "离线适配样例已本地验收待合并（REMOTE-01 2/2；评审意见经 40d9ca0 整改）；真实 AD 联调与真实浏览器/串流未验（pending_user）",
       "runMode": "offline",
       "authorization": "pending",
       "evidence": [
-        "40d9ca0（REMOTE-01 2/2）",
+        "40d9ca0（REMOTE-01 2/2；close review notes）",
         "examples/remote-adapter/",
         "docs/okr/remote-adapter-baseline.json",
-        "review-kr18-remote-20261221.md"
+        "review-kr18-remote-20261221.md（PASS_WITH_NOTES；40d9ca0 整改）"
       ],
       "evidenceChecklist": {
         "requirement": true,
@@ -604,7 +605,7 @@
         "evidenceReference": true
       },
       "firstPass": false,
-      "rework": 0,
+      "rework": 1,
       "gaps": [
         "真实 AD 联调、真实浏览器接口/串流未验（pending_user）",
         "需跨项目协调"
@@ -614,13 +615,13 @@
     {
       "id": "REMOTE-02",
       "status": "not_passed",
-      "statusDetail": "离线坐标映射与新画面用例已本地验收待合并（REMOTE-02 4/4，取整最大误差 0.5657px，过期帧阻断）；真实远端屏幕/旋转/延迟帧未验",
+      "statusDetail": "离线坐标映射与新画面用例已本地验收待合并（REMOTE-02 4/4，取整最大误差 0.5657px，过期帧阻断；评审意见经 40d9ca0 整改）；真实远端屏幕/旋转/延迟帧未验",
       "runMode": "offline",
       "authorization": "pending",
       "evidence": [
-        "40d9ca0（REMOTE-02 4/4：32×1152，取整最大误差 0.5657px，过期帧阻断）",
+        "40d9ca0（REMOTE-02 4/4：32×1152，取整最大误差 0.5657px，过期帧阻断；close review notes）",
         "docs/okr/remote-adapter-baseline.json",
-        "review-kr18-remote-20261221.md"
+        "review-kr18-remote-20261221.md（PASS_WITH_NOTES；40d9ca0 整改）"
       ],
       "evidenceChecklist": {
         "requirement": true,
@@ -630,7 +631,7 @@
         "evidenceReference": true
       },
       "firstPass": false,
-      "rework": 0,
+      "rework": 1,
       "gaps": [
         "真实远端屏幕/旋转/延迟帧未验（pending_user）",
         "账本/权限/脱敏轨迹扩展未做（L5）"
@@ -640,13 +641,13 @@
     {
       "id": "REMOTE-03",
       "status": "not_passed",
-      "statusDetail": "离线断连与控制权限用例已本地验收待合并（REMOTE-03 4/4）；真实断网/撤权/网络时序未验",
+      "statusDetail": "离线断连与控制权限用例已本地验收待合并（REMOTE-03 4/4；评审意见经 40d9ca0 整改）；真实断网/撤权/网络时序未验",
       "runMode": "offline",
       "authorization": "pending",
       "evidence": [
-        "40d9ca0（REMOTE-03 4/4：只读/撤权/重连/不补发旧动作）",
+        "40d9ca0（REMOTE-03 4/4：只读/撤权/重连/不补发旧动作；close review notes）",
         "docs/okr/remote-adapter-baseline.json",
-        "review-kr18-remote-20261221.md"
+        "review-kr18-remote-20261221.md（PASS_WITH_NOTES；40d9ca0 整改）"
       ],
       "evidenceChecklist": {
         "requirement": true,
@@ -656,7 +657,7 @@
         "evidenceReference": true
       },
       "firstPass": false,
-      "rework": 0,
+      "rework": 1,
       "gaps": [
         "真实断网/撤权/网络时序未验（pending_user）",
         "恢复速度未测（L2）"
@@ -666,13 +667,13 @@
     {
       "id": "REMOTE-04",
       "status": "not_passed",
-      "statusDetail": "离线合成单实例顺序交替已本地验收待合并（REMOTE-04 2/2，已披露缺口）；真实双设备与双独立实例并行未验",
+      "statusDetail": "离线合成单实例顺序交替已本地验收待合并（REMOTE-04 2/2，已披露缺口；评审意见经 40d9ca0 整改）；真实双设备与双独立实例并行未验",
       "runMode": "offline",
       "authorization": "pending",
       "evidence": [
-        "40d9ca0（REMOTE-04 2/2：合成单实例顺序交替，已披露缺口）",
+        "40d9ca0（REMOTE-04 2/2：合成单实例顺序交替，已披露缺口；close review notes）",
         "docs/okr/remote-adapter-baseline.json",
-        "review-kr18-remote-20261221.md"
+        "review-kr18-remote-20261221.md（PASS_WITH_NOTES；40d9ca0 整改）"
       ],
       "evidenceChecklist": {
         "requirement": true,
@@ -682,7 +683,7 @@
         "evidenceReference": true
       },
       "firstPass": false,
-      "rework": 0,
+      "rework": 1,
       "gaps": [
         "真实安卓/Windows 双设备 + 人工接管未验（pending_user）",
         "L11 双独立实例并行合成未做"

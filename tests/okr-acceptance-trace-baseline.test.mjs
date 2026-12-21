@@ -141,18 +141,19 @@ test('repo state fixture produces an offline/synthetic ledger with zero real pas
   assert.equal(report.firstPass.total, 26);
   assert.equal(report.firstPass.percent, 0);
 
-  assert.equal(report.rework.itemsWithRework, 14);
-  assert.equal(report.rework.totalRounds, 14);
+  // 23 项各有 1 轮既有离线/合成复核整改（SDK 5 + LIVE 5 + REMOTE 4 + DESK 3 + WEB 6）
+  assert.equal(report.rework.itemsWithRework, 23);
+  assert.equal(report.rework.totalRounds, 23);
   assert.equal(report.rework.maxPerItem, 1);
 
-  assert.equal(report.evidenceCompleteness.fieldsComplete, 96);
+  assert.equal(report.evidenceCompleteness.fieldsComplete, 98);
   assert.equal(report.evidenceCompleteness.fieldsTotal, 130);
-  assert.equal(report.evidenceCompleteness.fieldPercent, 73.85);
+  assert.equal(report.evidenceCompleteness.fieldPercent, 75.38);
   assert.equal(report.evidenceCompleteness.itemsComplete, 0);
   assert.equal(report.evidenceCompleteness.itemsTotal, 26);
   assert.equal(report.evidenceCompleteness.missingByField.targetVerification.count, 26);
   assert.equal(report.evidenceCompleteness.missingByField.execution.count, 3);
-  assert.equal(report.evidenceCompleteness.missingByField.independentReview.count, 5);
+  assert.equal(report.evidenceCompleteness.missingByField.independentReview.count, 3);
 
   assert.deepEqual(report.runModeCounts, { not_run: 3, offline: 20, synthetic: 3, real: 0 });
   assert.equal(report.authorization.pendingCount, 15);
@@ -198,9 +199,9 @@ test('positive control: a fully evidenced real pass is accepted and counted exac
   assert.equal(report.firstPass.firstPass, 1);
   assert.equal(report.firstPass.percent, 3.85);
   // SDK-01 原清单仅缺 targetVerification，通过后 +1 字段
-  assert.equal(report.evidenceCompleteness.fieldsComplete, 97);
+  assert.equal(report.evidenceCompleteness.fieldsComplete, 99);
   assert.equal(report.evidenceCompleteness.itemsComplete, 1);
-  assert.equal(report.evidenceCompleteness.fieldPercent, 74.62);
+  assert.equal(report.evidenceCompleteness.fieldPercent, 76.15);
   assert.equal(report.runModeCounts.real, 1);
 
   // 再次确认 passed 只能被计数一次（防止重复累加）
