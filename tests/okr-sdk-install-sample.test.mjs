@@ -82,11 +82,16 @@ function validShapeDocument() {
   };
 }
 
-test('validateTarballEntries fail-closed: 缺文件与非数组都不通过', () => {
+test('validateTarballEntries fail-closed: 缺文件、额外文件与非数组都不通过', () => {
   assert.equal(validateTarballEntries([...REQUIRED_TARBALL_FILES]).ok, true);
   const missing = validateTarballEntries(REQUIRED_TARBALL_FILES.filter(file => file !== 'sdk/synthetic-driver.mjs'));
   assert.equal(missing.ok, false);
   assert.deepEqual(missing.missing, ['sdk/synthetic-driver.mjs']);
+  assert.deepEqual(missing.unexpected, []);
+  const extra = validateTarballEntries([...REQUIRED_TARBALL_FILES, 'dist/cli/index.js']);
+  assert.equal(extra.ok, false);
+  assert.deepEqual(extra.missing, []);
+  assert.deepEqual(extra.unexpected, ['dist/cli/index.js']);
   const empty = validateTarballEntries([]);
   assert.equal(empty.ok, false);
   assert.deepEqual(empty.missing, [...REQUIRED_TARBALL_FILES]);
@@ -153,6 +158,11 @@ test('正向：npm pack -> 空项目离线安装 -> 能力/绑定/执行/读回/
   }
   assert.match(document.baselineTarball.sha256, /^[a-f0-9]{64}$/);
   assert.deepEqual(document.baselineTarball.missing, []);
+  assert.deepEqual(document.tarball.unexpected, []);
+  assert.deepEqual(document.baselineTarball.unexpected, []);
+  assert.deepEqual([...document.tarball.files].sort(), [...REQUIRED_TARBALL_FILES].sort());
+  assert.deepEqual([...document.baselineTarball.files].sort(), [...REQUIRED_TARBALL_FILES].sort());
+  assert.equal(document.tarball.files.includes('dist/cli/index.js'), false);
   assert.notEqual(document.tarball.sha256, document.baselineTarball.sha256);
 
   for (const key of REQUIRED_CONCLUSIONS) {
@@ -189,6 +199,26 @@ test('正向：npm pack -> 空项目离线安装 -> 能力/绑定/执行/读回/
 
   const persisted = JSON.parse(await readFile(outPath, 'utf8'));
   assert.deepEqual(persisted, document);
+});
+
+test('tarball 可复现且不受 gitignored dist 影响（打包基于白名单暂存快照）', async t => {
+  const cleanRoot = await makeSourceCopy(t);
+  const builtRoot = await makeSourceCopy(t, async dir => {
+    await mkdir(path.join(dir, 'dist', 'cli'), { recursive: true });
+    await writeFile(path.join(dir, 'dist', 'cli', 'index.js'), 'console.log("built dist must never enter tarball");\n', 'utf8');
+  });
+  const outDir = await withTempDir(t, 'aap-sdk-install-dist-');
+  const cleanDoc = await runSdkInstallSample({ root: cleanRoot, baselineRoot: cleanRoot, out: path.join(outDir, 'clean.json') });
+  const builtDoc = await runSdkInstallSample({ root: builtRoot, baselineRoot: builtRoot, out: path.join(outDir, 'built.json') });
+
+  assert.equal(cleanDoc.summary.ok, true, JSON.stringify(cleanDoc.summary.issues));
+  assert.equal(builtDoc.summary.ok, true, JSON.stringify(builtDoc.summary.issues));
+  assert.equal(builtDoc.tarball.sha256, cleanDoc.tarball.sha256);
+  assert.equal(builtDoc.tarball.bytes, cleanDoc.tarball.bytes);
+  assert.deepEqual(builtDoc.tarball.files, cleanDoc.tarball.files);
+  assert.equal(builtDoc.baselineTarball.sha256, cleanDoc.baselineTarball.sha256);
+  assert.equal(builtDoc.tarball.files.includes('dist/cli/index.js'), false);
+  assert.deepEqual([...builtDoc.tarball.files].sort(), [...REQUIRED_TARBALL_FILES].sort());
 });
 
 test('负向：tarball 缺文件（files 配置遗漏）必须 fail-closed 非 0', async t => {

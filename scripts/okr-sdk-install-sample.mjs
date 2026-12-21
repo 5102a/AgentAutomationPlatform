@@ -130,11 +130,13 @@ export async function sha256File(filePath) {
 
 export function validateTarballEntries(entries, required = REQUIRED_TARBALL_FILES) {
   if (!Array.isArray(entries)) {
-    return { ok: false, missing: [...required] };
+    return { ok: false, missing: [...required], unexpected: [] };
   }
   const present = new Set(entries.map(entry => String(entry).replace(/^\.\//, '').replace(/^package\//, '')));
+  const requiredSet = new Set(required);
   const missing = required.filter(file => !present.has(file));
-  return { ok: missing.length === 0, missing };
+  const unexpected = [...present].filter(file => !requiredSet.has(file)).sort();
+  return { ok: missing.length === 0 && unexpected.length === 0, missing, unexpected };
 }
 
 export function classifyInstallSample(document) {
@@ -150,6 +152,9 @@ export function classifyInstallSample(document) {
     if (!SHA256_PATTERN.test(String(document.tarball.sha256 || ''))) issues.push('tarball.sha256 invalid');
     if (!Array.isArray(document.tarball.missing)) issues.push('tarball.missing missing');
     else if (document.tarball.missing.length > 0) issues.push(`tarball missing files: ${document.tarball.missing.join(', ')}`);
+    if (Array.isArray(document.tarball.unexpected) && document.tarball.unexpected.length > 0) {
+      issues.push(`tarball unexpected files: ${document.tarball.unexpected.join(', ')}`);
+    }
   }
   if (!document.baselineTarball || typeof document.baselineTarball !== 'object') {
     issues.push('baselineTarball metadata missing');
@@ -331,19 +336,21 @@ export async function runSdkInstallSample(options = {}) {
   const npmrcPath = path.join(workspace, 'npmrc');
   const projectDir = path.join(workspace, 'project');
   const baselineStaging = path.join(workspace, 'baseline-src');
+  const currentStaging = path.join(workspace, 'current-src');
 
   const steps = [];
   let aborted = false;
   let currentVersion = null;
   let baselineVersion = null;
 
-  const tarball = { name: null, sha256: null, bytes: null, files: [], missing: [...REQUIRED_TARBALL_FILES] };
+  const tarball = { name: null, sha256: null, bytes: null, files: [], missing: [...REQUIRED_TARBALL_FILES], unexpected: [] };
   const baselineTarball = {
     name: null,
     sha256: null,
     bytes: null,
     files: [],
     missing: [...REQUIRED_TARBALL_FILES],
+    unexpected: [],
     simulated: true,
     version: null,
     contractVersion: REQUIRED_CONTRACT_VERSIONS.baseline,
@@ -468,6 +475,30 @@ export async function runSdkInstallSample(options = {}) {
   }
 
   const npmArgsCommon = () => ['--offline', '--ignore-scripts', '--cache', cacheDir, '--loglevel=error'];
+
+  async function stagePackageSources(sourceRoot, stagingDir, { version = null, pinContractVersion = null } = {}) {
+    await mkdir(stagingDir, { recursive: true });
+    for (const rel of PACKAGE_FILES) {
+      const destination = path.join(stagingDir, rel);
+      await mkdir(path.dirname(destination), { recursive: true });
+      await copyFile(path.join(sourceRoot, rel), destination);
+    }
+    const pkg = JSON.parse(await readFile(path.join(sourceRoot, 'package.json'), 'utf8'));
+    if (!SEMVER_PATTERN.test(String(pkg.version || ''))) throw new Error(`package version invalid: ${pkg.version}`);
+    const stagedPkg = version ? { ...pkg, version } : pkg;
+    await writeFile(path.join(stagingDir, 'package.json'), `${JSON.stringify(stagedPkg, null, 2)}\n`, 'utf8');
+    if (pinContractVersion) {
+      const compatPath = path.join(stagingDir, 'sdk', 'compat', 'compat.mjs');
+      const compatSource = await readFile(compatPath, 'utf8');
+      const patched = compatSource.replace(
+        /export const SDK_CONTRACT_VERSION = '[^']+';/,
+        `export const SDK_CONTRACT_VERSION = '${pinContractVersion}';`,
+      );
+      if (patched === compatSource) throw new Error('failed to pin baseline SDK_CONTRACT_VERSION');
+      await writeFile(compatPath, patched, 'utf8');
+    }
+    return stagedPkg;
+  }
 
   async function installTarball(id, tarballPath, expectedVersion, phaseObservation) {
     return runStep(id, `npm install --offline --no-save <temp-cache> ${path.basename(tarballPath)}`, async () => {
@@ -600,10 +631,11 @@ export async function runSdkInstallSample(options = {}) {
         });
       }
     } else {
-      await runStep('pack-current', 'npm pack --json --offline --ignore-scripts --pack-destination <tmp>/pack', async () => {
+      await runStep('pack-current', 'stage whitelist snapshot (no gitignored dist) and npm pack --json --offline --ignore-scripts --pack-destination <tmp>/pack', async () => {
         if (!npmCli) return { ok: false, exitCode: 1, error: 'npm-cli.js not found next to node executable' };
+        await stagePackageSources(root, currentStaging);
         const args = ['pack', '--json', '--pack-destination', packDir, ...npmArgsCommon()];
-        const res = runProcess('npm pack --json --offline --ignore-scripts', process.execPath, [npmCli, ...args], { cwd: root });
+        const res = runProcess('npm pack --json --offline --ignore-scripts (staged whitelist snapshot)', process.execPath, [npmCli, ...args], { cwd: currentStaging });
         if (res.exitCode !== 0) {
           return { command: res.command, exitCode: res.exitCode ?? 1, ok: false, error: res.error || 'npm pack failed', stderrTail: res.stderr };
         }
@@ -627,43 +659,35 @@ export async function runSdkInstallSample(options = {}) {
         };
       });
 
-      await runStep('tarball-contents', 'validate tarball contains required sdk/contract/mcp runtime files', async () => {
+      await runStep('tarball-contents', 'validate tarball exact file set equals required sdk/contract/mcp runtime closure', async () => {
         if (!tarball.name) return { ok: false, exitCode: 1, error: 'tarball metadata missing' };
         const validation = validateTarballEntries(tarball.files);
         tarball.missing = validation.missing;
+        tarball.unexpected = validation.unexpected;
         if (!validation.ok) {
+          const parts = [];
+          if (validation.missing.length > 0) parts.push(`missing required files: ${validation.missing.join(', ')}`);
+          if (validation.unexpected.length > 0) parts.push(`unexpected extra files: ${validation.unexpected.join(', ')}`);
           return {
             ok: false,
             exitCode: 1,
-            error: `tarball missing required files: ${validation.missing.join(', ')}`,
-            detail: { fileCount: tarball.files.length, missing: validation.missing },
+            error: `tarball file set mismatch: ${parts.join('; ')}`,
+            detail: { fileCount: tarball.files.length, missing: validation.missing, unexpected: validation.unexpected },
           };
         }
-        return { ok: true, exitCode: 0, detail: { fileCount: tarball.files.length, missing: [] } };
+        return { ok: true, exitCode: 0, detail: { fileCount: tarball.files.length, missing: [], unexpected: [] } };
       });
 
-      await runStep('pack-baseline-v1', 'npm pack --offline (simulated v1.0.0 baseline tarball)', async () => {
+      await runStep('pack-baseline-v1', 'stage baseline whitelist snapshot and npm pack --offline (simulated v1.0.0 baseline tarball)', async () => {
         if (!npmCli) return { ok: false, exitCode: 1, error: 'npm-cli.js not found next to node executable' };
-        await mkdir(baselineStaging, { recursive: true });
-        for (const rel of PACKAGE_FILES) {
-          const destination = path.join(baselineStaging, rel);
-          await mkdir(path.dirname(destination), { recursive: true });
-          await copyFile(path.join(baselineRoot, rel), destination);
-        }
         const basePkg = JSON.parse(await readFile(path.join(baselineRoot, 'package.json'), 'utf8'));
         if (!SEMVER_PATTERN.test(String(basePkg.version || ''))) throw new Error(`baseline package version invalid: ${basePkg.version}`);
         const simulatedVersion = `${basePkg.version}-sim-v1`;
         baselineVersion = simulatedVersion;
-        const simulatedPkg = { ...basePkg, version: simulatedVersion, files: [...PACKAGE_FILES] };
-        await writeFile(path.join(baselineStaging, 'package.json'), `${JSON.stringify(simulatedPkg, null, 2)}\n`, 'utf8');
-        const compatPath = path.join(baselineStaging, 'sdk', 'compat', 'compat.mjs');
-        const compatSource = await readFile(compatPath, 'utf8');
-        const patched = compatSource.replace(
-          /export const SDK_CONTRACT_VERSION = '[^']+';/,
-          `export const SDK_CONTRACT_VERSION = '${REQUIRED_CONTRACT_VERSIONS.baseline}';`,
-        );
-        if (patched === compatSource) throw new Error('failed to pin baseline SDK_CONTRACT_VERSION');
-        await writeFile(compatPath, patched, 'utf8');
+        await stagePackageSources(baselineRoot, baselineStaging, {
+          version: simulatedVersion,
+          pinContractVersion: REQUIRED_CONTRACT_VERSIONS.baseline,
+        });
         const args = ['pack', '--json', '--pack-destination', packDir, ...npmArgsCommon()];
         const res = runProcess('npm pack --offline (simulated baseline v1.0.0)', process.execPath, [npmCli, ...args], { cwd: baselineStaging });
         if (res.exitCode !== 0) {
@@ -684,15 +708,19 @@ export async function runSdkInstallSample(options = {}) {
           bytes,
           files: entries,
           missing: validation.missing,
+          unexpected: validation.unexpected,
           version: simulatedVersion,
         });
         if (!validation.ok) {
+          const parts = [];
+          if (validation.missing.length > 0) parts.push(`missing required files: ${validation.missing.join(', ')}`);
+          if (validation.unexpected.length > 0) parts.push(`unexpected extra files: ${validation.unexpected.join(', ')}`);
           return {
             command: res.command,
             exitCode: 1,
             ok: false,
-            error: `baseline tarball missing required files: ${validation.missing.join(', ')}`,
-            detail: { fileCount: entries.length, missing: validation.missing },
+            error: `baseline tarball file set mismatch: ${parts.join('; ')}`,
+            detail: { fileCount: entries.length, missing: validation.missing, unexpected: validation.unexpected },
           };
         }
         return {
@@ -1017,6 +1045,7 @@ export async function runSdkInstallSample(options = {}) {
       bytes: tarball.bytes,
       files: tarball.files,
       missing: tarball.missing,
+      unexpected: tarball.unexpected,
     },
     baselineTarball: {
       name: baselineTarball.name,
@@ -1024,6 +1053,7 @@ export async function runSdkInstallSample(options = {}) {
       bytes: baselineTarball.bytes,
       files: baselineTarball.files,
       missing: baselineTarball.missing,
+      unexpected: baselineTarball.unexpected,
       simulated: true,
       version: baselineTarball.version,
       contractVersion: baselineTarball.contractVersion,
