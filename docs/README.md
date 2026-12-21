@@ -29,6 +29,7 @@
 | KR3.1 26 项验收逐项追踪台账与离线披露 | [26 项验收追踪基线](okr/acceptance-trace-baseline.md) | 固定快照 `docs/okr/acceptance-trace-snapshot.json`、状态输入 `docs/okr/acceptance-trace-state.json`、工具 `scripts/okr-acceptance-trace-baseline.mjs`、回归 `tests/okr-acceptance-trace-baseline.test.mjs` |
 | KR3.4 本地 verify 逐次记录、断点续跑与 P50/P95 聚合工具 | [本地 verify 记录/聚合工具基线](okr/local-verify-baseline.md) | 记录器 `scripts/okr-local-verify-ledger.mjs`、回归 `tests/okr-local-verify-ledger.test.mjs` |
 | KR3.2 新入口账本、权限与脱敏轨迹/一次性审批离线基线 | [新入口账本/权限/轨迹基线](okr/ledger-new-entry-baseline.md) | 基线工具 `scripts/okr-ledger-new-entry-baseline.mjs`、回归 `tests/okr-ledger-new-entry-baseline.test.mjs` |
+| KR2.3 新入口运行时资源与租约无泄漏离线验证（L3） | [运行时资源与租约无泄漏基线](okr/runtime-leak-baseline.md) | 基线工具 `scripts/okr-runtime-leak-baseline.mjs`、回归 `tests/okr-runtime-leak-baseline.test.mjs` |
 
 ## 各类事实的维护位置
 
