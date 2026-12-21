@@ -729,7 +729,7 @@ test('Group 6: interactive-map preserves #feedback ID & redacts passwords; annot
   };
   shadowBtn.ownerDocument = topDoc;
   topBtn.ownerDocument = topDoc;
-  const placed = vm.runInNewContext(`(${renderAnnotationsInPage.toString()})(payload)`, {
+  const { placed } = vm.runInNewContext(`(${renderAnnotationsInPage.toString()})(payload)`, {
     payload: {
       containerId: ANNOTATE_CONTAINER_ID,
       styles: SEVERITY_STYLES,

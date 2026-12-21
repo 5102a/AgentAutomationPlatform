@@ -1,6 +1,6 @@
 # Chrome 扩展面板设计系统 QA 证据（AAP-OKR-DS-QA-01）
 
-关联目标：GOAL-OKR-01 / KR1.4、KR3.3。设计系统契约见 [design-system-aap.md](../design-system-aap.md)。
+关联目标：GOAL-OKR-01 / KR1.4、KR3.3。设计系统契约见 [design-system-aap.md](../design-system-aap.md)。KR3.3 的 54 张全量视觉矩阵（3 面板 × 3 宽度 × 2 主题 × 3 轮，固定提交 `41f9df17a5`）见 [design-system-visual-matrix.md](design-system-visual-matrix.md)；本文记录 `9660e52` 修复前后的 12 状态 QA。
 
 ## 1. QA 方法与隔离措施
 
@@ -12,8 +12,8 @@
 
 ## 2. 证据路径（仓库外临时目录）
 
-- 修复前报告与 24 张 2x 截图：`C:/Users/lc5102a/AppData/Roaming/orca/acp-temp/antigravity/run-jrfmMh/aap-ds-qa-050d8754/qa-report.json`
-- 修复后复验报告与 26 张 2x 截图：`C:/Users/lc5102a/AppData/Roaming/orca/acp-temp/antigravity/run-jrfmMh/aap-ds-qa-81f110c0/qa-report.json`
+- 修复前报告与 24 张 2x 截图：`<临时 QA 目录>/aap-ds-qa-050d8754/qa-report.json`
+- 修复后复验报告与 26 张 2x 截图：`<临时 QA 目录>/aap-ds-qa-81f110c0/qa-report.json`
   - 真实扩展加载截图：`real-ext-dark.png`、`real-ext-light.png`
   - 下拉浮层复验：`dark-02-dropdown.png`、`light-02-dropdown.png`
 

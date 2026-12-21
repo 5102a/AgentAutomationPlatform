@@ -352,6 +352,9 @@ export function registerDirectBrowserTools({
         const incompatibleReuseOpts = [];
         if (Array.isArray(mockRoutes) && mockRoutes.length > 0) incompatibleReuseOpts.push('mockRoutes');
         if (clearOriginStorage) incompatibleReuseOpts.push('clearOriginStorage');
+        if (lanePreset !== undefined) incompatibleReuseOpts.push('lanePreset');
+        if (laneHeaders !== undefined) incompatibleReuseOpts.push('laneHeaders');
+        if (laneUrlPrefixes !== undefined) incompatibleReuseOpts.push('laneUrlPrefixes');
         if (incompatibleReuseOpts.length > 0) {
           throw Object.assign(
             new Error(`SESSION_REUSE_OPTION_CONFLICT: Cannot apply ${incompatibleReuseOpts.join(', ')} when reusing an existing sessionId. Omit sessionId and pass startUrl to open a fresh shielded session.`),
@@ -427,6 +430,12 @@ export function registerDirectBrowserTools({
           laneUrlPrefixes,
           provider,
         });
+        if (lane.provider && provider && lane.provider !== provider) {
+          throw Object.assign(
+            new Error(`LANE_PROVIDER_CONFLICT: The requested provider "${provider}" differs from the lane preset provider "${lane.provider}". Use the lane preset provider or omit provider when attaching to a tab.`),
+            { code: 'LANE_PROVIDER_CONFLICT' },
+          );
+        }
         const normalizedMockRoutes = mockRoutes !== undefined ? normalizeMockRoutes(mockRoutes) : undefined;
         const resolved = await resolveAttachTabTarget({
           attachTab: normalizedAttachTab,
@@ -437,6 +446,12 @@ export function registerDirectBrowserTools({
           probeProvider: candidate => cachedProviderProbe(candidate),
           signal,
         });
+        if (lane.provider && resolved.selected?.name && lane.provider !== resolved.selected.name) {
+          throw Object.assign(
+            new Error(`LANE_PROVIDER_CONFLICT: The resolved tab provider "${resolved.selected.name}" differs from the lane preset provider "${lane.provider}". Use a lane preset belonging to the same Chrome profile as the target tab.`),
+            { code: 'LANE_PROVIDER_CONFLICT' },
+          );
+        }
         selected = resolved.selected;
         selectedProviderName = selected.name;
         effectiveUrl = resolved.liveUrl;
@@ -506,6 +521,12 @@ export function registerDirectBrowserTools({
           laneUrlPrefixes,
           provider,
         });
+        if (lane.provider && provider && lane.provider !== provider) {
+          throw Object.assign(
+            new Error(`LANE_PROVIDER_CONFLICT: The requested provider "${provider}" differs from the lane preset provider "${lane.provider}". Use the lane preset provider or omit provider.`),
+            { code: 'LANE_PROVIDER_CONFLICT' },
+          );
+        }
         const normalizedMockRoutes = mockRoutes !== undefined ? normalizeMockRoutes(mockRoutes) : undefined;
         const choice = await selectReachableSession(
           targetUrl, 'existing', provider || lane.provider, latestConfig.browserProviders ?? [],
@@ -1956,6 +1977,7 @@ export function registerDirectBrowserTools({
         let snap = null;
         let snapshotMs = 0;
         let placed = [];
+        let missingAnnotations = [];
         let overlayMs = 0;
         let captureMs = 0;
         let writeMs = 0;
@@ -1969,6 +1991,7 @@ export function registerDirectBrowserTools({
           finalUrl = session.page.url();
           assertAllowedPage(finalUrl);
           placed = [];
+          missingAnnotations = [];
           overlayMs = 0;
           captureMs = 0;
           writeMs = 0;
@@ -2037,7 +2060,7 @@ export function registerDirectBrowserTools({
           if (annotations.length > 0) {
             const tOverlay = performance.now();
             assertAllowedPage(session.page.url());
-            placed = await session.page.evaluate(renderAnnotationsInPage, {
+            const rendered = await session.page.evaluate(renderAnnotationsInPage, {
               containerId: ANNOTATE_CONTAINER_ID,
               items: annotations.map(item => ({
                 ...(item.selector ? { selector: item.selector } : {}),
@@ -2049,7 +2072,17 @@ export function registerDirectBrowserTools({
               fullPage: Boolean(fullPage || precomputedClipBox),
               spotlight,
             });
+            placed = Array.isArray(rendered) ? rendered : (rendered?.placed || []);
+            missingAnnotations = Array.isArray(rendered?.missing) ? rendered.missing : [];
             overlayMs = Math.round(performance.now() - tOverlay);
+          }
+
+          if (annotations.length > 0 && placed.length === 0) {
+            await session.page.evaluate(clearAnnotationsInPage, ANNOTATE_CONTAINER_ID).catch(() => {});
+            const missingSummary = missingAnnotations.length
+              ? ` Missing targets: ${missingAnnotations.map(item => `#${item.index}${item.label ? ` ${item.label}` : ''} (${item.reason})`).join(', ')}.`
+              : '';
+            throw new Error(`No annotation targets were visible in the viewport.${missingSummary}`);
           }
 
           let shouldRetrySpaNav = false;
@@ -2193,6 +2226,7 @@ export function registerDirectBrowserTools({
           url: finalUrl,
           provider: selected.name,
           tabCleanup,
+          ...(missingAnnotations.length ? { annotationsMissing: missingAnnotations } : {}),
           ...(screenshotPath && {
             screenshot: {
               path: screenshotPath,
@@ -2201,6 +2235,7 @@ export function registerDirectBrowserTools({
               ...(clipSelector ? { clipSelector } : {}),
               ...(clip ? { clip } : {}),
               annotations: placed,
+              ...(missingAnnotations.length ? { annotationsMissing: missingAnnotations } : {}),
             },
           }),
           ...(auditReport && !auditReport.error ? { audit: auditReport } : {}),

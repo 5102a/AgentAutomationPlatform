@@ -1065,15 +1065,23 @@ export function createStagehandPairedBrowser(config, signal) {
 
     const t0 = performance.now();
     const tOverlay = performance.now();
-    const placed = await page.evaluate(renderAnnotationsInPage, {
+    const rendered = await page.evaluate(renderAnnotationsInPage, {
       containerId: ANNOTATE_CONTAINER_ID,
       items: resolved,
       styles: SEVERITY_STYLES,
       fullPage,
       spotlight,
     });
+    const placed = Array.isArray(rendered) ? rendered : (rendered?.placed || []);
+    const missing = Array.isArray(rendered?.missing) ? rendered.missing : [];
     const overlayMs = Math.round(performance.now() - tOverlay);
-    if (!placed.length) throw new Error('No annotation targets were visible in the viewport.');
+    if (!placed.length) {
+      await page.evaluate(clearAnnotationsInPage, ANNOTATE_CONTAINER_ID).catch(() => {});
+      const missingSummary = missing.length
+        ? ` Missing targets: ${missing.map(item => `#${item.index}${item.label ? ` ${item.label}` : ''} (${item.reason})`).join(', ')}.`
+        : '';
+      throw new Error(`No annotation targets were visible in the viewport.${missingSummary}`);
+    }
 
     let captureMs = 0;
     let writeMs = 0;
@@ -1081,7 +1089,7 @@ export function createStagehandPairedBrowser(config, signal) {
     try {
       if (!capture) {
         toolTimings.push({ tool: 'annotate', count: placed.length, totalMs: Math.round(performance.now() - t0), overlayMs });
-        return text(JSON.stringify({ annotated: placed }));
+        return text(JSON.stringify({ annotated: placed, ...(missing.length ? { missing } : {}) }));
       }
       const saved = await savePng(page, fullPage ? 'annotated-fullpage' : 'annotated', placed, fullPage ? { fullPage: true } : {});
       captureMs = saved.captureMs;
@@ -1090,6 +1098,7 @@ export function createStagehandPairedBrowser(config, signal) {
       const preview = saved.image.length <= maxPreviewBytes;
       const receipt = text(JSON.stringify({
         annotated: placed, screenshotPath: saved.filePath, url: page.url(),
+        ...(missing.length ? { missing } : {}),
         ...(fullPage ? { fullPage: true } : {}),
         ...(spotlight ? { spotlight: true } : {}),
         ...(!preview && { previewUnavailable: true }),
@@ -2130,6 +2139,7 @@ export function createStagehandPairedBrowser(config, signal) {
       await control?.close();
       if (activeSession?.page) {
         await activeSession.page.evaluate(clearGuideInPage, GUIDE_CONTAINER_ID).catch(() => {});
+        await activeSession.page.evaluate(clearAnnotationsInPage, ANNOTATE_CONTAINER_ID).catch(() => {});
       }
       await recording.finalize().catch(() => {});
       const session = (await connection?.catch(() => undefined)) ?? config.reusedSession;

@@ -13,7 +13,7 @@
 复现命令（Windows PowerShell）：
 
 ```powershell
-node scripts/okr-panel-perf-baseline.mjs --out C:/Users/lc5102a/.orca/bots/aap/okr-evidence/panel-perf-9660e52.json
+node scripts/okr-panel-perf-baseline.mjs --out "$env:USERPROFILE\.orca\bots\aap\okr-evidence\panel-perf-9660e52.json"
 ```
 
 可选参数：`--samples <n>`（最小 20，默认 20）、`--timeout-ms <ms>`（默认 5000，最小 100）、`--browser <chrome或edge路径>`、`--out <json路径>`、`--help`。脚本把完整 JSON 打印到 stdout，并在提供 `--out` 时同时写入文件。
@@ -41,9 +41,9 @@ node scripts/okr-panel-perf-baseline.mjs --out C:/Users/lc5102a/.orca/bots/aap/o
 - 退出码：`0` 表示全部场景通过；`1` 表示任一失败、超时、样本不足、缺失场景、错误、崩溃、意外外网请求、浏览器未退出、强制终止、残留进程、服务或 profile 清理失败、输出写入失败；`2` 表示命令行参数错误。
 - 报告包含 `commit`（SHA、分支、提交标题）、Node/V8 版本、Chrome 版本与可执行文件路径、设备信息、实际命令、退出码和清理回执（PID、是否强制终止、profile 删除状态）。
 
-完整证据 JSON 保存到仓库外：
+完整证据 JSON 保存到仓库外默认证据目录（由 `os.homedir()` 自动推断）：
 
-`C:/Users/lc5102a/.orca/bots/aap/okr-evidence/panel-perf-9660e52.json`
+`~/.orca/bots/aap/okr-evidence/panel-perf-9660e52.json`
 
 ## 局限
 

@@ -73,7 +73,7 @@ export async function list() {
     registry.push({
       name: 'aap',
       version: resolvedVer,
-      description: 'AAP 统一精简外骨骼入口（11 核心工具 / <6KB Schema，按需直通 Browser/Desktop/配方/安全护栏）',
+      description: 'AAP 统一精简外骨骼入口（10 核心工具 / <5KB Schema，按需直通 Browser/Desktop/配方/安全护栏）',
       entry: hubEntry,
       realEntry: await realpath(hubEntry),
       location: root,
