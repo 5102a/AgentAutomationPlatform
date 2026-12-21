@@ -68,7 +68,7 @@ node scripts/okr-profile-isolation-e2e.mjs --json --out <仓库外路径>/profil
 | 指标 | 实测值 |
 | --- | --- |
 | cases / invariants | 4 / 4 通过，20 / 20 通过 |
-| requestsObserved | 42 |
+| requestsObserved | 40–42（favicon 可选请求会造成小幅波动；headerAssertions 恒为 52） |
 | headerAssertionsTotal / Passed / Failed | 52 / 52 / 0 |
 | crossLineLeaks / headerCrossLeaks / cookieCrossLeaks | 0 / 0 / 0 |
 | postDisconnectSuccesses | required 3，observed 3，failed 0 |
