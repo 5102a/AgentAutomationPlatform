@@ -5,6 +5,40 @@ All notable changes to **Agent Automation Platform (AAP)** will be documented in
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.123] - 2026-12-18
+
+### Fixed
+- Action overlays use a compact rounded cursor.
+
+## [0.1.122] - 2026-12-18
+
+### Added
+- Web review, human handoff and mobile web benchmarks, including annotations with in-place verification.
+- Pointer feedback aligned with input state, and reconciliation for anonymous browser exits.
+
+## [0.1.121] - 2026-12-16
+
+### Changed
+- Applied trace-driven optimizations across the Hub, browser, desktop and ledger paths, including Hub zero-LLM fast paths, bounded batch fail-fast and step timeouts, main-world recovery, supervisor idle spindown, replayable step extraction and desktop window rebinding.
+
+## [0.1.120] - 2026-12-16
+
+### Added
+- Configurable thinking effort.
+- Pulse execution, adaptive routing, voice input and HiDPI/UIA fixes.
+
+### Fixed
+- `AAP_MODEL` route priority.
+- Reconcile uncertain operations and verify task outcomes across retries.
+
+### Changed
+- Harness guard against 65-task benchmark overfitting.
+
+## [0.1.119] - 2026-12-16
+
+### Changed
+- Unified header profile import and export with automatic format detection.
+
 ## [0.1.117] - 2026-12-16
 
 ### Changed

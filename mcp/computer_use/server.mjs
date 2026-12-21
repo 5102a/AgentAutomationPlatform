@@ -1472,9 +1472,11 @@ server.registerTool('desktop_task', {
     trace.markIndexed?.();
     return errResult(code, message, { traceId: trace.id, effect: 'not_dispatched' });
   }
-  if (normalizedInput.abortedByVoice) {
+  if (normalizedInput.aborted) {
     const elapsedMs = Math.round(performance.now() - taskStartedAt);
-    await trace.record('task_failed', { code: 'TASK_CANCELLED', stopReason: 'user_cancelled', effect: 'not_dispatched', message: 'Desktop task cancelled by voice command.', elapsedMs }).catch(() => {});
+    const abortSource = normalizedInput.abortSource === 'voice' ? 'voice' : 'text';
+    const abortMessage = `Desktop task cancelled by ${abortSource} command.`;
+    await trace.record('task_failed', { code: 'TASK_CANCELLED', stopReason: 'user_cancelled', effect: 'not_dispatched', message: abortMessage, elapsedMs }).catch(() => {});
     await appendDesktopTraceIndex(config.traceRoot, {
       traceId: trace.id,
       ...traceCtx,
@@ -1485,12 +1487,12 @@ server.registerTool('desktop_task', {
       elapsedMs,
       ...(operationId ? { operationId } : {}),
       ...(targetApp ? { targetApp } : {}),
-      goal: String(normalizedInput.transcript || '[voice abort]').slice(0, 120),
+      goal: String(normalizedInput.transcript || `[${abortSource} abort]`).slice(0, 120),
       errorCode: 'TASK_CANCELLED',
-      errorSummary: 'Desktop task cancelled by voice command.',
+      errorSummary: abortMessage,
     }).catch(() => {});
     trace.markIndexed?.();
-    return errResult('TASK_CANCELLED', 'Desktop task cancelled by voice command.', { traceId: trace.id, effect: 'not_dispatched' });
+    return errResult('TASK_CANCELLED', abortMessage, { traceId: trace.id, effect: 'not_dispatched' });
   }
   resolvedGoal = normalizedInput.resolvedGoal;
 

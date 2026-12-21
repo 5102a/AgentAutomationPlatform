@@ -19,8 +19,13 @@
 | AAP 远端双独立 SDK 实例并行合成补充（KR1.8 / REMOTE-04，仍为离线合成） | [远端串流适配器样例与基线](okr/remote-adapter-baseline.md) | 双实例样例 `examples/remote-adapter/dual-instance.mjs`、回归 `tests/okr-remote-dual-instance.test.mjs` |
 | 按作业类型加载仓库级 Skill | [MCP 开发与实机回归](../.agents/skills/mcp-and-benchmark/SKILL.md) | [发版与回滚](../.agents/skills/release-and-rollback/SKILL.md) |
 | 插件面板交互性能基线 | [面板交互性能基线](okr/panel-perf-baseline.md) | [设计系统 QA 证据](okr/design-system-qa.md) |
+| 面板布局（桌面/窄屏/移动模拟）与 Mock/CDP 错误矩阵 | [面板布局与 Mock 错误矩阵证据](okr/web-layout-mock-evidence.md) | 走查工具 `scripts/okr-panel-layout-baseline.mjs`、回归 `mcp/browser_task/stagehand-extension/panel-layout.test.mjs` |
+| 设计系统 54 张视觉证据矩阵（KR3.3） | [设计系统视觉证据矩阵](okr/design-system-visual-matrix.md) | 矩阵工具 `scripts/okr-design-system-visual-matrix.mjs`、纯函数回归 `tests/okr-design-system-visual-matrix.test.mjs` |
 | 60 分钟 Hub 空闲性能基线的运行模式、冻结口径与闸门 | [Hub 空闲性能基线](okr/hub-perf-baseline.md) | 监督器 `scripts/okr-perf-supervisor.py`、冻结闸门 `scripts/okr-perf-freeze-gate.mjs`、回归 `tests/okr-perf-baseline.test.ts` |
+| KR1.1 / WEB-01 浏览器 66 题核心集冻结与离线判分/回执 | [66 题清单冻结](okr/browser-66-manifest.md)、[离线判分与回执校验](okr/browser-66-receipt.md) | 清单 `docs/okr/browser-66-manifest.json`、工具 `scripts/okr-browser-66-receipt.mjs`、回归 `tests/okr-browser-66-receipt.test.mjs` |
 | 双 Chrome Profile 并发隔离与 Header 泳道真实 headless E2E | [双 Profile 隔离 E2E 基线](okr/profile-isolation-e2e.md) | 基线脚本 `scripts/okr-profile-isolation-e2e.mjs`、纯函数回归 `tests/okr-profile-isolation-e2e.test.mjs` |
+| 桌面与公共入口延迟离线基线的口径、样本与诚实边界 | [入口延迟基线](okr/entry-latency-baseline.md) | 基线工具 `scripts/okr-entry-latency-baseline.mjs`、纯函数与端到端回归 `tests/okr-entry-latency-baseline.test.mjs` |
+| KR3.1 26 项验收逐项追踪台账与离线披露 | [26 项验收追踪基线](okr/acceptance-trace-baseline.md) | 固定快照 `docs/okr/acceptance-trace-snapshot.json`、状态输入 `docs/okr/acceptance-trace-state.json`、工具 `scripts/okr-acceptance-trace-baseline.mjs`、回归 `tests/okr-acceptance-trace-baseline.test.mjs` |
 
 ## 各类事实的维护位置
 

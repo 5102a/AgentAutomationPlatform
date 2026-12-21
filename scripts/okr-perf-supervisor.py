@@ -56,7 +56,7 @@ from datetime import datetime
 from pathlib import Path
 
 GIB = 1024 ** 3
-DEFAULT_EVIDENCE = Path(r"C:\Users\lc5102a\.orca\bots\aap\okr-evidence")
+DEFAULT_EVIDENCE = Path.home() / ".orca" / "bots" / "aap" / "okr-evidence"
 DEFAULT_REPO = Path(__file__).resolve().parent.parent
 DEFAULT_NODE = r"C:\Program Files\nodejs\node.exe"
 

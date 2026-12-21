@@ -108,12 +108,14 @@ export async function resolveRoutePlan(opts, { goalText, voiceObj, env = process
     voice: voiceObj,
     env,
   });
-  if (normalized.abortedByVoice) {
+  if (normalized.aborted) {
     return {
       inputSource: normalized.inputSource,
-      abortedByVoice: true,
+      aborted: true,
+      abortSource: normalized.abortSource,
       resolvedGoal: '',
       utterance: normalized.utterance,
+      controlIntent: normalized.controlIntent,
     };
   }
   const utterance = normalized.utterance;
@@ -150,7 +152,8 @@ export async function resolveRoutePlan(opts, { goalText, voiceObj, env = process
 
   return {
     inputSource: normalized.inputSource,
-    abortedByVoice: false,
+    aborted: false,
+    abortSource: null,
     resolvedGoal: normalized.resolvedGoal,
     sttLatencyMs: normalized.sttLatencyMs ?? 0,
     domain: chosenDomain,
@@ -312,11 +315,12 @@ async function runCli() {
   };
 
   const executePlan = async plan => {
-    if (plan.abortedByVoice) {
+    if (plan.aborted) {
       if (runningTask && activeAbort) {
-        activeAbort.abort(new Error('Cancelled by voice command'));
-        hubClient?.cancelRequest(activeRequestId, 'Cancelled by voice command');
-        console.log('[已中断] 已发送语音停止信号。');
+        const abortMessage = plan.abortSource === 'voice' ? 'Cancelled by voice command' : 'Cancelled by text command';
+        activeAbort.abort(new Error(abortMessage));
+        hubClient?.cancelRequest(activeRequestId, abortMessage);
+        console.log(plan.abortSource === 'voice' ? '[已中断] 已发送语音停止信号。' : '[已中断] 已发送文字停止信号。');
       } else {
         console.log('[跳过] 当前无正在执行的任务。');
       }

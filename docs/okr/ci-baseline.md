@@ -69,7 +69,7 @@ JSON 顶层包含：
 ```powershell
 node scripts/okr-ci-baseline.mjs --help
 node --test tests/okr-ci-baseline.test.mjs
-node scripts/okr-ci-baseline.mjs --no-proxy --output C:/Users/lc5102a/.orca/bots/aap/okr-evidence/ci-baseline.json
+node scripts/okr-ci-baseline.mjs --no-proxy --output "$env:USERPROFILE\.orca\bots\aap\okr-evidence\ci-baseline.json"
 ```
 
 离线测试固定 fixture 验证 nearest-rank 百分位、失败/取消计入分母、skipped 单列、分页与 Link 解析、YAML 静态定义解析、重跑/flaky 候选推断、错误信息脱敏，以及完整 JSON 的关键字段与 unknown 指标。
