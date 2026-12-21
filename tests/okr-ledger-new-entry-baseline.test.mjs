@@ -185,6 +185,10 @@ test('validateReport fails closed on malformed, missing and tampered samples', a
     ['wrong schema', applyMutation(r => { r.schemaVersion = 'other/v1'; })],
     ['missing generatedAt', applyMutation(r => { delete r.generatedAt; })],
     ['invalid generatedAt', applyMutation(r => { r.generatedAt = 'not-a-timestamp'; })],
+    ['generatedAt calendar invalid Feb 30', applyMutation(r => { r.generatedAt = '2026-02-30T00:00:00Z'; })],
+    ['generatedAt non-leap Feb 29', applyMutation(r => { r.generatedAt = '2026-02-29T00:00:00Z'; })],
+    ['generatedAt invalid month', applyMutation(r => { r.generatedAt = '2026-13-01T00:00:00Z'; })],
+    ['generatedAt invalid hour', applyMutation(r => { r.generatedAt = '2026-12-21T24:00:00Z'; })],
     ['missing scenario', applyMutation(r => { delete r.scenarios.wrongTarget; })],
     ['unknown extra scenario', applyMutation(r => { r.scenarios.extra = { id: 'extra' }; })],
     ['wrongTarget bypass', applyMutation(r => {
@@ -249,6 +253,12 @@ test('validateReport fails closed on malformed, missing and tampered samples', a
     assert.equal(res.ok, false, `mutation "${name}" unexpectedly passed validation`);
     assert.ok(res.errors.length > 0, `mutation "${name}" produced no validation errors`);
   }
+  const leapTimestamp = clone(base);
+  leapTimestamp.generatedAt = '2024-02-29T23:59:59.999Z';
+  assert.equal(mod.isStrictUtcTimestamp(leapTimestamp.generatedAt), true);
+  assert.equal(mod.validateReport(leapTimestamp).ok, true, 'valid leap-day UTC timestamp must pass');
+  assert.equal(mod.isStrictUtcTimestamp('2026-02-30T00:00:00Z'), false);
+  assert.equal(mod.isStrictUtcTimestamp('2026-02-29T00:00:00Z'), false);
   assert.throws(
     () => mod.assertReportFailClosed({}),
     err => err instanceof Error && err.exitCode === 1 && Array.isArray(err.errors) && err.errors.length > 0,

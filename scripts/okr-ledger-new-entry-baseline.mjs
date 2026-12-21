@@ -1099,15 +1099,30 @@ function scenarioErrors(id, scenario) {
   return errors;
 }
 
+/** 严格日历校验 ISO-8601 UTC 时间戳（拒绝 2026-02-30 等会被 Date.parse 进位的非法日期）。 */
+export function isStrictUtcTimestamp(value) {
+  if (typeof value !== 'string') return false;
+  const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,3}))?Z$/.exec(value);
+  if (!match) return false;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = Number(match[6]);
+  if (month < 1 || month > 12 || hour > 23 || minute > 59 || second > 59) return false;
+  const leap = (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
+  const daysInMonth = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1];
+  return day >= 1 && day <= daysInMonth;
+}
+
 export function validateReport(report) {
   const errors = [];
   if (!report || typeof report !== 'object' || Array.isArray(report)) {
     return { ok: false, errors: ['report must be a plain object'] };
   }
   if (report.schemaVersion !== REPORT_SCHEMA) errors.push(`schemaVersion must be ${REPORT_SCHEMA}`);
-  if (typeof report.generatedAt !== 'string'
-    || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/.test(report.generatedAt)
-    || !Number.isFinite(Date.parse(report.generatedAt))) {
+  if (!isStrictUtcTimestamp(report.generatedAt)) {
     errors.push('generatedAt must be an ISO-8601 UTC timestamp');
   }
   if (report.kind !== 'offline-synthetic') errors.push('kind must be offline-synthetic');
@@ -1548,6 +1563,10 @@ export function runSelfTest() {
   runCase('summary bypass mismatch', false, applyMutation(report => { report.summary.counterexampleBypasses = 1; }));
   runCase('generatedAt missing', false, applyMutation(report => { delete report.generatedAt; }));
   runCase('generatedAt invalid', false, applyMutation(report => { report.generatedAt = 'not-a-timestamp'; }));
+  runCase('generatedAt calendar invalid Feb 30', false, applyMutation(report => { report.generatedAt = '2026-02-30T00:00:00Z'; }));
+  runCase('generatedAt non-leap Feb 29', false, applyMutation(report => { report.generatedAt = '2026-02-29T00:00:00Z'; }));
+  runCase('generatedAt invalid month', false, applyMutation(report => { report.generatedAt = '2026-13-01T00:00:00Z'; }));
+  runCase('generatedAt invalid hour', false, applyMutation(report => { report.generatedAt = '2026-12-21T24:00:00Z'; }));
   runCase('declared static fields missing', false, applyMutation(report => { report.disclosure.declaredStaticFields = []; }));
   runCase('observed roots missing', false, applyMutation(report => { report.isolation.observedRoots = ['real-data-dir']; }));
   runCase('real data dir changed', false, applyMutation(report => {
