@@ -1,0 +1,675 @@
+import assert from 'node:assert/strict';
+import { once } from 'node:events';
+import { createServer } from 'node:http';
+import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { registerHooks } from 'node:module';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { test } from 'node:test';
+import { createDesktopHelperFacade, runDesktopAgentTask } from '../agent-loop.mjs';
+import * as helperClientModule from '../helper-client.mjs';
+import * as setupWindowsModule from '../setup-windows.mjs';
+import * as safetyGuard from '../safety-guard.mjs';
+import { buildDesktopSystemPrompt } from '../tools-schema.mjs';
+import { createDesktopTrace } from '../trace.mjs';
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const HELPER_WIN_DIR = path.resolve(HERE, '..', 'helper-win');
+const BACKGROUND_SAFE_ACTIONS = new Set(['wait', 'ax_press', 'ax_set_value', 'ax_expand', 'ax_collapse', 'ax_toggle', 'ax_select']);
+
+function collectToolResultTexts(requests) {
+  const texts = new Set();
+  for (const body of requests) {
+    for (const message of body.messages || []) {
+      if (!Array.isArray(message.content)) continue;
+      for (const block of message.content) {
+        if (block?.type !== 'tool_result') continue;
+        for (const sub of block.content || []) {
+          if (sub?.type === 'text') texts.add(sub.text);
+        }
+      }
+    }
+  }
+  return [...texts];
+}
+
+async function startMockGateway(t, script) {
+  const requests = [];
+  const server = createServer((req, res) => {
+    if (req.method === 'HEAD') {
+      res.writeHead(200);
+      res.end();
+      return;
+    }
+    const chunks = [];
+    req.on('data', chunk => chunks.push(chunk));
+    req.on('end', () => {
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+      requests.push(body);
+      const turn = requests.length - 1;
+      const step = script[turn] || { name: 'finish', input: { completed: false, answer: 'test finished' } };
+      const content = step.content || [{ type: 'tool_use', id: `tu_${turn + 1}`, name: step.name, input: step.input }];
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({
+        id: `m_${turn + 1}`,
+        type: 'message',
+        role: 'assistant',
+        content,
+        stop_reason: 'tool_use',
+        usage: { input_tokens: 10, output_tokens: 10 },
+      }));
+    });
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  return {
+    port: server.address().port,
+    requests,
+    toolTexts: () => collectToolResultTexts(requests),
+  };
+}
+
+function createFakeHelper(dir, { unsupportedActions = [] } = {}) {
+  const calls = [];
+  const elements = [
+    { id: 'e1', role: 'button', title: 'Save', automationId: 'saveBtn', value: '', enabled: true, sensitive: false, center: { x: 400, y: 325 }, normX: 500, normY: 450, bounds: { x: 350, y: 300, width: 100, height: 50 } },
+    { id: 'e2', role: 'text_field', title: 'Value', automationId: 'valueField', value: '', enabled: true, sensitive: false, center: { x: 400, y: 400 }, normX: 500, normY: 600, bounds: { x: 300, y: 375, width: 200, height: 50 } },
+    { id: 'e3', role: 'check_box', title: 'Auto', automationId: 'autoToggle', value: '', toggleState: 'off', enabled: true, sensitive: false, center: { x: 350, y: 475 }, normX: 450, normY: 750, bounds: { x: 325, y: 450, width: 50, height: 50 } },
+    { id: 'e4', role: 'static_text', title: 'Label', automationId: 'labelText', value: '', enabled: true, sensitive: false, center: { x: 400, y: 525 }, normX: 500, normY: 850, bounds: { x: 350, y: 500, width: 100, height: 50 } },
+  ];
+  const windows = [
+    { windowId: 10, pid: 100, appName: 'Terminal', title: 'zsh', displayId: 1, bounds: { x: 0, y: 0, width: 800, height: 600 }, sensitive: false },
+    { windowId: 20, pid: 200, appName: 'Notes', title: 'Memo', displayId: 1, bounds: { x: 100, y: 100, width: 600, height: 500 }, sensitive: false },
+  ];
+  const state = { focusedWindowId: 10, cursor: { x: 111, y: 222 } };
+
+  const snapshot = () => {
+    const focused = windows.find(w => w.windowId === state.focusedWindowId);
+    return {
+      platform: 'win32',
+      displays: [{ id: 1, isMain: true, bounds: { x: 0, y: 0, width: 1280, height: 800 } }],
+      focusedApp: focused?.appName,
+      focusedWindowId: state.focusedWindowId,
+      focusedPid: focused?.pid,
+      cursor: { ...state.cursor },
+      windows: windows.map(w => ({ ...w, focused: w.windowId === state.focusedWindowId })),
+    };
+  };
+
+  const helper = {
+    calls,
+    state,
+    onEvent: () => () => {},
+    async call(method, params = {}) {
+      calls.push({ method, params: { ...params } });
+      if (method === 'health') {
+        return { capabilities: { backgroundAx: true, overlayAnnotations: false, safetyMonitor: true } };
+      }
+      if (method === 'task_begin') return { taskId: params.taskId, active: true, revoked: false };
+      if (method === 'task_end' || method === 'task_revoke') return {};
+      if (method === 'list_windows') return snapshot();
+      if (method === 'overlay_show') return { shown: true };
+      if (method === 'overlay_update' || method === 'overlay_hide') return {};
+      if (method === 'accessibility_tree') {
+        const win = windows.find(w => w.windowId === params.windowId) || windows.find(w => w.windowId === state.focusedWindowId);
+        return {
+          windowId: win?.windowId,
+          pid: win?.pid,
+          windowTitle: win?.title,
+          windowBounds: win?.bounds,
+          generation: 7,
+          elements: elements.map(el => ({ ...el })),
+        };
+      }
+      if (method === 'capture') {
+        const win = windows.find(w => w.windowId === params.windowId);
+        return {
+          mode: win ? 'window' : 'full',
+          imageWidth: win?.bounds?.width || 1280,
+          imageHeight: win?.bounds?.height || 800,
+          logicalBounds: win?.bounds || { x: 0, y: 0, width: 1280, height: 800 },
+          base64: 'AA==',
+          mimeType: 'image/jpeg',
+          path: path.join(dir, `capture-${calls.length}.jpg`),
+        };
+      }
+      if (method === 'perform_action') {
+        const action = params.action;
+        if (unsupportedActions.includes(action)) {
+          const err = new Error(`UIA pattern unsupported in synthetic helper: ${action}`);
+          err.code = 'A11Y_ACTION_UNSUPPORTED';
+          throw err;
+        }
+        if (action === 'focus_app') {
+          const target = params.windowId !== undefined
+            ? windows.find(w => w.windowId === params.windowId)
+            : windows.find(w => String(w.appName).toLowerCase() === String(params.appName || '').toLowerCase());
+          if (target) state.focusedWindowId = target.windowId;
+        } else if (action === 'focus_pid') {
+          const target = windows.find(w => w.pid === params.pid);
+          if (target) state.focusedWindowId = target.windowId;
+        } else if (action === 'move') {
+          state.cursor = { x: params.x, y: params.y };
+        } else if (['click', 'double_click', 'right_click', 'scroll'].includes(action) && typeof params.x === 'number' && typeof params.y === 'number') {
+          state.cursor = { x: params.x, y: params.y };
+        } else if (action === 'ax_set_value') {
+          const el = elements.find(item => item.id === params.elementId);
+          if (el) el.value = String(params.text ?? '');
+        } else if (action === 'ax_toggle') {
+          const el = elements.find(item => item.id === params.elementId);
+          if (el) el.toggleState = el.toggleState === 'on' ? 'off' : 'on';
+        }
+        return { ok: true, cursor: { ...state.cursor }, note: `synthetic:${action}` };
+      }
+      return {};
+    },
+  };
+  return helper;
+}
+
+async function runScenario(t, { script, unsupportedActions = [], taskOptions = {} }) {
+  const dir = await mkdtemp(path.join(tmpdir(), 'aap-cu-bg-zero-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const gateway = await startMockGateway(t, script);
+  const helper = createFakeHelper(dir, { unsupportedActions });
+  const trace = await createDesktopTrace(dir, { tool: 'desktop_task' });
+  let result = null;
+  let thrown = null;
+  try {
+    result = await runDesktopAgentTask({
+      helper,
+      config: { gatewayUrl: `http://127.0.0.1:${gateway.port}`, model: 'test-model', screenshotRoot: dir, stateDir: dir },
+      authToken: 'test',
+      trace,
+      goal: 'Background isolation synthetic probe',
+      targetApp: 'Notes',
+      background: true,
+      showIndicator: false,
+      maxSteps: 8,
+      timeoutMs: 15_000,
+      ...taskOptions,
+    });
+  } catch (err) {
+    thrown = err;
+  }
+  const performActions = helper.calls.filter(call => call.method === 'perform_action').map(call => call.params);
+  return { dir, gateway, helper, result, thrown, performActions };
+}
+
+test('background policy explicitly declares allowed Accessibility actions and rejects every foreground-only action fail-closed', () => {
+  assert.equal(typeof safetyGuard.evaluateBackgroundAction, 'function', 'safety-guard must export evaluateBackgroundAction');
+  assert.ok(Array.isArray(safetyGuard.BACKGROUND_AX_ACTION_NAMES), 'safety-guard must export BACKGROUND_AX_ACTION_NAMES');
+  assert.ok(safetyGuard.BACKGROUND_FOREGROUND_ONLY_ACTIONS, 'safety-guard must export BACKGROUND_FOREGROUND_ONLY_ACTIONS');
+
+  const allowed = [
+    ['wait', {}],
+    ['click', { elementId: 'e1' }],
+    ['click', { elementId: 'e1', axAction: 'toggle', targetState: 'on' }],
+    ['type_text', { elementId: 'e2', text: 'abc' }],
+    ...['ax_press', 'ax_set_value', 'ax_expand', 'ax_collapse', 'ax_toggle', 'ax_select'].map(action => [action, { elementId: action === 'ax_set_value' ? 'e2' : 'e3', text: 'abc' }]),
+  ];
+  for (const [action, input] of allowed) {
+    const verdict = safetyGuard.evaluateBackgroundAction(action, input);
+    assert.equal(verdict.ok, true, `${action} ${JSON.stringify(input)} should be background-safe`);
+  }
+
+  const denied = [
+    ['click', { x: 500, y: 500 }],
+    ['click', { elementId: 't1' }],
+    ['click', { elementId: 'e1', clickType: 'double_click' }],
+    ['click', { elementId: 'e1', button: 'right' }],
+    ['double_click', { elementId: 'e1' }],
+    ['right_click', { elementId: 'e1' }],
+    ['type_text', { text: 'abc' }],
+    ['type_text', { elementId: 't1', text: 'abc' }],
+    ['type_text', { elementId: 'e2', text: 'abc', submit: true }],
+    ['focus_app', { appName: 'Notes' }],
+    ['open_app', { appName: 'Calculator' }],
+    ['clipboard_read', {}],
+    ['clipboard_write', { text: 'secret' }],
+    ['hotkey', { keys: ['ctrl', 's'] }],
+    ['scroll', { deltaY: 240 }],
+    ['drag', { x: 1, y: 1, endX: 2, endY: 2 }],
+    ['drag_path', { points: [{ x: 1, y: 1 }, { x: 2, y: 2 }] }],
+    ['key_hold', { key: 'w' }],
+    ['mouse_move_relative', { dx: 10, dy: 0 }],
+    ['window_manage', { action: 'restore' }],
+    ['show_desktop', {}],
+    ['ax_press', {}],
+  ];
+  for (const [action, input] of denied) {
+    const verdict = safetyGuard.evaluateBackgroundAction(action, input);
+    assert.equal(verdict.ok, false, `${action} ${JSON.stringify(input)} must be rejected in background mode`);
+    assert.equal(verdict.code, 'BACKGROUND_FOREGROUND_REQUIRED');
+    assert.equal(verdict.foregroundOnly, true);
+    assert.match(verdict.message, /BACKGROUND_FOREGROUND_REQUIRED/);
+    assert.match(verdict.message, /No action was dispatched/);
+    assert.ok(verdict.reason);
+  }
+  assert.equal(safetyGuard.BACKGROUND_FOREGROUND_ONLY_ACTIONS.clipboard_write.category, 'shared_clipboard');
+  assert.equal(safetyGuard.BACKGROUND_FOREGROUND_ONLY_ACTIONS.focus_app.category, 'foreground_focus');
+  assert.equal(safetyGuard.BACKGROUND_FOREGROUND_ONLY_ACTIONS.hotkey.category, 'physical_input');
+});
+
+test('background helper RPC boundary predicate blocks non-allowlisted perform_action and accepts strict AX/wait calls', () => {
+  assert.equal(typeof safetyGuard.evaluateBackgroundHelperCall, 'function', 'safety-guard must export evaluateBackgroundHelperCall');
+  for (const params of [
+    { action: 'focus_app', appName: 'Notes' },
+    { action: 'click', x: 10, y: 20 },
+    { action: 'clipboard_read' },
+    { action: 'hotkey', keys: ['ctrl', 's'] },
+    { action: 'ax_press' },
+    {},
+  ]) {
+    const verdict = safetyGuard.evaluateBackgroundHelperCall('perform_action', params);
+    assert.equal(verdict.ok, false, `perform_action ${JSON.stringify(params)} must be blocked at helper boundary`);
+    assert.equal(verdict.code, 'BACKGROUND_FOREGROUND_REQUIRED');
+  }
+  for (const params of [
+    { action: 'ax_press', elementId: 'e1' },
+    { action: 'ax_set_value', elementId: 'e2', text: 'abc' },
+    { action: 'ax_expand', elementId: 'e3' },
+    { action: 'wait', durationMs: 1 },
+    { action: 'wait_for_visual' },
+  ]) {
+    const verdict = safetyGuard.evaluateBackgroundHelperCall('perform_action', params);
+    assert.equal(verdict.ok, true, `perform_action ${JSON.stringify(params)} must pass helper boundary`);
+  }
+  assert.equal(safetyGuard.evaluateBackgroundHelperCall('list_windows', {}).ok, true);
+  assert.equal(safetyGuard.evaluateBackgroundHelperCall('accessibility_tree', { windowId: 1 }).ok, true);
+  assert.equal(safetyGuard.evaluateBackgroundHelperCall('capture', {}).ok, true);
+});
+
+test('background helper facade rejects foreground perform_action before calling fake helper or marking dispatch', async () => {
+  assert.equal(typeof createDesktopHelperFacade, 'function', 'agent-loop must export createDesktopHelperFacade');
+  const calls = [];
+  const fakeClient = {
+    onEvent: () => () => {},
+    async call(method, params) {
+      calls.push({ method, params: { ...params } });
+      return { ok: true };
+    },
+  };
+  let mutations = 0;
+  const helper = createDesktopHelperFacade(fakeClient, {
+    background: true,
+    onBeforeFirstMutation: () => { mutations += 1; },
+  });
+
+  for (const params of [
+    { action: 'focus_app', appName: 'Notes' },
+    { action: 'click', x: 100, y: 200 },
+    { action: 'clipboard_read' },
+    { action: 'ax_press' },
+  ]) {
+    await assert.rejects(
+      helper.call('perform_action', params),
+      err => err.code === 'BACKGROUND_FOREGROUND_REQUIRED'
+        && err.effect === 'not_dispatched'
+        && /helper boundary blocked a non-background action/.test(err.message),
+      `helper boundary must reject ${JSON.stringify(params)}`,
+    );
+  }
+  assert.equal(calls.length, 0, 'rejected perform_action calls must never reach the helper client');
+  assert.equal(mutations, 0, 'rejected perform_action calls must not mark the operation dispatched');
+  assert.equal(helper.dispatchStarted, false);
+
+  await helper.call('list_windows', {});
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].method, 'list_windows');
+  assert.equal(mutations, 0);
+  assert.equal(helper.dispatchStarted, false);
+
+  await helper.call('perform_action', { action: 'ax_press', elementId: 'e1' });
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].method, 'perform_action');
+  assert.equal(calls[1].params.action, 'ax_press');
+  assert.equal(mutations, 1);
+  assert.equal(helper.dispatchStarted, true);
+});
+
+test('background mode system prompt explicitly declares foreground-only restrictions', () => {
+  for (const prompt of [
+    buildDesktopSystemPrompt({ background: true, platform: 'win32' }),
+    buildDesktopSystemPrompt({ background: true, platform: 'win32', compact: true, toolset: 'core' }),
+  ]) {
+    assert.match(prompt, /BACKGROUND_FOREGROUND_REQUIRED/);
+    assert.match(prompt, /background Accessibility actions/i);
+  }
+});
+
+test('background mode suppresses the floating status indicator even when showIndicator is true', async t => {
+  const scenario = await runScenario(t, {
+    taskOptions: { showIndicator: true },
+    script: [{ name: 'finish', input: { completed: true, answer: 'indicator suppressed' } }],
+  });
+  assert.equal(scenario.thrown, null);
+  assert.equal(scenario.result.completed, true);
+  assert.equal(scenario.helper.calls.some(call => call.method === 'overlay_show'), false, 'background mode must never show the status overlay');
+  assert.equal(scenario.helper.calls.some(call => call.method === 'overlay_update'), false, 'background mode must never update the status overlay');
+});
+
+test('background mode rejects foreground-only guideMode and recordVideo options before observing or dispatching', async t => {
+  for (const taskOptions of [{ guideMode: 'narrate' }, { guideMode: 'copilot' }, { recordVideo: { mode: 'manual' } }]) {
+    const scenario = await runScenario(t, {
+      taskOptions,
+      script: [{ name: 'finish', input: { completed: false, answer: 'should not run model' } }],
+    });
+    assert.ok(scenario.thrown, `${JSON.stringify(taskOptions)} must be rejected in background mode`);
+    assert.equal(scenario.thrown.code, 'BACKGROUND_FOREGROUND_REQUIRED', JSON.stringify(taskOptions));
+    assert.equal(scenario.performActions.length, 0, `${JSON.stringify(taskOptions)} must not dispatch actions`);
+    assert.equal(scenario.helper.calls.some(call => call.method === 'guide_show' || call.method === 'overlay_show'), false);
+  }
+});
+
+test('background task allows only background UIA actions and never focuses, clicks physically, uses clipboard, or shows console overlay', async t => {
+  const scenario = await runScenario(t, {
+    script: [
+      { name: 'click', input: { elementId: 'e1' } },
+      { name: 'type_text', input: { elementId: 'e2', text: 'abc' } },
+      { name: 'act_batch', input: { actions: [{ type: 'ax_toggle', elementId: 'e3', targetState: 'on' }] } },
+      { name: 'finish', input: { completed: true, answer: 'background ax actions completed' } },
+    ],
+  });
+  assert.equal(scenario.thrown, null);
+  assert.equal(scenario.result.completed, true);
+  assert.deepEqual(scenario.performActions.map(p => p.action), ['ax_press', 'ax_set_value', 'ax_toggle']);
+  assert.ok(scenario.performActions.every(p => BACKGROUND_SAFE_ACTIONS.has(p.action)));
+  assert.equal(scenario.helper.state.focusedWindowId, 10, 'background task must leave Terminal foreground');
+  assert.deepEqual(scenario.helper.state.cursor, { x: 111, y: 222 }, 'background task must not move user cursor');
+  const taskBegin = scenario.helper.calls.find(call => call.method === 'task_begin');
+  assert.equal(taskBegin.params.safetyMonitor, false);
+  assert.equal(scenario.helper.calls.some(call => call.method === 'overlay_show'), false);
+  assert.equal(scenario.gateway.toolTexts().some(text => text.includes('BACKGROUND_FOREGROUND_REQUIRED')), false);
+});
+
+test('background raw coordinate click fails closed without focusing or injecting mouse input', async t => {
+  const scenario = await runScenario(t, {
+    script: [
+      { name: 'click', input: { x: 500, y: 500 } },
+      { name: 'finish', input: { completed: false, answer: 'blocked' } },
+    ],
+  });
+  assert.equal(scenario.thrown, null);
+  assert.equal(scenario.performActions.filter(p => p.action !== 'wait').length, 0, `no foreground/physical action may be dispatched: ${JSON.stringify(scenario.performActions)}`);
+  assert.equal(scenario.helper.state.focusedWindowId, 10);
+  assert.deepEqual(scenario.helper.state.cursor, { x: 111, y: 222 });
+  assert.ok(scenario.gateway.toolTexts().some(text => text.includes('BACKGROUND_FOREGROUND_REQUIRED')));
+});
+
+test('background click on a non-pressable static text element fails closed instead of physical fallback', async t => {
+  const scenario = await runScenario(t, {
+    script: [
+      { name: 'click', input: { elementId: 'e4' } },
+      { name: 'finish', input: { completed: false, answer: 'blocked' } },
+    ],
+  });
+  assert.equal(scenario.thrown, null);
+  assert.equal(scenario.performActions.filter(p => p.action !== 'wait').length, 0, `static text click must not fall back physically: ${JSON.stringify(scenario.performActions)}`);
+  assert.equal(scenario.helper.state.focusedWindowId, 10);
+  assert.ok(scenario.gateway.toolTexts().some(text => text.includes('BACKGROUND_FOREGROUND_REQUIRED')));
+});
+
+test('background raw text entry and submit text entry fail closed without physical keyboard injection', async t => {
+  const scenario = await runScenario(t, {
+    script: [
+      { name: 'type_text', input: { text: 'hello' } },
+      { name: 'type_text', input: { elementId: 'e2', text: 'hello', submit: true } },
+      { name: 'finish', input: { completed: false, answer: 'blocked' } },
+    ],
+  });
+  assert.equal(scenario.thrown, null);
+  assert.equal(scenario.performActions.filter(p => p.action !== 'wait').length, 0, `text entry must not fall back to physical keyboard: ${JSON.stringify(scenario.performActions)}`);
+  assert.equal(scenario.helper.state.focusedWindowId, 10);
+  assert.deepEqual(scenario.helper.state.cursor, { x: 111, y: 222 });
+  assert.ok(scenario.gateway.toolTexts().some(text => text.includes('BACKGROUND_FOREGROUND_REQUIRED')));
+});
+
+test('background clipboard tool rejects both read and write without touching the shared clipboard', async t => {
+  const scenario = await runScenario(t, {
+    script: [
+      { name: 'clipboard', input: { action: 'write', text: 'do-not-touch' } },
+      { name: 'clipboard', input: { action: 'read' } },
+      { name: 'finish', input: { completed: false, answer: 'blocked' } },
+    ],
+  });
+  assert.equal(scenario.thrown, null);
+  assert.equal(scenario.performActions.filter(p => p.action !== 'wait').length, 0, `clipboard actions must not be dispatched: ${JSON.stringify(scenario.performActions)}`);
+  const texts = scenario.gateway.toolTexts();
+  assert.ok(texts.some(text => text.includes('BACKGROUND_FOREGROUND_REQUIRED') && text.includes('clipboard')));
+});
+
+test('background focus_app tool and act_batch focus_app fail closed without switching foreground', async t => {
+  const scenario = await runScenario(t, {
+    script: [
+      { name: 'focus_app', input: { appName: 'Notes' } },
+      { name: 'act_batch', input: { actions: [{ type: 'focus_app', appName: 'Notes' }] } },
+      { name: 'finish', input: { completed: false, answer: 'blocked' } },
+    ],
+  });
+  assert.equal(scenario.thrown, null);
+  assert.equal(scenario.performActions.filter(p => p.action !== 'wait').length, 0, `focus_app must not be dispatched: ${JSON.stringify(scenario.performActions)}`);
+  assert.equal(scenario.helper.state.focusedWindowId, 10);
+  assert.ok(scenario.gateway.toolTexts().some(text => text.includes('BACKGROUND_FOREGROUND_REQUIRED')));
+});
+
+test('background mode fails closed on ALL foreground-only tool families (hotkey/scroll/drag/key_hold/mouse_move_relative/show_desktop/window_manage)', async t => {
+  const scenario = await runScenario(t, {
+    script: [
+      { name: 'hotkey', input: { keys: ['ctrl', 's'] } },
+      { name: 'scroll', input: { deltaY: 240 } },
+      { name: 'drag', input: { x: 10, y: 10, endX: 20, endY: 20 } },
+      { name: 'drag_path', input: { points: [{ x: 10, y: 10 }, { x: 20, y: 20 }] } },
+      { name: 'key_hold', input: { key: 'w', durationMs: 100 } },
+      { name: 'mouse_move_relative', input: { dx: 10, dy: 10 } },
+      { name: 'show_desktop', input: {} },
+      { name: 'window_manage', input: { action: 'restore' } },
+      { name: 'finish', input: { completed: false, answer: 'blocked' } },
+    ],
+  });
+  assert.equal(scenario.thrown, null);
+  assert.equal(scenario.performActions.filter(p => p.action !== 'wait').length, 0, `foreground-only actions must not be dispatched: ${JSON.stringify(scenario.performActions)}`);
+  assert.equal(scenario.helper.state.focusedWindowId, 10);
+  assert.equal(scenario.helper.state.cursor.x, 111);
+  assert.equal(scenario.helper.state.cursor.y, 222);
+  assert.ok(scenario.gateway.toolTexts().some(text => text.includes('BACKGROUND_FOREGROUND_REQUIRED')));
+});
+
+test('background AX unsupported never silently falls back to physical clicks or keys', async t => {
+  const scenario = await runScenario(t, {
+    unsupportedActions: ['ax_press', 'ax_toggle'],
+    script: [
+      { name: 'click', input: { elementId: 'e1' } },
+      { name: 'act_batch', input: { actions: [{ type: 'ax_toggle', elementId: 'e3', targetState: 'on' }] } },
+      { name: 'finish', input: { completed: false, answer: 'blocked' } },
+    ],
+  });
+  assert.equal(scenario.thrown, null);
+  assert.deepEqual(scenario.performActions.map(p => p.action), ['ax_press', 'ax_toggle'], 'only the attempted UIA calls may reach the helper; no physical fallback');
+  assert.ok(scenario.performActions.every(p => BACKGROUND_SAFE_ACTIONS.has(p.action)));
+  assert.equal(scenario.helper.state.focusedWindowId, 10);
+  assert.deepEqual(scenario.helper.state.cursor, { x: 111, y: 222 });
+  assert.ok(scenario.gateway.toolTexts().some(text => text.includes('BACKGROUND_FOREGROUND_REQUIRED')));
+});
+
+test('background act_batch stops at first foreground-only action and never executes later safe actions', async t => {
+  const scenario = await runScenario(t, {
+    script: [
+      { name: 'act_batch', input: { actions: [
+        { type: 'ax_toggle', elementId: 'e3', targetState: 'on' },
+        { type: 'hotkey', keys: ['ctrl', 's'] },
+        { type: 'click', elementId: 'e1' },
+      ] } },
+      { name: 'finish', input: { completed: false, answer: 'blocked' } },
+    ],
+  });
+  assert.equal(scenario.thrown, null);
+  assert.deepEqual(scenario.performActions.map(p => p.action), ['ax_toggle']);
+  assert.ok(scenario.gateway.toolTexts().some(text => text.includes('BACKGROUND_FOREGROUND_REQUIRED')));
+});
+
+test('background targetApp without an existing visible window fails closed instead of auto-launching or focusing', async t => {
+  const scenario = await runScenario(t, {
+    taskOptions: { targetApp: 'Calculator' },
+    script: [{ name: 'finish', input: { completed: false, answer: 'should not run model' } }],
+  });
+  assert.ok(scenario.thrown, 'background task must reject before dispatching actions');
+  assert.equal(scenario.thrown.code, 'BACKGROUND_FOREGROUND_REQUIRED');
+  assert.match(scenario.thrown.message, /BACKGROUND_FOREGROUND_REQUIRED/);
+  assert.equal(scenario.performActions.length, 0, `no focus/open action may be dispatched: ${JSON.stringify(scenario.performActions)}`);
+  assert.equal(scenario.gateway.requests.length, 0, 'fail-closed target check must happen before VLM requests');
+  assert.equal(scenario.helper.state.focusedWindowId, 10);
+});
+
+test('server desktop_task rejects background guideMode and recordVideo before helper spawn or model dispatch', async t => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'aap-cu-server-bg-'));
+  const marker = path.join(dir, 'helper-spawned.marker');
+  const fakeHelper = path.join(dir, 'fake-helper.mjs');
+  const configPath = path.join(dir, 'local.json');
+  await writeFile(fakeHelper, "import { writeFileSync } from 'node:fs';\nwriteFileSync(process.env.AAP_BG_FAKE_HELPER_MARKER || '', 'spawned');\nprocess.exit(0);\n", 'utf8');
+  await writeFile(configPath, JSON.stringify({ gatewayUrl: 'http://127.0.0.1:1', model: 'test-model' }), 'utf8');
+
+  const prevConfig = process.env.AAP_COMPUTER_USE_CONFIG;
+  const prevHelper = process.env.AAP_COMPUTER_HELPER_BIN;
+  const prevMarker = process.env.AAP_BG_FAKE_HELPER_MARKER;
+  process.env.AAP_COMPUTER_USE_CONFIG = configPath;
+  process.env.AAP_COMPUTER_HELPER_BIN = fakeHelper;
+  process.env.AAP_BG_FAKE_HELPER_MARKER = marker;
+
+  const tools = new Map();
+  const registryKey = '__aapBgServerTestTools';
+  globalThis[registryKey] = tools;
+  const hooks = registerHooks({
+    resolve(specifier, context, nextResolve) {
+      if (specifier === '@modelcontextprotocol/sdk/server/mcp.js') return { url: 'aap-bg-test:mcp-server', shortCircuit: true };
+      if (specifier === '@modelcontextprotocol/sdk/server/stdio.js') return { url: 'aap-bg-test:mcp-stdio', shortCircuit: true };
+      if (specifier === 'zod') return { url: 'aap-bg-test:zod', shortCircuit: true };
+      return nextResolve(specifier, context);
+    },
+    load(url, context, nextLoad) {
+      if (url === 'aap-bg-test:mcp-server') {
+        return {
+          format: 'module',
+          shortCircuit: true,
+          source: `export class McpServer {
+  registerTool(name, schema, handler) { globalThis['${registryKey}'].set(name, { schema, handler }); }
+  async connect() {}
+}`,
+        };
+      }
+      if (url === 'aap-bg-test:mcp-stdio') {
+        return { format: 'module', shortCircuit: true, source: 'export class StdioServerTransport {}' };
+      }
+      if (url === 'aap-bg-test:zod') {
+        return {
+          format: 'module',
+          shortCircuit: true,
+          source: `const makeNode = () => new Proxy(function () {}, {
+  get(_target, prop) {
+    if (prop === 'then') return undefined;
+    if (prop === Symbol.toPrimitive) return () => '';
+    if (prop === 'toString') return () => '';
+    return makeNode();
+  },
+  apply() { return makeNode(); },
+});
+const z = new Proxy(function () {}, {
+  get(_target, prop) {
+    if (prop === 'then') return undefined;
+    return makeNode();
+  },
+  apply() { return makeNode(); },
+});
+export { z };`,
+        };
+      }
+      return nextLoad(url, context);
+    },
+  });
+
+  t.after(async () => {
+    hooks.deregister();
+    delete globalThis[registryKey];
+    if (prevConfig === undefined) delete process.env.AAP_COMPUTER_USE_CONFIG;
+    else process.env.AAP_COMPUTER_USE_CONFIG = prevConfig;
+    if (prevHelper === undefined) delete process.env.AAP_COMPUTER_HELPER_BIN;
+    else process.env.AAP_COMPUTER_HELPER_BIN = prevHelper;
+    if (prevMarker === undefined) delete process.env.AAP_BG_FAKE_HELPER_MARKER;
+    else process.env.AAP_BG_FAKE_HELPER_MARKER = prevMarker;
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const serverUrl = new URL('../server.mjs', import.meta.url);
+  serverUrl.searchParams.set('bg-server-test', '1');
+  await import(serverUrl.href);
+  const registered = tools.get('desktop_task');
+  assert.ok(registered?.handler, 'server must register desktop_task handler');
+
+  for (const input of [
+    { background: true, goal: 'test guide rejection', guideMode: 'narrate' },
+    { background: true, goal: 'test recording rejection', recordVideo: { mode: 'manual', enabled: true } },
+  ]) {
+    const result = await registered.handler(input, {});
+    assert.equal(result.isError, true, `${JSON.stringify(input)} must return an error result`);
+    const payload = result.structuredContent;
+    assert.equal(payload.error.code, 'BACKGROUND_FOREGROUND_REQUIRED');
+    assert.equal(payload.effect, 'not_dispatched');
+    assert.equal(payload.recovery.mode, 'agent');
+    assert.match(payload.error.message, /No action was dispatched\./);
+    if (input.guideMode) assert.match(payload.error.message, /guideMode="narrate"/);
+    if (input.recordVideo) assert.match(payload.error.message, /recordVideo/);
+  }
+  await assert.rejects(readFile(marker), { code: 'ENOENT' }, 'background rejection must not spawn the desktop helper');
+});
+
+test('helper spawn options and compiler options are windowsHide zero-console contracts', () => {
+  assert.equal(typeof helperClientModule.buildHelperSpawnOptions, 'function', 'helper-client must export buildHelperSpawnOptions');
+  const spawnOptions = helperClientModule.buildHelperSpawnOptions();
+  assert.deepEqual(spawnOptions.stdio, ['pipe', 'pipe', 'pipe']);
+  assert.equal(spawnOptions.windowsHide, true);
+  assert.equal(spawnOptions.shell, undefined);
+
+  assert.equal(typeof setupWindowsModule.buildWindowsHelperCompilerOptions, 'function', 'setup-windows must export buildWindowsHelperCompilerOptions');
+  const env = { SystemRoot: 'C:\\Windows', PATHEXT: '.COM;.EXE', ComSpec: 'C:\\Windows\\System32\\cmd.exe' };
+  const compileOptions = setupWindowsModule.buildWindowsHelperCompilerOptions(env, 'C:\\Windows');
+  assert.equal(compileOptions.windowsHide, true);
+  assert.equal(compileOptions.timeout, 60_000);
+  assert.equal(compileOptions.env.PATHEXT, '.COM;.EXE');
+  assert.equal(compileOptions.env.ComSpec, 'C:\\Windows\\System32\\cmd.exe');
+});
+
+test('Windows Helper background AX source has no foreground focus, physical input, clipboard, window activation, or app launch calls', async () => {
+  const inputCs = await readFile(path.join(HELPER_WIN_DIR, 'DesktopHelper.Input.cs'), 'utf8');
+  const forbidden = /\b(FocusWindow|SetForegroundWindow|BringWindowToTop|AttachThreadInput|SendInput|DispatchSendInput|MoveMouseAbsolute|SendMouse|SendKey|keybd_event|Clipboard|Process\.Start|ShowWindow|SetWindowPos|focus_app|focus_pid|open_app)\b/;
+
+  const axCaseStart = inputCs.indexOf('case "ax_press":');
+  const clipboardCaseStart = inputCs.indexOf('case "clipboard_read":');
+  assert.ok(axCaseStart > 0 && clipboardCaseStart > axCaseStart, 'must locate background AX action cases');
+  const axCaseRegion = inputCs.slice(axCaseStart, clipboardCaseStart);
+  for (const action of ['ax_press', 'ax_set_value', 'ax_expand', 'ax_collapse', 'ax_toggle', 'ax_select']) {
+    assert.ok(axCaseRegion.includes(`case "${action}"`), `missing background action ${action}`);
+  }
+  assert.equal(forbidden.test(axCaseRegion), false, `background AX dispatch must not call foreground/input/clipboard APIs: ${axCaseRegion.match(forbidden)?.[0]}`);
+
+  const axImplStart = inputCs.indexOf('private static string PerformAxPress');
+  const axImplEnd = inputCs.indexOf('private static IntPtr ResolveWindowHandleRequired');
+  assert.ok(axImplStart > 0 && axImplEnd > axImplStart, 'must locate UIA background pattern implementations');
+  const axImplRegion = inputCs.slice(axImplStart, axImplEnd);
+  assert.equal(forbidden.test(axImplRegion), false, `UIA pattern implementations must not call foreground/input/clipboard APIs: ${axImplRegion.match(forbidden)?.[0]}`);
+  assert.ok(axImplRegion.includes('PostMessage(hostHwnd'), 'Toggle fallback must stay a window-directed message instead of global SendInput');
+
+  const focusWindowStart = inputCs.indexOf('private static void FocusWindow');
+  const focusWindowEnd = inputCs.indexOf('// 6. SendInput Helpers');
+  assert.ok(focusWindowStart > 0 && focusWindowEnd > focusWindowStart, 'must locate isolated FocusWindow implementation');
+  const focusRegion = inputCs.slice(focusWindowStart, focusWindowEnd);
+  assert.match(focusRegion, /SetForegroundWindow/);
+  assert.match(focusRegion, /keybd_event/);
+
+  const files = (await readdir(HELPER_WIN_DIR)).filter(name => name.endsWith('.cs'));
+  for (const file of files) {
+    const source = await readFile(path.join(HELPER_WIN_DIR, file), 'utf8');
+    assert.equal(/\bAllocConsole\b/.test(source), false, `${file} must not allocate a visible console`);
+  }
+});

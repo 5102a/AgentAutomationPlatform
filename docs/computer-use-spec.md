@@ -8,7 +8,7 @@
 
 核心设计原则（对齐 Browser Use 演进路线）：
 1. **无头/零编译工具链原生后端**：Node.js MCP 协议层 + 常驻 NDJSON over stdio 原生 Helper（Windows 使用内置 `.NET Framework 4.x csc.exe` 编译 [DesktopHelper.cs](../mcp/computer_use/helper-win/DesktopHelper.cs)；macOS 使用 Rust Helper [protocol.rs](../mcp/computer_use/helper/src/protocol.rs)；Linux 沿用同一协议契约）。
-2. **后台优先、语义优先**：优先基于 UI Automation / Accessibility 语义树读取控件状态（`toggleState`、`isSelected`、`expandCollapseState`、`rangeValue`、`automationId`）并用 `ax_press` / `ax_set_value`（含 `RangeValuePattern`）静默驱动，必要时再回退物理键鼠。
+2. **后台优先、语义优先**：优先基于 UI Automation / Accessibility 语义树读取控件状态（`toggleState`、`isSelected`、`expandCollapseState`、`rangeValue`、`automationId`）并用 `ax_press` / `ax_set_value`（含 `RangeValuePattern`）静默驱动；需要物理键鼠的前台动作仅在显式前台模式执行，严格后台模式不回退而是 fail-closed。
 3. **平台感知**：自动识别 `win32` / `darwin` / `linux`，在系统提示词与快捷键示例上区分 `ctrl` 与 `cmd`。
 4. **验收产物齐备**：支持 `desktop_inspect` / `annotate` 编号 UI 缺陷标注 PNG、归一化 `region` ROI 局部裁剪，以及 `recordVideo` 窗口/区域动态录屏（整段恒定倍速 MP4/HTML 回放 + 同帧同步虚拟光标/点击光圈 + 可配置操作/按键 HUD）。
 5. **全链路统一 Trace 回捞**：`desktop_windows`、`desktop_inspect`、`desktop_act`、`desktop_batch`、`desktop_task`、`desktop_guide` 统一落盘明细 `.jsonl` 并通过 `mcp/shared/trace-index.mjs` 追加写入 `traces/index.jsonl`，支持 `desktop_trace` 按 `traceId` 读取或省略 `traceId` 按工具/失败筛选回捞。
@@ -45,6 +45,37 @@
 自报写入、仅凭标注确认的其他写入和中断后的未确认写入均为 `effect=unknown`，先核对目标，禁止盲重试。重复使用相同 operationId 会要求对账。未派发写入为 not_dispatched。只有已派发且目标或批次的前后观测证明状态变化时才标记 applied。例如将显示值设为 7，从 0 变到 7 可标记 applied，原本就是 7 时只确认最终状态，效果仍为 unknown。
 
 模型主动结束但未完成返回 MODEL_INCOMPLETE。提醒后仍未调用 finish 返回 NO_FINISH_TOOL_CALL。只有实际耗尽预算且无法结束时返回 MAX_STEPS_REACHED。连续两次相同请求明确失败后，第三次在派发前以 NO_PROGRESS 停止。无障碍摘要未变或短暂采样未见变化时，只升级观察，避免截断方向键、绘图等操作。对应 stopReason 使用小写。可在 Windows、macOS 及 Linux 上用合成 Helper 与本地模拟网关复验，真实目标校验依赖桌面原生 Helper 和无障碍权限。
+
+### 严格后台零干扰模式（`desktop_task background:true`）
+
+`desktop_task` 默认 `background: false`（前台/常规模式，必要时可聚焦目标窗口）。显式传 `background: true` 启用下列严格后台契约：
+
+- **允许的动作**：只读观察/等待/标注工具（`list_windows`、`observe`、`wait`、`wait_for`、`switch_display`、`annotate` 保存本地标注图；其中 `observe` 内部可按需调用只读 helper 方法 `accessibility_tree`/`capture`，二者不是 `desktop_task` 工具名），以及针对**已存在可见窗口**的后台无障碍语义动作：`click` / `type_text` 必须带 `e#` 形式的 Accessibility `elementId`（`click` 仅单击左键，走 UIA `ax_press`；`type_text` 不得 `submit: true`，走 UIA `ax_set_value`；`axAction` 支持 `expand`/`collapse`/`toggle`/`select`），`act_batch` 中的 `ax_expand` / `ax_collapse` / `ax_toggle` / `ax_select` 与等价 `click` / `type_text` 同样允许。
+- **前台专属动作显式拒绝（fail-closed）**：物理输入（裸坐标或 OCR `t#` 点击、双击/右键/中键、无 `e#` 或 `submit:true` 的 `type_text`、`hotkey`、`scroll`、`drag`、`drag_path`、`key_hold`、`mouse_move_relative`、`key_press`）、焦点/启动（`focus_app`、`focus_pid`、`open_app`）、共享剪贴板（`clipboard_read`、`clipboard_write`）、窗口管理（`window_manage`）、`show_desktop`，以及 `guideMode` 浮层与 `recordVideo` 录屏，均以稳定错误码 `BACKGROUND_FOREGROUND_REQUIRED` 拒绝；返回信息声明未派发动作（`No action was dispatched.`），`act_batch` 在首个被拒动作处停止且不执行其余步骤。`background:true` 下即使传入 `showIndicator:true` 也不会显示顶部状态浮窗，`targetApp` 没有现存可见窗口时也不会自动启动/聚焦应用。
+- **无静默物理回退**：后台 `ax_*` / `ax_press` / `ax_set_value` 遇到 `A11Y_ACTION_UNSUPPORTED` 或 `A11Y_ELEMENT_NOT_FOUND` 时不再回退物理鼠标/键盘，而是返回 `BACKGROUND_FOREGROUND_REQUIRED`。Node Helper 客户端边界另有防御性白名单，仅放行后台 `perform_action` 允许集合。
+- **与 `desktop_act` / `desktop_batch` 的边界**：当前入口的 AX 支持集不同：`desktop_act` 的 action enum 与 `desktop_batch` 的 step enum 仅接受 `ax_press` / `ax_set_value`（其余 `ax_expand`/`ax_collapse`/`ax_toggle`/`ax_select` 会被 Zod 拒绝）；`desktop_task` 的 `act_batch` 才支持 `ax_expand` / `ax_collapse` / `ax_toggle` / `ax_select` 及 `click` / `type_text`。`desktop_act`/`desktop_batch` 的这两个显式 AX 动作走后台 UIA 路径、绕过自动焦点守卫且不自动 `focus_app`；其余物理、剪贴板、窗口管理、`show_desktop` 等动作属于显式前台能力（带可见副作用），由调用方自行选择，不在 `desktop_task background:true` 的零干扰保证内。
+- **残余风险与真机边界**：后台 UIA 模式不是安全沙箱；目标应用自身的回调副作用（例如触发新窗口或修改自身内容）不由本契约约束。Windows `DesktopHelper.Input.cs` 的 `ax_*` 分支不调用前台聚焦、`SendInput`、剪贴板、窗口激活或应用启动 API；其中 `ax_toggle` 在 UIA TogglePattern 不可用时的兜底仅为向目标窗口 `hostHwnd` 发送 `PostMessage` 的 `VK_SPACE` 窗口消息（非全局物理 `SendInput`）。合成测试覆盖 Node 策略、后台动作路径与 Windows Helper 源码静态边界；真实桌面 Helper 与原生 UIA/截图可用性仍需在 Windows 交互式桌面做真机回归，不在离线合成测试内执行。
+
+### 控件与视觉操作、前台受限与人工接管（DESK-04 / DESK-05）
+
+以下契约由**纯函数策略、合成 Helper、本地模拟网关**离线验收，不触发任何真实桌面捕获、输入注入或浮层显示（HOST-SAFE-01）：
+
+- **语义控件优先（DESK-04）**：前台模式下的 `e#` 控件动作（`click`→`ax_press`、`type_text`→`ax_set_value`、显式 `ax_expand`/`ax_collapse`/`ax_toggle`/`ax_select`）走 UIA 语义路径，动作账本与 Trace 标注 `executionMode: "semantic_ax"`、`targeting: "a11y_id"`、`background: false`；严格后台模式仍为 `background_ax` 且 `background: true`。前台 AX 不支持时记录 `ax_fallback_physical` 后物理回退（使用最新观察到的控件中心，`targeting: "a11y_id"`）；严格后台 AX 失败保持 `BACKGROUND_FOREGROUND_REQUIRED` 且零回退。
+- **仅视觉定位（DESK-04）**：`groundingMode: "vision"` 不调用 `accessibility_tree` / `observe_fused`，观察事件显式记录 `a11ySkipReason: "grounding_mode_vision"` 与 `a11yCount: 0`；OCR `t#` 点击或文本输入标 `targeting: "ocr_id"`（物理 `type_text` 同样区分 OCR 与 A11y），裸坐标标 `raw_coord`。结果回执附带 `grounding: { mode, a11yEnabled, a11yElementsObserved, screenOnly }`；`screenOnly` 在仅视觉模式、或最近一次观察未获得任何 A11y 元素（含 `a11y` 模式空树）时为 `true`；仅视觉模式下 `verify` 在观察与派发前直接返回 `stopReason: "verification_unavailable"` 与 `effect: "not_dispatched"`。
+- **标注、引导与虚拟光标（DESK-04）**：`annotate` 只按最新 Accessibility 快照解析 `elementId` 的 bounds（刷新后目标消失则失败，不沿用旧 bounds），合成捕获校验 PNG 落盘、编号计数与回执文案，不产生真实 HUD 或浮层调用；`guide_step` 将最新观察 bounds 解析为引导标记，交还/结束时清理引导状态；虚拟光标与操作 HUD 仅通过录制帧 `capture` 的 `cursorOverlay` 参数写入捕获帧（`recording` 的 start/click/stop 帧携带归一化位置、光圈与 HUD 文案），编码后临时帧目录被清理，不创建真实覆盖窗口。
+- **前台受限策略（DESK-05）**：`background: true` 下混用前台动作与语义动作时，前台动作在派发前被拒绝；`action_error` 事件记录 `code: "BACKGROUND_FOREGROUND_REQUIRED"`、`foregroundOnly: true`、`effect: "not_dispatched"`，结果回执含 `foregroundRequired: true`。前台模式物理动作前可按需显式 `focus_app`；该聚焦调用不是被拒动作的静默回退。
+- **人工接管与交还状态机（DESK-05）**：`safety_revoked`（`humanTakeover: true`）或 `AAP_STRICT_HUMAN_TAKEOVER=1` 前台光标位移超过阈值（`HUMAN_INTERRUPT_THRESHOLD_PX`，默认 180px）时立即中止任务：不再请求下一轮模型，不派发后续动作；动作账本追加 `human_takeover` 阻塞项（`mode: "blocked"`、`targeting: "none"`、`effect: "not_dispatched"`），Trace 记录 `human_takeover` 与 `user_aborted`（光标接管与 helper `safety_revoked` 两条路径均记录），结果回执带 `humanTakeover: { state, epoch, reason, source, requiresReobservationToResume, resume }`，`blocked: "human_takeover"`。server 的 `desktop_task` 结果路径统一附带顶层 `recovery: { mode: "human", action }`，光标接管的 `error.recovery` 同步为同一指引；helper 接管结果同时保留 `humanTakeover.resume`，均提示不要重放旧计划、重新 `desktop_task` 并先观察。纯状态机 `createHumanTakeoverStateMachine`（位于 [mcp/computer_use/safety-guard.mjs](../mcp/computer_use/safety-guard.mjs)）固定转换为 `idle → automating → human_takeover → awaiting_reobservation → automating`：接管时 epoch 递增并封锁派发；交还（`handBack`）后必须重新观察；`authorizeDispatch` 必须显式传入非负整数 `planEpoch`（缺失或无效返回 `PLAN_EPOCH_REQUIRED`）；旧 epoch 计划返回 `STALE_PLAN`，接管期间观察被忽略；不会自动重启或重放被中断的动作。当前实现不跨 `desktop_task` 调用保存状态，恢复方式是新起任务并重新观察，不是自动续跑。
+- **离线证据命令**：
+  ```powershell
+  node --test mcp/computer_use/test/desk04-controls-and-vision.test.mjs
+  node --test mcp/computer_use/test/desk05-foreground-and-takeover.test.mjs
+  node --test mcp/computer_use/test/background-zero-interference.test.mjs mcp/computer_use/test/safety-guard-and-trace.test.mjs mcp/computer_use/test/desktop-observation.test.mjs
+  node scripts/check-node.mjs
+  node scripts/check-docs.mjs
+  node scripts/check-harness.mjs
+  ```
+  合成夹具见 [mcp/computer_use/test/desktop-controls-harness.mjs](../mcp/computer_use/test/desktop-controls-harness.mjs)。执行记录与聚合口径在 [mcp/computer_use/agent-loop.mjs](../mcp/computer_use/agent-loop.mjs) 与 [mcp/shared/trace-engine.mjs](../mcp/shared/trace-engine.mjs)。
+- **未验证缺口与残余风险**：上述 DESK-04/05 验收全部为合成离线验证，未在 Windows 真实交互式桌面验证真实 UIA 控件、前台物理输入、真实标注 PNG 绘制、真实 Helper 接管信号、像素级虚拟光标/HUD 与真实引导浮层；DESK-02/03 的 macOS 原生实现与真机验证、DESK-01 的 65 题真实 WinForms 基准仍为阻塞项。合成测试不覆盖 Helper 自身崩溃/重启竞态与跨进程真实输入抢占的细微时序。
 
 ### macOS 桌面权限
 
