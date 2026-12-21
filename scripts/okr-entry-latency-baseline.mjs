@@ -5,9 +5,10 @@
  * Measures synthetic, deterministic latency for:
  *  - desktop_task cold start and observe -> act -> verify segments against an
  *    in-process fake Computer Use helper and a loopback fake Anthropic gateway;
- *  - public entry cold/steady target calls (programmatic hub, in-process CLI
- *    recipe-show adapter, MCP JSON-RPC handleJsonRpc) against the same
- *    temporary state-kernel recipe.
+ *  - public entry cold/steady target calls: the real public SDK wrapper
+ *    (sdk/index.mjs) with the in-memory synthetic fixture driver
+ *    (sdk/synthetic-driver.mjs), an in-process CLI recipe-show adapter, and
+ *    MCP JSON-RPC handleJsonRpc against a temporary state-kernel recipe.
  *
  * HOST-SAFE-01: no real desktop, real helper binary, real browser, real model,
  * external network, or real CLI child process is used. All data is synthetic.
@@ -28,6 +29,7 @@ import { runDesktopAgentTask } from '../mcp/computer_use/agent-loop.mjs';
 import { createDesktopTrace } from '../mcp/computer_use/trace.mjs';
 import { createAapHub } from '../mcp/hub.mjs';
 import { openStateKernel } from '../mcp/shared/state-kernel.mjs';
+import { createAapSdk, createSyntheticFixtureDriver, SDK_CONTRACT_VERSION, SDK_VERSION } from '../sdk/index.mjs';
 
 const SCRIPT_PATH = fileURLToPath(import.meta.url);
 const REPO_ROOT = path.resolve(path.dirname(SCRIPT_PATH), '..');
@@ -35,6 +37,8 @@ const REPO_ROOT = path.resolve(path.dirname(SCRIPT_PATH), '..');
 export const DEFAULT_RUNS = 30;
 export const MIN_RUNS = 30;
 export const RECIPE_NAME = 'entry-latency-synthetic-recipe';
+export const SDK_APP = 'synthetic-entry-latency';
+export const SDK_TARGET_SELECTOR = '#synthetic-display';
 export const ENTRY_LANES = Object.freeze(['sdk', 'cli', 'mcp']);
 export const DESKTOP_FIELDS = Object.freeze(['coldStartMs', 'observeMs', 'actMs', 'verifyMs', 'modelMs', 'totalMs']);
 export const TASK_ID = 'AAP-OKR-ENTRY-LATENCY-01';
@@ -44,8 +48,8 @@ export const LIMITATIONS = Object.freeze([
   'No real desktop helper binary, real browser, real user session, external network request, or real model call is performed.',
   'desktop_task coldStartMs measures per-sample fresh trace/state/helper-session initialization through the start of the initial observation; it is not OS process or application cold start.',
   'CLI lane is an in-process adapter mirroring the recipe-show data path (openStateKernel + getRecipe + JSON emit); no real CLI child process is spawned and the TypeScript CLI command module is not executed.',
-  'SDK lane measures the shared programmatic hub.callTool entry because the separate SDK wrapper is not present on this base revision; real SDK wrapper latency is not measured.',
-  'Public entry lanes target a seeded synthetic state-kernel recipe record read by aap_recipe show / recipe show; they do not execute desktop or browser automation.',
+  'SDK lane measures the real public SDK wrapper (sdk/index.mjs createAapSdk) with the in-memory synthetic fixture driver (sdk/synthetic-driver.mjs): cold includes synthetic driver/target setup + createAapSdk + bindTarget + execute read_text, steady times execute read_text on a warmed SDK binding; no real browser/desktop driver is used.',
+  'CLI and MCP lanes target a seeded synthetic state-kernel recipe record read by aap_recipe show / recipe show; they do not execute desktop or browser automation.',
   'Latency values depend on host CPU, disk, antivirus, and current load; use them only for same-machine regression comparison, not cross-hardware comparisons.',
 ]);
 
@@ -386,6 +390,36 @@ function validateExclusions(document, failures) {
   }
 }
 
+function validateEnvironment(document, runs, failures) {
+  const env = document.environment;
+  if (!isPlainObject(env)) {
+    failures.push('environment must be an object');
+    return;
+  }
+  if (env.syntheticOnly !== true) failures.push('environment.syntheticOnly must be true');
+  if (env.externalNetworkRequests !== 0) failures.push('environment.externalNetworkRequests must be 0');
+  if (env.loopbackGatewayRequests !== runs) failures.push(`environment.loopbackGatewayRequests must equal ${runs}`);
+  if (env.loopbackGatewayClosed !== true) failures.push('environment.loopbackGatewayClosed must be true');
+  if (env.realDesktopHelperUsed !== false
+    || env.realModelUsed !== false
+    || env.realBrowserUsed !== false
+    || env.realCliProcessSpawned !== false) {
+    failures.push('environment real-* flags must be false');
+  }
+  if (env.sdkWrapperUsed !== true) failures.push('environment.sdkWrapperUsed must be true');
+  if (env.sdkIndexPresent !== true) failures.push('environment.sdkIndexPresent must be true');
+  if (env.sdkEntry !== 'sdk/index.mjs') failures.push('environment.sdkEntry must be sdk/index.mjs');
+  if (env.sdkDriver !== 'sdk/synthetic-driver.mjs') failures.push('environment.sdkDriver must be sdk/synthetic-driver.mjs');
+  if (env.sdkDriverName !== 'synthetic') failures.push('environment.sdkDriverName must be synthetic');
+  if (env.sdkDriverSynthetic !== true) failures.push('environment.sdkDriverSynthetic must be true');
+  if (typeof env.sdkVersion !== 'string' || env.sdkVersion.trim() === '') {
+    failures.push('environment.sdkVersion must be a non-empty string');
+  }
+  if (typeof env.sdkContractVersion !== 'string' || env.sdkContractVersion.trim() === '') {
+    failures.push('environment.sdkContractVersion must be a non-empty string');
+  }
+}
+
 function validateRequestsAndFallbacks(document, runs, failures) {
   const requests = document.requests;
   if (!isPlainObject(requests)) {
@@ -416,6 +450,13 @@ function validateRequestsAndFallbacks(document, runs, failures) {
         if (laneRequests.total !== runs * 2) failures.push(`requests.public_entries.${lane}.total must equal ${runs * 2}`);
         if (laneRequests.warmups !== 1) failures.push(`requests.public_entries.${lane}.warmups must equal 1`);
         if (laneRequests.downstreamCalls !== 0) failures.push(`requests.public_entries.${lane}.downstreamCalls must be 0`);
+        const expectedDriverCalls = lane === 'sdk' ? runs * 2 + 1 : 0;
+        if (laneRequests.driverActionCalls !== expectedDriverCalls) {
+          failures.push(`requests.public_entries.${lane}.driverActionCalls must equal ${expectedDriverCalls}`);
+        }
+        if (laneRequests.driverErrors !== 0) {
+          failures.push(`requests.public_entries.${lane}.driverErrors must be 0`);
+        }
       }
     }
     if (requests.totalTargetCalls !== runs + ENTRY_LANES.length * runs * 2) {
@@ -490,6 +531,7 @@ export function validateBaselineDocument(document) {
   const runs = Number.isInteger(document.runs) && document.runs >= MIN_RUNS ? document.runs : null;
   validateDefinitions(document, failures);
   validateExclusions(document, failures);
+  if (runs !== null) validateEnvironment(document, runs, failures);
 
   if (!isPlainObject(document.sampleCounts)) {
     failures.push('sampleCounts must be an object');
@@ -990,33 +1032,90 @@ function unexpectedDownstreamResponse(counter) {
   };
 }
 
+function createSdkEntry(env) {
+  const dataDir = env.AAP_DATA_DIR;
+  const driver = createSyntheticFixtureDriver({ app: SDK_APP });
+  const target = driver.addTarget({
+    domain: 'desktop',
+    app: SDK_APP,
+    title: 'SyntheticCalc',
+    position: { x: 100, y: 100, width: 320, height: 420 },
+    fields: { [SDK_TARGET_SELECTOR]: '7' },
+  });
+  const meta = {
+    sdkVersion: SDK_VERSION,
+    sdkContractVersion: SDK_CONTRACT_VERSION,
+    driverName: 'synthetic',
+    driverSynthetic: true,
+  };
+  let sdk = null;
+  let bindingId = null;
+  let operationSeq = 0;
+  let driverActionCalls = 0;
+  let driverErrors = 0;
+  const originalPerformAction = driver.performAction;
+  driver.performAction = async args => {
+    driverActionCalls += 1;
+    const result = await originalPerformAction(args);
+    if (!result || result.ok !== true) driverErrors += 1;
+    return result;
+  };
+  return {
+    implementation: 'real public SDK wrapper (sdk/index.mjs createAapSdk) + sdk/synthetic-driver.mjs in-memory synthetic desktop target; cold includes driver/target setup + createAapSdk + bindTarget + execute read_text, steady times execute read_text on a warmed binding',
+    async invoke() {
+      if (!sdk) {
+        sdk = createAapSdk({ driver, dataDir });
+        meta.sdkVersion = sdk.version;
+        meta.sdkContractVersion = sdk.contractVersion;
+        meta.driverName = sdk.driver?.name || 'synthetic';
+        meta.driverSynthetic = Boolean(sdk.driver?.synthetic);
+      }
+      if (!bindingId) {
+        const bound = await sdk.bindTarget({
+          domain: 'desktop',
+          app: SDK_APP,
+          targetId: target.targetId,
+          readScope: [SDK_TARGET_SELECTOR],
+          writeScope: [SDK_TARGET_SELECTOR],
+        });
+        if (!bound?.ok || typeof bound.bindingId !== 'string' || bound.bindingId === '') {
+          throw new Error(`sdk lane bindTarget failed: ${bound?.error?.code || 'UNKNOWN'}`);
+        }
+        bindingId = bound.bindingId;
+      }
+      operationSeq += 1;
+      const operationId = `sdk-entry-latency-${operationSeq}`;
+      const res = await sdk.execute(bindingId, {
+        operationId,
+        action: { type: 'read_text', selector: SDK_TARGET_SELECTOR },
+      });
+      if (!res?.ok || res.completed !== true || res.state !== 'completed' || res.effect !== 'not_dispatched') {
+        throw new Error(`sdk lane execute failed: ${res?.error?.code || 'UNKNOWN'}`);
+      }
+      if (res.operationId !== operationId) throw new Error('sdk lane operationId mismatch');
+      const result = res.result;
+      if (!result || result.selector !== SDK_TARGET_SELECTOR || result.value !== '7') {
+        throw new Error('sdk lane returned unexpected result payload');
+      }
+      const state = driver.getTargetState(target.targetId);
+      if (!state || state.exists !== true || state.writeCount !== 0) {
+        throw new Error('sdk lane read_text unexpectedly modified target state');
+      }
+      return res;
+    },
+    getDownstreamCalls: () => 0,
+    getDriverActionCalls: () => driverActionCalls,
+    getDriverErrors: () => driverErrors,
+    getSdkMeta: () => ({ ...meta }),
+    async close() {
+      if (sdk) await sdk.close();
+    },
+  };
+}
+
 function createEntry(lane, env) {
   const counter = { count: 0 };
-  if (lane === 'sdk') {
-    const kernel = openStateKernel({ env });
-    const hub = createAapHub({
-      kernel,
-      env,
-      callDownstream: async () => unexpectedDownstreamResponse(counter),
-    });
-    return {
-      implementation: 'in-process programmatic public entry (hub.callTool aap_recipe show); sdk/index.mjs is not present on this base revision',
-      async invoke() {
-        const res = await hub.callTool('aap_recipe', { op: 'show', name: RECIPE_NAME });
-        if (!res || res.isError) {
-          const code = res?.structuredContent?.error?.code || 'UNKNOWN';
-          throw new Error(`sdk lane returned error: ${code}`);
-        }
-        const structured = res.structuredContent;
-        if (!validateRecipeResult(structured)) throw new Error('sdk lane returned unexpected recipe payload');
-        return structured;
-      },
-      getDownstreamCalls: () => counter.count,
-      async close() {
-        await hub.close();
-      },
-    };
-  }
+  if (lane === 'sdk') return createSdkEntry(env);
   if (lane === 'mcp') {
     const kernel = openStateKernel({ env });
     const hub = createAapHub({
@@ -1073,7 +1172,7 @@ function createEntry(lane, env) {
 }
 
 function laneImplementation(lane) {
-  if (lane === 'sdk') return 'in-process programmatic public entry (hub.callTool aap_recipe show); sdk/index.mjs is not present on this base revision';
+  if (lane === 'sdk') return 'real public SDK wrapper (sdk/index.mjs createAapSdk) + sdk/synthetic-driver.mjs in-memory synthetic desktop target; cold includes driver/target setup + createAapSdk + bindTarget + execute read_text, steady times execute read_text on a warmed binding';
   if (lane === 'cli') return 'in-process CLI recipe-show adapter (openStateKernel + getRecipe + JSON emit); no CLI child process spawned';
   return 'in-process MCP JSON-RPC entry (handleJsonRpc tools/call aap_recipe show)';
 }
@@ -1091,11 +1190,17 @@ async function runColdEntrySample({ lane, sampleIndex, templateDir, tempRoot }) 
     return {
       sample: { index: sampleIndex, ok: true, durationMs: roundMs(durationMs), error: null },
       downstreamCalls: entry.getDownstreamCalls(),
+      driverActionCalls: entry.getDriverActionCalls?.() ?? 0,
+      driverErrors: entry.getDriverErrors?.() ?? 0,
+      sdkMeta: entry.getSdkMeta?.() ?? null,
     };
   } catch (err) {
     return {
       sample: { index: sampleIndex, ok: false, durationMs: null, error: String(err?.message || err) },
       downstreamCalls: entry?.getDownstreamCalls?.() ?? 0,
+      driverActionCalls: entry?.getDriverActionCalls?.() ?? 0,
+      driverErrors: entry?.getDriverErrors?.() ?? 0,
+      sdkMeta: entry?.getSdkMeta?.() ?? null,
     };
   } finally {
     if (entry) await entry.close().catch(() => {});
@@ -1107,6 +1212,9 @@ async function runSteadyEntrySamples({ lane, runs, templateDir, tempRoot }) {
   let entry = null;
   const samples = [];
   let downstreamCalls = 0;
+  let driverActionCalls = 0;
+  let driverErrors = 0;
+  let sdkMeta = null;
   try {
     await cp(templateDir, sampleDir, { recursive: true });
     const env = makeLaneEnv(sampleDir);
@@ -1123,6 +1231,9 @@ async function runSteadyEntrySamples({ lane, runs, templateDir, tempRoot }) {
       }
     }
     downstreamCalls = entry.getDownstreamCalls();
+    driverActionCalls = entry.getDriverActionCalls?.() ?? 0;
+    driverErrors = entry.getDriverErrors?.() ?? 0;
+    sdkMeta = entry.getSdkMeta?.() ?? null;
   } catch (err) {
     while (samples.length < runs) {
       samples.push({
@@ -1133,10 +1244,13 @@ async function runSteadyEntrySamples({ lane, runs, templateDir, tempRoot }) {
       });
     }
     downstreamCalls = entry?.getDownstreamCalls?.() ?? 0;
+    driverActionCalls = entry?.getDriverActionCalls?.() ?? 0;
+    driverErrors = entry?.getDriverErrors?.() ?? 0;
+    sdkMeta = entry?.getSdkMeta?.() ?? null;
   } finally {
     if (entry) await entry.close().catch(() => {});
   }
-  return { samples, downstreamCalls };
+  return { samples, downstreamCalls, driverActionCalls, driverErrors, sdkMeta };
 }
 
 function storedSummary(samples, field) {
@@ -1194,6 +1308,7 @@ export async function runBaseline({ runs = DEFAULT_RUNS } = {}) {
   const excludedSamples = [];
   const desktopSamples = [];
   const entries = {};
+  let sdkMeta = null;
   let gateway = null;
   let gatewayClosed = false;
   let templateDir = null;
@@ -1238,10 +1353,15 @@ export async function runBaseline({ runs = DEFAULT_RUNS } = {}) {
     for (const lane of ENTRY_LANES) {
       const coldSamples = [];
       let coldDownstreamCalls = 0;
+      let coldDriverActionCalls = 0;
+      let coldDriverErrors = 0;
       for (let index = 0; index < runs; index += 1) {
         const result = await runColdEntrySample({ lane, sampleIndex: index, templateDir, tempRoot });
         coldSamples.push(result.sample);
         coldDownstreamCalls += result.downstreamCalls;
+        coldDriverActionCalls += result.driverActionCalls || 0;
+        coldDriverErrors += result.driverErrors || 0;
+        if (!sdkMeta && result.sdkMeta) sdkMeta = result.sdkMeta;
         if (!result.sample.ok) {
           excludedSamples.push({
             scenario: `public_entries.${lane}.cold`,
@@ -1251,6 +1371,7 @@ export async function runBaseline({ runs = DEFAULT_RUNS } = {}) {
         }
       }
       const steadyResult = await runSteadyEntrySamples({ lane, runs, templateDir, tempRoot });
+      if (!sdkMeta && steadyResult.sdkMeta) sdkMeta = steadyResult.sdkMeta;
       for (const sample of steadyResult.samples) {
         if (!sample.ok) {
           excludedSamples.push({
@@ -1261,6 +1382,8 @@ export async function runBaseline({ runs = DEFAULT_RUNS } = {}) {
         }
       }
       const downstreamCalls = coldDownstreamCalls + steadyResult.downstreamCalls;
+      const driverActionCalls = coldDriverActionCalls + (steadyResult.driverActionCalls || 0);
+      const driverErrors = coldDriverErrors + (steadyResult.driverErrors || 0);
       entries[lane] = {
         implementation: laneImplementation(lane),
         cold: {
@@ -1277,6 +1400,8 @@ export async function runBaseline({ runs = DEFAULT_RUNS } = {}) {
           total: runs * 2,
           warmups: 1,
           downstreamCalls,
+          driverActionCalls,
+          driverErrors,
         },
         fallbacks: {
           count: downstreamCalls,
@@ -1307,7 +1432,15 @@ export async function runBaseline({ runs = DEFAULT_RUNS } = {}) {
         implementation: laneImplementation(lane),
         cold: { samples: [], summary: storedSummary([], 'durationMs') },
         steady: { samples: [], summary: storedSummary([], 'durationMs') },
-        requests: { cold: 0, steady: 0, total: 0, warmups: 0, downstreamCalls: 0 },
+        requests: {
+          cold: 0,
+          steady: 0,
+          total: 0,
+          warmups: 0,
+          downstreamCalls: 0,
+          driverActionCalls: 0,
+          driverErrors: 0,
+        },
         fallbacks: { count: 0, downstreamCalls: 0, retries: 0 },
       };
     }
@@ -1361,13 +1494,20 @@ export async function runBaseline({ runs = DEFAULT_RUNS } = {}) {
       realModelUsed: false,
       realBrowserUsed: false,
       realCliProcessSpawned: false,
+      sdkWrapperUsed: true,
       sdkIndexPresent: existsSync(path.join(REPO_ROOT, 'sdk', 'index.mjs')),
+      sdkEntry: 'sdk/index.mjs',
+      sdkDriver: 'sdk/synthetic-driver.mjs',
+      sdkDriverName: sdkMeta?.driverName ?? 'synthetic',
+      sdkDriverSynthetic: sdkMeta ? Boolean(sdkMeta.driverSynthetic) : true,
+      sdkVersion: sdkMeta?.sdkVersion ?? SDK_VERSION,
+      sdkContractVersion: sdkMeta?.sdkContractVersion ?? SDK_CONTRACT_VERSION,
     },
     sampleCounts,
     definitions: {
       percentileMethod: 'nearest-rank: sorted[ceil(p/100 * n) - 1], no interpolation',
-      cold: 'desktop_task: fresh per-sample trace/state/screenshot directory and fresh fake helper session, one synthetic desktop_task run; public entries: fresh copy of the seeded temporary AAP_DATA_DIR and a fresh state-kernel/entry instance per sample, one target call timed from entry creation through validated result.',
-      steady: 'public entries: one warmed entry instance per lane on a fresh copy of the seeded AAP_DATA_DIR; after one untimed warm-up target call, each timed sample is one target call on the same instance.',
+      cold: 'desktop_task: fresh per-sample trace/state/screenshot directory and fresh fake helper session, one synthetic desktop_task run; SDK lane: fresh synthetic driver/target setup + createAapSdk + bindTarget + execute read_text on a fresh temporary AAP_DATA_DIR copy per sample; CLI/MCP lanes: fresh copy of the seeded temporary AAP_DATA_DIR and a fresh state-kernel/entry instance per sample, one target call timed from entry creation through validated result.',
+      steady: 'public entries: one warmed entry instance per lane on a fresh copy of the seeded AAP_DATA_DIR; SDK lane: after one untimed bindTarget + execute read_text warm-up, each timed sample is one execute read_text call on the same SDK binding with a unique operationId; CLI/MCP lanes: after one untimed warm-up target call, each timed sample is one target call on the same instance.',
       desktopColdStart: 'sample start to the start of the first fake helper accessibility_tree call (trace init, fake helper health/task_begin, and target window resolution).',
       observe: 'initial observation segment: from the first fake helper accessibility_tree call start to the observe trace event (includes accessibility_tree and capture).',
       act: 'action segment: from the fake helper perform_action ax_press call start to the action trace event.',
@@ -1404,9 +1544,10 @@ export async function runBaseline({ runs = DEFAULT_RUNS } = {}) {
       },
       public_entries: {
         target: {
-          kind: 'state-kernel recipe show',
+          kind: 'synthetic public entry target',
           recipeName: RECIPE_NAME,
-          note: 'same synthetic recipe record read by each entry lane from isolated temporary AAP_DATA_DIR copies; removed after the run',
+          sdkTarget: `in-memory sdk/synthetic-driver.mjs desktop target (app=${SDK_APP}, selector=${SDK_TARGET_SELECTOR}, value=7)`,
+          note: 'SDK lane uses the real sdk/index.mjs wrapper + sdk/synthetic-driver.mjs on isolated temporary AAP_DATA_DIR copies; CLI/MCP lanes read the same seeded synthetic recipe record from isolated temporary AAP_DATA_DIR copies; all temp copies are removed after the run',
         },
         entries,
       },

@@ -61,7 +61,15 @@ function makeValidDocument(runs = MIN_RUNS) {
       samples: makeSamples(runs, entryFields),
       summary: { ...summary },
     },
-    requests: { cold: runs, steady: runs, total: runs * 2, warmups: 1, downstreamCalls: 0 },
+    requests: {
+      cold: runs,
+      steady: runs,
+      total: runs * 2,
+      warmups: 1,
+      downstreamCalls: 0,
+      driverActionCalls: lane === 'sdk' ? runs * 2 + 1 : 0,
+      driverErrors: 0,
+    },
     fallbacks: { count: 0, downstreamCalls: 0, retries: 0 },
   }]));
   return {
@@ -75,6 +83,24 @@ function makeValidDocument(runs = MIN_RUNS) {
     platform: 'win32',
     arch: 'x64',
     runs,
+    environment: {
+      syntheticOnly: true,
+      externalNetworkRequests: 0,
+      loopbackGatewayRequests: runs,
+      loopbackGatewayClosed: true,
+      realDesktopHelperUsed: false,
+      realModelUsed: false,
+      realBrowserUsed: false,
+      realCliProcessSpawned: false,
+      sdkWrapperUsed: true,
+      sdkIndexPresent: true,
+      sdkEntry: 'sdk/index.mjs',
+      sdkDriver: 'sdk/synthetic-driver.mjs',
+      sdkDriverName: 'synthetic',
+      sdkDriverSynthetic: true,
+      sdkVersion: '0.1.123',
+      sdkContractVersion: '1.1.0',
+    },
     sampleCounts: {
       desktop_task: runs,
       sdk_cold: runs,
@@ -106,7 +132,13 @@ function makeValidDocument(runs = MIN_RUNS) {
     requests: {
       desktop_task: { modelRequests: runs, gatewayRequests: runs, helperCalls: runs * 4 },
       public_entries: Object.fromEntries(ENTRY_LANES.map(lane => [lane, {
-        cold: runs, steady: runs, total: runs * 2, warmups: 1, downstreamCalls: 0,
+        cold: runs,
+        steady: runs,
+        total: runs * 2,
+        warmups: 1,
+        downstreamCalls: 0,
+        driverActionCalls: lane === 'sdk' ? runs * 2 + 1 : 0,
+        driverErrors: 0,
       }])),
       totalTargetCalls: runs + ENTRY_LANES.length * runs * 2,
     },
@@ -244,6 +276,12 @@ test('validateBaselineDocument accepts a complete fixture and rejects malformed 
     ['missing entry lane', doc => { delete doc.scenarios.public_entries.entries.mcp; }],
     ['missing requests', doc => { delete doc.requests; }],
     ['missing fallbacks', doc => { delete doc.fallbacks; }],
+    ['missing environment', doc => { delete doc.environment; }],
+    ['sdk wrapper disabled', doc => { doc.environment.sdkWrapperUsed = false; }],
+    ['sdk index absent', doc => { doc.environment.sdkIndexPresent = false; }],
+    ['sdk driver wrong', doc => { doc.environment.sdkDriver = 'mcp/hub.mjs'; }],
+    ['sdk driver calls mismatch', doc => { doc.requests.public_entries.sdk.driverActionCalls = 0; }],
+    ['sdk driver errors', doc => { doc.requests.public_entries.sdk.driverErrors = 1; }],
     ['non-zero fallbacks', doc => { doc.fallbacks.total = 1; doc.fallbacks.desktop_task.count = 1; }],
     ['non-empty exclusions', doc => {
       doc.excludedSamples = [{ scenario: 'desktop_task', sampleIndex: 0, reason: 'sample_failed:boom' }];
@@ -338,7 +376,21 @@ test('CLI end-to-end run writes valid external evidence JSON with all required f
     assert.equal(doc.cleanup.absent, true);
     assert.equal(doc.residualProcesses, 0);
     assert.equal(doc.sampleCounts.desktop_task, MIN_RUNS);
+    assert.equal(doc.environment.sdkWrapperUsed, true);
+    assert.equal(doc.environment.sdkIndexPresent, true);
+    assert.equal(doc.environment.sdkEntry, 'sdk/index.mjs');
+    assert.equal(doc.environment.sdkDriver, 'sdk/synthetic-driver.mjs');
+    assert.equal(doc.environment.sdkDriverName, 'synthetic');
+    assert.equal(doc.environment.sdkDriverSynthetic, true);
+    assert.ok(typeof doc.environment.sdkVersion === 'string' && doc.environment.sdkVersion.length > 0);
+    assert.ok(typeof doc.environment.sdkContractVersion === 'string' && doc.environment.sdkContractVersion.length > 0);
+    const sdkEntry = doc.scenarios.public_entries.entries.sdk;
+    assert.match(sdkEntry.implementation, /sdk\/index\.mjs/);
+    assert.match(sdkEntry.implementation, /sdk\/synthetic-driver\.mjs/);
+    assert.equal(sdkEntry.requests.driverActionCalls, MIN_RUNS * 2 + 1);
+    assert.equal(sdkEntry.requests.driverErrors, 0);
     for (const lane of ENTRY_LANES) {
+      if (lane !== 'sdk') assert.equal(doc.scenarios.public_entries.entries[lane].requests.driverActionCalls, 0);
       assert.equal(doc.scenarios.public_entries.entries[lane].cold.samples.length, MIN_RUNS);
       assert.equal(doc.scenarios.public_entries.entries[lane].steady.samples.length, MIN_RUNS);
       assert.equal(doc.percentiles.public_entries[lane].cold.sampleCount, MIN_RUNS);
