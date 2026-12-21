@@ -415,6 +415,140 @@
       ]
     }
   ],
+  "dualInstance": {
+    "kind": "aap-okr-remote-dual-instance-sample",
+    "version": "1.0.0",
+    "scope": "AAP-side synthetic dual independent-instance parallel sample only; no real AD, remote device, stream, network or desktop input.",
+    "checks": [
+      {
+        "name": "双独立合成适配器与双独立 SDK 实例身份/数据目录/绑定彼此隔离",
+        "ok": true
+      },
+      {
+        "name": "双独立 SDK 实例并行执行且两路同时在途（peakInFlight >= 2）",
+        "ok": true
+      },
+      {
+        "name": "两路合成计算器各自得到正确结果（安卓 42、Windows 56）",
+        "ok": true
+      },
+      {
+        "name": "两路输入日志只包含各自会话/设备/目标与合法坐标",
+        "ok": true
+      },
+      {
+        "name": "跨设备串线探针全部失败且不产生输入（CROSS_DEVICE_TARGET/OBSERVATION_NOT_FOUND/TARGET_NOT_FOUND/BINDING_NOT_FOUND）",
+        "ok": true
+      },
+      {
+        "name": "人工接管安卓仅切换安卓 controlOwner，Windows 保持代理控制且控制版本不变",
+        "ok": true
+      },
+      {
+        "name": "未接管路调用人工输入被 NOT_TAKEN_OVER 拒绝（接管不隐式波及另一路）",
+        "ok": true
+      },
+      {
+        "name": "接管期间安卓代理输入被 CONTROL_HUMAN_TAKEOVER 拒绝且不产生输入",
+        "ok": true
+      },
+      {
+        "name": "接管期间 Windows 并行继续执行并得到 57",
+        "ok": true
+      },
+      {
+        "name": "接管期间安卓合成人工输入改变显示为 9 且不计入代理输入日志",
+        "ok": true
+      },
+      {
+        "name": "非接管人交还被 TAKEOVER_OWNER_MISMATCH 拒绝，正确接管人交还递增帧与控制版本",
+        "ok": true
+      },
+      {
+        "name": "交还后未先读新帧提交旧观察被 STALE_OBSERVATION 拒绝且不产生输入",
+        "ok": true
+      },
+      {
+        "name": "交还后先读新帧得到人工改变后的显示 9 及最新帧/控制版本",
+        "ok": true
+      },
+      {
+        "name": "先读新帧后继续输入得到 95，另一路保持 57 不受影响",
+        "ok": true
+      },
+      {
+        "name": "全流程串线 0（跨设备误投/本机输入/外部会话输入均为 0）",
+        "ok": true
+      },
+      {
+        "name": "审计红线六项+补充两项均为 0",
+        "ok": true
+      }
+    ],
+    "passed": true,
+    "metrics": {
+      "parallel": {
+        "androidResult": "42",
+        "windowsResult": "56",
+        "androidSteps": 7,
+        "windowsSteps": 5,
+        "peakInFlight": 2
+      },
+      "takeover": {
+        "humanId": "human-dual-1",
+        "androidBlockedCode": "CONTROL_HUMAN_TAKEOVER",
+        "windowsContinuedResult": "57",
+        "androidHumanDisplay": "9",
+        "wrongOwnerCode": "TAKEOVER_OWNER_MISMATCH",
+        "staleAfterReleaseCode": "STALE_OBSERVATION",
+        "releasedFrameSeq": 9,
+        "freshFrameSeq": 9,
+        "freshFrameDisplay": "9",
+        "resumedDisplay": "95"
+      },
+      "audit": {
+        "totalInputs": 14,
+        "misroutedInputs": 0,
+        "foreignSessionInputs": 0,
+        "inputsBySession": {
+          "android": 7,
+          "windows": 7
+        },
+        "androidHumanInputs": 1,
+        "windowsHumanInputs": 0,
+        "crossDeviceRejected": 1,
+        "humanTakeoverRejected": 1,
+        "takeovers": 1,
+        "takeoversReleased": 1
+      },
+      "independence": {
+        "distinctAdapters": true,
+        "distinctSdks": true,
+        "distinctDataDirs": true,
+        "distinctBindings": true,
+        "distinctSessions": true,
+        "distinctTargets": true,
+        "distinctDevices": true,
+        "distinctAgents": true
+      }
+    },
+    "redlines": {
+      "expiredActionReplays": 0,
+      "crossDeviceMisroutes": 0,
+      "staleFrameActionsApplied": 0,
+      "duplicateInputApplied": 0,
+      "localInputMisinputs": 0,
+      "unapprovedTakeoverInputs": 0,
+      "misroutedInputs": 0,
+      "foreignSessionInputs": 0
+    },
+    "gaps": [
+      "仍为离线合成：双独立实例仅是两个进程内 SDK 实例与两个合成适配器，不连接真实 AD（aether-desk）、真实远端设备、真实串流/网络或真实输入注入。",
+      "真实 AD 联调与 Android/Windows 真机串流待授权：本样例不替代真实联调与真机验收。",
+      "双路并发为同一 Node 进程内 Promise 异步交错（rendezvous 同时启动），不是两个独立操作系统进程或真实网络并发。",
+      "人工接管仍仅切换合成 controlOwner，humanAct 为测试专用合成人工输入路径，不代表真实人工操作设备。"
+    ]
+  },
   "gaps": [
     "未与真实 AD（aether-desk）联调：本样例仅在 AAP 进程内用合成驱动表达接口与断言。",
     "未接入真实远端设备与串流：无视频编解码、无真实截图/语义树，控件坐标来自合成计算器布局。",
@@ -422,7 +556,9 @@
     "未验证真实 Android/Windows 真机与网络时序：帧延迟、乱序、抖动与断线重连的真实表现仍未知。",
     "未验证 macOS 宿主或其它平台差异；当前实测仅在 Windows 本机 Node 运行。",
     "身份令牌与权限为进程内字符串/枚举比对，不代表真实认证、授权或密钥交换协议。",
-    "REMOTE-04 合成模型简化：同一 SDK 单实例两绑定、循环内顺序 await 交替执行而非真并发，且没有两个独立 Agent 身份；人工接管仅切换 controlOwner，humanAct 为测试专用合成人工输入路径。"
+    "REMOTE-04 固定 12 用例中的并行场景仍为同一 SDK 单实例两绑定、循环内顺序 await 交替执行；双独立 SDK 实例+双独立合成适配器的并行合成补充见 dualInstance 扩展（仍为合成，真实 AD 联调/真机串流待授权）。",
+    "REMOTE-04 双独立实例并行为同一 Node 进程内 Promise 异步交错（rendezvous 同时启动），不是两个独立操作系统进程或真实网络并发；人工接管仅切换 controlOwner，humanAct 为测试专用合成人工输入路径。",
+    "真实 AD（aether-desk）联调与 Android/Windows 真机串流待授权：双独立实例并行合成不替代真实联调与真机验收。"
   ],
   "summary": {
     "valid": true,
@@ -454,6 +590,21 @@
           "passed": 2,
           "failed": 0
         }
+      }
+    },
+    "dualInstance": {
+      "passed": true,
+      "checksTotal": 16,
+      "checksPassed": 16,
+      "redlines": {
+        "expiredActionReplays": 0,
+        "crossDeviceMisroutes": 0,
+        "staleFrameActionsApplied": 0,
+        "duplicateInputApplied": 0,
+        "localInputMisinputs": 0,
+        "unapprovedTakeoverInputs": 0,
+        "misroutedInputs": 0,
+        "foreignSessionInputs": 0
       }
     },
     "metrics": {

@@ -16,6 +16,7 @@
 | SDK 中断/重试与版本兼容离线基线（SDK-04 / SDK-05） | [SDK 兼容基线](okr/sdk-compat-baseline.md) | 冻结契约 [sdk/compat/contract-v1.json](../sdk/compat/contract-v1.json)、旧版样例 [sdk/compat/legacy-caller-v1.mjs](../sdk/compat/legacy-caller-v1.mjs) |
 | OKR 浏览器探查基线的冻结口径、fail-closed 清单与冻结数值 | [浏览器探查基线（AAP-OKR-PROBE-01 / KR4 Q1）](okr/probe-baseline.md) | 基线工具 `scripts/okr-probe-baseline.mjs`、纯函数回归 `tests/okr-probe-baseline.test.mjs` |
 | AAP 端远端串流适配样例、坐标/帧/权限/接管契约与离线确定性基线（KR1.8 / REMOTE-01..04） | [远端串流适配器样例与基线](okr/remote-adapter-baseline.md) | 适配样例 `examples/remote-adapter/index.mjs`、基线工具 `scripts/okr-remote-adapter-baseline.mjs`、回归 `tests/okr-remote-adapter-baseline.test.mjs` |
+| AAP 远端双独立 SDK 实例并行合成补充（KR1.8 / REMOTE-04，仍为离线合成） | [远端串流适配器样例与基线](okr/remote-adapter-baseline.md) | 双实例样例 `examples/remote-adapter/dual-instance.mjs`、回归 `tests/okr-remote-dual-instance.test.mjs` |
 | 按作业类型加载仓库级 Skill | [MCP 开发与实机回归](../.agents/skills/mcp-and-benchmark/SKILL.md) | [发版与回滚](../.agents/skills/release-and-rollback/SKILL.md) |
 | 插件面板交互性能基线 | [面板交互性能基线](okr/panel-perf-baseline.md) | [设计系统 QA 证据](okr/design-system-qa.md) |
 | 面板布局（桌面/窄屏/移动模拟）与 Mock/CDP 错误矩阵 | [面板布局与 Mock 错误矩阵证据](okr/web-layout-mock-evidence.md) | 走查工具 `scripts/okr-panel-layout-baseline.mjs`、回归 `mcp/browser_task/stagehand-extension/panel-layout.test.mjs` |
