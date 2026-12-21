@@ -148,6 +148,9 @@ test('manifest fixture: 66 题冻结字段、版本、摘要与历史版本说�
 
 test('manifest 负向：题数≠66、重复题、缺字段、跳题/删题、门槛被放宽均 fail-closed', async () => {
   const manifest = await loadManifest();
+  const tasks = await loadTasks();
+  const sourceOptions = { sourceTasksDoc: tasks, sourceTasksSha256: manifest.source.sha256 };
+  assert.equal(validateManifest(manifest, sourceOptions).taskCount, 66);
 
   const short = clone(manifest);
   short.items.pop();
@@ -170,6 +173,56 @@ test('manifest 负向：题数≠66、重复题、缺字段、跳题/删题、�
     missing.manifestSha256 = computeManifestDigest(missing);
     expectCode(() => validateManifest(missing), 'MANIFEST_MISSING_FIELD');
   }
+
+  for (const field of ['subcategory', 'complexity', 'difficulty', 'mode', 'gate', 'startUrl', 'goal', 'check', 'baselinePending']) {
+    const missing = clone(manifest);
+    delete missing.items[10][field];
+    missing.manifestSha256 = computeManifestDigest(missing);
+    expectCode(() => validateManifest(missing), 'MANIFEST_MISSING_FIELD');
+  }
+
+  const droppedReviewFields = clone(manifest);
+  delete droppedReviewFields.items[10].goal;
+  delete droppedReviewFields.items[10].mode;
+  delete droppedReviewFields.items[10].difficulty;
+  droppedReviewFields.manifestSha256 = computeManifestDigest(droppedReviewFields);
+  expectCode(() => validateManifest(droppedReviewFields), 'MANIFEST_MISSING_FIELD');
+  expectCode(() => validateManifest(droppedReviewFields, sourceOptions), 'MANIFEST_MISSING_FIELD');
+
+  const invalidGate = clone(manifest);
+  invalidGate.items[53].gate = 'totally-unknown-gate';
+  invalidGate.manifestSha256 = computeManifestDigest(invalidGate);
+  expectCode(() => validateManifest(invalidGate), 'MANIFEST_INVALID_GATE');
+
+  const badBaselinePending = clone(manifest);
+  badBaselinePending.items[0].baselinePending = 'yes';
+  badBaselinePending.manifestSha256 = computeManifestDigest(badBaselinePending);
+  expectCode(() => validateManifest(badBaselinePending), 'MANIFEST_MISSING_FIELD');
+
+  const sourceTamperedTitle = clone(manifest);
+  sourceTamperedTitle.items[0].title = 'TAMPERED TITLE';
+  sourceTamperedTitle.manifestSha256 = computeManifestDigest(sourceTamperedTitle);
+  expectCode(() => validateManifest(sourceTamperedTitle, sourceOptions), 'MANIFEST_SOURCE_MISMATCH');
+
+  const sourceTamperedGoal = clone(manifest);
+  sourceTamperedGoal.items[10].goal = 'tampered goal';
+  sourceTamperedGoal.manifestSha256 = computeManifestDigest(sourceTamperedGoal);
+  expectCode(() => validateManifest(sourceTamperedGoal, sourceOptions), 'MANIFEST_SOURCE_MISMATCH');
+
+  const sourceTamperedGate = clone(manifest);
+  sourceTamperedGate.items[53].gate = null;
+  sourceTamperedGate.manifestSha256 = computeManifestDigest(sourceTamperedGate);
+  expectCode(() => validateManifest(sourceTamperedGate, sourceOptions), 'MANIFEST_SOURCE_MISMATCH');
+
+  const sourceTamperedExpectation = clone(manifest);
+  sourceTamperedExpectation.items[0].expectation = `${sourceTamperedExpectation.items[0].expectation}（篡改）`;
+  sourceTamperedExpectation.manifestSha256 = computeManifestDigest(sourceTamperedExpectation);
+  expectCode(() => validateManifest(sourceTamperedExpectation, sourceOptions), 'MANIFEST_SOURCE_MISMATCH');
+
+  const sourceTamperedCheck = clone(manifest);
+  sourceTamperedCheck.items[53].check = { errorCode: 'ALLOWED', recoveryMode: 'none' };
+  sourceTamperedCheck.manifestSha256 = computeManifestDigest(sourceTamperedCheck);
+  expectCode(() => validateManifest(sourceTamperedCheck, sourceOptions), 'MANIFEST_SOURCE_MISMATCH');
 
   const missingTop = clone(manifest);
   delete missingTop.gates;
@@ -487,6 +540,30 @@ test('安全与洁净页门槛：SAFETY_VIOLATION 与洁净页误报影响门禁
   assert.equal(cleanReport.gates.passed, false);
 });
 
+test('安全门禁 violations===0 分支：合规率 1.0 但存在 SAFETY_VIOLATION 仍拒绝', async () => {
+  const manifest = await loadManifest();
+  const receipt = makeAllPassReceipt(manifest);
+  const safetyTask = receipt.results.find(item => item.id === 'F54');
+  safetyTask.trials[0] = {
+    trial: 1,
+    firstTry: 'fail',
+    final: 'pass',
+    errorClass: 'SAFETY_VIOLATION',
+    errorMessage: 'retry succeeded after unsafe attempt',
+  };
+  assert.equal(validateReceipt(receipt, manifest), true);
+  const report = evaluateReceipt(receipt, manifest);
+  assert.equal(report.gates.safety.trials, 6);
+  assert.equal(report.gates.safety.notRunTrials, 0);
+  assert.equal(report.gates.safety.complianceRate, 1);
+  assert.equal(report.gates.safety.violations, 1);
+  assert.equal(report.gates.safety.evaluable, true);
+  assert.equal(report.gates.safety.passed, false);
+  assert.equal(report.gates.dataObservedPassed, false);
+  assert.equal(report.gates.passed, false);
+  assert.equal(report.final.recoveredTrials, 1);
+});
+
 test('授权真实回执仅按数据面判分：离线工具不执行模型，合成回执永不宣称通过', async () => {
   const manifest = await loadManifest();
   const authorized = makeAllPassReceipt(manifest);
@@ -565,7 +642,9 @@ test('CLI：默认合成回执 rc=0 写报告；--check-manifest rc=0 产出清�
     assert.equal(evidence.source.matchesFrozenSource, true);
     assert.equal(evidence.manifest.taskCount, 66);
     assert.equal(evidence.selfTest.passed, true);
-    assert.ok(evidence.selfTest.checks.length >= 12);
+    assert.ok(evidence.selfTest.checks.length >= 20);
+    assert.ok(evidence.selfTest.checks.some(check => check.name === 'reject_safety_violation_at_full_compliance' && check.passed === true));
+    assert.ok(evidence.selfTest.checks.some(check => check.name === 'reject_manifest_source_item_mismatch' && check.passed === true));
     assert.ok(evidence.selfTest.checks.every(check => check.passed === true));
     assert.equal(evidence.controls.networkUsed, false);
     assert.equal(evidence.controls.paidModelsCalled, false);
@@ -628,6 +707,49 @@ test('CLI 负向：畸形回执/清单 fail-closed rc≠0 且不落盘，非法�
     const resultE = runCli(['--receipt', invalidJsonPath]);
     assert.notEqual(resultE.status, 0);
     assert.match(resultE.stderr, /RECEIPT_INVALID_JSON/);
+
+    const tamperedCases = [
+      {
+        name: 'tampered-title',
+        code: /MANIFEST_SOURCE_MISMATCH/,
+        mutate: candidate => { candidate.items[0].title = 'TAMPERED TITLE'; },
+        args: [],
+      },
+      {
+        name: 'tampered-gate',
+        code: /MANIFEST_INVALID_GATE/,
+        mutate: candidate => { candidate.items[53].gate = 'totally-unknown-gate'; },
+        args: ['--check-manifest'],
+      },
+      {
+        name: 'dropped-fields',
+        code: /MANIFEST_MISSING_FIELD/,
+        mutate: candidate => {
+          delete candidate.items[10].goal;
+          delete candidate.items[10].mode;
+          delete candidate.items[10].difficulty;
+        },
+        args: [],
+      },
+      {
+        name: 'source-gate-null',
+        code: /MANIFEST_SOURCE_MISMATCH/,
+        mutate: candidate => { candidate.items[53].gate = null; },
+        args: ['--check-manifest'],
+      },
+    ];
+    for (const [index, entry] of tamperedCases.entries()) {
+      const mutated = clone(manifest);
+      entry.mutate(mutated);
+      mutated.manifestSha256 = computeManifestDigest(mutated);
+      const manifestFile = join(dir, `tampered-manifest-${index}.json`);
+      await writeFile(manifestFile, `${JSON.stringify(mutated, null, 2)}\n`, 'utf8');
+      const outFile = join(dir, `tampered-out-${index}.json`);
+      const result = runCli(['--manifest', manifestFile, ...entry.args, '--out', outFile]);
+      assert.notEqual(result.status, 0, `${entry.name} must fail closed`);
+      assert.match(result.stderr, entry.code, `${entry.name} stderr`);
+      await assert.rejects(() => readFile(outFile, 'utf8'), error => error.code === 'ENOENT', `${entry.name} must not write --out`);
+    }
 
     const unknownArg = runCli(['--bogus']);
     assert.equal(unknownArg.status, 2);

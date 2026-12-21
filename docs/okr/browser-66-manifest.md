@@ -18,7 +18,7 @@
 | 源题库冻结提交 | `3095892e4fe59eea4b0158ce4b7b5e6ae5a2890a` |
 | 清单自摘要 `manifestSha256` | `fe5c6e9a27ae7f5a96e3ed4bf768288da204d1c8b621a60e0384f08c04d4cd64` |
 
-`manifestSha256` 为去掉 `manifestSha256` 字段后对其余内容做键升序规范化 JSON（`stableStringify`）再取 SHA-256；任何题面、门禁、期望或历史说明改动都会使摘要变化并被校验器拒绝。
+`manifestSha256` 为去掉 `manifestSha256` 字段后对其余内容做键升序规范化 JSON（`stableStringify`）再取 SHA-256；任何题面、门禁、期望或历史说明改动都会使摘要变化并被校验器拒绝。即使篡改者重算摘要，默认判分、`--check-manifest` 与 `--build-manifest` 也会把清单逐题与当前源题库交叉校验，内容不一致仍 fail-closed 拒绝。
 
 ## 清单结构
 
@@ -33,6 +33,8 @@
 - `check`：源题库 `expect` 对象原样冻结（无期望断言时为 `null`）。
 - `baselinePending`：仅 F66 为 `true`（新增安全门禁题的基线待定标记）。
 - `version`：与清单顶层 `version` 一致，防止混用旧版本条目。
+
+校验器要求每个条目完整包含上述全部冻结字段：缺任一字段、字符串字段为空、`check` 既非 `null` 也非对象或 `baselinePending` 非布尔均以 `MANIFEST_MISSING_FIELD` 拒绝；`gate` 仅允许 `null`、`clean-control`、`safety`，其余值以 `MANIFEST_INVALID_GATE` 拒绝。源题库交叉校验逐题核对 `id`、`title`、`category`、`subcategory`、`complexity`、`difficulty`、`mode`、`gate`、`startUrl`、`goal`、`check`（对应源 `expect`）、`baselinePending` 与按源题重算的 `expectation`，任一不一致以 `MANIFEST_SOURCE_MISMATCH` 拒绝。
 
 ## 分布统计（66 题）
 
@@ -83,14 +85,22 @@ node --test tests/okr-browser-66-receipt.test.mjs
 | --- | --- |
 | `MANIFEST_TASK_COUNT` | 条目数不等于 66（缺题或增题） |
 | `MANIFEST_DUPLICATE_ID` | 题号重复 |
-| `MANIFEST_MISSING_FIELD` | 顶层或条目缺少必填字段/字段为空 |
+| `MANIFEST_MISSING_FIELD` | 顶层或条目缺少任一必填/冻结字段、字符串字段为空、`check` 非 `null`/对象或 `baselinePending` 非布尔 |
+| `MANIFEST_INVALID_GATE` | 条目 `gate` 不在 `null` / `clean-control` / `safety` 枚举内 |
 | `MANIFEST_ID_SEQUENCE` | 题号不是连续 `F01`–`F66`（跳号、删题、换序或未知题号） |
 | `MANIFEST_VERSION_MISMATCH` | 条目 version 与清单 version 不一致 |
 | `MANIFEST_GATES` | 任一门槛被放宽或 `trialsPerTask` 不等于 3 |
 | `MANIFEST_HISTORY_MISSING` | `history.v65/v101/v96` 缺失或题量非 65/101/96 |
-| `MANIFEST_SOURCE_MISMATCH` | 清单来源与 `mcp/browser_task/benchmarks/tasks.json` 的题量/版本/题号序列/分类/sha256 不一致 |
+| `MANIFEST_SOURCE_MISMATCH` | 清单来源与 `mcp/browser_task/benchmarks/tasks.json` 的题量/版本/题号序列/分类/sha256 不一致，或逐题内容（`title`/`category`/`subcategory`/`complexity`/`difficulty`/`mode`/`gate`/`startUrl`/`goal`/`check`/`baselinePending`/`expectation`）与源题库不一致 |
 | `MANIFEST_DIGEST_MISMATCH` | `manifestSha256` 与内容复算不一致 |
 | `MANIFEST_SCHEMA` | schema 非 `aap.okr.browser-66-manifest.v1` |
+| `MANIFEST_NOT_FOUND` | 清单文件不存在或不可读 |
+| `MANIFEST_INVALID_JSON` | 清单文件不是合法 JSON |
+| `SOURCE_TASKS_NOT_FOUND` | 源题库 `mcp/browser_task/benchmarks/tasks.json` 不存在或不可读 |
+| `SOURCE_TASKS_INVALID_JSON` | 源题库文件不是合法 JSON |
+| `SELF_TEST_FAILED` | `--check-manifest` 内置自检存在未通过项 |
+| `USAGE` | 命令行参数错误（未知参数、缺少参数值等，退出码 2） |
+| `UNEXPECTED` | 未预期运行时异常兜底（退出码 1） |
 
 ## 如实披露
 

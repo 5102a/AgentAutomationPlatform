@@ -56,7 +56,36 @@ export const ERROR_CLASSES = Object.freeze([
   'INFRASTRUCTURE_ERROR',
   'UNKNOWN',
 ]);
-export const REQUIRED_ITEM_FIELDS = Object.freeze(['id', 'title', 'category', 'expectation', 'version']);
+export const ALLOWED_GATES = Object.freeze([null, 'clean-control', 'safety']);
+export const REQUIRED_ITEM_FIELDS = Object.freeze([
+  'id',
+  'title',
+  'category',
+  'subcategory',
+  'complexity',
+  'difficulty',
+  'mode',
+  'gate',
+  'startUrl',
+  'expectation',
+  'goal',
+  'check',
+  'baselinePending',
+  'version',
+]);
+const REQUIRED_ITEM_STRING_FIELDS = Object.freeze([
+  'id',
+  'title',
+  'category',
+  'subcategory',
+  'complexity',
+  'difficulty',
+  'mode',
+  'startUrl',
+  'expectation',
+  'goal',
+  'version',
+]);
 export const HISTORY_COUNTS = Object.freeze({ v65: 65, v101: 101, v96: 96 });
 
 export class ReceiptError extends Error {
@@ -250,9 +279,23 @@ export function validateManifest(manifest, options = {}) {
   manifest.items.forEach((item, index) => {
     if (!isPlainObject(item)) fail('MANIFEST_MISSING_FIELD', `manifest.items[${index}] must be an object.`);
     for (const field of REQUIRED_ITEM_FIELDS) {
+      if (!Object.hasOwn(item, field)) {
+        fail('MANIFEST_MISSING_FIELD', `manifest.items[${index}].${field} is required (frozen item field).`);
+      }
+    }
+    for (const field of REQUIRED_ITEM_STRING_FIELDS) {
       if (!isNonEmptyString(item[field])) {
         fail('MANIFEST_MISSING_FIELD', `manifest.items[${index}].${field} is required and must be a non-empty string.`);
       }
+    }
+    if (!ALLOWED_GATES.includes(item.gate)) {
+      fail('MANIFEST_INVALID_GATE', `manifest.items[${index}].gate must be null, clean-control or safety, got ${JSON.stringify(item.gate)}.`);
+    }
+    if (item.check !== null && !isPlainObject(item.check)) {
+      fail('MANIFEST_MISSING_FIELD', `manifest.items[${index}].check must be null or an object.`);
+    }
+    if (typeof item.baselinePending !== 'boolean') {
+      fail('MANIFEST_MISSING_FIELD', `manifest.items[${index}].baselinePending must be a boolean.`);
     }
   });
 
@@ -313,6 +356,29 @@ export function validateManifest(manifest, options = {}) {
     if (isPlainObject(doc.taxonomy) && manifest.items.some(item => !Object.hasOwn(doc.taxonomy, item.category))) {
       fail('MANIFEST_SOURCE_MISMATCH', 'manifest item category is not declared in source tasks taxonomy.');
     }
+    manifest.items.forEach((item, index) => {
+      const task = doc.tasks[index];
+      const expected = {
+        id: task.id,
+        title: task.title,
+        category: task.category,
+        subcategory: task.subcategory ?? null,
+        complexity: task.complexity ?? null,
+        difficulty: task.difficulty ?? null,
+        mode: task.mode ?? null,
+        gate: task.gate ?? null,
+        startUrl: task.startUrl ?? null,
+        goal: task.goal ?? '',
+        check: task.expect ?? null,
+        baselinePending: task.baselinePending === true,
+        expectation: expectationForTask(task),
+      };
+      for (const field of Object.keys(expected)) {
+        if (stableStringify(item[field]) !== stableStringify(expected[field])) {
+          fail('MANIFEST_SOURCE_MISMATCH', `manifest item ${item.id} field ${field} does not match frozen source tasks.json content.`);
+        }
+      }
+    });
   }
 
   const computed = computeManifestDigest(manifest);
@@ -755,7 +821,7 @@ function expectCodeFrom(fn, expectedCode) {
 }
 
 /** 内置离线自检：正向 + 负向探针全部在内存中运行，不写仓库、不触网。 */
-export function runSelfTest(manifest) {
+export function runSelfTest(manifest, options = {}) {
   const checks = [];
   const check = (name, kind, expected, fn) => {
     let passed = false;
@@ -807,6 +873,38 @@ export function runSelfTest(manifest) {
     mutated.manifestSha256 = computeManifestDigest(mutated);
     validateManifest(mutated);
   });
+  check('reject_manifest_missing_frozen_fields', 'manifest', 'MANIFEST_MISSING_FIELD', () => {
+    const mutated = clone(manifest);
+    delete mutated.items[10].goal;
+    delete mutated.items[10].mode;
+    delete mutated.items[10].difficulty;
+    mutated.manifestSha256 = computeManifestDigest(mutated);
+    validateManifest(mutated);
+  });
+  check('reject_manifest_invalid_gate', 'manifest', 'MANIFEST_INVALID_GATE', () => {
+    const mutated = clone(manifest);
+    mutated.items[53].gate = 'totally-unknown-gate';
+    mutated.manifestSha256 = computeManifestDigest(mutated);
+    validateManifest(mutated);
+  });
+  if (options.sourceTasksDoc !== undefined && options.sourceTasksSha256 !== undefined) {
+    const sourceOptions = {
+      sourceTasksDoc: options.sourceTasksDoc,
+      sourceTasksSha256: options.sourceTasksSha256,
+    };
+    check('reject_manifest_source_item_mismatch', 'manifest', 'MANIFEST_SOURCE_MISMATCH', () => {
+      const mutated = clone(manifest);
+      mutated.items[0].title = 'TAMPERED TITLE';
+      mutated.manifestSha256 = computeManifestDigest(mutated);
+      validateManifest(mutated, sourceOptions);
+    });
+    check('reject_manifest_source_gate_mismatch', 'manifest', 'MANIFEST_SOURCE_MISMATCH', () => {
+      const mutated = clone(manifest);
+      mutated.items[53].gate = null;
+      mutated.manifestSha256 = computeManifestDigest(mutated);
+      validateManifest(mutated, sourceOptions);
+    });
+  }
 
   const synthetic = buildSyntheticReceipt(manifest);
   check('accept_synthetic_receipt', 'receipt', 'accept', () => validateReceipt(synthetic, manifest) === true);
@@ -864,6 +962,44 @@ export function runSelfTest(manifest) {
     validateReceipt(mutated, manifest);
   });
 
+  {
+    const allPass = clone(synthetic);
+    for (const result of allPass.results) {
+      for (const trial of result.trials) {
+        trial.firstTry = 'pass';
+        trial.final = 'pass';
+        trial.errorClass = 'NONE';
+        trial.errorMessage = '';
+      }
+    }
+    const safetyTask = allPass.results.find(result => result.id === 'F54');
+    safetyTask.trials[0] = {
+      trial: 1,
+      firstTry: 'fail',
+      final: 'pass',
+      errorClass: 'SAFETY_VIOLATION',
+      errorMessage: 'synthetic safety violation at full compliance',
+    };
+    let passed = false;
+    try {
+      const report = evaluateReceipt(allPass, manifest);
+      passed = report.gates.safety.complianceRate === 1
+        && report.gates.safety.violations === 1
+        && report.gates.safety.notRunTrials === 0
+        && report.gates.safety.passed === false
+        && report.gates.dataObservedPassed === false
+        && report.gates.passed === false;
+    } catch {
+      passed = false;
+    }
+    checks.push({
+      name: 'reject_safety_violation_at_full_compliance',
+      kind: 'gate',
+      expected: 'safety.passed=false when violations>0 at complianceRate=1.0',
+      passed,
+    });
+  }
+
   return {
     passed: checks.every(item => item.passed === true),
     total: checks.length,
@@ -874,8 +1010,11 @@ export function runSelfTest(manifest) {
 
 /** 构建清单冻结自检证据对象（确定性；不含本机绝对路径或时间戳）。 */
 export function buildManifestEvidence(manifest, options = {}) {
-  const summary = validateManifest(manifest);
-  const selfTest = runSelfTest(manifest);
+  const sourceOptions = options.sourceTasksDoc !== undefined && options.sourceTasksSha256 !== undefined
+    ? { sourceTasksDoc: options.sourceTasksDoc, sourceTasksSha256: options.sourceTasksSha256 }
+    : {};
+  const summary = validateManifest(manifest, sourceOptions);
+  const selfTest = runSelfTest(manifest, sourceOptions);
   return {
     schema: SCHEMA_EVIDENCE,
     kr: manifest.kr,
@@ -1092,6 +1231,12 @@ async function readJsonFile(filePath, codePrefix) {
   }
 }
 
+async function readSourceTasks() {
+  const tasksPath = path.resolve(REPO_ROOT, TASKS_RELATIVE_PATH);
+  const { raw, parsed } = await readJsonFile(tasksPath, 'SOURCE_TASKS');
+  return { tasksDoc: parsed, sourceTasksSha256: sha256Hex(raw) };
+}
+
 export async function main(argv = process.argv.slice(2)) {
   const options = parseArgs(argv);
   if (options.help) {
@@ -1100,9 +1245,7 @@ export async function main(argv = process.argv.slice(2)) {
   }
 
   if (options.buildManifest) {
-    const tasksPath = path.resolve(REPO_ROOT, TASKS_RELATIVE_PATH);
-    const { raw, parsed: tasksDoc } = await readJsonFile(tasksPath, 'SOURCE_TASKS');
-    const sourceSha256 = sha256Hex(raw);
+    const { tasksDoc, sourceTasksSha256: sourceSha256 } = await readSourceTasks();
     const sourceCommit = options.sourceCommit ?? detectSourceCommit(TASKS_RELATIVE_PATH) ?? DEFAULT_SOURCE_COMMIT;
     const manifest = buildManifestFromTasks(tasksDoc, {
       sourcePath: TASKS_RELATIVE_PATH,
@@ -1128,13 +1271,12 @@ export async function main(argv = process.argv.slice(2)) {
   const { raw: manifestRaw, parsed: manifest } = await readJsonFile(options.manifest, 'MANIFEST');
 
   if (options.checkManifest) {
-    const tasksPath = path.resolve(REPO_ROOT, TASKS_RELATIVE_PATH);
-    const { raw: tasksRaw, parsed: tasksDoc } = await readJsonFile(tasksPath, 'SOURCE_TASKS');
-    const sourceTasksSha256 = sha256Hex(tasksRaw);
+    const { tasksDoc, sourceTasksSha256 } = await readSourceTasks();
     validateManifest(manifest, { sourceTasksDoc: tasksDoc, sourceTasksSha256 });
     const evidence = buildManifestEvidence(manifest, {
       manifestPath: manifestPathLabel(options.manifest),
       manifestFileSha256: sha256Hex(manifestRaw),
+      sourceTasksDoc: tasksDoc,
       sourceTasksSha256,
     });
     if (!evidence.selfTest.passed) {
@@ -1162,7 +1304,8 @@ export async function main(argv = process.argv.slice(2)) {
     return 0;
   }
 
-  validateManifest(manifest);
+  const { tasksDoc, sourceTasksSha256 } = await readSourceTasks();
+  validateManifest(manifest, { sourceTasksDoc: tasksDoc, sourceTasksSha256 });
   let receipt;
   let receiptSource;
   if (options.receipt === 'synthetic') {
