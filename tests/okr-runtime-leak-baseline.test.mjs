@@ -260,6 +260,12 @@ test('validateBaselineDocument accepts a complete fixture and rejects malformed,
     ['missing resource class', doc => { doc.resourceClasses = doc.resourceClasses.filter(item => item.key !== 'leases'); }],
     ['missing scenario', doc => { doc.scenarios = doc.scenarios.filter(item => item.id !== 'sdk.cancel_inflight'); }],
     ['duplicate scenario', doc => { doc.scenarios.push(structuredClone(doc.scenarios[0])); }],
+    ['reversed scenario order', doc => { doc.scenarios.reverse(); }],
+    ['scenarios swapped order', doc => {
+      const first = doc.scenarios[0];
+      doc.scenarios[0] = doc.scenarios[1];
+      doc.scenarios[1] = first;
+    }],
     ['extra scenario with synced summary', doc => {
       doc.scenarios.push({
         id: 'extra.fake',
@@ -329,6 +335,7 @@ test('validateBaselineDocument accepts a complete fixture and rejects malformed,
     ['residual process not settled', doc => { doc.residualProcessSettled = false; }],
     ['residual wait negative', doc => { doc.residualProcessWaitMs = -1; }],
     ['residual samples zero', doc => { doc.residualProcessSamples = 0; }],
+    ['residual samples one', doc => { doc.residualProcessSamples = 1; }],
     ['non-array setupErrors', doc => { doc.setupErrors = 'boom'; }],
     ['non-empty setupErrors', doc => { doc.setupErrors = ['boom']; }],
     ['injected leaks present', doc => { doc.injectedLeaks = ['child']; }],
@@ -420,6 +427,12 @@ test('CLI fails closed with exit code 2 on bad arguments and non-zero on malform
       'forged-title.json': doc => {
         doc.scenarios[0].title = 'forged title';
       },
+      'reversed-scenarios.json': doc => {
+        doc.scenarios.reverse();
+      },
+      'samples-one.json': doc => {
+        doc.residualProcessSamples = 1;
+      },
     };
     for (const [fileName, mutate] of Object.entries(tamperedDocuments)) {
       const tampered = makeValidDocument();
@@ -428,7 +441,7 @@ test('CLI fails closed with exit code 2 on bad arguments and non-zero on malform
       writeFileSync(tamperedPath, JSON.stringify(tampered), 'utf8');
       const tamperedResult = runCli(['--analyze', tamperedPath]);
       assert.notEqual(tamperedResult.status, 0, `${fileName} unexpectedly accepted: ${tamperedResult.stdout}`);
-      assert.match(`${tamperedResult.stdout}\n${tamperedResult.stderr}`, /scenario|definition|unexpected/i);
+      assert.match(`${tamperedResult.stdout}\n${tamperedResult.stderr}`, /scenario|definition|unexpected|SCENARIOS order|residualProcessSamples/i);
     }
 
     const validPath = path.join(dir, 'valid.json');

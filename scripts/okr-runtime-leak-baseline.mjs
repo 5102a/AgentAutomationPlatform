@@ -546,6 +546,14 @@ export function validateBaselineDocument(document) {
     for (const def of SCENARIOS) {
       if (!seenIds.has(def.id)) failures.push(`scenarios missing required id ${def.id}`);
     }
+    if (document.scenarios.length === SCENARIOS.length) {
+      for (let index = 0; index < SCENARIOS.length; index += 1) {
+        const scenario = document.scenarios[index];
+        if (!isPlainObject(scenario) || scenario.id !== SCENARIOS[index].id) {
+          failures.push(`scenarios[${index}].id must be ${SCENARIOS[index].id} in SCENARIOS order`);
+        }
+      }
+    }
     for (const entry of ENTRY_KEYS) {
       if (!coveredEntries.has(entry)) failures.push(`scenarios missing entry coverage ${entry}`);
     }
@@ -635,8 +643,8 @@ export function validateBaselineDocument(document) {
   if (!Number.isFinite(document.residualProcessWaitMs) || document.residualProcessWaitMs < 0) {
     failures.push('residualProcessWaitMs must be a non-negative finite number');
   }
-  if (!Number.isInteger(document.residualProcessSamples) || document.residualProcessSamples < 1) {
-    failures.push('residualProcessSamples must be a positive integer');
+  if (!Number.isInteger(document.residualProcessSamples) || document.residualProcessSamples < 2) {
+    failures.push('residualProcessSamples must be an integer >= 2');
   }
   if (!Array.isArray(document.setupErrors)) {
     failures.push('setupErrors must be an array');
