@@ -25,6 +25,7 @@ import {
   parseArgs,
   sumLeaks,
   validateBaselineDocument,
+  waitForResidualProcessesSettled,
   zeroLeaks,
 } from '../scripts/okr-runtime-leak-baseline.mjs';
 
@@ -94,6 +95,9 @@ function makeValidDocument() {
     cleanup: { ok: true, tempRootAbsent: true, residue: [], errors: [] },
     residualProcesses: 0,
     residualProcessNames: [],
+    residualProcessSettled: true,
+    residualProcessWaitMs: 25,
+    residualProcessSamples: 2,
     setupErrors: [],
     injectedLeaks: [],
     definitions: {
@@ -256,6 +260,37 @@ test('validateBaselineDocument accepts a complete fixture and rejects malformed,
     ['missing resource class', doc => { doc.resourceClasses = doc.resourceClasses.filter(item => item.key !== 'leases'); }],
     ['missing scenario', doc => { doc.scenarios = doc.scenarios.filter(item => item.id !== 'sdk.cancel_inflight'); }],
     ['duplicate scenario', doc => { doc.scenarios.push(structuredClone(doc.scenarios[0])); }],
+    ['extra scenario with synced summary', doc => {
+      doc.scenarios.push({
+        id: 'extra.fake',
+        entry: 'shared',
+        triggers: ['normal'],
+        title: 'fake',
+        passed: true,
+        error: null,
+        checks: [{ label: 'fake check', ok: true }],
+        leaks: zeroLeaks(),
+      });
+      doc.summary.scenarios += 1;
+      doc.summary.passed += 1;
+      doc.summary.byEntry.shared += 1;
+      doc.summary.byTrigger.normal += 1;
+    }],
+    ['swapped scenario entry with synced summary', doc => {
+      const first = doc.scenarios.find(item => item.id === 'sdk.cancel_inflight');
+      const second = doc.scenarios.find(item => item.id === 'live.cancel_pending');
+      const entry = first.entry;
+      first.entry = second.entry;
+      second.entry = entry;
+    }],
+    ['swapped scenario triggers with synced summary', doc => {
+      const first = doc.scenarios.find(item => item.id === 'remote.disconnect_revoke_cleanup');
+      const second = doc.scenarios.find(item => item.id === 'live.cancel_pending');
+      const triggers = first.triggers;
+      first.triggers = second.triggers;
+      second.triggers = triggers;
+    }],
+    ['scenario title tampered', doc => { doc.scenarios[0].title = 'forged title'; }],
     ['scenario passed false', doc => { doc.scenarios[0].passed = false; }],
     ['scenario error set', doc => { doc.scenarios[0].error = 'boom'; }],
     ['scenario checks empty', doc => { doc.scenarios[0].checks = []; }],
@@ -291,6 +326,9 @@ test('validateBaselineDocument accepts a complete fixture and rejects malformed,
     ['cleanup errors non-empty', doc => { doc.cleanup.errors = [{ phase: 'rm', message: 'busy' }]; }],
     ['residual process count', doc => { doc.residualProcesses = 1; }],
     ['residual process names', doc => { doc.residualProcessNames = ['ChildProcess']; }],
+    ['residual process not settled', doc => { doc.residualProcessSettled = false; }],
+    ['residual wait negative', doc => { doc.residualProcessWaitMs = -1; }],
+    ['residual samples zero', doc => { doc.residualProcessSamples = 0; }],
     ['non-array setupErrors', doc => { doc.setupErrors = 'boom'; }],
     ['non-empty setupErrors', doc => { doc.setupErrors = ['boom']; }],
     ['injected leaks present', doc => { doc.injectedLeaks = ['child']; }],
@@ -348,6 +386,51 @@ test('CLI fails closed with exit code 2 on bad arguments and non-zero on malform
     assert.notEqual(rejected.status, 0);
     assert.match(`${rejected.stdout}\n${rejected.stderr}`, /live\.cancel_pending|scenario/i);
 
+    const tamperedDocuments = {
+      'extra-scenario.json': doc => {
+        doc.scenarios.push({
+          id: 'extra.fake',
+          entry: 'shared',
+          triggers: ['normal'],
+          title: 'fake',
+          passed: true,
+          error: null,
+          checks: [{ label: 'fake check', ok: true }],
+          leaks: zeroLeaks(),
+        });
+        doc.summary.scenarios += 1;
+        doc.summary.passed += 1;
+        doc.summary.byEntry.shared += 1;
+        doc.summary.byTrigger.normal += 1;
+      },
+      'swapped-entry.json': doc => {
+        const first = doc.scenarios.find(item => item.id === 'sdk.cancel_inflight');
+        const second = doc.scenarios.find(item => item.id === 'live.cancel_pending');
+        const entry = first.entry;
+        first.entry = second.entry;
+        second.entry = entry;
+      },
+      'swapped-triggers.json': doc => {
+        const first = doc.scenarios.find(item => item.id === 'remote.disconnect_revoke_cleanup');
+        const second = doc.scenarios.find(item => item.id === 'live.cancel_pending');
+        const triggers = first.triggers;
+        first.triggers = second.triggers;
+        second.triggers = triggers;
+      },
+      'forged-title.json': doc => {
+        doc.scenarios[0].title = 'forged title';
+      },
+    };
+    for (const [fileName, mutate] of Object.entries(tamperedDocuments)) {
+      const tampered = makeValidDocument();
+      mutate(tampered);
+      const tamperedPath = path.join(dir, fileName);
+      writeFileSync(tamperedPath, JSON.stringify(tampered), 'utf8');
+      const tamperedResult = runCli(['--analyze', tamperedPath]);
+      assert.notEqual(tamperedResult.status, 0, `${fileName} unexpectedly accepted: ${tamperedResult.stdout}`);
+      assert.match(`${tamperedResult.stdout}\n${tamperedResult.stderr}`, /scenario|definition|unexpected/i);
+    }
+
     const validPath = path.join(dir, 'valid.json');
     writeFileSync(validPath, JSON.stringify(makeValidDocument()), 'utf8');
     const accepted = runCli(['--analyze', validPath]);
@@ -385,6 +468,51 @@ test('CLI injected leak probes fail closed with non-zero exit and do not write e
   }
 });
 
+test('waitForResidualProcessesSettled uses bounded stable sampling and surfaces persistent residue', async () => {
+  const sequence = [
+    { count: 1, names: ['ChildProcess'] },
+    { count: 0, names: [] },
+    { count: 0, names: [] },
+  ];
+  let index = 0;
+  const sleeps = [];
+  const settled = await waitForResidualProcessesSettled({
+    timeoutMs: 500,
+    intervalMs: 25,
+    inspect: () => sequence[Math.min(index++, sequence.length - 1)],
+    sleepFn: async ms => { sleeps.push(ms); },
+  });
+  assert.equal(settled.settled, true);
+  assert.equal(settled.count, 0);
+  assert.equal(settled.samples, 3);
+  assert.deepEqual(sleeps, [25, 25]);
+
+  const flapping = await waitForResidualProcessesSettled({
+    timeoutMs: 20,
+    intervalMs: 5,
+    inspect: (() => {
+      let count = 0;
+      return () => {
+        const value = count;
+        count = (count + 1) % 2;
+        return { count: value, names: value ? ['ChildProcess'] : [] };
+      };
+    })(),
+    sleepFn: async () => {},
+  });
+  assert.equal(flapping.settled, false);
+
+  const persistent = await waitForResidualProcessesSettled({
+    timeoutMs: 20,
+    intervalMs: 5,
+    inspect: () => ({ count: 1, names: ['ChildProcess'] }),
+    sleepFn: async () => {},
+  });
+  assert.equal(persistent.settled, false);
+  assert.equal(persistent.count, 1);
+  assert.deepEqual(persistent.names, ['ChildProcess']);
+});
+
 test('CLI end-to-end clean-window run writes valid evidence with all leak counts zero', () => {
   const dir = makeTempDir('aap-runtime-leak-e2e-');
   try {
@@ -407,6 +535,9 @@ test('CLI end-to-end clean-window run writes valid evidence with all leak counts
     assert.equal(doc.cleanup.ok, true);
     assert.equal(doc.cleanup.tempRootAbsent, true);
     assert.equal(doc.residualProcesses, 0);
+    assert.equal(doc.residualProcessSettled, true);
+    assert.ok(Number.isFinite(doc.residualProcessWaitMs) && doc.residualProcessWaitMs >= 0);
+    assert.ok(Number.isInteger(doc.residualProcessSamples) && doc.residualProcessSamples >= 2);
     assert.deepEqual(doc.setupErrors, []);
     assert.deepEqual(doc.injectedLeaks, []);
     assert.equal(doc.environment.syntheticOnly, true);

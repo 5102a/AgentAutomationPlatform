@@ -14,7 +14,7 @@
 
 | 资源类 | JSON 键 | 判定依据 |
 | --- | --- | --- |
-| 子进程 | `childProcesses` | 场景内通过 `process.execPath` 启动的合成子进程在清理后 `isProcessAlive(pid)` 为 false；全局审计 `residualProcesses` 为 0 |
+| 子进程 | `childProcesses` | 场景内通过 `process.execPath` 启动的合成子进程在清理后 `isProcessAlive(pid)` 为 false；`residualProcesses` 采用有界稳定采样（每 25ms 采样、连续 2 次为 0 才判稳定、最多等待 2000ms）最终必须为 0，且 `residualProcessSettled=true` |
 | 跨进程租约 | `leases` | 递归扫描临时根目录下 `*.lease.json`，正常释放/取消/超时/死 pid 回收后必须为 0 |
 | 临时目录 | `tempDirs` | 每个场景临时目录删除后不存在；全局审计扫描临时根目录残留条目为 0 |
 | SQLite WAL 句柄 | `walHandles` | `state-kernel` 关闭后临时根目录下不存在 `*-wal` / `*-shm`，且临时库目录可删除 |
@@ -44,6 +44,8 @@
 ## Fail-closed 规则与退出码
 
 - 任一场景 check 失败、`error` 非空、泄漏计数非 0、清理失败、`--inject-leak` 注入后门禁失败、提交为脏树、字段缺失或类型不符、`limitations` 未披露合成边界与 item 115 边界，均判定失败。
+- 场景矩阵按 `SCENARIOS` 定义钉死：每个场景的 `id` 必须属于 `SCENARIOS`，且 `entry`、`triggers`（顺序与集合）与 `title` 必须与对应定义完全一致；缺失场景、多余/未知场景、重复场景或重标 `entry`/`triggers`/`title`（即使同步了 `summary` 聚合计数）都会被拒绝。
+- **`--analyze` 边界**：`--analyze` 执行的是结构、字段类型、场景矩阵钉死与文档自洽校验，不等价于运行真实性证明，也不会验证 `checks` 标签是否由真实执行产生；通过 `--analyze` 只能说明文档符合本基线的证据契约，真实运行结论仍以干净树上重新执行基线脚本为准。
 - 退出码：`0` 干净基线通过或 `--analyze` 校验通过；`1` 门禁/校验失败、注入泄漏探针、脏树或畸形证据；`2` CLI 参数错误（未知参数、`--out` 指向仓库内、`--out` 与 `--analyze` 互斥、`--analyze` 与 `--inject-leak` 互斥、非法 `--inject-leak` 类型）。
 - `--inject-leak` 支持 `child`、`lease`、`tempdir`、`wal` 四类，故意真实留下一种泄漏：期望退出码 `1`、不写 `--out` 证据文件、stdout diagnostics JSON 中 `gate.ok=false` 且 `injectedLeaks[0].kind` 与对应 `leaks` 键大于 0；同时应急清理证明主机临时目录被删除、无残留子进程（`cleanup.ok=true`、`cleanup.tempRootAbsent=true`、`residualProcesses=0`）。
 - 证据 JSON 的 `gate.ok` 为 true 时才写入 `--out`；`--out` 必须位于仓库外。
@@ -53,7 +55,8 @@
 - 顶层：`schemaVersion`、`taskId`（`AAP-OKR-RUNTIME-LEAK-01`）、`title`、`generatedAt`、`commit`、`commitInfo`（`sha`/`branch`/`dirty`/`exitCode`/`error`）、`node`、`platform`、`arch`。
 - `environment`：`syntheticOnly`、`hostSafe01`、`externalNetworkRequests=0`、`realProcessTreeTouched` 等真实资源标记全为 false、`realDataDirTouched=false`、`usesRealRepoModules=true`、`modules`、`tempRootPrefix`。
 - 结果：`entries`、`resourceClasses`、`scenarios[]`（`id`/`entry`/`triggers`/`title`/`passed`/`error`/`checks[]`/`leaks`）、`summary`（`scenarios`/`passed`/`failed`/`byEntry`/`byTrigger`）。
-- 泄漏账本：`leaks`（四类键 + `total`，必须全 0）、`globalLeaks`（全 0）、`leakDetails`（必须为空）、`cleanup`、`residualProcesses`、`residualProcessNames`、`setupErrors`、`injectedLeaks`。
+- 泄漏账本：`leaks`（四类键 + `total`，必须全 0）、`globalLeaks`（全 0）、`leakDetails`（必须为空）、`cleanup`、`residualProcesses`、`residualProcessNames`、`residualProcessSettled`、`residualProcessWaitMs`、`residualProcessSamples`、`setupErrors`、`injectedLeaks`。
+- 残留进程采样口径：`residualProcessSettled` 必须为 true，`residualProcessWaitMs` 为非负有限数，`residualProcessSamples` 为正整数（正常稳定判定至少 2 次连续零采样）；超时仍残留或采样未稳定即判定失败。
 - 契约与诚实边界：`definitions`、`gate`、`limitations`、`gaps`。
 
 ## 复验命令
@@ -72,4 +75,5 @@ node scripts/okr-runtime-leak-baseline.mjs --out <repository-outside-probe.json>
 - 未覆盖真实 OS 级父进程强杀后的孤儿清理（Windows Job Object / 进程树语义）与真实 Computer Use helper 二进制生命周期。
 - 未覆盖真实 Browser Use 扩展/Native Host 会话、真实远端 Android/Windows 串流设备，以及长时间 soak/泄漏增长趋势。
 - 正式 item 115 的 60m Hub 空闲基线为独立交付物，不由本离线基线替代。
-- 残余风险：`HelperClient` 诊断事件写入为 fire-and-forget，基线在清理前短暂等待并以临时目录/WAL/租约/子进程零残留作为最终判定。
+- 残余风险：`HelperClient` 诊断事件写入为 fire-and-forget，基线通过有界稳定采样等待子进程句柄释放，并以临时目录/WAL/租约/子进程零残留作为最终判定；若超时仍有句柄残留则如实判失败而非静默等待。
+- `--analyze` 只做结构与自洽校验，不证明执行真实性；`checks` 标签或伪造场景内容若符合字段契约不会被当作真实运行证据，需以干净树重跑基线脚本复核。

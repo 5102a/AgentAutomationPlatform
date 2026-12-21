@@ -162,9 +162,15 @@ export const SCENARIOS = Object.freeze([
   }),
 ]);
 
+const SCENARIO_BY_ID = new Map(SCENARIOS.map(def => [def.id, def]));
+
+export const RESIDUAL_SETTLE_TIMEOUT_MS = 2000;
+export const RESIDUAL_SETTLE_INTERVAL_MS = 25;
+export const RESIDUAL_STABLE_SAMPLES = 2;
+
 export const DEFINITIONS = Object.freeze({
   scope: '离线合成场景，仅使用真实仓库模块 + 系统临时目录；不触碰真实进程树、桌面、浏览器、用户会话、设备、外网或模型。',
-  childProcesses: '场景内通过 process.execPath 启动的合成子进程在清理后 isProcessAlive(pid) 必须为 false 且 residualProcesses 为 0。',
+  childProcesses: '场景内通过 process.execPath 启动的合成子进程在清理后 isProcessAlive(pid) 必须为 false；residualProcesses 采用有界稳定采样（每 25ms 采样一次、连续 2 次为 0 才判稳定、最多等待 2000ms），最终计数必须为 0。',
   leases: '扫描临时根目录下所有 *.lease.json；正常释放、取消、超时与死 pid 回收后必须为 0。',
   tempDirs: '场景结束后临时目录删除且不存在；全局审计扫描临时根目录残留条目；正常必须为 0。',
   walHandles: 'state-kernel 关闭后扫描临时根目录下 *-wal 与 *-shm 文件；正常必须为 0 且临时目录可删除。',
@@ -348,6 +354,33 @@ export function inspectResidualProcesses(resources = process.getActiveResourcesI
   };
 }
 
+export async function waitForResidualProcessesSettled({
+  timeoutMs = RESIDUAL_SETTLE_TIMEOUT_MS,
+  intervalMs = RESIDUAL_SETTLE_INTERVAL_MS,
+  stableSamples = RESIDUAL_STABLE_SAMPLES,
+  inspect = inspectResidualProcesses,
+  sleepFn = sleep,
+} = {}) {
+  const startedAt = Date.now();
+  let samples = 0;
+  let consecutiveZero = 0;
+  let last = inspect();
+  samples += 1;
+  while (true) {
+    if (last.count === 0) consecutiveZero += 1;
+    else consecutiveZero = 0;
+    if (consecutiveZero >= stableSamples) {
+      return { ...last, settled: true, waitedMs: Date.now() - startedAt, samples };
+    }
+    if (Date.now() - startedAt >= timeoutMs) {
+      return { ...last, settled: false, waitedMs: Date.now() - startedAt, samples };
+    }
+    await sleepFn(intervalMs);
+    last = inspect();
+    samples += 1;
+  }
+}
+
 export function validateBaselineDocument(document) {
   const failures = [];
   if (!isPlainObject(document)) {
@@ -446,6 +479,23 @@ export function validateBaselineDocument(document) {
       } else {
         if (seenIds.has(scenario.id)) failures.push(`${label}.id duplicate ${scenario.id}`);
         seenIds.add(scenario.id);
+      }
+      const pinned = isNonEmptyString(scenario.id) ? SCENARIO_BY_ID.get(scenario.id) : null;
+      if (isNonEmptyString(scenario.id) && !pinned) {
+        failures.push(`${label}.id unexpected scenario ${scenario.id}`);
+      }
+      if (pinned) {
+        if (scenario.entry !== pinned.entry) {
+          failures.push(`${label}.entry must be ${pinned.entry} for ${pinned.id}`);
+        }
+        if (!Array.isArray(scenario.triggers)
+          || scenario.triggers.length !== pinned.triggers.length
+          || scenario.triggers.some((trigger, triggerIndex) => trigger !== pinned.triggers[triggerIndex])) {
+          failures.push(`${label}.triggers must match ${pinned.id} definition`);
+        }
+        if (scenario.title !== pinned.title) {
+          failures.push(`${label}.title must match ${pinned.id} definition`);
+        }
       }
       if (!SCENARIO_ENTRIES.includes(scenario.entry)) {
         failures.push(`${label}.entry is invalid`);
@@ -580,6 +630,13 @@ export function validateBaselineDocument(document) {
   if (document.residualProcesses !== 0) failures.push('residualProcesses must be 0');
   if (!Array.isArray(document.residualProcessNames) || document.residualProcessNames.length !== 0) {
     failures.push('residualProcessNames must be empty');
+  }
+  if (document.residualProcessSettled !== true) failures.push('residualProcessSettled must be true');
+  if (!Number.isFinite(document.residualProcessWaitMs) || document.residualProcessWaitMs < 0) {
+    failures.push('residualProcessWaitMs must be a non-negative finite number');
+  }
+  if (!Number.isInteger(document.residualProcessSamples) || document.residualProcessSamples < 1) {
+    failures.push('residualProcessSamples must be a positive integer');
   }
   if (!Array.isArray(document.setupErrors)) {
     failures.push('setupErrors must be an array');
@@ -1363,7 +1420,14 @@ async function emergencyCleanup(runState, cleanupErrors) {
       try { process.kill(pid, 'SIGKILL'); } catch {}
     }
   }
-  await sleep(80);
+  const deadDeadline = Date.now() + 3000;
+  while (Date.now() < deadDeadline && [...runState.allPids].some(pid => isProcessAlive(pid))) {
+    await sleep(25);
+  }
+  const stillAlive = [...runState.allPids].filter(pid => isProcessAlive(pid));
+  if (stillAlive.length > 0) {
+    cleanupErrors.push({ phase: 'wait_tracked_pids', message: `tracked pids still alive: ${stillAlive.join(',')}` });
+  }
   let removalOk = false;
   try {
     await rm(runState.runRoot, { recursive: true, force: true, maxRetries: 8, retryDelay: 150 });
@@ -1482,7 +1546,7 @@ export async function runLeakBaseline({ injectLeak = null } = {}) {
     };
   }
   cleanup = cleanupResult.cleanup;
-  const residual = inspectResidualProcesses();
+  const residual = await waitForResidualProcessesSettled();
 
   const leaks = zeroLeaks();
   for (const key of LEAK_KEYS) leaks[key] = scenarioLeakTotals[key] + globalLeaks[key];
@@ -1539,6 +1603,9 @@ export async function runLeakBaseline({ injectLeak = null } = {}) {
     cleanup,
     residualProcesses: residual.count,
     residualProcessNames: residual.names,
+    residualProcessSettled: residual.settled,
+    residualProcessWaitMs: residual.waitedMs,
+    residualProcessSamples: residual.samples,
     setupErrors,
     injectedLeaks: runState.injectedLeaks,
     definitions: { ...DEFINITIONS },
