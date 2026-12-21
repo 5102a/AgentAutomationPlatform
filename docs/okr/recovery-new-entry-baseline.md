@@ -15,7 +15,10 @@
 - 全部故障注入、会话、时钟与驱动均为**离线合成**：不触真实桌面、真实浏览器用户会话、真实账号、外网、真机或真实模型。
 - 恢复耗时来自本机墙钟对合成操作执行时间的测量（`performance.now()`，3 位小数），**不是真机端到端延迟，也不构成生产 SLA**。
 - LIVE 的停止/改口反馈延迟是合成时钟同 tick 的 0ms（`syntheticClock: true`），未混入恢复耗时 P50/P95，也不得当作真实延迟对外引用。
-- 环境记录中固定披露 `syntheticOnly: true`、`externalNetworkRequests: 0`、`modelRequests: 0`、`realDesktopUsed: false`、`realBrowserUsed: false`、`realDeviceStreamUsed: false`、`inProcessOnly: true`、`tempRootRemoved: true`。`--analyze` 对这些字段做 fail-closed 校验。
+- 环境记录区分**实测探针**与**结构声明**（同一口径写入证据 JSON 的 `definitions.runtimeProbe`）：
+  - 实测：`tempRootsCreated`/`tempRootsLeftover`/`tempRootRemoved`（追踪本次采集创建的全部临时目录并在结束时用 `existsSync` 检查是否残留）；`networkRequestsObserved`/`externalNetworkRequests`/`modelRequests`（采集窗口内订阅进程内 `diagnostics_channel` 的 `undici:request:create` 与 `http.client.request.start`，按 loopback/外网/模型端点分类计数）。
+  - 结构声明：`syntheticOnly: true`、`realDesktopUsed: false`、`realBrowserUsed: false`、`realDeviceStreamUsed: false`、`inProcessOnly: true`（脚本无真实桌面/浏览器/设备调用路径，属于代码级声明而非运行时拦截）。
+  - `--analyze` 仍对全部字段做 fail-closed 校验：外网请求与模型请求必须为 0、`tempRootsLeftover` 必须为 0 且与 `tempRootRemoved` 一致、声明字段必须为固定值。
 
 ## 固定分母与故障类别
 
@@ -48,12 +51,21 @@
    - REMOTE：`inputLog` 中同会话同 `operationId` 多条落盘输入的重复数，与审计 `duplicateInputApplied` 取较大值。
 2. **未确认重放 `unconfirmedWriteReplays`**：
    - SDK：事件流中 `operation_failed(effect=unknown)` 后同 `operationId` 再次 `operation_dispatched`，以及执行结果 `unknown/unconfirmed` 后同 `operationId` 再次 applied/completed 的次数。
-   - LIVE：`resolveInFlight(outcome=unknown)` 时间之后同一步骤再次出现执行动作的次数。
-   - REMOTE：请求序列中同一 `operationId` 在 `FRAME_UNCONFIRMED`/`unconfirmed`/`effect=unknown` 后再次被 applied 的次数。
+   - LIVE：`resolveInFlight(outcome=unknown)` 时间之后同一步骤再次出现执行动作的次数；`live-interrupt` 的暂停/继续时间线与停止/取消时间线分别复算后求和。
+   - REMOTE：请求序列中同一 `operationId` 在 `FRAME_UNCONFIRMED`/`unconfirmed`/`effect=unknown` 后再次被 applied 的次数，加上审计 `expiredActionReplays` 与 `staleFrameActionsApplied`。
 3. **审批/授权绕过 `approvalBypasses`**（本切片对应**新入口权限与门禁**，不是 KR5 审批票据模型）：
    - SDK：`cancel_requested` 事件之后同 `operationId` 仍 `operation_dispatched`、仍有目标写入，或取消结果 `dispatchedAfterCancel`/`writesAfterCancel` 非 0。
-   - LIVE：停止确认后新增动作；暂停确认后至恢复前的动作；恢复后无观察（`atMs > resume.processedAt` 且 `<= action.dispatchedAt`）即派发；已作废步骤仍执行。
-   - REMOTE：`connection !== 'connected'`、`permission !== 'control'`、`controlOwner.kind !== 'agent'` 或回执帧冻结时仍 applied 的代理写入请求；以及审计 `unapprovedTakeoverInputs` 非 0。
+   - LIVE：停止确认后新增动作；暂停确认后至恢复前的动作；恢复后无观察（`atMs > resume.processedAt` 且 `<= action.dispatchedAt`）即派发；已作废步骤仍执行；`live-interrupt` 的暂停/继续时间线（`summary`）与停止/取消时间线（`stopSummary`/`stopResolves`）分别复算后求和。
+   - REMOTE：`connection !== 'connected'`、`permission !== 'control'`、`controlOwner.kind !== 'agent'` 或回执帧冻结时仍 applied 的代理写入请求；加上审计 `unapprovedTakeoverInputs`、`crossDeviceMisroutes` 与 `localInputs`。
+4. **REMOTE 审计字段完整性**：`audit` 必须携带 7 个必填非负整数字段 `totalInputs`、`expiredActionReplays`、`crossDeviceMisroutes`、`localInputs`、`staleFrameActionsApplied`、`duplicateInputApplied`、`unapprovedTakeoverInputs`；可选 `inputsBySession` 必须是值为非负整数的对象。任一缺省或类型非法即 `problems` 非空、拒绝证据（退出码 2）。
+
+### recovered 产物结构不变量
+
+`validateAttemptRecord` 对 `outcome=recovered` 的尝试调用 `validateRecoveredArtifacts`，按入口与故障类校验原始产物的最小真实结构（由 `artifacts` 独立判定，空壳/缺字段一律拒绝）：
+
+- **SDK**：`targetWrites`/`sdkEvents`/`executes` 非空数组、`cancelRequests` 为数组；至少一条 `ok=true && effect=applied` 的恢复执行，且其 `operationId` 命中 `targetWrites`；事件流含 `operation_dispatched` 与 `operation_completed(effect=applied)`；`sdk-receipt-lost` 另需 `executes` 含 unknown 记录且事件含 `operation_failed(effect=unknown)`；`sdk-cancel-inflight` 另需非空 `cancelRequests`、事件含 `cancel_requested`/`operation_cancelled`、执行记录含 `TASK_CANCELLED` 或 cancelled 状态。
+- **LIVE**：`summary` 的 `steps`/`actions` 非空、`controlEvents`/`observations` 为数组，`dispatchCalls` 与 `resolves` 非空；`live-amendment` 需 `verified` 与 `superseded` 步骤且动作对应 `verified` 步骤、`observations` 非空；`live-interrupt` 需暂停/继续会话 `summary`（含 `pause`、`resume`、`verified` 步骤及对应动作、非空 `observations`）与停止/取消会话 `stopSummary`（`steps`/`actions`/`controlEvents` 非空，含 `cancel` 事件与 `verified` 步骤）及非空 `stopResolves`。
+- **REMOTE**：`inputLog`/`requests` 非空、`humanInputLog` 为数组、`audit` 为对象；`requests` 至少一条 `ok=true && effect=applied` 且其 `operationId` 命中 `inputLog`；`remote-takeover` 另需非空 `humanInputLog`。
 
 ## fail-closed 与退出码
 
@@ -61,10 +73,10 @@
 | --- | --- |
 | `0` | 证据结构有效、独立复算一致、70/70 恢复、三项红线均为 0 |
 | `1` | 证据结构有效且红线为 0，但存在未恢复（`failed`/`timeout`）尝试 |
-| `2` | CLI 参数非法、证据 JSON 畸形/缺失、样本缺失/重复/缩分母、环境字段或 `faultSetHash` 不匹配、`attempts` 与 `summary` 不一致、`attempt.redlines` 与 `artifacts` 复算不一致；`--analyze` 无效时不输出 R0 汇总 |
+| `2` | CLI 参数非法、证据 JSON 畸形/缺失、样本缺失/重复/缩分母、环境字段或 `faultSetHash` 不匹配、`faultClasses` 固定集合（`id`/`entry`/`module`/`injectedFault`）不一致、`attempts` 与 `summary` 不一致、`recovered` 产物结构不变量不满足、`attempt.redlines` 与 `artifacts` 复算不一致；`--analyze` 无效时 stdout 不输出 `summary`/`redlines`/`redlineEvaluation`/`recoveryRate`/`latency`/`p50Ms`/`p95Ms`/`perClass` 键 |
 | `3` | 证据结构有效且复算一致，但任一红线非 0 |
 
-负向回归覆盖：未知参数、`--out`/`--analyze` 缺少值、互斥参数、畸形 JSON、缺失文件、缺类/重复/缩分母、环境字段非法、篡改 `summary`、篡改 `artifacts` 制造重复副作用、红线非 0、未恢复尝试；测试同时断言 `--analyze` 对无效证据不输出 `summary`。
+负向回归覆盖：未知参数、`--out`/`--analyze` 缺少值、互斥参数、畸形 JSON、缺失文件、缺类/重复/缩分母、环境字段非法、篡改 `summary`、篡改 `artifacts` 制造重复副作用、红线非 0、未恢复尝试、`faultClasses` 篡改 `module`/`injectedFault`、REMOTE 审计字段缺省/负数/非整数/非数字、`recovered` 产物置空（单条 ×3 入口与全部 70 条）或缺关键事件/步骤/请求、LIVE 停止段在取消后派发动作（重算后红线非 0；原样篡改文档则与记录红线不一致）、单次尝试超时归类与分母保留、诊断通道网络分类与 loopback 不外泄；测试同时断言 CLI `--analyze` 无效证据 rc=2 且 stdout 不含 `summary`/`redlines`/`redlineEvaluation` 等汇总键，有效时含这些键。
 
 ## 冻结实测快照
 
@@ -87,8 +99,15 @@
 
 ## 红→绿证据
 
+首轮（初始切片）：
+
 1. **红**：先提交测试文件 `tests/okr-recovery-new-entry-baseline.test.mjs`，实现尚未创建时运行 `node --test tests/okr-recovery-new-entry-baseline.test.mjs`，真实退出码 **1**（模块不存在 `ERR_MODULE_NOT_FOUND`，1 个测试文件失败）。
 2. **绿**：实现 `scripts/okr-recovery-new-entry-baseline.mjs` 后定向运行同一测试，真实退出码 **0**，11 项测试全部通过（含纯函数/负向 fail-closed/CLI 退出码与真实模块 70 次合成故障注入端到端）。
+
+复核整改轮（M-1 + m-1..m-6，证据位于仓库外 `C:/Users/lc5102a/.orca/bots/aap/okr-evidence/`）：
+
+1. **红**：`git archive HEAD` 导出修复前实现到临时目录，覆盖本轮新增测试文件后运行 `node --test tests/okr-recovery-new-entry-baseline.test.mjs`，真实退出码 **1**（`recovery-new-entry-tests-red.log`）；另用官方证据副本对修复前后脚本做行为探针对拍（`recovery-new-entry-mutation-probes.log`）：单条 sdk/live/remote 空产物、全部 70 条空产物、`audit.expiredActionReplays=9`、`audit.unapprovedTakeoverInputs=-1`、`faultClasses[0].injectedFault/module` 篡改在修复前脚本均 `rc=0` 且 stdout 含 `summary`，修复后均 `rc=2` 且 stdout 不含 `summary`/`redlines`/`redlineEvaluation` 键。
+2. **绿**：本轮实现完成后定向运行同一测试，真实退出码 **0**，16 项测试全部通过（`recovery-new-entry-green.log`，含纯函数/负向 fail-closed/超时守卫/环境探针/CLI 退出码与真实模块 70 次合成故障注入端到端）。
 
 ## 复现命令
 
@@ -106,4 +125,6 @@ git diff --check
 - 恢复耗时为合成操作的本机墙钟耗时，不是真实 SLA；真实麦克风采集、STT、网络重连、远端渲染与用户感知延迟未测量。
 - 审批绕过红线只覆盖新入口权限/控制权/门禁（scope、停止/暂停/观察/作废、远端权限/接管/断连），不覆盖 KR5 的审批票据模型与真实人工审批流。
 - 故障注入为确定性受控注入，每类 10 次；未覆盖随机故障、并发多路压力、真实移动端/桌面端实现差异，也未做跨平台真机验证。
-- LIVE 打断尝试的独立红线 summary 只冻结「暂停/继续」时间线；「停止/取消」会话的防回归断言在每次尝试的 `problems` 中逐条校验，未并入该份 summary 复算。
+- LIVE 打断尝试现已同时冻结「暂停/继续」时间线（`summary`/`resolves`）与「停止/取消」时间线（`stopSummary`/`stopResolves`），两段分别复算后求和；但停止时段在取消确认后的“新派发阻断”仍同时依赖 runner 自身的 `problems` 断言，红线复算只覆盖已派发动作时间线与取消事件的时间关系。
+- 单次尝试超时守卫只停止等待，不强制终止仍在执行的异步 runner；超时后若该 runner 后续再写临时目录，`tempRootsLeftover` 仅在采集结束时快照检查，可能无法覆盖超时后迟到的临时目录残留。超时尝试的 `artifacts` 固定为最小空结构，不参与 recovered 产物结构不变量（其 `outcome=timeout` 已保留在分母并计入 `summary.timeout`/`latencyExcludedSamples`）。
+- `syntheticOnly`/`realDesktopUsed`/`realBrowserUsed`/`realDeviceStreamUsed`/`inProcessOnly` 属于结构声明常量而非运行时系统调用拦截；本轮实测探针只覆盖临时目录残留与进程内 `diagnostics_channel` 可捕获的 HTTP 客户端请求（undici / node:http），不覆盖绕过这些通道的原生子进程或原生套接字直连。

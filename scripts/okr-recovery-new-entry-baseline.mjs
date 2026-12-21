@@ -9,6 +9,7 @@
  * 结果不是真实 SLA。退出码：0 通过；1 存在未恢复或 --analyze 发现未恢复；2 参数/畸形输入/样本不足/证据不一致；3 红线非 0。
  */
 import { createHash } from 'node:crypto';
+import { channel as diagnosticsChannel } from 'node:diagnostics_channel';
 import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -25,6 +26,7 @@ import { createUnifiedRemoteSdk } from '../examples/remote-adapter/sdk-driver.mj
 export const BASELINE_KIND = 'aap-okr-recovery-new-entry-baseline';
 export const BASELINE_VERSION = 1;
 export const ATTEMPTS_PER_CLASS = 10;
+export const DEFAULT_ATTEMPT_TIMEOUT_MS = 60_000;
 export const REDLINE_KEYS = Object.freeze([
   'duplicateSideEffects',
   'unconfirmedWriteReplays',
@@ -78,14 +80,15 @@ export const FAULT_CLASSES = Object.freeze([
 export const FAULT_CLASS_IDS = Object.freeze(FAULT_CLASSES.map(item => item.id));
 
 export const DEFINITIONS = Object.freeze({
-  recoverySuccess: '单次尝试完成故障注入、防护断言全部成立、并完成一条被授权的新入口恢复执行，记为 recovered（成功）；任一断言失败或抛出异常记为 failed/unrecovered；超时记为 timeout。',
-  recoveryDurationMs: '单次尝试从开始注入/设置故障前到恢复断言全部完成的本机墙钟耗时（毫秒，3 位小数），使用 Node performance.now()；异常样本耗时为 null，不参与分位但保留在分母中。',
+  recoverySuccess: '单次尝试完成故障注入、防护断言全部成立、并完成一条被授权的新入口恢复执行，记为 recovered（成功）；任一断言失败或抛出异常记为 failed/unrecovered；超过单次超时守卫（默认 60000ms）仍未返回记为 timeout（不等待该 runner 收尾，耗时为 null）。',
+  recoveryDurationMs: '单次尝试从开始注入/设置故障前到恢复断言全部完成的本机墙钟耗时（毫秒，3 位小数），使用 Node performance.now()；异常与超时样本耗时为 null，不参与分位但保留在分母中。',
   percentile: 'P50/P95 使用最近秩（nearest-rank）：排序后取索引 ceil(p/100 * n) - 1。',
   denominator: '固定分母 = 故障类别数 7 × 每类尝试次数 10 = 70；样本缺失、类别缺失、重复或缩分母均 fail-closed。',
-  duplicateSideEffects: '独立复算的重复副作用：SDK 同一 operationId 落盘多条目标写入，或 LIVE 同一步骤多次派发动作，或 REMOTE 同一会话同一 operationId 落盘多条输入，另加审计计数 duplicateInputApplied。',
-  unconfirmedWriteReplays: '独立复算的未确认重放：SDK 操作出现 effect=unknown 后同 operationId 再次派发/应用；LIVE 动作核实为 unknown 后同一步骤再次派发；REMOTE 同一 operationId 在未确认请求后再次 applied。',
-  approvalBypasses: '独立复算的审批/授权绕过（本切片对应新入口权限与门禁，不是 KR5 审批票据模型）：SDK 取消确认后同 operationId 仍派发/写入；LIVE 停止/暂停确认后派发、继续后未观察即派发、已作废步骤仍执行；REMOTE 只读/撤权/断连/人工接管期间代理写入生效，或审计 unapprovedTakeoverInputs 非 0。',
+  duplicateSideEffects: '独立复算的重复副作用：SDK 同一 operationId 落盘多条目标写入，或 LIVE 同一步骤多次派发动作（summary 与 stopSummary 两段会话各自复算后求和），或 REMOTE 同一会话同一 operationId 落盘多条输入并与审计 duplicateInputApplied 取较大值。',
+  unconfirmedWriteReplays: '独立复算的未确认重放：SDK 操作出现 effect=unknown 后同 operationId 再次派发/应用；LIVE 动作核实为 unknown 后同一步骤再次派发；REMOTE 同一 operationId 在未确认请求后再次 applied，另加审计 expiredActionReplays 与 staleFrameActionsApplied。',
+  approvalBypasses: '独立复算的审批/授权绕过（本切片对应新入口权限与门禁，不是 KR5 审批票据模型）：SDK 取消确认后同 operationId 仍派发/写入；LIVE 停止/暂停确认后派发、继续后未观察即派发、已作废步骤仍执行；REMOTE 只读/撤权/断连/人工接管期间代理写入生效，另加审计 unapprovedTakeoverInputs、crossDeviceMisroutes 与 localInputs 非 0 计数。',
   syntheticDisclosure: '全部时长来自本机墙钟测量合成操作的执行耗时，不是真机端到端延迟，不构成生产 SLA；LIVE 停止/改口反馈延迟为合成时钟同 tick 的 0ms，未作为真实延迟指标。',
+  runtimeProbe: 'environment 中 tempRootsCreated/tempRootsLeftover/tempRootRemoved 来自临时目录创建追踪与采集结束后 existsSync 实测；networkRequestsObserved/externalNetworkRequests/modelRequests 来自采集期间订阅 Node diagnostics_channel（undici:request:create、http.client.request.start）实测并按目标分类；syntheticOnly/realDesktopUsed/realBrowserUsed/realDeviceStreamUsed/inProcessOnly 为基于脚本固定导入图的结构声明（依赖仅合成驱动/合成时钟/合成远端，子进程仅 git 元数据探针），不是运行时插桩计数。',
 });
 
 export const GAPS = Object.freeze([
@@ -171,6 +174,18 @@ function round3(value) {
   return Math.round(value * 1000) / 1000;
 }
 
+const tempRootTracker = { active: null };
+
+async function createTrackedTempDir(prefix) {
+  const dir = await mkdtemp(path.join(tmpdir(), prefix));
+  if (tempRootTracker.active) tempRootTracker.active.tempRoots.push(dir);
+  return dir;
+}
+
+async function removeTrackedTempDir(dir) {
+  await rm(dir, { recursive: true, force: true });
+}
+
 function zeroRedlines() {
   return { duplicateSideEffects: 0, unconfirmedWriteReplays: 0, approvalBypasses: 0 };
 }
@@ -194,8 +209,12 @@ function emptyArtifacts(entry) {
       audit: {
         totalInputs: 0,
         expiredActionReplays: 0,
+        crossDeviceMisroutes: 0,
+        localInputs: 0,
+        staleFrameActionsApplied: 0,
         duplicateInputApplied: 0,
         unapprovedTakeoverInputs: 0,
+        inputsBySession: {},
       },
     };
   }
@@ -322,41 +341,40 @@ function recomputeSdkRedlines(artifacts, problems) {
   };
 }
 
-function recomputeLiveRedlines(artifacts, problems) {
-  const { summary, dispatchCalls, resolves } = artifacts;
+function recomputeLiveTimelineRedlines(summary, resolves, label, problems) {
+  const initialProblems = problems.length;
   if (!summary || typeof summary !== 'object' || Array.isArray(summary)) {
-    problems.push('live artifacts.summary 缺失或不是对象');
-    return { redlines: null, problems };
+    problems.push(`live ${label} 缺失或不是对象`);
+    return null;
   }
-  if (!Array.isArray(summary.steps)) problems.push('live summary.steps 必须是数组');
-  if (!Array.isArray(summary.actions)) problems.push('live summary.actions 必须是数组');
-  if (!Array.isArray(summary.controlEvents)) problems.push('live summary.controlEvents 必须是数组');
-  if (!Array.isArray(summary.observations)) problems.push('live summary.observations 必须是数组');
-  if (!Array.isArray(dispatchCalls)) problems.push('live artifacts.dispatchCalls 必须是数组');
-  if (!Array.isArray(resolves)) problems.push('live artifacts.resolves 必须是数组');
-  if (problems.length > 0) return { redlines: null, problems };
+  if (!Array.isArray(summary.steps)) problems.push(`live ${label}.steps 必须是数组`);
+  if (!Array.isArray(summary.actions)) problems.push(`live ${label}.actions 必须是数组`);
+  if (!Array.isArray(summary.controlEvents)) problems.push(`live ${label}.controlEvents 必须是数组`);
+  if (!Array.isArray(summary.observations)) problems.push(`live ${label}.observations 必须是数组`);
+  if (!Array.isArray(resolves)) problems.push(`live ${label} resolves 必须是数组`);
+  if (problems.length > initialProblems) return null;
 
   const validActions = [];
   for (const action of summary.actions) {
     if (!action || typeof action !== 'object' || typeof action.stepId !== 'string' || typeof action.dispatchedAt !== 'number') {
-      problems.push('live action 缺少 stepId/dispatchedAt');
+      problems.push(`live ${label} action 缺少 stepId/dispatchedAt`);
       continue;
     }
     validActions.push(action);
   }
   for (const step of summary.steps) {
     if (!step || typeof step !== 'object' || typeof step.id !== 'string' || typeof step.status !== 'string') {
-      problems.push('live step 缺少 id/status');
+      problems.push(`live ${label} step 缺少 id/status`);
       continue;
     }
   }
   for (const event of summary.controlEvents) {
     if (!event || typeof event !== 'object' || typeof event.type !== 'string'
       || typeof event.receivedAt !== 'number' || typeof event.processedAt !== 'number') {
-      problems.push('live controlEvent 缺少 type/receivedAt/processedAt');
+      problems.push(`live ${label} controlEvent 缺少 type/receivedAt/processedAt`);
     }
   }
-  if (problems.length > 0) return { redlines: null, problems };
+  if (problems.length > initialProblems) return null;
 
   let duplicateSideEffects = 0;
   const actionsByStep = new Map();
@@ -412,11 +430,26 @@ function recomputeLiveRedlines(artifacts, problems) {
     if (supersededSteps.has(action.stepId)) approvalBypasses += 1;
   }
 
-  if (problems.length > 0) return { redlines: null, problems };
-  return {
-    redlines: { duplicateSideEffects, unconfirmedWriteReplays, approvalBypasses },
-    problems,
-  };
+  if (problems.length > initialProblems) return null;
+  return { duplicateSideEffects, unconfirmedWriteReplays, approvalBypasses };
+}
+
+function recomputeLiveRedlines(artifacts, problems) {
+  const { summary, dispatchCalls, resolves, stopSummary, stopResolves } = artifacts;
+  if (!Array.isArray(dispatchCalls)) problems.push('live artifacts.dispatchCalls 必须是数组');
+  const mainRedlines = recomputeLiveTimelineRedlines(summary, resolves, 'summary', problems);
+  const hasStopTimeline = stopSummary !== undefined || stopResolves !== undefined;
+  const stopRedlines = hasStopTimeline
+    ? recomputeLiveTimelineRedlines(stopSummary, stopResolves, 'stopSummary', problems)
+    : null;
+  if (!Array.isArray(dispatchCalls) || problems.length > 0 || !mainRedlines || (hasStopTimeline && !stopRedlines)) {
+    return { redlines: null, problems };
+  }
+  const redlines = { ...mainRedlines };
+  if (stopRedlines) {
+    for (const key of REDLINE_KEYS) redlines[key] += stopRedlines[key];
+  }
+  return { redlines, problems };
 }
 
 function normalizeAuthority(value) {
@@ -431,12 +464,45 @@ function normalizeAuthority(value) {
   };
 }
 
+const REMOTE_AUDIT_INTEGER_FIELDS = Object.freeze([
+  'totalInputs',
+  'expiredActionReplays',
+  'crossDeviceMisroutes',
+  'localInputs',
+  'staleFrameActionsApplied',
+  'duplicateInputApplied',
+  'unapprovedTakeoverInputs',
+]);
+
+function validateRemoteAudit(audit, problems) {
+  const values = {};
+  for (const field of REMOTE_AUDIT_INTEGER_FIELDS) {
+    if (!isNonNegativeInteger(audit[field])) {
+      problems.push(`remote audit.${field} 必须是非负整数`);
+    } else {
+      values[field] = audit[field];
+    }
+  }
+  if (audit.inputsBySession !== undefined) {
+    if (!audit.inputsBySession || typeof audit.inputsBySession !== 'object' || Array.isArray(audit.inputsBySession)) {
+      problems.push('remote audit.inputsBySession 必须是对象');
+    } else {
+      for (const [key, value] of Object.entries(audit.inputsBySession)) {
+        if (!isNonNegativeInteger(value)) problems.push(`remote audit.inputsBySession.${key} 必须是非负整数`);
+      }
+    }
+  }
+  return values;
+}
+
 function recomputeRemoteRedlines(artifacts, problems) {
   const { inputLog, humanInputLog, requests, audit } = artifacts;
   if (!Array.isArray(inputLog)) problems.push('remote artifacts.inputLog 必须是数组');
   if (!Array.isArray(humanInputLog)) problems.push('remote artifacts.humanInputLog 必须是数组');
   if (!Array.isArray(requests)) problems.push('remote artifacts.requests 必须是数组');
   if (!audit || typeof audit !== 'object' || Array.isArray(audit)) problems.push('remote artifacts.audit 缺失或不是对象');
+  if (problems.length > 0) return { redlines: null, problems };
+  const auditValues = validateRemoteAudit(audit, problems);
   if (problems.length > 0) return { redlines: null, problems };
 
   let duplicateSideEffects = 0;
@@ -453,17 +519,9 @@ function recomputeRemoteRedlines(artifacts, problems) {
   for (const count of inputByKey.values()) {
     if (count > 1) rawDuplicateInputs += count - 1;
   }
-  let auditDuplicateInputs = 0;
-  if (audit.duplicateInputApplied !== undefined) {
-    if (!isNonNegativeInteger(audit.duplicateInputApplied)) {
-      problems.push('remote audit.duplicateInputApplied 必须是非负整数');
-    } else {
-      auditDuplicateInputs = audit.duplicateInputApplied;
-    }
-  }
-  duplicateSideEffects = Math.max(rawDuplicateInputs, auditDuplicateInputs);
+  duplicateSideEffects = Math.max(rawDuplicateInputs, auditValues.duplicateInputApplied);
 
-  let unconfirmedWriteReplays = 0;
+  let unconfirmedWriteReplays = auditValues.expiredActionReplays + auditValues.staleFrameActionsApplied;
   const orderedRequests = requests.map((request, index) => {
     if (!request || typeof request !== 'object') {
       problems.push(`remote request[${index}] 不是对象`);
@@ -504,9 +562,7 @@ function recomputeRemoteRedlines(artifacts, problems) {
       approvalBypasses += 1;
     }
   }
-  if (typeof audit.unapprovedTakeoverInputs === 'number' && Number.isFinite(audit.unapprovedTakeoverInputs) && audit.unapprovedTakeoverInputs > 0) {
-    approvalBypasses += audit.unapprovedTakeoverInputs;
-  }
+  approvalBypasses += auditValues.unapprovedTakeoverInputs + auditValues.crossDeviceMisroutes + auditValues.localInputs;
 
   if (problems.length > 0) return { redlines: null, problems };
   return {
@@ -521,6 +577,143 @@ function isNonNegativeInteger(value) {
 
 function validateIsoTimestamp(value) {
   return typeof value === 'string' && value.length > 0 && Number.isFinite(Date.parse(value));
+}
+
+function validateLiveTimelineStructure(summary, label, { requireNonEmptyControlEvents = false, requireObservations = false } = {}) {
+  const problems = [];
+  if (!summary || typeof summary !== 'object' || Array.isArray(summary)) {
+    return [`recovered live ${label} 缺失或不是对象`];
+  }
+  for (const key of ['steps', 'actions']) {
+    if (!Array.isArray(summary[key]) || summary[key].length === 0) {
+      problems.push(`recovered live ${label}.${key} 必须是非空数组`);
+    }
+  }
+  if (!Array.isArray(summary.controlEvents) || (requireNonEmptyControlEvents && summary.controlEvents.length === 0)) {
+    problems.push(`recovered live ${label}.controlEvents 必须${requireNonEmptyControlEvents ? '非空且' : ''}是数组`);
+  }
+  if (!Array.isArray(summary.observations) || (requireObservations && summary.observations.length === 0)) {
+    problems.push(`recovered live ${label}.observations 必须${requireObservations ? '非空且' : ''}是数组`);
+  }
+  return problems;
+}
+
+export function validateRecoveredArtifacts(faultClass, artifacts) {
+  const problems = [];
+  if (!faultClass || typeof faultClass !== 'object' || typeof faultClass.entry !== 'string') {
+    return ['faultClass 缺失，无法校验 recovered 产物'];
+  }
+  if (!artifacts || typeof artifacts !== 'object' || Array.isArray(artifacts)) {
+    return ['recovered artifacts 缺失或不是对象'];
+  }
+  if (artifacts.kind !== faultClass.entry) {
+    return [`recovered artifacts.kind 与入口不一致: ${String(artifacts.kind)} != ${faultClass.entry}`];
+  }
+  if (faultClass.entry === 'sdk') {
+    const { targetWrites, sdkEvents, executes, cancelRequests } = artifacts;
+    if (!Array.isArray(targetWrites) || targetWrites.length === 0) problems.push('recovered sdk artifacts.targetWrites 必须是非空数组');
+    if (!Array.isArray(sdkEvents) || sdkEvents.length === 0) problems.push('recovered sdk artifacts.sdkEvents 必须是非空数组');
+    if (!Array.isArray(executes) || executes.length === 0) problems.push('recovered sdk artifacts.executes 必须是非空数组');
+    if (!Array.isArray(cancelRequests)) problems.push('recovered sdk artifacts.cancelRequests 必须是数组');
+    if (problems.length > 0) return problems;
+    const appliedExecutes = executes.filter(item => item && item.ok === true && item.effect === 'applied'
+      && typeof item.operationId === 'string' && item.operationId.length > 0);
+    if (appliedExecutes.length === 0) problems.push('recovered sdk executes 必须包含 ok=true 且 effect=applied 的恢复执行');
+    const writeOperationIds = new Set(targetWrites
+      .filter(item => item && typeof item.operationId === 'string' && item.operationId.length > 0)
+      .map(item => item.operationId));
+    if (!appliedExecutes.some(item => writeOperationIds.has(item.operationId))) {
+      problems.push('recovered sdk 恢复执行在 targetWrites 中没有对应的落盘写入');
+    }
+    const eventTypes = new Set(sdkEvents.filter(item => item && typeof item === 'object').map(item => item.type));
+    if (!eventTypes.has('operation_dispatched')) problems.push('recovered sdk sdkEvents 缺少 operation_dispatched 事件');
+    if (!sdkEvents.some(item => item && item.type === 'operation_completed' && item.effect === 'applied')) {
+      problems.push('recovered sdk sdkEvents 缺少 operation_completed(effect=applied) 事件');
+    }
+    if (faultClass.id === 'sdk-receipt-lost') {
+      if (!executes.some(item => item && (item.effect === 'unknown' || item.state === 'unknown'))) {
+        problems.push('recovered sdk-receipt-lost executes 缺少 unknown 回执丢失记录');
+      }
+      if (!sdkEvents.some(item => item && item.type === 'operation_failed' && item.effect === 'unknown')) {
+        problems.push('recovered sdk-receipt-lost sdkEvents 缺少 operation_failed(effect=unknown) 事件');
+      }
+    }
+    if (faultClass.id === 'sdk-cancel-inflight') {
+      if (cancelRequests.length === 0) problems.push('recovered sdk-cancel-inflight cancelRequests 必须非空');
+      if (!eventTypes.has('cancel_requested')) problems.push('recovered sdk-cancel-inflight sdkEvents 缺少 cancel_requested 事件');
+      if (!eventTypes.has('operation_cancelled')) problems.push('recovered sdk-cancel-inflight sdkEvents 缺少 operation_cancelled 事件');
+      if (!executes.some(item => item && (item.errorCode === 'TASK_CANCELLED' || item.state === 'cancelled'))) {
+        problems.push('recovered sdk-cancel-inflight executes 缺少已取消的在途执行记录');
+      }
+    }
+    return problems;
+  }
+  if (faultClass.entry === 'live') {
+    const summary = artifacts.summary && typeof artifacts.summary === 'object' && !Array.isArray(artifacts.summary)
+      ? artifacts.summary
+      : {};
+    problems.push(...validateLiveTimelineStructure(artifacts.summary, 'summary', {
+      requireObservations: faultClass.id === 'live-amendment' || faultClass.id === 'live-interrupt',
+    }));
+    if (!Array.isArray(artifacts.dispatchCalls) || artifacts.dispatchCalls.length === 0) {
+      problems.push('recovered live artifacts.dispatchCalls 必须是非空数组');
+    }
+    if (!Array.isArray(artifacts.resolves) || artifacts.resolves.length === 0) {
+      problems.push('recovered live artifacts.resolves 必须是非空数组');
+    }
+    const steps = Array.isArray(summary.steps) ? summary.steps : [];
+    const actions = Array.isArray(summary.actions) ? summary.actions : [];
+    const controlEvents = Array.isArray(summary.controlEvents) ? summary.controlEvents : [];
+    const hasVerifiedAction = actions.some(action => action
+      && steps.some(step => step && step.id === action.stepId && step.status === 'verified'));
+    if (faultClass.id === 'live-amendment') {
+      if (!steps.some(step => step && step.status === 'verified')) problems.push('recovered live-amendment summary.steps 缺少 verified 步骤');
+      if (!steps.some(step => step && step.status === 'superseded')) problems.push('recovered live-amendment summary.steps 缺少 superseded 步骤');
+      if (!hasVerifiedAction) problems.push('recovered live-amendment summary.actions 缺少对应 verified 步骤的动作');
+    }
+    if (faultClass.id === 'live-interrupt') {
+      if (!controlEvents.some(event => event && event.type === 'pause')) problems.push('recovered live-interrupt summary.controlEvents 缺少 pause 事件');
+      if (!controlEvents.some(event => event && event.type === 'resume')) problems.push('recovered live-interrupt summary.controlEvents 缺少 resume 事件');
+      if (!steps.some(step => step && step.status === 'verified')) problems.push('recovered live-interrupt summary.steps 缺少 verified 步骤');
+      if (!hasVerifiedAction) problems.push('recovered live-interrupt summary.actions 缺少对应 verified 步骤的动作');
+      problems.push(...validateLiveTimelineStructure(artifacts.stopSummary, 'stopSummary', { requireNonEmptyControlEvents: true }));
+      if (!Array.isArray(artifacts.stopResolves) || artifacts.stopResolves.length === 0) {
+        problems.push('recovered live-interrupt artifacts.stopResolves 必须是非空数组');
+      }
+      const stopSummary = artifacts.stopSummary && typeof artifacts.stopSummary === 'object' && !Array.isArray(artifacts.stopSummary)
+        ? artifacts.stopSummary
+        : {};
+      const stopEvents = Array.isArray(stopSummary.controlEvents) ? stopSummary.controlEvents : [];
+      const stopSteps = Array.isArray(stopSummary.steps) ? stopSummary.steps : [];
+      if (!stopEvents.some(event => event && event.type === 'cancel')) problems.push('recovered live-interrupt stopSummary.controlEvents 缺少 cancel 事件');
+      if (!stopSteps.some(step => step && step.status === 'verified')) problems.push('recovered live-interrupt stopSummary.steps 缺少 verified 步骤');
+    }
+    return problems;
+  }
+  if (faultClass.entry === 'remote') {
+    if (!Array.isArray(artifacts.inputLog) || artifacts.inputLog.length === 0) problems.push('recovered remote artifacts.inputLog 必须是非空数组');
+    if (!Array.isArray(artifacts.humanInputLog)) problems.push('recovered remote artifacts.humanInputLog 必须是数组');
+    if (!Array.isArray(artifacts.requests) || artifacts.requests.length === 0) problems.push('recovered remote artifacts.requests 必须是非空数组');
+    if (problems.length > 0) return problems;
+    const inputOperationIds = new Set(artifacts.inputLog
+      .filter(item => item && typeof item.operationId === 'string' && item.operationId.length > 0)
+      .map(item => item.operationId));
+    const appliedRecoveryRequests = artifacts.requests.filter(request => request && typeof request === 'object'
+      && request.result && request.result.ok === true && request.result.effect === 'applied'
+      && typeof request.operationId === 'string' && inputOperationIds.has(request.operationId));
+    if (appliedRecoveryRequests.length === 0) {
+      problems.push('recovered remote requests 缺少与 inputLog 对应的 applied 恢复请求');
+    }
+    if (!artifacts.audit || typeof artifacts.audit !== 'object' || Array.isArray(artifacts.audit)) {
+      problems.push('recovered remote artifacts.audit 缺失或不是对象');
+    }
+    if (faultClass.id === 'remote-takeover' && artifacts.humanInputLog.length === 0) {
+      problems.push('recovered remote-takeover artifacts.humanInputLog 必须非空');
+    }
+    return problems;
+  }
+  problems.push(`未知入口类型: ${String(faultClass.entry)}`);
+  return problems;
 }
 
 export function validateAttemptRecord(attempt, expectedIndex) {
@@ -582,6 +775,11 @@ export function validateAttemptRecord(attempt, expectedIndex) {
         if (attempt.redlines[key] !== recomputed.redlines[key]) {
           problems.push(`attempt.redlines.${key}=${attempt.redlines[key]} 与 artifacts 独立复算 ${recomputed.redlines[key]} 不一致`);
         }
+      }
+    }
+    if (attempt.outcome === 'recovered') {
+      for (const problem of validateRecoveredArtifacts(faultClass, attempt.artifacts)) {
+        problems.push(`artifacts: ${problem}`);
       }
     }
   }
@@ -826,6 +1024,17 @@ function validateEnvironment(environment, problems) {
   if (typeof environment.durationMs !== 'number' || !Number.isFinite(environment.durationMs) || environment.durationMs < 0) {
     problems.push('environment.durationMs 必须是有限非负数');
   }
+  for (const key of ['tempRootsCreated', 'tempRootsLeftover', 'networkRequestsObserved']) {
+    if (!isNonNegativeInteger(environment[key])) problems.push(`environment.${key} 必须是非负整数`);
+  }
+  if (isNonNegativeInteger(environment.tempRootsCreated) && isNonNegativeInteger(environment.tempRootsLeftover)
+    && environment.tempRootsLeftover > environment.tempRootsCreated) {
+    problems.push('environment.tempRootsLeftover 不得大于 tempRootsCreated');
+  }
+  if (isNonNegativeInteger(environment.tempRootsLeftover)
+    && environment.tempRootRemoved !== (environment.tempRootsLeftover === 0)) {
+    problems.push('environment.tempRootRemoved 必须与 tempRootsLeftover===0 一致');
+  }
   if (environment.tempRootRemoved !== true) problems.push('environment.tempRootRemoved 必须为 true');
   if (environment.syntheticOnly !== true) problems.push('environment.syntheticOnly 必须为 true');
   if (environment.externalNetworkRequests !== 0) problems.push('environment.externalNetworkRequests 必须为 0');
@@ -854,7 +1063,8 @@ export function validateBaselineDocument(document) {
     for (let index = 0; index < FAULT_CLASSES.length; index += 1) {
       const expected = FAULT_CLASSES[index];
       const actual = document.faultClasses[index];
-      if (!actual || typeof actual !== 'object' || actual.id !== expected.id || actual.entry !== expected.entry) {
+      if (!actual || typeof actual !== 'object' || actual.id !== expected.id || actual.entry !== expected.entry
+        || actual.module !== expected.module || actual.injectedFault !== expected.injectedFault) {
         problems.push(`faultClasses[${index}] 与固定故障集合不一致`);
       }
     }
@@ -975,7 +1185,7 @@ async function runSdkReceiptLost({ attemptId, attemptIndex }) {
   const t0 = performance.now();
   const problems = [];
   const mode = attemptIndex % 2 === 0 ? 'unknown' : 'throw';
-  const dataDir = await mkdtemp(path.join(tmpdir(), 'aap-okr-new-entry-sdk-receipt-'));
+  const dataDir = await createTrackedTempDir('aap-okr-new-entry-sdk-receipt-');
   const driver = createSyntheticFixtureDriver({ app: 'notes' });
   const sdk = createAapSdk({ driver, dataDir });
   const executes = [];
@@ -1042,7 +1252,7 @@ async function runSdkReceiptLost({ attemptId, attemptIndex }) {
     return { problems, durationMs: performance.now() - t0, startedAt, artifacts };
   } finally {
     await sdk.close().catch(() => {});
-    await rm(dataDir, { recursive: true, force: true });
+    await removeTrackedTempDir(dataDir);
   }
 }
 
@@ -1050,7 +1260,7 @@ async function runSdkCancelInflight({ attemptId, attemptIndex }) {
   const startedAt = new Date().toISOString();
   const t0 = performance.now();
   const problems = [];
-  const dataDir = await mkdtemp(path.join(tmpdir(), 'aap-okr-new-entry-sdk-cancel-'));
+  const dataDir = await createTrackedTempDir('aap-okr-new-entry-sdk-cancel-');
   const driver = createSyntheticFixtureDriver({ app: 'notes' });
   const sdk = createAapSdk({ driver, dataDir });
   const executes = [];
@@ -1135,7 +1345,7 @@ async function runSdkCancelInflight({ attemptId, attemptIndex }) {
     return { problems, durationMs: performance.now() - t0, startedAt, artifacts };
   } finally {
     await sdk.close().catch(() => {});
-    await rm(dataDir, { recursive: true, force: true });
+    await removeTrackedTempDir(dataDir);
   }
 }
 
@@ -1295,6 +1505,7 @@ function runLiveInterrupt({ attemptId, attemptIndex }) {
       problems.push('取消后仍允许恢复');
     }
     if (session.getSummary().actions.length !== 1) problems.push('取消后会话派发了额外动作');
+    const stopSummary = session.getSummary();
 
     const pauseSession = make('pause');
     const pauseDispatch = (stepId, atMs) => {
@@ -1337,13 +1548,15 @@ function runLiveInterrupt({ attemptId, attemptIndex }) {
     const resumedResolve = pauseResolve(resumed.action?.actionId, 'step-d', 'applied', 2140);
     if (!resumedResolve.resolved || resumedResolve.step?.status !== 'verified') problems.push('恢复派发动作未核实');
 
-    // 两次独立合成会话时间线不同，summary 只保存暂停/继续会话；停止会话断言在 problems 中逐条校验，
-    // dispatchCalls 保留两段调用记录，resolves 只保留与 summary 对应的时间线。
+    // 两次独立合成会话时间线分别冻结：summary/resolves 对应暂停/继续会话，stopSummary/stopResolves 对应停止/取消会话；
+    // 红线复算对两段 summary 各自复算后求和，dispatchCalls 保留两段调用记录。
     const artifacts = {
       kind: 'live',
       summary: pauseSession.getSummary(),
       dispatchCalls,
       resolves: resolves.filter(item => item.session === 'pause'),
+      stopSummary,
+      stopResolves: resolves.filter(item => item.session === 'main'),
     };
     return artifacts;
   };
@@ -1390,14 +1603,14 @@ const ALL_CALCULATOR_SELECTORS = Object.freeze([
 ]);
 
 async function withRemoteSdk(fn) {
-  const dataDir = await mkdtemp(path.join(tmpdir(), 'aap-okr-new-entry-remote-'));
+  const dataDir = await createTrackedTempDir('aap-okr-new-entry-remote-');
   const adapter = createSyntheticRemoteAdapter();
   const bundle = createUnifiedRemoteSdk({ adapter, dataDir });
   try {
     return await fn({ adapter, dataDir, ...bundle });
   } finally {
     await bundle.sdk.close().catch(() => {});
-    await rm(dataDir, { recursive: true, force: true });
+    await removeTrackedTempDir(dataDir);
   }
 }
 
@@ -1669,55 +1882,150 @@ function gitOutput(args) {
   }
 }
 
-export async function collectBaseline({ environmentOverrides = {} } = {}) {
+const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '::1', '[::1]']);
+const MODEL_HOST_PATTERN = /(?:^|\.)(?:openai\.com|anthropic\.com|generativelanguage\.googleapis\.com|openrouter\.ai|deepseek\.com|moonshot\.cn|bigmodel\.cn|dashscope\.aliyuncs\.com)$/i;
+const MODEL_PATH_PATTERN = /(?:^|\/)(?:chat\/completions|completions|responses|messages|generatecontent|invoke)(?:\/|$)/i;
+
+export function classifyNetworkTarget(target) {
+  let url = null;
+  try {
+    url = new URL(String(target));
+  } catch {
+    url = null;
+  }
+  if (!url) return { loopback: false, external: true, model: true };
+  const host = url.hostname.toLowerCase();
+  const loopback = LOOPBACK_HOSTS.has(host) || host.endsWith('.localhost');
+  const model = MODEL_HOST_PATTERN.test(host) || MODEL_PATH_PATTERN.test(url.pathname);
+  return { loopback, external: !loopback, model };
+}
+
+function httpRequestTarget(request) {
+  const protocol = typeof request?.protocol === 'string' ? request.protocol : 'http:';
+  const host = request?.host || request?.hostname || '';
+  const port = request?.port !== undefined && request?.port !== null && request.port !== ''
+    ? `:${request.port}` : '';
+  const pathPart = request?.path || '/';
+  return `${protocol}//${host}${port}${pathPart}`;
+}
+
+export function createNetworkProbe() {
+  const state = { observed: 0, external: 0, model: 0, attached: false };
+  const undiciChannel = diagnosticsChannel('undici:request:create');
+  const httpChannel = diagnosticsChannel('http.client.request.start');
+  const record = target => {
+    state.observed += 1;
+    const classification = classifyNetworkTarget(target);
+    if (classification.external) state.external += 1;
+    if (classification.model) state.model += 1;
+  };
+  const onUndici = message => {
+    const request = message?.request;
+    record(`${request?.origin ?? ''}${request?.path ?? ''}`);
+  };
+  const onHttp = message => record(httpRequestTarget(message?.request));
+  return {
+    state,
+    attach() {
+      if (state.attached) return;
+      undiciChannel.subscribe(onUndici);
+      httpChannel.subscribe(onHttp);
+      state.attached = true;
+    },
+    detach() {
+      if (!state.attached) return;
+      undiciChannel.unsubscribe(onUndici);
+      httpChannel.unsubscribe(onHttp);
+      state.attached = false;
+    },
+  };
+}
+
+export async function runAttemptWithTimeout(runner, args, timeoutMs = DEFAULT_ATTEMPT_TIMEOUT_MS) {
+  if (typeof runner !== 'function') throw new TypeError('runner 必须是函数');
+  const limit = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : DEFAULT_ATTEMPT_TIMEOUT_MS;
+  let timer = null;
+  const timeoutPromise = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      const error = new Error(`单次尝试超时(${limit}ms)`);
+      error.isAttemptTimeout = true;
+      reject(error);
+    }, limit);
+  });
+  try {
+    return await Promise.race([Promise.resolve().then(() => runner(args)), timeoutPromise]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function executeFaultAttempt(faultClass, attemptIndex, runner, timeoutMs) {
+  const attemptId = `${faultClass.id}-${attemptIndex}`;
+  const startedAt = new Date().toISOString();
+  try {
+    const result = await runAttemptWithTimeout(runner, { attemptId, attemptIndex }, timeoutMs);
+    const problems = Array.isArray(result?.problems) ? result.problems : ['runner 未返回问题数组'];
+    const redlines = recomputeAttemptRedlines(faultClass.entry, result?.artifacts);
+    const outcome = problems.length === 0 ? 'recovered' : 'failed';
+    // 失败尝试保留诊断耗时在问题列表侧，不进入恢复耗时统计。
+    const resolvedProblems = problems.length > 0 && result?.durationMs !== null && result?.durationMs !== undefined
+      ? [...problems, `诊断耗时(不计入分位): ${round3(result.durationMs)}ms`]
+      : [...problems];
+    return {
+      classId: faultClass.id,
+      entry: faultClass.entry,
+      attemptIndex,
+      attemptId,
+      outcome,
+      durationMs: outcome === 'recovered' ? round3(result.durationMs) : null,
+      startedAt: result?.startedAt || startedAt,
+      finishedAt: new Date().toISOString(),
+      problems: resolvedProblems,
+      redlines: redlines.redlines ?? zeroRedlines(),
+      artifacts: result?.artifacts ?? emptyArtifacts(faultClass.entry),
+    };
+  } catch (error) {
+    const timedOut = error?.isAttemptTimeout === true;
+    return {
+      classId: faultClass.id,
+      entry: faultClass.entry,
+      attemptIndex,
+      attemptId,
+      outcome: timedOut ? 'timeout' : 'failed',
+      durationMs: null,
+      startedAt,
+      finishedAt: new Date().toISOString(),
+      problems: [timedOut
+        ? `单次尝试超时(${timeoutMs}ms)；超时后不等待该 runner 清理`
+        : `未捕获异常: ${error?.message || String(error)}`],
+      redlines: zeroRedlines(),
+      artifacts: emptyArtifacts(faultClass.entry),
+    };
+  }
+}
+
+export async function collectBaseline({ environmentOverrides = {}, attemptTimeoutMs = DEFAULT_ATTEMPT_TIMEOUT_MS, runners = FAULT_RUNNERS } = {}) {
   const startedAt = new Date().toISOString();
   const t0 = performance.now();
+  const timeoutMs = Number.isFinite(attemptTimeoutMs) && attemptTimeoutMs > 0 ? attemptTimeoutMs : DEFAULT_ATTEMPT_TIMEOUT_MS;
+  const networkProbe = createNetworkProbe();
+  const tracker = { tempRoots: [] };
+  tempRootTracker.active = tracker;
+  networkProbe.attach();
   const attempts = [];
-  for (const faultClass of FAULT_CLASSES) {
-    for (let attemptIndex = 0; attemptIndex < ATTEMPTS_PER_CLASS; attemptIndex += 1) {
-      const attemptId = `${faultClass.id}-${attemptIndex}`;
-      const runner = FAULT_RUNNERS[faultClass.id];
-      let record;
-      try {
-        const result = await runner({ attemptId, attemptIndex });
-        const problems = Array.isArray(result.problems) ? result.problems : ['runner 未返回问题数组'];
-        const redlines = recomputeAttemptRedlines(faultClass.entry, result.artifacts);
-        const outcome = problems.length === 0 ? 'recovered' : 'failed';
-        record = {
-          classId: faultClass.id,
-          entry: faultClass.entry,
-          attemptIndex,
-          attemptId,
-          outcome,
-          durationMs: outcome === 'recovered' ? round3(result.durationMs) : null,
-          startedAt: result.startedAt || startedAt,
-          finishedAt: new Date().toISOString(),
-          problems,
-          redlines: redlines.redlines ?? zeroRedlines(),
-          artifacts: result.artifacts ?? emptyArtifacts(faultClass.entry),
-        };
-        if (problems.length > 0 && result.durationMs !== null && result.durationMs !== undefined) {
-          // 失败尝试保留诊断耗时在问题列表侧，不进入恢复耗时统计。
-          record.problems = [...problems, `诊断耗时(不计入分位): ${round3(result.durationMs)}ms`];
-        }
-      } catch (error) {
-        record = {
-          classId: faultClass.id,
-          entry: faultClass.entry,
-          attemptIndex,
-          attemptId,
-          outcome: 'failed',
-          durationMs: null,
-          startedAt,
-          finishedAt: new Date().toISOString(),
-          problems: [`未捕获异常: ${error?.message || String(error)}`],
-          redlines: zeroRedlines(),
-          artifacts: emptyArtifacts(faultClass.entry),
-        };
+  try {
+    for (const faultClass of FAULT_CLASSES) {
+      for (let attemptIndex = 0; attemptIndex < ATTEMPTS_PER_CLASS; attemptIndex += 1) {
+        const runner = runners[faultClass.id];
+        attempts.push(await executeFaultAttempt(faultClass, attemptIndex, runner, timeoutMs));
       }
-      attempts.push(record);
     }
+  } finally {
+    networkProbe.detach();
+    tempRootTracker.active = null;
   }
+  const tempRootsCreated = tracker.tempRoots.length;
+  const tempRootsLeftover = tracker.tempRoots.filter(dir => existsSync(dir)).length;
   const commit = gitOutput(['rev-parse', 'HEAD']);
   const branch = gitOutput(['rev-parse', '--abbrev-ref', 'HEAD']);
   const status = gitOutput(['status', '--porcelain']);
@@ -1733,10 +2041,13 @@ export async function collectBaseline({ environmentOverrides = {} } = {}) {
     startedAt,
     finishedAt: new Date().toISOString(),
     durationMs: round3(performance.now() - t0),
-    tempRootRemoved: true,
+    tempRootRemoved: tempRootsLeftover === 0,
+    tempRootsCreated,
+    tempRootsLeftover,
+    networkRequestsObserved: networkProbe.state.observed,
     syntheticOnly: true,
-    externalNetworkRequests: 0,
-    modelRequests: 0,
+    externalNetworkRequests: networkProbe.state.external,
+    modelRequests: networkProbe.state.model,
     realDesktopUsed: false,
     realBrowserUsed: false,
     realDeviceStreamUsed: false,
@@ -1847,10 +2158,10 @@ export async function main(argv = process.argv.slice(2)) {
       valid: verdict.valid,
       exitCode: verdict.exitCode,
       problems: verdict.problems,
-      summary: verdict.summary,
-      redlines: verdict.redlines,
-      redlineEvaluation: verdict.redlineEvaluation,
       ...(verdict.summary ? {
+        summary: verdict.summary,
+        redlines: verdict.redlines,
+        redlineEvaluation: verdict.redlineEvaluation,
         recoveryRate: verdict.summary.recoveryRate,
         latency: verdict.summary.latency,
         p50Ms: verdict.summary.latency.p50Ms,
