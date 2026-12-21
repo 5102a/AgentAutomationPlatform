@@ -96,6 +96,17 @@ export function reviewAudit({ op, viewport, marks = [], issues = [], audit, sele
     return r.width > 0 && r.height > 0 && getComputedStyle(el).visibility === 'visible'
       && (!el.checkVisibility || el.checkVisibility({ opacityProperty: true }));
   };
+  const viewBounds = () => {
+    const left = visual?.offsetLeft ?? 0;
+    const top = visual?.offsetTop ?? 0;
+    return { left, top, right: left + (visual?.width ?? innerWidth), bottom: top + (visual?.height ?? innerHeight) };
+  };
+  const onScreen = r => {
+    const view = viewBounds();
+    const cx = r.x + r.width / 2, cy = r.y + r.height / 2;
+    return r.x < view.right && r.x + r.width > view.left && r.y < view.bottom && r.y + r.height > view.top
+      && cx >= view.left && cx <= view.right && cy >= view.top && cy <= view.bottom;
+  };
   const path = el => {
     const parts = [];
     for (let node = el; node && node.parentElement; node = node.parentElement) {
@@ -376,10 +387,15 @@ export function reviewAudit({ op, viewport, marks = [], issues = [], audit, sele
       const current = target(el);
       let actual = null, passed = null, reason = 'manual_confirmation';
       const r = el && !pageRule(issue.rule) ? box(el) : null;
-      const hit = r && r.width > 0 && r.height > 0 ? hitAt(r.x + r.width / 2, r.y + r.height / 2) : null;
-      const occluded = Boolean(el && hit && hit !== el && !el.contains?.(hit) && !hit.contains?.(el));
+      const center = r && r.width > 0 && r.height > 0 ? { x: r.x + r.width / 2, y: r.y + r.height / 2 } : null;
+      const inView = !r || Boolean(center && onScreen(r));
+      const hitTesting = typeof document.elementsFromPoint === 'function' || typeof document.elementFromPoint === 'function';
+      const hit = center && inView && hitTesting ? hitAt(center.x, center.y) : null;
+      const occluded = Boolean(el && center && inView && hitTesting
+        && (hit === null || (hit !== el && !el.contains?.(hit) && !hit.contains?.(el))));
       if (!el || (!pageRule(issue.rule) && !visible(el))) reason = 'target_missing_hidden_or_ambiguous';
       else if (issue.context?.route !== context.route) reason = 'route_changed';
+      else if (r && !inView) reason = 'target_outside_viewport';
       else if (occluded) reason = 'target_occluded';
       else {
         const rule = Object.hasOwn(checks, issue.rule) && checks[issue.rule];
