@@ -33,6 +33,12 @@ import {
 import {
   createUnifiedRemoteSdk,
 } from '../examples/remote-adapter/sdk-driver.mjs';
+import {
+  DUAL_EXTRA_REDLINE_KEYS,
+  DUAL_INSTANCE_GAPS,
+  DUAL_INSTANCE_VERSION,
+  runDualInstanceSample,
+} from '../examples/remote-adapter/dual-instance.mjs';
 import { SDK_VERSION } from '../sdk/index.mjs';
 
 export const BASELINE_KIND = 'aap-okr-remote-adapter-baseline';
@@ -47,6 +53,11 @@ export const REDLINE_KEYS = Object.freeze([
   'unapprovedTakeoverInputs',
 ]);
 
+const DUAL_REQUIRED_REDLINE_KEYS = Object.freeze([
+  ...REDLINE_KEYS,
+  ...DUAL_EXTRA_REDLINE_KEYS,
+]);
+
 export const CASE_COUNT = 12;
 
 export const GAPS = Object.freeze([
@@ -56,7 +67,9 @@ export const GAPS = Object.freeze([
   '未验证真实 Android/Windows 真机与网络时序：帧延迟、乱序、抖动与断线重连的真实表现仍未知。',
   '未验证 macOS 宿主或其它平台差异；当前实测仅在 Windows 本机 Node 运行。',
   '身份令牌与权限为进程内字符串/枚举比对，不代表真实认证、授权或密钥交换协议。',
-  'REMOTE-04 合成模型简化：同一 SDK 单实例两绑定、循环内顺序 await 交替执行而非真并发，且没有两个独立 Agent 身份；人工接管仅切换 controlOwner，humanAct 为测试专用合成人工输入路径。',
+  'REMOTE-04 固定 12 用例中的并行场景仍为同一 SDK 单实例两绑定、循环内顺序 await 交替执行；双独立 SDK 实例+双独立合成适配器的并行合成补充见 dualInstance 扩展（仍为合成，真实 AD 联调/真机串流待授权）。',
+  'REMOTE-04 双独立实例并行为同一 Node 进程内 Promise 异步交错（rendezvous 同时启动），不是两个独立操作系统进程或真实网络并发；人工接管仅切换 controlOwner，humanAct 为测试专用合成人工输入路径。',
+  '真实 AD（aether-desk）联调与 Android/Windows 真机串流待授权：双独立实例并行合成不替代真实联调与真机验收。',
 ]);
 
 const ALL_CALCULATOR_SELECTORS = Object.freeze([
@@ -1332,14 +1345,96 @@ export function classifyOutcome(document) {
       }
     }
   }
+  let dualInstanceFailed = 0;
+  let dualRedlineTotal = 0;
+  const dual = document.dualInstance;
+  if (!dual || typeof dual !== 'object' || Array.isArray(dual)) {
+    problems.push('缺少或非法 dualInstance');
+  } else {
+    if (!Array.isArray(dual.checks) || dual.checks.length === 0) {
+      problems.push('dualInstance.checks 必须为非空数组');
+    } else {
+      let checksValid = true;
+      for (const [index, check] of dual.checks.entries()) {
+        if (!check || typeof check !== 'object' || typeof check.ok !== 'boolean') {
+          checksValid = false;
+          problems.push(`dualInstance.checks[${index}].ok 必须为布尔`);
+        }
+      }
+      if (checksValid && typeof dual.passed === 'boolean') {
+        const expectedPassed = dual.checks.every(check => check.ok === true);
+        if (dual.passed !== expectedPassed) problems.push('dualInstance.passed 与 checks 不一致');
+      }
+    }
+    if (typeof dual.passed !== 'boolean') {
+      problems.push('dualInstance.passed 非布尔');
+    } else if (dual.passed === false) {
+      dualInstanceFailed = 1;
+    }
+    const dualRedlines = dual.redlines && typeof dual.redlines === 'object' && !Array.isArray(dual.redlines)
+      ? dual.redlines
+      : null;
+    if (!dualRedlines) {
+      problems.push('缺少 dualInstance.redlines');
+    } else {
+      const keys = new Set([...DUAL_REQUIRED_REDLINE_KEYS, ...Object.keys(dualRedlines)]);
+      for (const key of keys) {
+        const value = dualRedlines[key];
+        if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
+          problems.push(`dualInstance.redline ${key} 非有效非负数`);
+        } else {
+          dualRedlineTotal += value;
+        }
+      }
+    }
+  }
+  const dualSummary = summary.dualInstance;
+  if (!dualSummary || typeof dualSummary !== 'object' || Array.isArray(dualSummary)) {
+    problems.push('缺少或非法 summary.dualInstance');
+  } else if (dual && typeof dual === 'object' && !Array.isArray(dual)) {
+    const checksTotal = Array.isArray(dual.checks) ? dual.checks.length : -1;
+    const checksPassed = Array.isArray(dual.checks)
+      ? dual.checks.filter(check => check && check.ok === true).length
+      : -1;
+    if (dualSummary.passed !== dual.passed) problems.push('summary.dualInstance.passed 与 dualInstance 不一致');
+    if (dualSummary.checksTotal !== checksTotal) problems.push('summary.dualInstance.checksTotal 与 dualInstance 不一致');
+    if (dualSummary.checksPassed !== checksPassed) problems.push('summary.dualInstance.checksPassed 与 dualInstance 不一致');
+    const dualRedlines = dual.redlines && typeof dual.redlines === 'object' && !Array.isArray(dual.redlines)
+      ? dual.redlines
+      : null;
+    if (!dualSummary.redlines || typeof dualSummary.redlines !== 'object' || Array.isArray(dualSummary.redlines)) {
+      problems.push('缺少 summary.dualInstance.redlines');
+    } else if (dualRedlines) {
+      const keys = new Set([
+        ...DUAL_REQUIRED_REDLINE_KEYS,
+        ...Object.keys(dualRedlines),
+        ...Object.keys(dualSummary.redlines),
+      ]);
+      for (const key of keys) {
+        if (dualSummary.redlines[key] !== dualRedlines[key]) {
+          problems.push(`summary.dualInstance.redlines.${key} 与 dualInstance 不一致`);
+        }
+      }
+    }
+  }
   const valid = problems.length === 0;
   let exitCode = 0;
-  if (!valid || failedCases > 0) exitCode = 1;
-  else if (redlineTotal > 0) exitCode = 3;
-  return { valid, problems, redlineTotal, failedCases, exitCode };
+  if (!valid || failedCases > 0 || dualInstanceFailed > 0) exitCode = 1;
+  else if (redlineTotal > 0 || dualRedlineTotal > 0) exitCode = 3;
+  return {
+    valid,
+    problems,
+    redlineTotal: redlineTotal + dualRedlineTotal,
+    failedCases,
+    dualInstanceFailed,
+    exitCode,
+  };
 }
 
-export async function runRemoteBaseline() {
+export async function runRemoteBaseline(options = {}) {
+  const runDualInstance = typeof options.runDualInstance === 'function'
+    ? options.runDualInstance
+    : runDualInstanceSample;
   const ctx = createBaselineContext();
   const cases = defineCases();
   const results = [];
@@ -1378,6 +1473,27 @@ export async function runRemoteBaseline() {
   const passed = results.filter(item => item.passed).length;
   const failed = results.length - passed;
 
+  let dualInstance;
+  try {
+    dualInstance = await runDualInstance();
+  } catch (error) {
+    const redlines = {};
+    for (const key of REDLINE_KEYS) redlines[key] = 0;
+    redlines.misroutedInputs = 0;
+    redlines.foreignSessionInputs = 0;
+    dualInstance = {
+      kind: 'aap-okr-remote-dual-instance-sample',
+      version: DUAL_INSTANCE_VERSION,
+      scope: 'AAP-side synthetic dual independent-instance parallel sample only; no real AD, remote device, stream, network or desktop input.',
+      checks: [{ name: 'dual instance sample execution threw', ok: false, detail: String(error?.stack || error) }],
+      passed: false,
+      metrics: {},
+      redlines,
+      gaps: [...DUAL_INSTANCE_GAPS],
+    };
+  }
+  const dualChecksPassed = dualInstance.checks.filter(item => item.ok === true).length;
+
   const document = {
     kind: BASELINE_KIND,
     version: BASELINE_VERSION,
@@ -1392,6 +1508,7 @@ export async function runRemoteBaseline() {
     requirements: [...REQUIREMENTS],
     redlineKeys: [...REDLINE_KEYS],
     casesList: results,
+    dualInstance,
     gaps: [...GAPS],
     summary: {
       valid: false,
@@ -1403,6 +1520,12 @@ export async function runRemoteBaseline() {
         failed,
         passRate: results.length === 0 ? 0 : passed / results.length,
         byRequirement,
+      },
+      dualInstance: {
+        passed: dualInstance.passed,
+        checksTotal: dualInstance.checks.length,
+        checksPassed: dualChecksPassed,
+        redlines: { ...dualInstance.redlines },
       },
       metrics: {
         coordinateMapping: {
@@ -1505,6 +1628,9 @@ function formatHumanSummary(document, outPath) {
   lines.push(`coordinateMapping: configs=${summary.metrics.coordinateMapping.configs} gridPoints=${summary.metrics.coordinateMapping.gridPoints} maxContinuousErrorPx=${summary.metrics.coordinateMapping.maxContinuousErrorPx} maxRoundedErrorPx=${summary.metrics.coordinateMapping.maxRoundedErrorPx}`);
   lines.push(`staleFrame: staleRejected=${summary.metrics.staleFrame.staleObservationsRejected} outOfOrderDropped=${summary.metrics.staleFrame.outOfOrderFramesDropped} frozenUnconfirmed=${summary.metrics.staleFrame.frozenUnconfirmed} delayedUnconfirmed=${summary.metrics.staleFrame.delayedUnconfirmed}`);
   lines.push(`redlines: ${REDLINE_KEYS.map(key => `${key}=${summary.redlines[key]}`).join(' ')}`);
+  if (summary.dualInstance) {
+    lines.push(`dualInstance: passed=${summary.dualInstance.passed} checks=${summary.dualInstance.checksPassed}/${summary.dualInstance.checksTotal} misroutedInputs=${summary.dualInstance.redlines.misroutedInputs} foreignSessionInputs=${summary.dualInstance.redlines.foreignSessionInputs}`);
+  }
   lines.push(`valid=${summary.valid} allPassed=${summary.allPassed} exitCode=${summary.exitCode}`);
   if (outPath) lines.push(`evidence written: ${outPath}`);
   return lines.join('\n');

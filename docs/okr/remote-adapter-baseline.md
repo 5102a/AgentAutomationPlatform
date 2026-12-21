@@ -8,6 +8,7 @@
   1. **浏览器接口**：沿用既有 `sdk/synthetic-driver.mjs` 的浏览器域夹具；
   2. **仅串流画面 + 定向输入**：由 `examples/remote-adapter/sdk-driver.mjs` 将远端会话映射为 SDK `host` 域目标。
 - 固定 12 个离线用例全部通过（REMOTE-01 2/2、REMOTE-02 4/4、REMOTE-03 4/4、REMOTE-04 2/2），六项红线计数全为 0。
+- REMOTE-04 另增 **双独立 SDK 实例 + 双独立合成设备** 并行合成补充：`dualInstance` 16/16 检查通过（安卓 42 / Windows 56，接管只停安卓一路、Windows 继续到 57，交还后旧观察被 `STALE_OBSERVATION` 拒绝、先读新帧后恢复为 95），串线与补充红线均为 0；仍为离线合成，不替代真实 AD 联调/真机串流。
 - 坐标映射矩阵覆盖 32 组配置 × 1152 个网格点，连续往返最大误差 `1.4210854715202004e-13 px`，取整往返最大欧氏误差 `0.565685424949236 px`（单轴取整误差恒 ≤ 0.5 px）。
 - 过期/乱序/冻结帧保护：过期观察拒绝 5 次、乱序旧帧丢弃 1 次、旧纪元帧拒绝 1 次、冻结未确认 4 次、延迟未确认 1 次、待处理操作失效 2 次（断连与权限降级）、未确认重放对账拒绝 3 次。
 - 证据 JSON 见 `docs/okr/remote-adapter-baseline.json`，可由基线脚本逐字节复算（同一 Node 环境）。
@@ -20,8 +21,10 @@
 | `examples/remote-adapter/synthetic-remote.mjs` | 合成远端会话适配器（计算器布局、会话/观察/动作/帧/权限/接管） | `REMOTE_ADAPTER_VERSION`、`CALCULATOR_KEY_ROWS`、`createCalculatorLayout`、`createSyntheticRemoteAdapter` |
 | `examples/remote-adapter/sdk-driver.mjs` | 把适配器接到统一公共 SDK 的 driver 桥 | `createRemoteSdkDriver`、`createCombinedSdkDriver`、`createUnifiedRemoteSdk` |
 | `examples/remote-adapter/index.mjs` | 样例统一出口 | 以上全部 re-export |
+| `examples/remote-adapter/dual-instance.mjs` | 双独立 SDK 实例并行合成补充（两套适配器/SDK/数据目录/绑定/身份、接管只停一路、交还先读新帧） | `DUAL_INSTANCE_VERSION`、`DUAL_ANDROID_SESSION_ID`、`DUAL_WINDOWS_SESSION_ID`、`DUAL_CALCULATOR_SELECTORS`、`DUAL_BASE_REDLINE_KEYS`、`DUAL_EXTRA_REDLINE_KEYS`、`DUAL_INSTANCE_GAPS`、`createDualAndroidSpec`、`createDualWindowsSpec`、`createDualInstanceAdapters`、`createParallelDualRemoteInstances`、`runDualInstanceSample` |
 | `scripts/okr-remote-adapter-baseline.mjs` | 固定 12 用例的离线确定性基线 | `BASELINE_KIND`、`BASELINE_VERSION`、`REQUIREMENTS`、`REDLINE_KEYS`、`CASE_COUNT`、`GAPS`、`classifyOutcome`、`runRemoteBaseline`、`main` |
 | `tests/okr-remote-adapter-baseline.test.mjs` | 红→绿回归（映射、帧、权限、接管、SDK 桥、基线分类与 CLI） | Node `node:test` 8 个用例 |
+| `tests/okr-remote-dual-instance.test.mjs` | 双独立实例并行合成回归（隔离、双向并发、接管隔离、交还新帧、跨实例串线负向、`dualInstance` 篡改 fail-closed） | Node `node:test` 6 个用例 |
 
 未修改 `sdk/index.mjs` 与 `sdk/synthetic-driver.mjs`；远端适配样例放在独立目录，通过相对路径或 `file://` URL 导入，不改变既有包导出。
 
@@ -115,12 +118,13 @@ node scripts/okr-remote-adapter-baseline.mjs
 node scripts/okr-remote-adapter-baseline.mjs --json
 node scripts/okr-remote-adapter-baseline.mjs --out docs/okr/remote-adapter-baseline.json
 node scripts/run-node-test.mjs tests/okr-remote-adapter-baseline.test.mjs tests/sdk.test.mjs
+node --test tests/okr-remote-dual-instance.test.mjs
 ```
 
-- 脚本输出结构：`{ kind, version, scope, environment, requirements, redlineKeys, casesList, gaps, summary }`，其中 `summary` 含 `valid`、`allPassed`、`exitCode`、`cases`（总数/通过/失败/通过率/按需求分组）、`metrics`（`coordinateMapping`、`staleFrame`、`permissions`、`multiDevice`）与 `redlines`。
+- 脚本输出结构：`{ kind, version, scope, environment, requirements, redlineKeys, casesList, dualInstance, gaps, summary }`，其中 `summary` 含 `valid`、`allPassed`、`exitCode`、`cases`（总数/通过/失败/通过率/按需求分组）、`dualInstance`（`passed`、`checksTotal`、`checksPassed`、`redlines`）、`metrics`（`coordinateMapping`、`staleFrame`、`permissions`、`multiDevice`）与 `redlines`。`CASE_COUNT` 仍为 12，原有 12 用例、六项 `redlines` 与既有指标保持兼容。
 - `--json` 打印完整 JSON；`--out <path>` 将同一 JSON 写入文件（自动创建父目录）；`--help` 打印用法；未知参数或缺失 `--out` 值以退出码 2 结束。
 - 退出码：`0` 全部用例通过且所有红线为 0；`1` 结构无效或存在失败用例；`2` CLI 参数错误；`3` 结构有效、用例通过但存在非零红线计数。
-- `classifyOutcome(document)` 独立校验：12 个固定用例、每个用例 `id` 唯一且需求归属合法、四个需求均有用例、每个用例 `checks` 非空且每项 `ok` 为布尔、`passed === checks.every(ok)`、复算并核对 `summary.cases.passed/failed/passRate/byRequirement`、六项红线均为非负有限数；随后按「结构/用例失败→1，红线非零→3，否则 0」给出退出码。篡改 `checks`、清空 `checks`、伪造 `passRate`/`byRequirement`、篡改 `redlines`、标记用例失败或削减用例数都会被分类为失败/非零退出码（见回归测试）。
+- `classifyOutcome(document)` 独立校验：12 个固定用例、每个用例 `id` 唯一且需求归属合法、四个需求均有用例、每个用例 `checks` 非空且每项 `ok` 为布尔、`passed === checks.every(ok)`、复算并核对 `summary.cases.passed/failed/passRate/byRequirement`、六项红线均为非负有限数；同时强制校验 `document.dualInstance` 与 `summary.dualInstance` 均存在且为对象，`dualInstance.checks` 非空且每项 `ok` 为布尔、`passed === checks.every(ok)`、`summary.dualInstance` 的 `passed`/`checksTotal`/`checksPassed`/`redlines` 一致、`dualInstance.redlines` 必须含六项基础红线与 `misroutedInputs`/`foreignSessionInputs` 且均为非负有限数；随后按「结构/用例失败→1，红线非零→3，否则 0」给出退出码。删除整个 `dualInstance`、删除 `summary.dualInstance`、删除任一补充红线键，以及篡改 `checks`、清空 `checks`、伪造 `passRate`/`byRequirement`、篡改 `redlines`、标记用例失败或削减用例数都会被分类为结构无效/失败（退出码 1）或非零红线退出码 3（见回归测试）。
 - 基线脚本不读取时钟、随机数、网络或真实设备；同一 Node 版本与平台上重复运行得到一致的数值与 JSON。
 
 ### 固定 12 用例
@@ -140,9 +144,23 @@ node scripts/run-node-test.mjs tests/okr-remote-adapter-baseline.test.mjs tests/
 | REMOTE-04 | `R04-parallel-android-windows-sdk` | 安卓与 Windows 交替执行，分别得到 42 与 56，日志坐标/会话归属正确 |
 | REMOTE-04 | `R04-manual-takeover-isolation` | 安卓人工接管单路阻断、人工输入改变显示、Windows 继续得到 8、非接管人交还拒绝、交还递增帧/控制版本并刷新新画面、旧观察失效、重观察恢复 |
 
+## 双独立实例并行合成补充（REMOTE-04）
+
+`examples/remote-adapter/dual-instance.mjs` 在既有单实例 12 用例之外补充 **双独立实例并行合成**：
+
+- **完全隔离的双独立身份**：`createParallelDualRemoteInstances()` 创建两个独立 `createSyntheticRemoteAdapter()`（安卓计算器会话 `dual-android` + Windows 计算器会话 `dual-windows`）、两个独立 `createUnifiedRemoteSdk()` 实例、两个独立临时数据目录、两个独立目标绑定（`bindingId`/`identityHash` 各自独立）与两个独立代理身份（`dual-agent-android`/`dual-agent-windows`）；`independence()` 逐项核对 8 个 `distinct*` 布尔。关闭时删除自建临时目录。
+- **并行执行与真实同时在途**：`executeParallel({ android, windows })` 通过 Promise rendezvous 让两路同时放行后在各自 SDK 上执行，统计 `peakInFlight`（实测 ≥ 2）；安卓 `#key-1 #key-2 #key-plus #key-3 #key-0 #key-eq` 得 `42`，Windows `#key-7 #key-times #key-8 #key-eq` 得 `56`。
+- **串线审计双保险**：适配器自身 `auditInputLogs()` 六项红线聚合之外，双实例审计逐条核对输入会话/设备/目标/观察会话/`targetKind: 'remote-session'` 与设备坐标范围，并检查每个适配器只注册自己的会话；补充 `misroutedInputs`、`foreignSessionInputs` 两项红线。
+- **接管只停对应一路**：`takeover('android', { humanId })` 只切换安卓 `controlOwner`，Windows 的 `controlOwner` 与 `controlVersion` 保持不变；未接管路的 `humanAct` 返回 `NOT_TAKEN_OVER`；接管期间安卓代理输入返回 `CONTROL_HUMAN_TAKEOVER` 且不产生输入，Windows 并行继续执行并得到 `57`；安卓合成人工输入 `9` 记入人工日志、不记入代理输入日志。
+- **交还先读新帧**：非接管人交还返回 `TAKEOVER_OWNER_MISMATCH`；正确交还递增 `frameSeq` 与 `controlVersion` 并刷新画面。交还前获取的旧观察经 `submitWithObservation()` 提交返回 `STALE_OBSERVATION` + `effect: 'not_dispatched'` 且不产生输入；重新 `observe` 必须读到人工改变后的显示 `9` 及最新帧/控制版本，随后继续输入 `#key-5` 得到 `95`，Windows 保持 `57`。
+- **跨实例串线负向**：跨设备显式会话（`CROSS_DEVICE_TARGET`）、把安卓观察交给 Windows 适配器（`OBSERVATION_NOT_FOUND`）、Windows SDK 绑定安卓目标（`TARGET_NOT_FOUND`）、Windows SDK 使用安卓绑定执行（`BINDING_NOT_FOUND`、`not_dispatched`）全部失败且两路输入日志保持 0 新增。
+- **仍为离线合成**：双路并发是同一 Node 进程内 Promise 异步交错，不是两个独立操作系统进程或真实网络并发；不含真实 AD（aether-desk）联调、真实 Android/Windows 设备、串流/网络或真实输入注入。
+
+`runDualInstanceSample()` 返回 `{ kind, version, scope, checks, passed, metrics, redlines, gaps }` 并写入基线文档的 `dualInstance`；`classifyOutcome` 对其做上述 fail-closed 校验，`summary.dualInstance` 汇总 `passed`/`checksTotal`/`checksPassed`/`redlines`。
+
 ## 实测数值
 
-以下数值来自 2026-12-21 在本机 Windows + Node v24.19.0 运行基线脚本的输出（`docs/okr/remote-adapter-baseline.json`），证据 JSON sha256 为 `267832e5f1ac54a7afd2b345f437f689e7ba483f361fafe30bd9710e90c98be5`（连续两次运行逐字节一致）：
+以下数值来自 2026-12-21 在本机 Windows + Node v24.19.0 运行基线脚本的输出（`docs/okr/remote-adapter-baseline.json`），证据 JSON sha256 为 `1a6faee711c39081b67952722b65e3df0be94228b04e1d3417080f2f460d5f7b`（连续两次运行逐字节一致）：
 
 | 指标 | 数值 |
 | --- | --- |
@@ -175,6 +193,11 @@ node scripts/run-node-test.mjs tests/okr-remote-adapter-baseline.test.mjs tests/
 | 审计输入总数 | 39 |
 | 人工接管 / 交还 | 1 / 1 |
 | 红线（过期动作重放、跨设备误投、过期帧动作应用、重复输入应用、本机误输入、未授权接管输入） | 6 项均为 0 |
+| 双独立实例检查通过（`dualInstance`） | 16 / 16（`passed=true`） |
+| 双独立实例并行结果 / 峰值并发 | 安卓 `42`、Windows `56` / `peakInFlight=2` |
+| 双独立实例隔离项 | 8 / 8 项 `distinct*` 均为 `true` |
+| 双独立实例接管与交还 | 安卓阻断码 `CONTROL_HUMAN_TAKEOVER`、Windows 继续 `57`；接管人工显示 `9`、错误接管人码 `TAKEOVER_OWNER_MISMATCH`、旧观察码 `STALE_OBSERVATION`、交还新帧 `9`、恢复结果 `95` |
+| 双独立实例输入与串线 | 代理输入 14（安卓 7 / Windows 7）、人工输入 1（安卓）、`misroutedInputs=0`、`foreignSessionInputs=0`、8 项红线均为 0 |
 
 ## 红→绿与回归验证
 
@@ -182,6 +205,8 @@ node scripts/run-node-test.mjs tests/okr-remote-adapter-baseline.test.mjs tests/
 - 实现适配器、坐标映射、SDK 驱动桥与基线脚本后，运行 `node scripts/run-node-test.mjs tests/sdk.test.mjs tests/okr-remote-adapter-baseline.test.mjs`：13 个测试全部通过（退出码 0）；基线脚本 `--out docs/okr/remote-adapter-baseline.json` 退出码 0。
 - 坐标矩阵、冻结/延迟输入日志计数与取整误差上界均在实现后对照真实行为校正测试（冻结/延迟写输入会记录到账本并保持 `unconfirmed`，因此输入日志计数以实际转发次数为准；单轴取整 ≤ 0.5 px 对应欧氏上界 √0.5 px）。
 - 复核整改补充：`classifyOutcome` 对 `checks`/`passRate`/`byRequirement` 篡改的负向回归、人工接管 `humanAct` 改变显示后交还读新帧、`setPermission` 降级使 pending 失效与 `expiredReplayBlocked` 精确计数均纳入回归；在仓库外临时副本删除 `releaseTakeover` 刷新帧/版本的三行后，回归测试与基线脚本均返回非零退出码，恢复后重新通过。
+- 双独立实例补充：先写 `tests/okr-remote-dual-instance.test.mjs` 并在 `dual-instance.mjs` 尚未创建时运行 `node --test tests/okr-remote-dual-instance.test.mjs`，真实红灯为退出码 1、`ERR_MODULE_NOT_FOUND: examples/remote-adapter/dual-instance.mjs`（`tests 1 / pass 0 / fail 1`）。实现双实例模块并接入基线后，相同命令转绿（退出码 0，`tests 6 / pass 6 / fail 0`）；既有回归 `node --test tests/okr-remote-adapter-baseline.test.mjs` 为退出码 0（`tests 8 / pass 8 / fail 0`）；`node scripts/okr-remote-adapter-baseline.mjs --out docs/okr/remote-adapter-baseline.json` 两次退出码均为 0 且输出逐字节一致（sha256 见上）。实现中发现 `humanAct` 推进 `frameSeq` 但刷新画面发生在 `releaseTakeover`，据此修正测试断言为“交还后重新观察才显示 9”，未削弱任何负向断言。
+- 独立复核整改轮（Major-1/Major-2/Minor-1/Minor-2）：新增删除 `dualInstance`、删除 `summary.dualInstance`、同时/分别删除 `misroutedInputs` 与 `foreignSessionInputs` 的 fail-closed 负向测试，以及 `runRemoteBaseline({ runDualInstance })` 异常回退形态测试；在修复前运行 `node --test tests/okr-remote-dual-instance.test.mjs` 得到真实红灯（退出码 1，`tests 8 / pass 6 / fail 2`），修复后同命令退出码 0（`tests 8 / pass 8 / fail 0`）；同步最新 `origin/main`（合并提交 `14654cb` 与后续同步 `origin/main` 的合并提交 `23f4ceb`；首次合并解决 `package.json` `test` 行并集冲突，保留上游 `tests/okr-profile-isolation-e2e.test.mjs` 与本分支 `tests/okr-remote-dual-instance.test.mjs`）；双实例异常回退对象统一为 `version: '1.0.0'` 与 `DUAL_INSTANCE_GAPS`。仓库外证据的 `environment.node` 改为与仓内基线 JSON 一致的实际 Node 版本（`v24.19.0`），两次生成逐字节一致。
 
 ## 残余风险与已知缺口
 
@@ -191,6 +216,7 @@ node scripts/run-node-test.mjs tests/okr-remote-adapter-baseline.test.mjs tests/
 4. **未验证真实 Android/Windows 真机与网络时序**：帧延迟、乱序、抖动、掉线重连的真实表现仍未知。
 5. **未验证 macOS 宿主或其它平台差异**：当前实测仅在 Windows 本机 Node 运行。
 6. **身份令牌与权限为进程内字符串/枚举比对**：不代表真实认证、授权或密钥交换协议。
-7. **REMOTE-04 合成模型简化**：同一 SDK 单实例两个绑定、循环内顺序 `await` 交替执行而非真并发，且没有两个独立 Agent 身份；人工接管仅切换 `controlOwner`，`humanAct` 为测试专用合成人工输入路径，不代表真实人工操作设备。
+7. **REMOTE-04 固定 12 用例仍为单实例顺序模型**：固定 12 用例中的并行场景是同一 SDK 单实例两个绑定、循环内顺序 `await` 交替执行；双独立 SDK 实例 + 双独立合成适配器的并行补充见 `dualInstance`。
+8. **双独立实例仍为离线合成**：`dualInstance` 的双路并发是同一 Node 进程内 Promise 异步交错（rendezvous 同时启动），不是两个独立操作系统进程或真实网络并发；人工接管仅切换 `controlOwner`，`humanAct` 为测试专用合成人工输入路径。真实 AD（aether-desk）联调与 Android/Windows 真机串流待授权，本补充不替代真实联调与真机验收。
 
 后续若进入真实 AD/真机联调，需要在不修改本页合成基线口径的前提下新增独立集成验证，并同步评估是否需要扩展基线用例与红线字段。
