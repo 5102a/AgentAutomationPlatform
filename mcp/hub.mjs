@@ -18,6 +18,7 @@ import { probeL2Gateway } from './shared/gateway-auth.mjs';
 import {
   ADVANCED_TOPICS,
   createStdioMcpChild,
+  finalizeRecipeFallbackResponse,
   handleHubDiscoverTool,
   handleHubRecipeTool,
   handleHubResumeTool,
@@ -585,18 +586,31 @@ export function createAapHub({
       };
 
       const dispatch = extraAuth => invokeDownstream(domain, name, buildDownstreamArgs(extraAuth), { ...ctx, timeoutMs: requestedTimeout });
-      const initialRes = await dispatch();
-      const resolved = await maybeConfirmViaElicitation(initialRes, auth => dispatch(auth), ctx.hubTrace);
-      if (recipeFallback && resolved && !resolved.isError) {
-        const sc = parseStructuredPayload(resolved);
-        if (sc && typeof sc === 'object') {
-          const annotated = { ...sc, executionPath: 'l2_after_recipe_fallback', recipeFallback };
-          return {
-            ...resolved,
-            structuredContent: annotated,
-            content: [{ type: 'text', text: JSON.stringify(annotated) }, ...(resolved.content?.slice(1) ?? [])],
-          };
+      let resolved;
+      try {
+        const initialRes = await dispatch();
+        resolved = await maybeConfirmViaElicitation(initialRes, auth => dispatch(auth), ctx.hubTrace);
+      } catch (err) {
+        if (recipeFallback?.operationId) {
+          try { kernel.transitionOperation(recipeFallback.operationId, { state: 'dispatching', effect: 'unknown' }); } catch {}
+          const message = String(err?.message || err);
+          return errJson(
+            'RECONCILIATION_REQUIRED',
+            `Recipe fallback dispatch outcome is unknown (${recipeFallback.operationId}): ${message}`,
+            {
+              recipe: recipeFallback.recipe,
+              operationId: recipeFallback.operationId,
+              effect: 'unknown',
+              recipeFallback,
+              error: { code: 'RECONCILIATION_REQUIRED', message, effect: 'unknown' },
+            },
+          );
         }
+        throw err;
+      }
+      if (recipeFallback) {
+        const finalized = finalizeRecipeFallbackResponse({ kernel, recipeFallback, resolved });
+        if (finalized) return finalized;
       }
       return resolved;
     }

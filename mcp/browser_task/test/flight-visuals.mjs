@@ -250,7 +250,7 @@ export async function exerciseVisuals(page,output) {
   const severities=['bug','warning','ok','info'];
   const marks=severities.map((severity,i)=>({box:{x:45+200*(i%2),y:82+Math.floor(i/2)*116,width:132,height:44},
     severity,label:['控件遮挡','点击范围','复验通过','操作说明'][i]}));
-  const placed=await page.evaluate(renderAnnotationsInPage,{containerId:ANNOTATE_CONTAINER_ID,items:marks,styles:SEVERITY_STYLES,spotlight:true});
+  const {placed}=await page.evaluate(renderAnnotationsInPage,{containerId:ANNOTATE_CONTAINER_ID,items:marks,styles:SEVERITY_STYLES,spotlight:true});
   assert.equal(placed.length,4);
   assert.deepEqual(await page.evaluate(()=>Array.from(document.querySelectorAll('[data-aap-severity]'),n=>n.dataset.aapSeverity)),severities);
   await crop(page,output,'severity',{x:0,y:0,width:435,height:275});

@@ -12,11 +12,15 @@
 | 理解外骨骼分层、无状态/有状态边界与存储原语 | [现行架构](architecture.md) | [架构决策记录](decisions.md)、[当前路线](roadmap.md) |
 | 按任务类型查模块红线与验证命令 | [工程 Harness 与上下文地图](harness.md) | [控制分区与风险路由](control-partition.md)、[Agent 工作方法](agent-workflow.md)、[源代码入口](../AGENTS.md) |
 | 浏览器与桌面 MCP 能力规格与评测 | [Browser Use 能力规格](browser-use-spec.md)、[Browser Use 评测协议](browser-eval-protocol.md) | [Computer Use 能力规格](computer-use-spec.md)、[MCP 目录](../mcp/README.md) |
+| 外部应用通过公共 SDK 查询能力、绑定目标、执行并读回、停止派发 | [公共 SDK](sdk.md) | 入口 [sdk/index.mjs](../sdk/index.mjs)、合成驱动 [sdk/synthetic-driver.mjs](../sdk/synthetic-driver.mjs)、回归 [tests/sdk.test.mjs](../tests/sdk.test.mjs) |
+| SDK 中断/重试与版本兼容离线基线（SDK-04 / SDK-05） | [SDK 兼容基线](okr/sdk-compat-baseline.md) | 冻结契约 [sdk/compat/contract-v1.json](../sdk/compat/contract-v1.json)、旧版样例 [sdk/compat/legacy-caller-v1.mjs](../sdk/compat/legacy-caller-v1.mjs) |
 | OKR 浏览器探查基线的冻结口径、fail-closed 清单与冻结数值 | [浏览器探查基线（AAP-OKR-PROBE-01 / KR4 Q1）](okr/probe-baseline.md) | 基线工具 `scripts/okr-probe-baseline.mjs`、纯函数回归 `tests/okr-probe-baseline.test.mjs` |
+| AAP 端远端串流适配样例、坐标/帧/权限/接管契约与离线确定性基线（KR1.8 / REMOTE-01..04） | [远端串流适配器样例与基线](okr/remote-adapter-baseline.md) | 适配样例 `examples/remote-adapter/index.mjs`、基线工具 `scripts/okr-remote-adapter-baseline.mjs`、回归 `tests/okr-remote-adapter-baseline.test.mjs` |
 | 按作业类型加载仓库级 Skill | [MCP 开发与实机回归](../.agents/skills/mcp-and-benchmark/SKILL.md) | [发版与回滚](../.agents/skills/release-and-rollback/SKILL.md) |
 | 插件面板交互性能基线 | [面板交互性能基线](okr/panel-perf-baseline.md) | [设计系统 QA 证据](okr/design-system-qa.md) |
 | 面板布局（桌面/窄屏/移动模拟）与 Mock/CDP 错误矩阵 | [面板布局与 Mock 错误矩阵证据](okr/web-layout-mock-evidence.md) | 走查工具 `scripts/okr-panel-layout-baseline.mjs`、回归 `mcp/browser_task/stagehand-extension/panel-layout.test.mjs` |
 | 60 分钟 Hub 空闲性能基线的运行模式、冻结口径与闸门 | [Hub 空闲性能基线](okr/hub-perf-baseline.md) | 监督器 `scripts/okr-perf-supervisor.py`、冻结闸门 `scripts/okr-perf-freeze-gate.mjs`、回归 `tests/okr-perf-baseline.test.ts` |
+| 双 Chrome Profile 并发隔离与 Header 泳道真实 headless E2E | [双 Profile 隔离 E2E 基线](okr/profile-isolation-e2e.md) | 基线脚本 `scripts/okr-profile-isolation-e2e.mjs`、纯函数回归 `tests/okr-profile-isolation-e2e.test.mjs` |
 
 ## 各类事实的维护位置
 
