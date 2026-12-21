@@ -68,14 +68,15 @@
 
 ## 冻结实测快照
 
-以下为离线合成基线在干净工作树生成的一次冻结证据快照（官方证据 JSON 位于仓库外 `C:/Users/lc5102a/.orca/bots/aap/okr-evidence/recovery-new-entry-baseline.json`，其 `environment.gitCommit` 记录生成时提交）：
+以下为离线合成基线在干净工作树生成的一次冻结证据快照（官方证据 JSON 位于仓库外 `C:/Users/lc5102a/.orca/bots/aap/okr-evidence/recovery-new-entry-baseline.json`，其 `environment.gitCommit` 为 `a8fcf0d8c5c7c9097e8418fd6c56fc8f034b6800` 且 `gitDirty=false`；本文件随后的文档提交仅更新快照数值，不改变生成证据时的代码与测试）：
 
 | 指标 | 值 |
 | --- | --- |
 | 分母 / 恢复成功 | 70 / 70（恢复率 1） |
 | 失败 / 超时 / 未恢复 | 0 / 0 / 0 |
-| 恢复耗时 P50（合成，ms） | 45.149 |
-| 恢复耗时 P95（合成，ms） | 82.709 |
+| 恢复耗时 P50（合成，ms） | 47.383 |
+| 恢复耗时 P95（合成，ms） | 85.225 |
+| 恢复耗时最小 / 最大 / 均值（合成，ms） | 0.08 / 91.573 / 44.585 |
 | 恢复耗时样本 / 排除 | 70 / 0 |
 | 重复副作用 | 0 |
 | 未确认重放 | 0 |
