@@ -182,6 +182,37 @@ test('WEB-03 viewport 4: offscreen or scrolled-away targets are incomparable and
   assert.equal(issue.comparison.after, null, 'unobservable frames must not compute a matched actual value');
   assert.equal(issue.comparison.before.width, 120);
 
+  // Partially intersecting visualViewport with the centre hit point outside.
+  const partial = auditEnv({
+    width: 1440, height: 900,
+    visualViewport: { width: 400, height: 300, scale: 2, offsetLeft: 800, offsetTop: 600 },
+  });
+  partial.setTargetRect({ x: 700, y: 620, width: 140, height: 24 });
+  const partialBase = partial.run({
+    op: 'bind',
+    marks: [{ id: 'partial', selector: '#cta', expected: { minWidth: 100 } }],
+  });
+  issue = partial.run({ ...partialBase, op: 'verify' }).issues[0];
+  assert.equal(issue.status, 'needs_review');
+  assert.equal(issue.reason, 'target_outside_viewport');
+  assert.equal(issue.comparison.comparable, false);
+  assert.equal(issue.comparison.passed, null);
+  assert.equal(issue.comparison.after, null, 'partial overlap with centre outside must not compute an actual value');
+
+  // Inside the viewport but with an empty hit-test list: fail closed as occluded.
+  const emptyHits = auditEnv({ width: 1180, height: 820 });
+  const emptyHitsBase = emptyHits.run({
+    op: 'bind',
+    marks: [{ id: 'empty-hits', selector: '#cta', expected: { minWidth: 100 } }],
+  });
+  emptyHits.setHits([]);
+  issue = emptyHits.run({ ...emptyHitsBase, op: 'verify' }).issues[0];
+  assert.equal(issue.status, 'needs_review');
+  assert.equal(issue.reason, 'target_occluded');
+  assert.equal(issue.comparison.comparable, false);
+  assert.equal(issue.comparison.passed, null);
+  assert.equal(issue.comparison.after, null, 'empty hit list must not compute a matched actual value');
+
   const outsideLayout = auditEnv({ width: 1440, height: 900 });
   outsideLayout.setTargetRect({ x: 1600, y: 40, width: 120, height: 24 });
   outsideLayout.setHits([]);
@@ -567,7 +598,7 @@ test('WEB-03 viewport 8: direct browser_inspect reports partial annotationsMissi
   assert.equal(screenshotCalls, 1, 'all-missing annotations must not capture a screenshot');
 });
 
-test('WEB-03 viewport 9: the incomparable screenshot matrix reports zero false resolutions', () => {
+test('WEB-03 viewport 9: the 16-scenario incomparable screenshot matrix reports zero false resolutions', () => {
   const desktop = () => {
     const env = auditEnv({ width: 390, height: 844, dpr: 1.5 });
     const base = env.run({
@@ -595,6 +626,22 @@ test('WEB-03 viewport 9: the incomparable screenshot matrix reports zero false r
     ['outside layout viewport', () => {
       const d = desktop();
       d.env.setTargetRect({ x: 700, y: 20, width: 120, height: 24 });
+      d.env.setHits([]);
+      return d.verify();
+    }],
+    ['partially intersecting with centre outside', () => {
+      const env = auditEnv({
+        width: 390, height: 844, dpr: 1.5,
+        visualViewport: { width: 200, height: 300, scale: 2, offsetLeft: 100, offsetTop: 0 },
+      });
+      const base = env.run({
+        op: 'bind',
+        marks: [{ id: 'm', selector: '#cta', expected: { minWidth: 100 } }],
+      });
+      return env.run({ ...base, op: 'verify' }).issues[0];
+    }],
+    ['in-viewport empty hit list', () => {
+      const d = desktop();
       d.env.setHits([]);
       return d.verify();
     }],

@@ -11,19 +11,19 @@
 | DPR 1.5 / 2 / 3 | viewport 1 | 390×844 画布 CSS 像素不随 DPR 放大，几何与标签在 DPR 间逐字段一致，标签夹在可视区内且不重叠 |
 | 捏合缩放与滚动重开 | viewport 2 | `visualViewport` 缩放/偏移后标签重新夹取；绑定节点移动后框跟随；恢复 scale/offset 后回到原位；清理后监听归零 |
 | 弹窗 top layer + 移动视口 | viewport 3 | 合成 `dialog:modal` 宿主挂载标注层与引导层并 `showPopover()`；引导卡夹在 390×844 内；锚点离开可视区即隐藏，恢复同一视口后原位重现 |
-| 视口外不可比（0 误报核心） | viewport 4 | 目标完全在 `visualViewport` 外、超出布局视口、滚动离开视口时给出 `needs_review` + `target_outside_viewport`，`comparison.comparable=false`、`passed=null`、`after=null`；回到原位后恢复 `resolved` |
+| 视口外不可比（0 误报核心） | viewport 4 | 目标完全在 `visualViewport` 外、与 `visualViewport` 部分相交但中心点在可视区外、超出布局视口、滚动离开视口时给出 `needs_review` + `target_outside_viewport`，`comparison.comparable=false`、`passed=null`、`after=null`；视口内命中列表为空时给出 `needs_review` + `target_occluded` 且不可比；回到原位后恢复 `resolved` |
 | 合成遮挡与 AAP 图层豁免 | viewport 5 | 390×844 DPR 3 + `mobileVerified` 下，用户浮层与模态遮挡给出 `target_occluded` 且不可比；`__aap_ui_annotations`、`__aap_live_guide_root`、`aap-review-ink` 位于命中列表顶部不算遮挡 |
 | 上下文变化与同状态重开 | viewport 6 | DPR、`visualViewport` scale/offset、窗口宽度、移动/桌面模式变化均判 `context_changed` 且 `passed=null`；同状态恢复（含滚动后重开）恢复 `resolved` |
 | 隐藏 / 移除 / 缺失 / 歧义 | viewport 7 | 390×844 DPR 3 下标注缺失原因覆盖 `target_hidden`、`target_not_found`、`invalid_box`；绑定节点隐藏后标 missing 且不追新节点；走查复验对不可见、零尺寸、移除、缺失与歧义目标均 `needs_review`、`passed=null` |
 | 直连 `browser_inspect` 部分缺失 | viewport 8 | 部分目标缺失时回执顶层与 `screenshot.annotationsMissing` 一致且截图 1 次、结束后清理图层；全部缺失时 `isError=true`、错误含 `No annotation targets were visible in the viewport` 与具体原因、不触发截图 |
-| 不可比矩阵 0 误报 | viewport 9 | 14 类不可比场景逐一断言 `needs_review` / `comparable=false` / `passed=null`，误报计数恒为 0；正对照同状态复验 `resolved` 且 `passed=true` |
+| 不可比矩阵 0 误报 | viewport 9 | 16 类不可比场景（含部分相交中心在外、视口内空命中）逐一断言 `needs_review` / `comparable=false` / `passed=null`，误报计数恒为 0；正对照同状态复验 `resolved` 且 `passed=true` |
 
 已有 `mcp/browser_task/web03-annotation-recheck.test.mjs` 的 16 个状态保持不变并继续通过。
 
 ## 改动清单
 
 - [web03-viewport-fixtures.mjs](../../mcp/browser_task/web03-viewport-fixtures.mjs)：新增共享无头 DOM 夹具（标注层、引导层、`reviewAudit` 复验三套），支持 DPR、`visualViewport`、合成模态/浮层、移动 UA/screen/touch/coarse 模拟与可变命中列表、目标矩形和可见性。
-- [web03-viewport-recheck.test.mjs](../../mcp/browser_task/web03-viewport-recheck.test.mjs)：新增 9 个状态回归，并登记到 `package.json` 的 `test:mcp-unit`。
+- [web03-viewport-recheck.test.mjs](../../mcp/browser_task/web03-viewport-recheck.test.mjs)：新增 9 个状态回归，并登记到 `package.json` 的 `test:mcp-unit`；复核收尾补充「部分相交但中心点在可视区外」与「视口内命中列表为空」断言，钉住中心点约束与空命中 fail-closed 两个分支。
 - [review-audit.mjs](../../mcp/browser_task/review-audit.mjs)：`op: "verify"` 增加可见视口约束——目标矩形必须与当前可见视口（`visualViewport` 偏移/宽高为准，缺省用 `innerWidth/innerHeight`）相交且中心命中点落在可见视口内，否则判 `target_outside_viewport`（`status: "needs_review"`、`comparison.comparable=false`、`comparison.passed=null`）；视口内命中列表为空时按 `target_occluded` fail-closed。`mobile-viewport`、`responsive-width` 页面级规则不套用该目标约束。
 - [web-review.md](../web-review.md)：同步不可比原因与验证范围说明。
 - [README.md](../README.md)：登记本页入口。
@@ -31,13 +31,18 @@
 
 ## 红 → 绿证据
 
-1. 先写红测试并运行：
+1. 可复现红跑（基线实现 + 最终测试，仓库外临时副本）：
+   - 用 `git show origin/main:mcp/browser_task/review-audit.mjs` 覆盖副本实现，保留当前分支的 `mcp/browser_task/web03-viewport-recheck.test.mjs`。
    - 命令：`node --test mcp/browser_task/web03-viewport-recheck.test.mjs`
-   - 首次退出码 `1`：8 个测试 5 通过 / 3 失败。其中 viewport 4 暴露真实产品 fail-open：目标完全位于 `visualViewport` 外（`offsetLeft=800/offsetTop=600`、`scale=2`）或滚动离开视口时仍返回 `status: "resolved"`。viewport 1（跨 `node:vm` 数组原型导致几何深比较误报）与 viewport 3（夹具偏移未使锚点移出可视区）为本轮测试夹具缺陷，修正夹具后仅保留产品缺口红断言。
+   - 退出码 `1`：9 tests / 7 pass / 2 fail（viewport 4 与 viewport 9 均返回 `status: "resolved"`，预期 `needs_review`）。
+   - 说明：首轮实现期间的中间态红跑记录（8 tests / 5 pass / 3 fail，含两个未归档的夹具缺陷版本）无法从提交树复现，已作废，不再作为红跑口径；本条目为可从提交树复现的红跑记录。
 2. 修复 `mcp/browser_task/review-audit.mjs` 后转绿：
    - 命令：`node --test mcp/browser_task/web03-viewport-recheck.test.mjs`
    - 结果：9 tests / 9 pass / 0 fail，退出码 `0`。
-3. 关联回归：
+3. 复核 Minor 1 变异探针（仓库外临时副本，真实退出码）：
+   - M3（删除中心点约束、仅保留矩形相交）：退出码 `1`，9 tests / 7 pass / 2 fail；viewport 4 与 viewport 9 均将部分相交中心在外的目标误报为 `resolved`。
+   - M4（视口内空命中不再 fail-closed）：退出码 `1`，9 tests / 7 pass / 2 fail；viewport 4 与 viewport 9 均将空命中目标误报为 `resolved`。
+4. 关联回归：
    - 命令：`node --test mcp/browser_task/annotate.test.mjs mcp/browser_task/guide-overlay.test.mjs mcp/browser_task/review-audit.test.mjs mcp/browser_task/review-ink.test.mjs mcp/browser_task/review-png.test.mjs mcp/browser_task/review-service.test.mjs mcp/browser_task/stagehand-paired-tools.test.mjs mcp/browser_task/web03-annotation-recheck.test.mjs mcp/browser_task/web03-viewport-recheck.test.mjs`
    - 结果：74 tests / 74 pass / 0 fail，退出码 `0`。
 
