@@ -1,7 +1,7 @@
 /**
  * Public entry for the AAP KR1.8 remote-stream adapter sample.
  *
- * See docs/remote-adapter.md for the interface, coordinate mapping contract,
+ * See docs/okr/remote-adapter-baseline.md for the interface, coordinate mapping contract,
  * permission/reconnect rules, manual-takeover rules and residual gaps.
  */
 

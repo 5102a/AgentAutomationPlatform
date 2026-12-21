@@ -408,7 +408,7 @@ test('权限、撤权、断连与重连：先核身份、权限、新画面，�
   assert.equal(disconnected.ok, true);
   assert.equal(disconnected.invalidatedOperations.includes('perm-pending'), true);
   assert.equal(adapter.getDeviceState('perm-1').pendingOperations.length, 0);
-  assert.ok(adapter.metrics().pendingOpsInvalidated >= 1);
+  assert.equal(adapter.metrics().pendingOpsInvalidated, 1);
 
   const whileDisconnected = adapter.act({
     observation: pendingObs,
@@ -461,6 +461,44 @@ test('权限、撤权、断连与重连：先核身份、权限、新画面，�
   assert.equal(replayInvalidated.ok, false);
   assert.equal(replayInvalidated.error.code, 'RECONCILIATION_REQUIRED');
   assert.equal(adapter.getInputLog('perm-1').length, 3);
+  assert.equal(adapter.metrics().expiredReplayBlocked, 1);
+  assert.equal(adapter.metrics().reconciliationRequiredRejected, 1);
+
+  assert.equal(adapter.registerSession({
+    sessionId: 'perm-invalidate',
+    platform: 'android',
+    app: 'calculator',
+    screen: { width: 720, height: 1280 },
+    surface: { viewport: { width: 800, height: 600 } },
+  }).ok, true);
+  adapter.markFrameFrozen('perm-invalidate', true);
+  const invObs = adapter.observe('perm-invalidate');
+  const invPending = adapter.act({
+    observation: invObs,
+    action: { type: 'click', selector: '#key-1' },
+    operationId: 'perm-invalidate-op',
+  });
+  assert.equal(invPending.ok, false);
+  assert.equal(invPending.error.code, 'FRAME_UNCONFIRMED');
+  assert.equal(adapter.getDeviceState('perm-invalidate').pendingOperations.length, 1);
+  const invalidated = adapter.setPermission('perm-invalidate', 'read_only');
+  assert.equal(invalidated.ok, true);
+  assert.equal(invalidated.permission, 'read_only');
+  assert.equal(invalidated.invalidatedOperations.includes('perm-invalidate-op'), true);
+  assert.equal(adapter.getDeviceState('perm-invalidate').pendingOperations.length, 0);
+  assert.equal(adapter.metrics().pendingOpsInvalidated, 2);
+  adapter.markFrameFrozen('perm-invalidate', false);
+  adapter.emitFrame('perm-invalidate');
+  const invReplay = adapter.act({
+    observation: adapter.observe('perm-invalidate'),
+    action: { type: 'click', selector: '#key-2' },
+    operationId: 'perm-invalidate-op',
+  });
+  assert.equal(invReplay.ok, false);
+  assert.equal(invReplay.error.code, 'RECONCILIATION_REQUIRED');
+  assert.equal(adapter.metrics().expiredReplayBlocked, 2);
+  assert.equal(adapter.metrics().reconciliationRequiredRejected, 2);
+  assert.equal(adapter.getInputLog('perm-invalidate').length, 1);
 
   adapter.disconnectSession('perm-1');
   const reconnected2 = adapter.reconnectSession('perm-1', { identityToken: 'identity-perm-1', permission: 'control' });
@@ -518,6 +556,13 @@ test('多设备隔离与人工接管：跨设备拒绝、单路接管不影响�
   assert.equal(adapter.metrics().humanTakeoverRejected, 1);
   assert.equal(adapter.getInputLog('tk-android').length, 0);
 
+  const humanInput = adapter.humanAct('tk-android', { type: 'click', selector: '#key-9' });
+  assert.equal(humanInput.ok, true);
+  assert.equal(humanInput.effect, 'applied');
+  assert.equal(humanInput.result.after, '9');
+  assert.equal(adapter.getHumanInputLog('tk-android').length, 1);
+  assert.equal(adapter.getInputLog('tk-android').length, 0);
+
   const otherContinues = adapter.act({
     observation: obsB,
     action: { type: 'click', selector: '#key-7' },
@@ -527,6 +572,7 @@ test('多设备隔离与人工接管：跨设备拒绝、单路接管不影响�
   assert.equal(adapter.getInputLog('tk-windows').length, 1);
   assert.equal(adapter.observe('tk-windows').frame.display, '7');
 
+  const beforeRelease = adapter.getDeviceState('tk-android');
   const wrongOwner = adapter.releaseTakeover('tk-android', { humanId: 'human-2' });
   assert.equal(wrongOwner.ok, false);
   assert.equal(wrongOwner.error.code, 'TAKEOVER_OWNER_MISMATCH');
@@ -535,6 +581,12 @@ test('多设备隔离与人工接管：跨设备拒绝、单路接管不影响�
   const released = adapter.releaseTakeover('tk-android', { humanId: 'human-1' });
   assert.equal(released.ok, true);
   assert.equal(released.controlOwner.kind, 'agent');
+  assert.equal(released.frameSeq, beforeRelease.frameSeq + 1);
+  assert.equal(released.controlVersion, beforeRelease.controlVersion + 1);
+  const afterReleaseObs = adapter.observe('tk-android');
+  assert.equal(afterReleaseObs.ok, true);
+  assert.equal(afterReleaseObs.frame.display, '9');
+  assert.equal(afterReleaseObs.frame.frameSeq, released.frameSeq);
   const staleAfterRelease = adapter.act({
     observation: obsA,
     action: { type: 'click', selector: '#key-2' },
@@ -546,8 +598,9 @@ test('多设备隔离与人工接管：跨设备拒绝、单路接管不影响�
 
   const resumed = click(adapter, 'tk-android', '#key-2', 'tk-resumed');
   assert.equal(resumed.ok, true);
-  assert.equal(adapter.observe('tk-android').frame.display, '2');
+  assert.equal(adapter.observe('tk-android').frame.display, '92');
   assert.equal(adapter.getInputLog('tk-android').length, 1);
+  assert.equal(adapter.getHumanInputLog('tk-android').length, 1);
   assert.equal(adapter.getInputLog('tk-windows').length, 1);
   assert.equal(adapter.observe('tk-windows').frame.display, '7');
 
@@ -765,8 +818,13 @@ test('离线基线脚本：12 个固定用例全通过、红线为 0、CLI fail-
 
   const failedDoc = cloned();
   failedDoc.casesList[0].passed = false;
+  failedDoc.casesList[0].checks[0].ok = false;
+  const failedRequirement = failedDoc.casesList[0].requirement;
   failedDoc.summary.cases.failed = 1;
   failedDoc.summary.cases.passed = CASE_COUNT - 1;
+  failedDoc.summary.cases.passRate = (CASE_COUNT - 1) / CASE_COUNT;
+  failedDoc.summary.cases.byRequirement[failedRequirement].passed -= 1;
+  failedDoc.summary.cases.byRequirement[failedRequirement].failed += 1;
   const failedOutcome = classifyOutcome(failedDoc);
   assert.equal(failedOutcome.valid, true);
   assert.equal(failedOutcome.exitCode, 1);
@@ -803,4 +861,40 @@ test('离线基线脚本：12 个固定用例全通过、红线为 0、CLI fail-
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('classifyOutcome fail-closed：篡改 checks、空 checks、伪造 passRate 与 byRequirement 均拒绝', async () => {
+  const document = await runRemoteBaseline();
+  const base = classifyOutcome(document);
+  assert.equal(base.valid, true);
+  assert.equal(base.exitCode, 0);
+  const cloned = () => JSON.parse(JSON.stringify(document));
+
+  const checkTampered = cloned();
+  checkTampered.casesList[0].checks[0].ok = false;
+  const checkTamperedOutcome = classifyOutcome(checkTampered);
+  assert.equal(checkTamperedOutcome.valid, false);
+  assert.equal(checkTamperedOutcome.exitCode, 1);
+  assert.ok(checkTamperedOutcome.problems.some(problem => problem.includes('passed 与 checks 不一致')));
+
+  const emptyChecks = cloned();
+  emptyChecks.casesList[0].checks = [];
+  const emptyChecksOutcome = classifyOutcome(emptyChecks);
+  assert.equal(emptyChecksOutcome.valid, false);
+  assert.equal(emptyChecksOutcome.exitCode, 1);
+  assert.ok(emptyChecksOutcome.problems.some(problem => problem.includes('checks 必须为非空数组')));
+
+  const forgedPassRate = cloned();
+  forgedPassRate.summary.cases.passRate = 0.99;
+  const forgedPassRateOutcome = classifyOutcome(forgedPassRate);
+  assert.equal(forgedPassRateOutcome.valid, false);
+  assert.equal(forgedPassRateOutcome.exitCode, 1);
+  assert.ok(forgedPassRateOutcome.problems.some(problem => problem.includes('passRate 与用例结果不一致')));
+
+  const forgedByRequirement = cloned();
+  forgedByRequirement.summary.cases.byRequirement['REMOTE-01'].passed += 1;
+  const forgedByRequirementOutcome = classifyOutcome(forgedByRequirement);
+  assert.equal(forgedByRequirementOutcome.valid, false);
+  assert.equal(forgedByRequirementOutcome.exitCode, 1);
+  assert.ok(forgedByRequirementOutcome.problems.some(problem => problem.includes('byRequirement.REMOTE-01 与用例结果不一致')));
 });

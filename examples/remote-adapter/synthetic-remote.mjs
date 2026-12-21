@@ -374,6 +374,7 @@ export function createSyntheticRemoteAdapter() {
       calculator: createCalculatorState(spec.initialDisplay),
       transform,
       inputLog: [],
+      humanInputLog: [],
       operationLedger: new Map(),
       pendingOperations: [],
       observationCounter: 0,
@@ -934,6 +935,81 @@ export function createSyntheticRemoteAdapter() {
     return { ok: true, controlOwner: { ...session.controlOwner }, controlVersion: session.controlVersion };
   }
 
+  function humanAct(sessionId, action = {}) {
+    const session = sessions.get(sessionId);
+    if (!session) return fail('SESSION_NOT_FOUND', `会话不存在：${sessionId}`);
+    if (session.connection !== 'connected') return fail('SESSION_DISCONNECTED', `会话已断连：${sessionId}`);
+    if (session.controlOwner.kind !== 'human') {
+      return fail('NOT_TAKEN_OVER', `会话未由人工接管：${sessionId}`);
+    }
+    if (!action || typeof action !== 'object' || typeof action.type !== 'string') {
+      return fail('INVALID_ACTION', 'humanAct 需要包含 type 的 action 对象');
+    }
+    let selector;
+    let before;
+    let after;
+    if (action.type === 'click') {
+      if (typeof action.selector !== 'string'
+          || !session.controls[action.selector]
+          || session.controls[action.selector].kind !== 'button') {
+        return fail('UNKNOWN_SELECTOR', `当前画面不存在可点击控件：${action.selector}`);
+      }
+      selector = action.selector;
+      const outcome = session.calculator.click(selector);
+      before = outcome.before;
+      after = outcome.after;
+    } else if (action.type === 'set_text') {
+      if (action.selector !== '#display' || !session.controls['#display']) {
+        return fail('UNKNOWN_SELECTOR', `只有 #display 支持 set_text：${action.selector}`);
+      }
+      if (typeof action.value !== 'string') return fail('INVALID_ACTION', 'set_text 需要字符串 value');
+      selector = '#display';
+      const outcome = session.calculator.setText(action.value);
+      before = outcome.before;
+      after = outcome.after;
+    } else if (action.type === 'read_text') {
+      if (typeof action.selector !== 'string' || !session.controls[action.selector]) {
+        return fail('UNKNOWN_SELECTOR', `未知选择器：${action.selector}`);
+      }
+      return {
+        ok: true,
+        effect: 'not_dispatched',
+        result: { selector: action.selector, value: session.calculator.readText(action.selector) },
+      };
+    } else {
+      return fail('INVALID_ACTION', `humanAct 不支持动作类型：${action.type}`);
+    }
+
+    session.frameSeq += 1;
+    const entry = {
+      sessionId: session.sessionId,
+      humanId: session.controlOwner.humanId,
+      actionType: action.type,
+      selector,
+      before,
+      after,
+      frameSeq: session.frameSeq,
+    };
+    session.humanInputLog.push(entry);
+    events.push({
+      seq: ++eventSeq,
+      type: 'human_input_applied',
+      sessionId: session.sessionId,
+      humanId: session.controlOwner.humanId,
+      actionType: action.type,
+      selector,
+    });
+    return {
+      ok: true,
+      effect: 'applied',
+      confirmed: true,
+      sessionId: session.sessionId,
+      humanId: session.controlOwner.humanId,
+      frameSeq: session.frameSeq,
+      result: { ...entry, targetKind: 'human-input' },
+    };
+  }
+
   function releaseTakeover(sessionId, options = {}) {
     const session = sessions.get(sessionId);
     if (!session) return fail('SESSION_NOT_FOUND', `会话不存在：${sessionId}`);
@@ -1027,6 +1103,11 @@ export function createSyntheticRemoteAdapter() {
     return session ? clone(session.inputLog) : [];
   }
 
+  function getHumanInputLog(sessionId) {
+    const session = sessions.get(sessionId);
+    return session ? clone(session.humanInputLog) : [];
+  }
+
   function auditInputLogs() {
     const all = [];
     for (const session of sessions.values()) all.push(...session.inputLog);
@@ -1094,10 +1175,12 @@ export function createSyntheticRemoteAdapter() {
     disconnectSession,
     reconnectSession,
     takeoverSession,
+    humanAct,
     releaseTakeover,
     getDeviceState,
     getOperation,
     getInputLog,
+    getHumanInputLog,
     auditInputLogs,
     events: eventsList,
     metrics: metricsSnapshot,

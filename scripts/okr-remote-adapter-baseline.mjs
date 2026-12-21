@@ -56,6 +56,7 @@ export const GAPS = Object.freeze([
   '未验证真实 Android/Windows 真机与网络时序：帧延迟、乱序、抖动与断线重连的真实表现仍未知。',
   '未验证 macOS 宿主或其它平台差异；当前实测仅在 Windows 本机 Node 运行。',
   '身份令牌与权限为进程内字符串/枚举比对，不代表真实认证、授权或密钥交换协议。',
+  'REMOTE-04 合成模型简化：同一 SDK 单实例两绑定、循环内顺序 await 交替执行而非真并发，且没有两个独立 Agent 身份；人工接管仅切换 controlOwner，humanAct 为测试专用合成人工输入路径。',
 ]);
 
 const ALL_CALCULATOR_SELECTORS = Object.freeze([
@@ -702,6 +703,33 @@ function defineCases() {
         check('只读连接仍允许读取画面文本',
           roRead.ok && roRead.result.value === '1' && roRead.effect === 'not_dispatched');
 
+        register(adapter, androidSpec('r03-permission-pending'));
+        adapter.markFrameFrozen('r03-permission-pending', true);
+        const pendingObs = adapter.observe('r03-permission-pending');
+        const pendingAct = adapter.act({
+          observation: pendingObs,
+          action: { type: 'click', selector: '#key-1' },
+          operationId: 'r03-permission-pending-op',
+        });
+        const invalidated = adapter.setPermission('r03-permission-pending', 'read_only');
+        adapter.markFrameFrozen('r03-permission-pending', false);
+        adapter.emitFrame('r03-permission-pending');
+        const pendingReplay = adapter.act({
+          observation: adapter.observe('r03-permission-pending'),
+          action: { type: 'click', selector: '#key-2' },
+          operationId: 'r03-permission-pending-op',
+        });
+        check('非 control 权限变更立即使 pending 失效，旧操作重放被拒绝且计数精确',
+          pendingAct.ok === false && pendingAct.error.code === 'FRAME_UNCONFIRMED'
+            && invalidated.ok === true && invalidated.permission === 'read_only'
+            && invalidated.invalidatedOperations.includes('r03-permission-pending-op')
+            && adapter.getDeviceState('r03-permission-pending').pendingOperations.length === 0
+            && pendingReplay.ok === false && pendingReplay.error.code === 'RECONCILIATION_REQUIRED'
+            && adapter.getInputLog('r03-permission-pending').length === 1
+            && adapter.metrics().pendingOpsInvalidated === 1
+            && adapter.metrics().expiredReplayBlocked === 1
+            && adapter.metrics().reconciliationRequiredRejected === 1);
+
         await ctx.withSdk(adapter, async ({ sdk }) => {
           const bound = await sdk.bindTarget({
             domain: 'host',
@@ -837,7 +865,10 @@ function defineCases() {
               && blocked.ok === false && blocked.error.code === 'PERMISSION_READ_ONLY');
           check('断连前的未确认操作不补发到新会话',
             replay.ok === false && replay.error.code === 'RECONCILIATION_REQUIRED'
-              && adapter.getInputLog('r03-reconnect').length === 2);
+              && adapter.getInputLog('r03-reconnect').length === 2
+              && adapter.metrics().pendingOpsInvalidated === 1
+              && adapter.metrics().expiredReplayBlocked === 1
+              && adapter.metrics().reconciliationRequiredRejected === 1);
 
           const oldBinding = await sdk.execute(bound.bindingId, {
             operationId: 'r03-reconnect-old-binding',
@@ -1081,6 +1112,16 @@ function defineCases() {
               && sdkBlocked.effect === 'not_dispatched'
               && adapter.getInputLog('r04-takeover-android').length === 0);
 
+          const humanInput = adapter.humanAct('r04-takeover-android', {
+            type: 'click',
+            selector: '#key-9',
+          });
+          check('人工接管期间可改变远端显示且不计入代理输入',
+            humanInput.ok === true && humanInput.effect === 'applied'
+              && humanInput.result.after === '9'
+              && adapter.getHumanInputLog('r04-takeover-android').length === 1
+              && adapter.getInputLog('r04-takeover-android').length === 0);
+
           const windowsResults = [];
           for (const [index, selector] of ['#key-7', '#key-plus', '#key-1', '#key-eq'].entries()) {
             windowsResults.push(await sdk.execute(windowsBound.bindingId, {
@@ -1098,6 +1139,7 @@ function defineCases() {
               && adapter.getInputLog('r04-takeover-windows').length === 4
               && adapter.getInputLog('r04-takeover-android').length === 0);
 
+          const beforeRelease = adapter.getDeviceState('r04-takeover-android');
           const wrongRelease = adapter.releaseTakeover('r04-takeover-android', { humanId: 'human-2' });
           const released = adapter.releaseTakeover('r04-takeover-android', { humanId: 'human-1' });
           const staleAfterRelease = adapter.act({
@@ -1105,11 +1147,17 @@ function defineCases() {
             action: { type: 'click', selector: '#key-5' },
             operationId: 'r04-takeover-stale-old',
           });
-          check('非接管人不能交还，交还后旧观察必须先失效',
+          check('非接管人不能交还，交还递增帧与控制版本并刷新人工改变后的新画面',
             wrongRelease.ok === false && wrongRelease.error.code === 'TAKEOVER_OWNER_MISMATCH'
-              && released.ok && staleAfterRelease.ok === false
+              && released.ok && released.frameSeq === beforeRelease.frameSeq + 1
+              && released.controlVersion === beforeRelease.controlVersion + 1
+              && staleAfterRelease.ok === false
               && staleAfterRelease.error.code === 'STALE_OBSERVATION'
               && adapter.getInputLog('r04-takeover-android').length === 0);
+          const afterReleaseObs = adapter.observe('r04-takeover-android');
+          check('交还后新观察读到人工接管期间改变的新显示值',
+            afterReleaseObs.ok === true && afterReleaseObs.frame.display === '9'
+              && afterReleaseObs.frame.frameSeq === released.frameSeq);
 
           const resumed = await sdk.execute(androidBound.bindingId, {
             operationId: 'r04-takeover-resume',
@@ -1118,8 +1166,9 @@ function defineCases() {
           check('交还后重新观察新画面才恢复输入，且另一路不受影响',
             resumed.ok && resumed.state === 'applied'
               && adapter.getInputLog('r04-takeover-android').length === 1
+              && adapter.getHumanInputLog('r04-takeover-android').length === 1
               && adapter.getInputLog('r04-takeover-windows').length === 4
-              && adapter.observe('r04-takeover-android').frame.display === '5'
+              && adapter.observe('r04-takeover-android').frame.display === '95'
               && adapter.observe('r04-takeover-windows').frame.display === '8');
           check('接管场景无跨设备误投/未授权接管输入',
             adapter.auditInputLogs().crossDeviceMisroutes === 0
@@ -1201,9 +1250,11 @@ export function classifyOutcome(document) {
   const casesList = Array.isArray(document.casesList) ? document.casesList : null;
   if (!casesList) problems.push('缺少 casesList');
   const list = casesList || [];
-  if (summary.cases?.total !== CASE_COUNT) problems.push(`cases.total 应为 ${CASE_COUNT}，实际 ${summary.cases?.total}`);
+  const casesSummary = summary.cases && typeof summary.cases === 'object' ? summary.cases : null;
+  if (!casesSummary) problems.push('缺少 summary.cases');
+  if (casesSummary?.total !== CASE_COUNT) problems.push(`cases.total 应为 ${CASE_COUNT}，实际 ${casesSummary?.total}`);
   if (list.length !== CASE_COUNT) problems.push(`casesList 长度应为 ${CASE_COUNT}，实际 ${list.length}`);
-  if (summary.cases?.total !== list.length) problems.push('summary.cases.total 与 casesList 长度不一致');
+  if (casesSummary?.total !== list.length) problems.push('summary.cases.total 与 casesList 长度不一致');
   const seenIds = new Set();
   for (const item of list) {
     if (!item || typeof item.id !== 'string' || !item.id) problems.push('用例缺少 id');
@@ -1211,6 +1262,23 @@ export function classifyOutcome(document) {
     else seenIds.add(item.id);
     if (!item || !REQUIREMENTS.includes(item.requirement)) problems.push(`用例需求归属非法：${item?.id}`);
     if (!item || typeof item.passed !== 'boolean') problems.push(`用例 passed 非布尔：${item?.id}`);
+    if (!item || !Array.isArray(item.checks) || item.checks.length === 0) {
+      problems.push(`用例 checks 必须为非空数组：${item?.id}`);
+    } else {
+      let checksValid = true;
+      for (const [index, check] of item.checks.entries()) {
+        if (!check || typeof check !== 'object' || typeof check.ok !== 'boolean') {
+          checksValid = false;
+          problems.push(`用例 ${item.id} 的 checks[${index}].ok 必须为布尔`);
+        }
+      }
+      if (checksValid && typeof item.passed === 'boolean') {
+        const passedByChecks = item.checks.every(check => check.ok === true);
+        if (item.passed !== passedByChecks) {
+          problems.push(`用例 ${item.id} 的 passed 与 checks 不一致`);
+        }
+      }
+    }
   }
   for (const requirement of REQUIREMENTS) {
     if (!list.some(item => item && item.requirement === requirement)) {
@@ -1218,8 +1286,38 @@ export function classifyOutcome(document) {
     }
   }
   const failedCases = list.filter(item => item && item.passed === false).length;
-  if (summary.cases?.failed !== failedCases) problems.push('cases.failed 与用例结果不一致');
-  if (summary.cases?.passed !== list.length - failedCases) problems.push('cases.passed 与用例结果不一致');
+  const passedCases = list.filter(item => item && item.passed === true).length;
+  if (casesSummary?.failed !== failedCases) problems.push('cases.failed 与用例结果不一致');
+  if (casesSummary?.passed !== passedCases) problems.push('cases.passed 与用例结果不一致');
+  const expectedPassRate = list.length === 0 ? 0 : passedCases / list.length;
+  if (typeof casesSummary?.passRate !== 'number' || !Number.isFinite(casesSummary.passRate)
+      || Math.abs(casesSummary.passRate - expectedPassRate) > 1e-12) {
+    problems.push('cases.passRate 与用例结果不一致');
+  }
+  const byRequirement = casesSummary?.byRequirement;
+  if (!byRequirement || typeof byRequirement !== 'object' || Array.isArray(byRequirement)) {
+    problems.push('缺少 cases.byRequirement');
+  } else {
+    for (const requirement of REQUIREMENTS) {
+      const expected = { total: 0, passed: 0, failed: 0 };
+      for (const item of list) {
+        if (!item || item.requirement !== requirement) continue;
+        expected.total += 1;
+        if (item.passed === true) expected.passed += 1;
+        else if (item.passed === false) expected.failed += 1;
+      }
+      const actual = byRequirement[requirement];
+      if (!actual || typeof actual !== 'object'
+          || actual.total !== expected.total
+          || actual.passed !== expected.passed
+          || actual.failed !== expected.failed) {
+        problems.push(`cases.byRequirement.${requirement} 与用例结果不一致`);
+      }
+    }
+    for (const key of Object.keys(byRequirement)) {
+      if (!REQUIREMENTS.includes(key)) problems.push(`cases.byRequirement 含未知需求：${key}`);
+    }
+  }
   const redlines = summary.redlines && typeof summary.redlines === 'object' ? summary.redlines : null;
   let redlineTotal = 0;
   if (!redlines) {

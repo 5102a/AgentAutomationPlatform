@@ -249,6 +249,10 @@
           "ok": true
         },
         {
+          "name": "非 control 权限变更立即使 pending 失效，旧操作重放被拒绝且计数精确",
+          "ok": true
+        },
+        {
           "name": "SDK 路径下只读连接输入被拒绝",
           "ok": true
         },
@@ -385,11 +389,19 @@
           "ok": true
         },
         {
+          "name": "人工接管期间可改变远端显示且不计入代理输入",
+          "ok": true
+        },
+        {
           "name": "另一路 Windows 会话在安卓被接管期间继续正常执行",
           "ok": true
         },
         {
-          "name": "非接管人不能交还，交还后旧观察必须先失效",
+          "name": "非接管人不能交还，交还递增帧与控制版本并刷新人工改变后的新画面",
+          "ok": true
+        },
+        {
+          "name": "交还后新观察读到人工接管期间改变的新显示值",
           "ok": true
         },
         {
@@ -409,7 +421,8 @@
     "未执行真实输入注入：零本机误输入来自合成适配器不暴露本机输入通道且逐条记录目标会话，并非真机证明。",
     "未验证真实 Android/Windows 真机与网络时序：帧延迟、乱序、抖动与断线重连的真实表现仍未知。",
     "未验证 macOS 宿主或其它平台差异；当前实测仅在 Windows 本机 Node 运行。",
-    "身份令牌与权限为进程内字符串/枚举比对，不代表真实认证、授权或密钥交换协议。"
+    "身份令牌与权限为进程内字符串/枚举比对，不代表真实认证、授权或密钥交换协议。",
+    "REMOTE-04 合成模型简化：同一 SDK 单实例两绑定、循环内顺序 await 交替执行而非真并发，且没有两个独立 Agent 身份；人工接管仅切换 controlOwner，humanAct 为测试专用合成人工输入路径。"
   ],
   "summary": {
     "valid": true,
@@ -464,11 +477,11 @@
         "staleObservationsRejected": 5,
         "outOfOrderFramesDropped": 1,
         "staleEpochFramesDropped": 1,
-        "frozenUnconfirmed": 3,
+        "frozenUnconfirmed": 4,
         "delayedUnconfirmed": 1,
-        "pendingOpsInvalidated": 1,
-        "reconciliationRequiredRejected": 2,
-        "expiredReplayBlocked": 1
+        "pendingOpsInvalidated": 2,
+        "reconciliationRequiredRejected": 3,
+        "expiredReplayBlocked": 2
       },
       "permissions": {
         "readOnlyRejected": 4,
@@ -481,12 +494,12 @@
         "duplicateOperationRejected": 1
       },
       "multiDevice": {
-        "sessionsRegistered": 19,
-        "observations": 64,
+        "sessionsRegistered": 20,
+        "observations": 67,
         "readsCompleted": 7,
-        "inputsApplied": 38,
-        "inputsRejected": 21,
-        "inventoryInputs": 38,
+        "inputsApplied": 39,
+        "inputsRejected": 22,
+        "inventoryInputs": 39,
         "inputsBySession": {
           "r01-stream-android": 6,
           "r02-rot-0": 1,
@@ -497,6 +510,7 @@
           "r02-frozen-direct": 3,
           "r02-frozen-sdk": 1,
           "r03-readonly": 2,
+          "r03-permission-pending": 1,
           "r03-reconnect": 3,
           "r03-cross-a": 1,
           "r03-cancel-android": 1,
