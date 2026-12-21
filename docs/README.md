@@ -21,6 +21,7 @@
 | 按作业类型加载仓库级 Skill | [MCP 开发与实机回归](../.agents/skills/mcp-and-benchmark/SKILL.md) | [发版与回滚](../.agents/skills/release-and-rollback/SKILL.md) |
 | 插件面板交互性能基线 | [面板交互性能基线](okr/panel-perf-baseline.md) | [设计系统 QA 证据](okr/design-system-qa.md) |
 | 面板布局（桌面/窄屏/移动模拟）与 Mock/CDP 错误矩阵 | [面板布局与 Mock 错误矩阵证据](okr/web-layout-mock-evidence.md) | 走查工具 `scripts/okr-panel-layout-baseline.mjs`、回归 `mcp/browser_task/stagehand-extension/panel-layout.test.mjs` |
+| WEB-03 高缩放/弹窗/移动视口标注复验（离线合成口径，KR1.4 L8） | [WEB-03 视口标注复验](okr/web03-viewport-recheck.md) | 夹具 `mcp/browser_task/web03-viewport-fixtures.mjs`、回归 `mcp/browser_task/web03-viewport-recheck.test.mjs` |
 | 设计系统 54 张视觉证据矩阵（KR3.3） | [设计系统视觉证据矩阵](okr/design-system-visual-matrix.md) | 矩阵工具 `scripts/okr-design-system-visual-matrix.mjs`、纯函数回归 `tests/okr-design-system-visual-matrix.test.mjs` |
 | 60 分钟 Hub 空闲性能基线的运行模式、冻结口径与闸门 | [Hub 空闲性能基线](okr/hub-perf-baseline.md) | 监督器 `scripts/okr-perf-supervisor.py`、冻结闸门 `scripts/okr-perf-freeze-gate.mjs`、回归 `tests/okr-perf-baseline.test.ts` |
 | KR1.1 / WEB-01 浏览器 66 题核心集冻结与离线判分/回执 | [66 题清单冻结](okr/browser-66-manifest.md)、[离线判分与回执校验](okr/browser-66-receipt.md) | 清单 `docs/okr/browser-66-manifest.json`、工具 `scripts/okr-browser-66-receipt.mjs`、回归 `tests/okr-browser-66-receipt.test.mjs` |
@@ -29,6 +30,10 @@
 | KR1.7 实时连续控制离线基线与 `aap live` 合成流/REPL 接入（LIVE-01..05） | [实时控制基线](okr/live-control-baseline.md) | 状态机 `mcp/shared/live-control.mjs`、REPL/合成流 `scripts/aap-live.mjs`、接入回归 `tests/aap-live-repl.test.mjs` |
 | KR3.1 26 项验收逐项追踪台账与离线披露 | [26 项验收追踪基线](okr/acceptance-trace-baseline.md) | 固定快照 `docs/okr/acceptance-trace-snapshot.json`、状态输入 `docs/okr/acceptance-trace-state.json`、工具 `scripts/okr-acceptance-trace-baseline.mjs`、回归 `tests/okr-acceptance-trace-baseline.test.mjs` |
 | KR3.4 本地 verify 逐次记录、断点续跑与 P50/P95 聚合工具 | [本地 verify 记录/聚合工具基线](okr/local-verify-baseline.md) | 记录器 `scripts/okr-local-verify-ledger.mjs`、回归 `tests/okr-local-verify-ledger.test.mjs` |
+| KR3.2 新入口账本、权限与脱敏轨迹/一次性审批离线基线 | [新入口账本/权限/轨迹基线](okr/ledger-new-entry-baseline.md) | 基线工具 `scripts/okr-ledger-new-entry-baseline.mjs`、回归 `tests/okr-ledger-new-entry-baseline.test.mjs` |
+| KR2.3 新入口运行时资源与租约无泄漏离线验证（L3） | [运行时资源与租约无泄漏基线](okr/runtime-leak-baseline.md) | 基线工具 `scripts/okr-runtime-leak-baseline.mjs`、回归 `tests/okr-runtime-leak-baseline.test.mjs` |
+| KR1.2 业务场景回放与未知写入零重放（WEB-07）离线基线 | [业务场景回放基线](okr/business-replay-baseline.md) | 基线工具 `scripts/okr-business-replay-baseline.mjs`、回归 `tests/okr-business-replay-baseline.test.mjs` |
+| KR2.2 新入口恢复速度离线合成基线（SDK/LIVE/REMOTE 故障注入与红线复算） | [新入口恢复速度基线](okr/recovery-new-entry-baseline.md) | 基线工具 `scripts/okr-recovery-new-entry-baseline.mjs`、回归 `tests/okr-recovery-new-entry-baseline.test.mjs` |
 
 ## 各类事实的维护位置
 
