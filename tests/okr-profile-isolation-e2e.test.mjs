@@ -96,6 +96,48 @@ function makeValidSummary({ failId = null, error = 'synthetic failure' } = {}) {
     passed,
     startedAt: '2026-12-21T00:00:00.000Z',
     durationMs: 42.5,
+    commit: { sha: 'a'.repeat(40), branch: 'test-branch', dirty: false },
+    runtime: {
+      node: process.version,
+      platform: process.platform,
+      arch: process.arch,
+      chromeProduct: 'Chrome/158.0.8127.108',
+      chromeRevision: '@test',
+      chromeExecutableName: 'chrome.exe',
+      profiles: ['profile-a', 'profile-b'].map(name => ({
+        name,
+        browserProduct: 'Chrome/158.0.8127.108',
+        browserRevision: '@test',
+        extensionId: 'bmkplgjdhmffemhekfojlngboolcnfaf',
+        extensionVersion: '1.3.11',
+        bridgeMode: 'isolated-temp-copy-loopback-websocket-shim',
+        workerOriginalSha256: 'b'.repeat(64),
+        workerPatchedSha256: 'c'.repeat(64),
+        patchReplacements: 2,
+        hello: { type: 'hello', laneHeaders: true },
+      })),
+    },
+    config: {
+      samples,
+      timeoutMs: DEFAULT_TIMEOUT_MS,
+      extensionId: 'bmkplgjdhmffemhekfojlngboolcnfaf',
+      extensionVersion: '1.3.11',
+      extensionManifestVersion: '1.3.11',
+      extensionSourceSha256: 'b'.repeat(64),
+      bridgeProtocol: 'loopback-websocket-json-frames (test)',
+      manualRuleId: 200_000_000,
+      scopedRuleIdStart: 1_000_000_000,
+      chromeFlags: ['--no-proxy-server'],
+    },
+    network: {
+      fixtureListenHost: '127.0.0.1',
+      bridgeListenHost: '127.0.0.1',
+      requestsObserved: 30,
+      nonLoopbackHosts: 0,
+      hostViolations: 0,
+      chromeIsolationFlags: ['--no-proxy-server'],
+      dnsResolverRuleApplied: true,
+    },
     cases,
     invariants,
     failed,
@@ -183,6 +225,7 @@ test('parseArgs rejects invalid option matrix fail-closed', () => {
     ['--chrome', '--json'],
     ['--json=1'],
     ['--help=1'],
+    ['-h'],
     ['--'],
   ];
   for (const argv of invalid) {
@@ -374,6 +417,9 @@ test('validateSummary accepts passing and structurally valid failing summaries',
   assert.equal(failing.passed, false);
   assert.deepEqual(failing.failed, ['web04.session_tab_ledger_isolated']);
   assert.equal(validateSummary(failing), true);
+  const failingWithoutNetwork = makeValidSummary({ failId: 'web04.session_tab_ledger_isolated' });
+  delete failingWithoutNetwork.network;
+  assert.equal(validateSummary(failingWithoutNetwork), true);
 });
 
 test('validateSummary rejects fail-closed summary violations', () => {
@@ -459,6 +505,23 @@ test('validateSummary rejects fail-closed summary violations', () => {
   expectError(() => validateSummary(mutate(s => { s.cleanup.profiles.pop(); })), 'INVALID_SCHEMA');
   expectError(() => validateSummary(mutate(s => { s.cleanup.fixtureServerClosed = false; })), 'NONZERO_RESIDUAL');
   expectError(() => validateSummary(mutate(s => { s.cleanup.tempRootRemoved = false; })), 'COUNT_MISMATCH');
+  expectError(() => validateSummary(mutate(s => { s.summary.dnrScopedRulesAfterTaskClose = 1; })), 'NONZERO_RESIDUAL');
+  expectError(() => validateSummary(mutate(s => { s.summary.dnrScopedRulesAfterTaskClose = -1; })), 'SUMMARY_FIELD_MISSING');
+  expectError(() => validateSummary(mutate(s => { s.commit = null; })), 'INVALID_SCHEMA');
+  expectError(() => validateSummary(mutate(s => { s.commit.dirty = 'no'; })), 'INVALID_SCHEMA');
+  expectError(() => validateSummary(mutate(s => { s.runtime = null; })), 'INVALID_SCHEMA');
+  expectError(() => validateSummary(mutate(s => { s.runtime.profiles.pop(); })), 'INVALID_SCHEMA');
+  expectError(() => validateSummary(mutate(s => { s.runtime.profiles[0].patchReplacements = -1; })), 'INVALID_SCHEMA');
+  expectError(() => validateSummary(mutate(s => { s.runtime.profiles[0].hello = 'bad'; })), 'INVALID_SCHEMA');
+  expectError(() => validateSummary(mutate(s => { s.config = []; })), 'INVALID_SCHEMA');
+  expectError(() => validateSummary(mutate(s => { s.config.samples = 4; })), 'COUNT_MISMATCH');
+  expectError(() => validateSummary(mutate(s => { s.config.chromeFlags = []; })), 'INVALID_SCHEMA');
+  expectError(() => validateSummary(mutate(s => { s.config.extensionSourceSha256 = 'short'; })), 'INVALID_SCHEMA');
+  expectError(() => validateSummary(mutate(s => { s.network = null; })), 'INVALID_SCHEMA');
+  expectError(() => validateSummary(mutate(s => { delete s.network; })), 'INVALID_SCHEMA');
+  expectError(() => validateSummary(mutate(s => { s.network.requestsObserved = '30'; })), 'INVALID_SCHEMA');
+  expectError(() => validateSummary(mutate(s => { s.network.nonLoopbackHosts = 1; })), 'NONZERO_RESIDUAL');
+  expectError(() => validateSummary(mutate(s => { s.network.dnsResolverRuleApplied = false; })), 'NONZERO_RESIDUAL');
 });
 
 test('CLI exits 2 on invalid args and 1 with CHROME_NOT_FOUND when Chrome is missing', async t => {
@@ -479,4 +542,11 @@ test('CLI exits 2 on invalid args and 1 with CHROME_NOT_FOUND when Chrome is mis
   const parsedFile = JSON.parse(await readFile(outPath, 'utf8'));
   assert.equal(parsedFile.ok, false);
   assert.equal(parsedFile.error.code, 'CHROME_NOT_FOUND');
+
+  const shortHelp = spawnSync(process.execPath, [SCRIPT_PATH, '-h'], { encoding: 'utf8', windowsHide: true });
+  assert.equal(shortHelp.status, 2);
+  assert.match(shortHelp.stderr, /INVALID_ARGS/);
+  const longHelp = spawnSync(process.execPath, [SCRIPT_PATH, '--help'], { encoding: 'utf8', windowsHide: true });
+  assert.equal(longHelp.status, 0);
+  assert.match(longHelp.stdout, /用法：node scripts\/okr-profile-isolation-e2e\.mjs/);
 });

@@ -16,7 +16,7 @@
 | DNR-01 | 子标签关闭、重复开/关、`open_tab` 失败路径、任务停止后 scoped 规则被清理；规则不叠加、重复规则 ID 为 0、无跨 Profile 规则残留。 |
 | CLEANUP-01 | 临时 profile/扩展副本目录删除、Chrome 进程树退出且按唯一 marker 统计残留为 0、fixture/桥接服务关闭、网络仅回环。 |
 
-脚本输出的 JSON 摘要（`schema: "aap.profile-isolation-e2e"`，`version: 1`）包含 `cases`、`invariants`、`failed`、`summary`、`cleanup`、`network`、`runtime`、`config`、`commit` 字段；`validateSummary` 对计数守恒、通过态零残留、失败 invariant 必须带 `error`、清理完整性等执行 fail-closed 校验。唯一允许的稳定状态是 `ok === passed === true`；任一失败、缺失 invariant 或清理残留都会以非零退出。
+脚本输出的 JSON 摘要（`schema: "aap.profile-isolation-e2e"`，`version: 1`）包含 `cases`、`invariants`、`failed`、`summary`、`cleanup`、`network`、`runtime`、`config`、`commit` 字段；`validateSummary` 对计数守恒、通过态零残留、`dnrScopedRulesAfterTaskClose`、`commit`/`runtime`/`config`/`network` 结构、失败 invariant 必须带 `error`、清理完整性等执行 fail-closed 校验。唯一允许的稳定状态是 `ok === passed === true`；任一失败、缺失 invariant 或清理残留都会以非零退出。
 
 ## 运行架构
 
@@ -60,16 +60,16 @@
 node scripts/okr-profile-isolation-e2e.mjs --json --out <仓库外路径>/profile-isolation-e2e.json
 ```
 
-- 参数：`--out`、`--json`、`--samples`（1..20，默认 3）、`--timeout-ms`（500..120000，默认 15000）、`--chrome`、`--help`。
-- 退出码：`0` 全部不变量与清理通过；`1` 断言/运行/清理失败或找不到 Chrome（`CHROME_NOT_FOUND`）；`2` 参数错误（`INVALID_ARGS`）。
+- 参数：`--out`、`--json`、`--samples`（1..20，默认 3）、`--timeout-ms`（500..120000，默认 15000）、`--chrome`、`--help`（`-h` 不受支持，按非法参数退出 2）。
+- 退出码：`0` 全部不变量与清理通过；`1` 断言/运行/清理失败或找不到 Chrome（`CHROME_NOT_FOUND`）；`2` 参数错误（`INVALID_ARGS`，含 `-h`）。
 
 本机实测（Windows，Chrome `158.0.8127.108`，扩展 `1.3.11`，Node `v24.19.0`，默认 `samples=3`）：退出码 `0`。
 
 | 指标 | 实测值 |
 | --- | --- |
 | cases / invariants | 4 / 4 通过，20 / 20 通过 |
-| requestsObserved | 40–42（favicon 可选请求会造成小幅波动；headerAssertions 恒为 52） |
-| headerAssertionsTotal / Passed / Failed | 52 / 52 / 0 |
+| requestsObserved | 含可选 favicon 请求，随 favicon 噪声与样本数浮动（本机默认 `samples=3` 多次实测约 40–44；favicon 单列 `ignoredFaviconCount` 且不参与断言），不硬编码固定值 |
+| headerAssertionsTotal / Passed / Failed | 随 `samples` 线性变化，固定基数 28 + 每样本 8 条（`28 + 8 × samples`）：本机实测 `samples=1` 为 36/36/0、`samples=3` 为 52/52/0 |
 | crossLineLeaks / headerCrossLeaks / cookieCrossLeaks | 0 / 0 / 0 |
 | postDisconnectSuccesses | required 3，observed 3，failed 0 |
 | childCycles | required 6，completed 6 |
@@ -89,7 +89,7 @@ node scripts/okr-profile-isolation-e2e.mjs --json --out <仓库外路径>/profil
 修复后实测：
 
 - `node --test mcp/browser_task/profile-header-isolation.test.mjs` → 退出码 `0`，14 项测试全部通过（含新增回归）。
-- `node scripts/okr-profile-isolation-e2e.mjs --samples 1 --json --out <路径>` → 退出码 `0`，20/20 不变量通过。
+- `node scripts/okr-profile-isolation-e2e.mjs --samples 1 --json --out <路径>` → 退出码 `0`，20/20 不变量通过（headerAssertions 36/36/0）。
 - 默认 `samples=3` 基线 → 退出码 `0`，数值见上表。
 
 ### 纯函数与 CLI 回归
@@ -98,13 +98,14 @@ node scripts/okr-profile-isolation-e2e.mjs --json --out <仓库外路径>/profil
 node scripts/run-node-test.mjs tests/okr-profile-isolation-e2e.test.mjs
 ```
 
-覆盖：`parseArgs` 合法/非法矩阵、`resolveChromePath`、`scanTextForTokens` 边界、`buildHeaderAuditPlan`、`auditRecordedRequests` 正负例（lane/manual/cookie/host/unexpected/missing）、`buildCasesFromInvariants`、`validateSummary` 正例与 fail-closed 负例矩阵、`patchExtensionWorker` 唯一标记断言，以及 CLI 非法参数退出码 2 与缺少 Chrome 退出码 1（不启动 Chrome）。
+覆盖：`parseArgs` 合法/非法矩阵（含 `-h` 按非法参数拒绝）、`resolveChromePath`、`scanTextForTokens` 边界、`buildHeaderAuditPlan`、`auditRecordedRequests` 正负例（lane/manual/cookie/host/unexpected/missing）、`buildCasesFromInvariants`、`validateSummary` 正例与 fail-closed 负例矩阵（含 `dnrScopedRulesAfterTaskClose` 与 `commit`/`runtime`/`config`/`network` 结构）、`patchExtensionWorker` 唯一标记断言，以及 CLI 非法参数退出码 2（含 `-h`）、`--help` 退出码 0 与缺少 Chrome 退出码 1（不启动 Chrome）。
 
 ## 覆盖缺口与残余风险
 
 - **真实 Native Messaging Host 未覆盖**：E2E 用临时扩展副本中的 loopback WebSocket 垫片替代 `connectNative` 边界；验证了扩展侧 JSON 协议、Service Worker、Header Profile 持久化与 DNR 行为，但不验证 `native-host` 安装/注册表、真实配对文件与 Native Host 进程启动链路（这些由既有单测与配对测试覆盖）。
 - **不触碰用户真实 Chrome Profile**：两个 Profile 均为全新临时 `--user-data-dir`，不验证用户日常 Profile 中已有扩展/登录态/历史数据的迁移或兼容行为。
 - **无外网真实站点验证**：脚本不访问外网，只验证本机回环 fixture 与 DNS 阻断参数下的行为；未验证真实外网请求在 `--host-resolver-rules` 下的 DNS 错误呈现或慢速网络超时行为。
+- **WEB-05 非目标域与 Header Profile 运行时控制未覆盖**：非目标域只测与 fixture 同源的 `/outside/a` 与 `/outside/b` 路径，未测跨源/第三方站点；未测 Header Profile 运行时切换（provider 切换）、总开关以及单条 Header 启用/禁用。
 - **平台与版本**：仅在 Windows + Chrome 158 上实测；`resolveChromePath` 为 Linux/macOS 提供常见路径候选，但未在对应平台实跑；旧版 Chrome（不支持 `--enable-unsafe-extension-debugging` / `Extensions.loadUnpacked`）不适用。
 - **无头窗口差异**：使用 `--headless=new`，不验证可见窗口下的任务栏/前景窗口焦点/用户手工切换标签等交互差异。
 - **直接 host 协议入口**：E2E 通过桥接直接发送 `open`/`open_tab`/`command`/`close` 请求，未走完整 MCP `direct-tools.mjs` 工具层与 `lanePreset` 参数解析全链路；Header store 落盘与 lane 解析器已由本脚本真实验证，扩展线协议与 MCP 层组合由既有测试覆盖。

@@ -168,7 +168,7 @@ export function parseArgs(argv, { platform = process.platform } = {}) {
     const eq = token.indexOf('=');
     const flag = eq === -1 ? token : token.slice(0, eq);
     const inline = eq === -1 ? undefined : token.slice(eq + 1);
-    if (flag === '--help' || flag === '-h') {
+    if (flag === '--help') {
       if (inline !== undefined) throw new E2EValidationError('INVALID_ARGS', `${flag} 不接受参数值`);
       options.help = true;
       continue;
@@ -491,7 +491,7 @@ const SUMMARY_NUMERIC_FIELDS = [
   'crossLineLeaks', 'headerCrossLeaks', 'cookieCrossLeaks',
   'dnrScopedRulesAfterFinalClose', 'dnrChildTabRuleResiduals', 'dnrFailedOpenRuleResiduals',
   'dnrCrossProfileResidues', 'dnrDuplicateRuleIds', 'dnrMaxActiveScopedRules', 'dnrResiduals',
-  'residualChromeProcesses',
+  'dnrScopedRulesAfterTaskClose', 'residualChromeProcesses',
 ];
 
 export function validateSummary(summary) {
@@ -587,6 +587,78 @@ export function validateSummary(summary) {
     fail('SUMMARY_FIELD_MISSING', '隔离/清理布尔字段缺失');
   }
 
+  const isRecord = value => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+  const isNonEmptyString = value => typeof value === 'string' && value.length > 0;
+  const isNullableString = value => value === null || typeof value === 'string';
+  const isHexSha256 = value => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
+  const checkStringFields = (record, keys, label) => {
+    for (const key of keys) {
+      if (!isNonEmptyString(record[key])) fail('INVALID_SCHEMA', `${label}.${key} 必须是非空字符串`);
+    }
+  };
+  const checkStringArray = (value, label) => {
+    if (!Array.isArray(value) || value.length === 0 || value.some(item => !isNonEmptyString(item))) {
+      fail('INVALID_SCHEMA', `${label} 必须是非空字符串数组`);
+    }
+  };
+  const checkNonNegativeInteger = (value, label) => {
+    if (!Number.isInteger(value) || value < 0) fail('INVALID_SCHEMA', `${label} 必须是非负整数`);
+  };
+
+  const commit = summary.commit;
+  if (!isRecord(commit)) fail('INVALID_SCHEMA', 'commit 必须是对象');
+  if (!isNullableString(commit.sha) || !isNullableString(commit.branch)) fail('INVALID_SCHEMA', 'commit.sha/branch 必须是字符串或 null');
+  if (commit.dirty !== null && typeof commit.dirty !== 'boolean') fail('INVALID_SCHEMA', 'commit.dirty 必须是布尔值或 null');
+
+  const runtime = summary.runtime;
+  if (!isRecord(runtime)) fail('INVALID_SCHEMA', 'runtime 必须是对象');
+  checkStringFields(runtime, ['node', 'platform', 'arch', 'chromeExecutableName'], 'runtime');
+  if (!isNullableString(runtime.chromeProduct) || !isNullableString(runtime.chromeRevision)) {
+    fail('INVALID_SCHEMA', 'runtime.chromeProduct/chromeRevision 必须是字符串或 null');
+  }
+  if (!Array.isArray(runtime.profiles) || (summary.passed && runtime.profiles.length !== 2)) {
+    fail('INVALID_SCHEMA', 'runtime.profiles 必须是数组且通过时包含两个 profile');
+  }
+  for (const [index, profile] of runtime.profiles.entries()) {
+    const label = `runtime.profiles[${index}]`;
+    if (!isRecord(profile)) fail('INVALID_SCHEMA', `${label} 必须是对象`);
+    checkStringFields(profile, ['name', 'extensionId', 'extensionVersion', 'bridgeMode'], label);
+    if (!isNullableString(profile.browserProduct) || !isNullableString(profile.browserRevision)) {
+      fail('INVALID_SCHEMA', `${label}.browserProduct/browserRevision 必须是字符串或 null`);
+    }
+    if (!isNullableString(profile.workerOriginalSha256) || !isNullableString(profile.workerPatchedSha256)) {
+      fail('INVALID_SCHEMA', `${label} workerSha256 必须是字符串或 null`);
+    }
+    if (!Number.isInteger(profile.patchReplacements) || profile.patchReplacements < 0) {
+      fail('INVALID_SCHEMA', `${label}.patchReplacements 必须是非负整数`);
+    }
+    if (profile.hello !== null && !isRecord(profile.hello)) fail('INVALID_SCHEMA', `${label}.hello 必须是对象或 null`);
+  }
+
+  const config = summary.config;
+  if (!isRecord(config)) fail('INVALID_SCHEMA', 'config 必须是对象');
+  if (!Number.isInteger(config.samples) || config.samples < 1 || config.samples > MAX_SAMPLES) fail('INVALID_SCHEMA', 'config.samples 越界');
+  if (config.samples !== stats.samplesConfigured) fail('COUNT_MISMATCH', 'config.samples 与 summary.samplesConfigured 不一致');
+  if (typeof config.timeoutMs !== 'number' || !Number.isFinite(config.timeoutMs) || config.timeoutMs < MIN_TIMEOUT_MS || config.timeoutMs > MAX_TIMEOUT_MS) {
+    fail('INVALID_SCHEMA', 'config.timeoutMs 越界');
+  }
+  checkStringFields(config, ['extensionId', 'extensionVersion', 'extensionManifestVersion', 'bridgeProtocol'], 'config');
+  if (!isHexSha256(config.extensionSourceSha256)) fail('INVALID_SCHEMA', 'config.extensionSourceSha256 必须是 64 位十六进制 SHA-256');
+  if (!Number.isInteger(config.manualRuleId) || config.manualRuleId <= 0) fail('INVALID_SCHEMA', 'config.manualRuleId 必须是正整数');
+  if (!Number.isInteger(config.scopedRuleIdStart) || config.scopedRuleIdStart <= 0) fail('INVALID_SCHEMA', 'config.scopedRuleIdStart 必须是正整数');
+  checkStringArray(config.chromeFlags, 'config.chromeFlags');
+
+  if (summary.network !== undefined || summary.passed) {
+    const network = summary.network;
+    if (!isRecord(network)) fail('INVALID_SCHEMA', 'network 必须是对象');
+    checkStringFields(network, ['fixtureListenHost', 'bridgeListenHost'], 'network');
+    checkNonNegativeInteger(network.requestsObserved, 'network.requestsObserved');
+    checkNonNegativeInteger(network.nonLoopbackHosts, 'network.nonLoopbackHosts');
+    checkNonNegativeInteger(network.hostViolations, 'network.hostViolations');
+    checkStringArray(network.chromeIsolationFlags, 'network.chromeIsolationFlags');
+    if (typeof network.dnsResolverRuleApplied !== 'boolean') fail('INVALID_SCHEMA', 'network.dnsResolverRuleApplied 必须是布尔值');
+  }
+
   const cleanup = summary.cleanup;
   if (!cleanup || typeof cleanup !== 'object' || !Array.isArray(cleanup.profiles) || cleanup.profiles.length !== 2) {
     fail('INVALID_SCHEMA', 'cleanup 必须包含两个 profile 记录');
@@ -616,6 +688,7 @@ export function validateSummary(summary) {
     if (stats.requestsObserved === 0) fail('NONZERO_RESIDUAL', '通过时 requestsObserved 必须大于 0');
     if (stats.dnrResiduals !== 0) fail('NONZERO_RESIDUAL', '通过时 dnrResiduals 必须为 0');
     if (stats.dnrDuplicateRuleIds !== 0) fail('NONZERO_RESIDUAL', '通过时 dnrDuplicateRuleIds 必须为 0');
+    if (stats.dnrScopedRulesAfterTaskClose !== 0) fail('NONZERO_RESIDUAL', '通过时 dnrScopedRulesAfterTaskClose 必须为 0');
     if (stats.dnrMaxActiveScopedRules > 2) fail('NONZERO_RESIDUAL', '通过时 dnrMaxActiveScopedRules 不得超过 2');
     if (stats.residualChromeProcesses !== 0) fail('NONZERO_RESIDUAL', '通过时 residualChromeProcesses 必须为 0');
     if (!stats.tempDirsRemoved) fail('NONZERO_RESIDUAL', '通过时 tempDirsRemoved 必须为 true');
@@ -628,6 +701,20 @@ export function validateSummary(summary) {
     if (!cleanup.fixtureServerClosed || !cleanup.bridgeServerClosed || !cleanup.tempRootRemoved || !cleanup.bridgesDisconnected) {
       fail('NONZERO_RESIDUAL', '通过时服务/桥接/临时根目录清理不彻底');
     }
+    for (const [index, profile] of runtime.profiles.entries()) {
+      if (!isHexSha256(profile.workerOriginalSha256) || !isHexSha256(profile.workerPatchedSha256)
+        || !isNonEmptyString(profile.browserProduct) || !isNonEmptyString(profile.browserRevision)
+        || profile.patchReplacements < 1 || !isRecord(profile.hello)) {
+        fail('INVALID_SCHEMA', `通过时 runtime.profiles[${index}] 运行证据不完整`);
+      }
+    }
+    if (summary.network.fixtureListenHost !== '127.0.0.1' || summary.network.bridgeListenHost !== '127.0.0.1') {
+      fail('NONZERO_RESIDUAL', '通过时监听地址必须为 127.0.0.1');
+    }
+    if (summary.network.nonLoopbackHosts !== 0 || summary.network.hostViolations !== 0) {
+      fail('NONZERO_RESIDUAL', '通过时 network 非回环/宿主违规必须为 0');
+    }
+    if (!summary.network.dnsResolverRuleApplied) fail('NONZERO_RESIDUAL', '通过时 DNS 解析阻断规则必须已应用');
   }
   return true;
 }
@@ -1525,7 +1612,6 @@ async function runE2E(options) {
     snapshots: 0,
     rulesChecked: 0,
   };
-  const dnrSeenRuleIds = new Map();
   let postDisconnectSuccesses = { required: samples, observed: 0, failed: samples };
   let cleanupEvidence = null;
   let networkEvidence = null;
@@ -1547,8 +1633,6 @@ async function runE2E(options) {
   const getRulesAudited = async ctx => auditRules(ctx, await ctx.getRules());
   const trackScopedIds = (ctx, rules) => {
     const scoped = scopedRulesOf(rules);
-    const seen = dnrSeenRuleIds.get(ctx.name) || new Set();
-    dnrSeenRuleIds.set(ctx.name, seen);
     const ids = scoped.map(rule => rule.id);
     if (new Set(ids).size !== ids.length) dnrMetrics.duplicateRuleIds += ids.length - new Set(ids).size;
     const perTab = new Map();
@@ -1560,7 +1644,6 @@ async function runE2E(options) {
     for (const count of perTab.values()) {
       if (count > 1) dnrMetrics.duplicateRuleIds += count - 1;
     }
-    for (const id of ids) seen.add(id);
     dnrMetrics.maxActiveScopedRules = Math.max(dnrMetrics.maxActiveScopedRules, scoped.length);
     return { scoped, perTab };
   };
