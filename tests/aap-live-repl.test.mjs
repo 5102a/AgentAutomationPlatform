@@ -545,3 +545,194 @@ test('导出契约：runLiveSyntheticStream 直接调用返回 JSON 报告并在
   assert.equal(failed.error.code, 'UNEXPECTED_LIVE_OUTCOME');
   assert.match(failed.error.message, /step_not_found/);
 });
+
+test('合成流空输入 fail-closed：空 JSONL 与零事件均返回 ok=false 且 CLI rc=1', async () => {
+  const emptyCli = await runSynthetic([]);
+  assert.equal(emptyCli.status, 1);
+  assert.equal(emptyCli.report?.ok, false);
+  assert.equal(emptyCli.report?.error?.code, 'SYNTHETIC_STREAM_EMPTY');
+
+  const directEmpty = runLiveSyntheticStream({ events: [] });
+  assert.equal(directEmpty.ok, false);
+  assert.equal(directEmpty.error?.code, 'SYNTHETIC_STREAM_EMPTY');
+});
+
+test('合成流 voice_segment 改口语义：无 pending 片段与多片段合并都保持 amend goal', async () => {
+  const noPending = await runSynthetic([
+    { type: 'utterance', source: 'text', text: '打开记事本', atMs: 100 },
+    { type: 'step', id: 'step-1', label: '打开', atMs: 110 },
+    { type: 'dispatch', stepId: 'step-1', atMs: 120 },
+    { type: 'resolve', actionId: 'act-1', outcome: 'applied', atMs: 130 },
+    { type: 'voice_segment', segmentId: 'x1', text: '不对，改到浏览器打开订单页', final: true, atMs: 140 },
+    { type: 'flush', atMs: 150 },
+  ], ['--domain', 'desktop', '--task-id', 'task-amend-no-pending']);
+  assert.equal(noPending.status, 0, noPending.stderr);
+  assert.equal(noPending.report.ok, true);
+  assert.equal(noPending.report.events[4].outcome, 'pending');
+  assert.equal(noPending.report.events[4].intent.kind, 'amend');
+  assert.equal(noPending.report.events[4].intent.scope, 'goal');
+  assert.equal(noPending.report.events[5].outcome, 'committed');
+  assert.equal(noPending.report.events[5].application.outcome, 'applied');
+  assert.equal(noPending.report.events[5].application.result.kind, 'amend');
+  assert.equal(noPending.report.events[5].application.result.scope, 'goal');
+  assert.equal(noPending.report.events[5].application.result.value, '浏览器打开订单页');
+  assert.equal(noPending.report.session.goalText, '浏览器打开订单页');
+  assert.equal(noPending.report.session.requiresObservation, true);
+  assert.equal(noPending.report.session.status, 'resuming_observe');
+  assert.deepEqual(noPending.report.session.instructions.map(item => item.kind), ['goal', 'amend']);
+  assert.equal(noPending.report.redlines.ok, true);
+
+  const multi = await runSynthetic([
+    { type: 'utterance', source: 'text', text: '打开记事本', atMs: 100 },
+    { type: 'voice_segment', segmentId: 'm1', text: '不对，改到浏览器打开订单页', final: true, atMs: 110 },
+    { type: 'voice_segment', segmentId: 'm2', text: '查看已发货订单', final: true, atMs: 120 },
+    { type: 'flush', atMs: 130 },
+  ], ['--domain', 'desktop', '--task-id', 'task-amend-multi']);
+  assert.equal(multi.status, 0, multi.stderr);
+  assert.equal(multi.report.ok, true);
+  assert.equal(multi.report.assembler.committed[0].text, '浏览器打开订单页 查看已发货订单');
+  assert.equal(multi.report.events[3].outcome, 'committed');
+  assert.equal(multi.report.events[3].application.result.kind, 'amend');
+  assert.equal(multi.report.events[3].application.result.scope, 'goal');
+  assert.equal(multi.report.events[3].application.result.value, '浏览器打开订单页 查看已发货订单');
+  assert.equal(multi.report.session.goalText, '浏览器打开订单页 查看已发货订单');
+  assert.equal(multi.report.session.requiresObservation, true);
+  assert.deepEqual(multi.report.session.instructions.map(item => item.kind), ['goal', 'amend']);
+  assert.equal(multi.report.redlines.ok, true);
+});
+
+test('合成流 voice_segment 改口作废 pending 步骤后，红线统计仍为 0', async () => {
+  const report = await runSynthetic([
+    { type: 'utterance', source: 'text', text: '打开记事本', atMs: 100 },
+    { type: 'step', id: 'step-old', label: '旧步骤', atMs: 110 },
+    { type: 'voice_segment', segmentId: 'm1', text: '不对，改到浏览器打开订单页', final: true, atMs: 120 },
+    { type: 'flush', atMs: 130 },
+    { type: 'dispatch', stepId: 'step-old', atMs: 140, expect: 'superseded' },
+  ], ['--domain', 'desktop']);
+  assert.equal(report.status, 0, report.stderr);
+  assert.equal(report.report.ok, true);
+  assert.deepEqual(report.report.session.instructions.map(item => item.kind), ['goal', 'amend']);
+  assert.equal(report.report.redlines.values.supersededStepsExecuted, 0);
+  assert.equal(report.report.redlines.ok, true);
+});
+
+test('导出运行时：取消后新会话的迟到 complete 不会解析新会话 act-1', async () => {
+  const completes = [];
+  const runtime = createLiveReplRuntime({
+    opts: { domain: 'desktop', startUrl: '', targetApp: 'Notepad', speedTier: 'auto', model: '', thinking: '' },
+    output: () => {},
+    authorizedLanes: ['lane-a'],
+    lane: 'lane-a',
+    viewport: 'desktop',
+    taskIdPrefix: 'stale-probe',
+    resolvePlan: async ({ text, source }) => ({
+      inputSource: source,
+      tool: 'desktop_task',
+      args: { goal: text },
+      modelProfile: { effectiveTier: 'fast', model: 'synthetic-model' },
+    }),
+    executeGoal: async (plan, { complete }) => {
+      completes.push({ goal: plan.args.goal, complete });
+      await new Promise(() => {});
+    },
+  });
+  void runtime.handleUtterance({ source: 'text', text: '任务一' });
+  await new Promise(resolve => setTimeout(resolve, 0));
+  await runtime.handleUtterance({ source: 'text', text: '停止' });
+  void runtime.handleUtterance({ source: 'text', text: '任务二' });
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.equal(runtime.getSummary().taskId, 'stale-probe-2');
+  assert.equal(completes.length, 2);
+  assert.equal(completes[0].complete('failed'), null);
+  let summary = runtime.getSummary();
+  assert.equal(summary.actions[0].status, 'in_flight');
+  assert.equal(summary.actions[0].label, '任务二');
+  const current = completes[1].complete('applied');
+  assert.equal(current.resolved, true);
+  summary = runtime.getSummary();
+  assert.equal(summary.actions[0].status, 'applied');
+});
+
+test('交互 REPL 选项与分段装配器真正生效：viewport/lanes/lane/task-id/voice-unavailable 与 getAssemblerState', async () => {
+  const lines = [];
+  const plans = [];
+  const runtime = createLiveReplRuntime({
+    opts: { domain: 'desktop', startUrl: '', targetApp: 'Notepad', speedTier: 'auto', model: '', thinking: '', taskId: 'opts-task' },
+    output: line => lines.push(line),
+    authorizedLanes: ['lane-a', 'lane-b'],
+    lane: 'lane-a',
+    viewport: 'mobile',
+    voiceAvailable: false,
+    resolvePlan: async ({ text, source }) => {
+      const plan = {
+        inputSource: source,
+        tool: 'desktop_task',
+        args: { goal: text },
+        modelProfile: { effectiveTier: 'fast', model: 'synthetic-model' },
+      };
+      plans.push(plan);
+      return plan;
+    },
+    executeGoal: async (plan, { complete }) => {
+      complete('applied');
+    },
+  });
+  assert.equal(runtime.getSummary().taskId, 'opts-task');
+  assert.equal(runtime.getSummary().viewport, 'mobile');
+  assert.equal(runtime.getSummary().lane, 'lane-a');
+  assert.deepEqual(runtime.getSummary().authorizedLanes, ['lane-a', 'lane-b']);
+
+  const blocked = await runtime.handleUtterance({ source: 'voice', text: '语音发起任务', utteranceId: 'v1' });
+  assert.equal(blocked.outcome, 'rejected');
+  assert.equal(blocked.reason, 'VOICE_UNAVAILABLE');
+  assert.equal(runtime.getSummary().status, 'idle');
+
+  const started = await runtime.handleUtterance({ source: 'text', text: '查看任务' });
+  assert.equal(started.outcome, 'applied');
+  assert.equal(started.executed, true);
+  assert.equal(plans.length, 1);
+  const laneAmend = await runtime.handleUtterance({ source: 'text', text: '改到泳道 lane-b' });
+  assert.equal(laneAmend.outcome, 'applied');
+  assert.equal(laneAmend.result.accepted, true);
+  assert.equal(laneAmend.result.scope, 'lane');
+  assert.equal(laneAmend.result.value, 'lane-b');
+  assert.equal(runtime.getSummary().lane, 'lane-b');
+  assert.equal(runtime.getSummary().requiresObservation, true);
+
+  const voiceRuntime = createLiveReplRuntime({
+    opts: { domain: 'desktop', startUrl: '', targetApp: 'Notepad', speedTier: 'auto', model: '', thinking: '', taskId: 'voice-task' },
+    output: () => {},
+    authorizedLanes: ['lane-a'],
+    lane: 'lane-a',
+    viewport: 'desktop',
+    resolvePlan: async ({ text, source }) => ({
+      inputSource: source,
+      tool: 'desktop_task',
+      args: { goal: text },
+      modelProfile: { effectiveTier: 'fast', model: 'synthetic-model' },
+    }),
+    executeGoal: async (plan, { complete }) => {
+      complete('applied');
+    },
+  });
+  const voiceGoal = await voiceRuntime.handleUtterance({ source: 'voice', text: '打开记事本', utteranceId: 'a1' });
+  assert.equal(voiceGoal.outcome, 'applied');
+  assert.equal(voiceGoal.executed, true);
+  assert.equal(voiceRuntime.getAssemblerState().totalCommitted, 1);
+  assert.equal(voiceRuntime.getAssemblerState().committed[0].text, '打开记事本');
+  const duplicateVoice = await voiceRuntime.handleUtterance({ source: 'voice', text: '打开记事本', utteranceId: 'a2' });
+  assert.equal(duplicateVoice.outcome, 'duplicate');
+  assert.equal(voiceRuntime.getAssemblerState().totalCommitted, 1);
+  assert.equal(voiceRuntime.getRedlines().ok, true);
+
+  const cli = spawnLive(
+    ['--viewport', 'mobile', '--lanes', 'lane-a,lane-b', '--lane', 'lane-a', '--task-id', 'probe-cli', '--voice-unavailable'],
+    { input: '/quit\n' },
+  );
+  assert.equal(cli.status, 0, cli.stderr);
+  assert.match(cli.stdout, /任务=probe-cli/);
+  assert.match(cli.stdout, /视口=mobile/);
+  assert.match(cli.stdout, /泳道=lane-a/);
+  assert.match(cli.stdout, /授权泳道=lane-a,lane-b/);
+  assert.match(cli.stdout, /语音=unavailable/);
+});

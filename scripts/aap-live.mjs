@@ -501,9 +501,43 @@ function computeRedlines(session, { duplicateViolations = 0, supersededStepIds =
   return { ok: violations.length === 0, values, violations };
 }
 
+function liveMutationSignature(summary) {
+  return JSON.stringify({
+    instructions: summary.instructions.length,
+    steps: summary.steps.length,
+    actions: summary.actions.length,
+    controlEvents: summary.controlEvents.length,
+    observations: summary.observations.length,
+    clarifications: summary.clarifications.length,
+    completedSteps: summary.completedSteps.length,
+    ledger: summary.ledger.length,
+    counters: { ...summary.counters, duplicateUtterancesIgnored: 0 },
+    status: summary.status,
+    goalText: summary.goalText,
+    requiresObservation: summary.requiresObservation,
+    viewport: summary.viewport,
+    lane: summary.lane,
+  });
+}
+
+function committedVoiceText(committed) {
+  const segments = Array.isArray(committed.segments) ? committed.segments : [];
+  const amendment = segments.find(segment => {
+    const segmentIntent = classifyLiveControlIntent(segment.text);
+    return segmentIntent.kind === 'amend' && segmentIntent.scope === 'goal';
+  });
+  if (!amendment) return committed.text;
+  if (segments.length === 1) return amendment.text;
+  const combined = segments.map(segment => segment.effectiveText ?? segment.text).join(' ').replace(/\s+/g, ' ').trim();
+  return `不对，改到 ${combined}`;
+}
+
 export function runLiveSyntheticStream({ events, options = {} } = {}) {
   if (!Array.isArray(events)) {
     return syntheticErrorReport({ code: 'INVALID_SYNTHETIC_EVENT', message: 'events must be an array' });
+  }
+  if (events.length === 0) {
+    return syntheticErrorReport({ code: 'SYNTHETIC_STREAM_EMPTY', message: 'synthetic stream must contain at least one event' });
   }
   const session = createLiveControlSession({
     taskId: options.taskId || 'live-repl-synthetic-1',
@@ -516,7 +550,6 @@ export function runLiveSyntheticStream({ events, options = {} } = {}) {
   });
   const assembler = createUtteranceAssembler({ silenceCommitMs: options.silenceCommitMs ?? DEFAULT_SEGMENT_SILENCE_MS });
   const records = [];
-  const amendmentSegmentIds = new Set();
   const supersededStepIds = new Set();
   let duplicateViolations = 0;
   let previousAtMs = null;
@@ -542,26 +575,8 @@ export function runLiveSyntheticStream({ events, options = {} } = {}) {
       throw syntheticEventError('INVALID_SYNTHETIC_EVENT', `event[${index}] ${event.type}.expect must be a non-empty string`);
     }
   };
-  const mutationSignature = summary => [
-    summary.instructions.length,
-    summary.steps.length,
-    summary.actions.length,
-    summary.controlEvents.length,
-    summary.observations.length,
-    summary.clarifications.length,
-    summary.completedSteps.length,
-  ].join(':');
-
   const applyCommittedUtterance = committed => {
-    let applyText = committed.text;
-    if (Array.isArray(committed.segments)) {
-      const amendment = [...committed.segments].reverse().find(segment => (
-        segment.segmentId !== undefined && amendmentSegmentIds.has(segment.segmentId)
-      ));
-      if (amendment && amendment.effectiveText === committed.text && amendment.text) {
-        applyText = amendment.text;
-      }
-    }
+    const applyText = committedVoiceText(committed);
     const raw = session.applyUtterance({
       source: 'voice',
       text: applyText,
@@ -572,6 +587,7 @@ export function runLiveSyntheticStream({ events, options = {} } = {}) {
     return {
       outcome: normalized.outcome,
       reason: normalized.reason,
+      intent: raw?.intent ?? committed.intent ?? null,
       result: normalized.normalized,
     };
   };
@@ -616,7 +632,7 @@ export function runLiveSyntheticStream({ events, options = {} } = {}) {
     previousAtMs = atMs;
 
     const summaryBefore = session.getSummary();
-    const mutationBefore = mutationSignature(summaryBefore);
+    const mutationBefore = liveMutationSignature(summaryBefore);
     let record;
     let application = null;
     try {
@@ -806,16 +822,6 @@ export function runLiveSyntheticStream({ events, options = {} } = {}) {
             throw syntheticEventError('INVALID_SYNTHETIC_EVENT', `event[${index}] voice_segment.segmentId must be a non-empty string`);
           }
           assemblerRaw = assembler.ingestSegment({ segmentId: event.segmentId, text, final: event.final === true, atMs });
-          if (
-            assemblerRaw.accepted === true
-            && assemblerRaw.final === true
-            && assemblerRaw.committed === false
-            && Array.isArray(assemblerRaw.supersededSegments)
-            && assemblerRaw.supersededSegments.length > 0
-            && event.segmentId !== undefined
-          ) {
-            amendmentSegmentIds.add(event.segmentId);
-          }
           let outcome;
           if (assemblerRaw.committed === true) outcome = 'committed';
           else if (assemblerRaw.duplicate === true) outcome = 'duplicate';
@@ -825,6 +831,10 @@ export function runLiveSyntheticStream({ events, options = {} } = {}) {
           if (assemblerRaw.committed === true) {
             application = applyCommittedUtterance(assemblerRaw);
           }
+          const rawIntent = classifyLiveControlIntent(text);
+          const recordIntent = rawIntent.kind === 'amend' && rawIntent.scope === 'goal'
+            ? rawIntent
+            : (application?.intent ?? assemblerRaw.intent ?? application?.result?.intent ?? null);
           record = {
             index,
             type: event.type,
@@ -833,7 +843,7 @@ export function runLiveSyntheticStream({ events, options = {} } = {}) {
             outcome,
             reason: assemblerRaw.reason || null,
             expect: event.expect ?? (application ? 'applied' : null),
-            intent: assemblerRaw.intent ?? application?.result?.intent ?? null,
+            intent: recordIntent,
             result: internalClone(assemblerRaw),
             ...(application ? { application } : {}),
           };
@@ -862,7 +872,7 @@ export function runLiveSyntheticStream({ events, options = {} } = {}) {
             outcome,
             reason: assemblerRaw.reason || null,
             expect: event.expect ?? (application ? 'applied' : null),
-            intent: assemblerRaw.intent ?? application?.result?.intent ?? null,
+            intent: application?.intent ?? assemblerRaw.intent ?? application?.result?.intent ?? null,
             result: internalClone(assemblerRaw),
             ...(application ? { application } : {}),
           };
@@ -898,16 +908,14 @@ export function runLiveSyntheticStream({ events, options = {} } = {}) {
 
     const summaryAfter = session.getSummary();
     if (record.outcome === 'duplicate' || application?.outcome === 'duplicate') {
-      if (mutationSignature(summaryAfter) !== mutationBefore) {
+      if (liveMutationSignature(summaryAfter) !== mutationBefore) {
         duplicateViolations += 1;
         record.duplicateMutationDetected = true;
       }
     }
-    if (event.type === 'utterance' && record.outcome === 'applied') {
-      const superseded = record.result?.supersededSteps;
-      if (Array.isArray(superseded)) {
-        for (const stepId of superseded) supersededStepIds.add(stepId);
-      }
+    const superseded = record.result?.supersededSteps ?? application?.result?.supersededSteps;
+    if (Array.isArray(superseded)) {
+      for (const stepId of superseded) supersededStepIds.add(stepId);
     }
     records.push(record);
     if (failure) break;
@@ -941,7 +949,7 @@ export function createLiveReplRuntime({
   lane = null,
   viewport = null,
   voiceAvailable = true,
-  taskIdPrefix = 'live-repl',
+  taskIdPrefix = null,
   canExecute = () => true,
   onInterrupt = () => {},
   resolvePlan = null,
@@ -950,15 +958,22 @@ export function createLiveReplRuntime({
   let taskSeq = 0;
   let voiceSeq = 0;
   let clock = 0;
+  let generation = 0;
+  let duplicateViolations = 0;
+  let assembler = null;
   const supersededStepIds = new Set();
   const baseTarget = internalClone(target) || {};
+  const effectiveTaskIdPrefix = taskIdPrefix || opts.taskId || 'live-repl';
   const nextAt = () => {
     clock += 10;
     return clock;
   };
   const buildSession = () => {
     taskSeq += 1;
-    const taskId = taskSeq === 1 ? taskIdPrefix : `${taskIdPrefix}-${taskSeq}`;
+    generation += 1;
+    supersededStepIds.clear();
+    assembler = createUtteranceAssembler({ silenceCommitMs: opts.silenceCommitMs ?? DEFAULT_SEGMENT_SILENCE_MS });
+    const taskId = taskSeq === 1 ? effectiveTaskIdPrefix : `${effectiveTaskIdPrefix}-${taskSeq}`;
     return createLiveControlSession({
       taskId,
       target: internalClone(baseTarget) || {},
@@ -982,16 +997,52 @@ export function createLiveReplRuntime({
       session = buildSession();
       output(`[新任务] 上一任务已取消，已创建新任务 ${session.getSummary().taskId}。`);
     }
+    const activeSession = session;
+    const activeGeneration = generation;
+    const mutationBefore = liveMutationSignature(activeSession.getSummary());
     const atMs = nextAt();
     let normalized;
     let intent = liveIntent;
     if (source === 'voice') {
-      const id = utteranceId ?? `voice-${++voiceSeq}`;
-      const raw = session.applyUtterance({ source: 'voice', text: rawText, utteranceId: id, atMs });
-      normalized = normalizeVoiceResponse(raw);
-      if (raw?.intent) intent = raw.intent;
+      if (!voiceAvailable) {
+        const id = utteranceId ?? `voice-${++voiceSeq}`;
+        const raw = activeSession.applyUtterance({ source: 'voice', text: rawText, utteranceId: id, atMs });
+        normalized = normalizeVoiceResponse(raw);
+        if (raw?.intent) intent = raw.intent;
+      } else {
+        const id = utteranceId ?? `voice-${++voiceSeq}`;
+        const ingested = assembler.ingestSegment({ segmentId: id, text: rawText, final: true, atMs });
+        let committed = null;
+        if (ingested.committed === true) {
+          committed = ingested;
+        } else if (ingested.pending === true) {
+          const flushed = assembler.flush({ atMs });
+          if (flushed.committed === true) committed = flushed;
+        }
+        if (committed) {
+          const raw = activeSession.applyUtterance({
+            source: 'voice',
+            text: committedVoiceText(committed),
+            utteranceId: committed.commitId || `voice-commit-${++voiceSeq}`,
+            atMs: committed.committedAt ?? atMs,
+          });
+          normalized = normalizeVoiceResponse(raw);
+          if (raw?.intent) intent = raw.intent;
+          else if (committed.intent) intent = committed.intent;
+        } else if (ingested.duplicate === true) {
+          normalized = {
+            outcome: 'duplicate',
+            reason: ingested.duplicateOf || ingested.reason || 'duplicate',
+            normalized: internalClone(ingested),
+          };
+        } else {
+          const raw = activeSession.applyUtterance({ source: 'voice', text: rawText, utteranceId: id, atMs });
+          normalized = normalizeVoiceResponse(raw);
+          if (raw?.intent) intent = raw.intent;
+        }
+      }
     } else {
-      const raw = session.handleInput({
+      const raw = activeSession.handleInput({
         source: 'text',
         text: rawText,
         atMs,
@@ -1002,6 +1053,9 @@ export function createLiveReplRuntime({
     }
 
     if (normalized.outcome === 'duplicate') {
+      if (liveMutationSignature(activeSession.getSummary()) !== mutationBefore) {
+        duplicateViolations += 1;
+      }
       output('[重复已忽略] 忽略重复语音/文本指令。');
       return { outcome: 'duplicate', reason: normalized.reason, intent, executed: false, result: normalized.normalized };
     }
@@ -1010,14 +1064,14 @@ export function createLiveReplRuntime({
       if (reason === 'no_active_task' && (intent.kind === 'pause' || intent.kind === 'cancel')) {
         output('[提示] 当前没有正在运行的任务。');
       } else {
-        output(`[提示] 当前状态=${session.getSummary().status}，输入未生效（${reason}）。`);
+        output(`[提示] 当前状态=${activeSession.getSummary().status}，输入未生效（${reason}）。`);
       }
       return { outcome: 'rejected', reason, intent, executed: false, result: normalized.normalized };
     }
 
     const result = normalized.normalized;
     if (intent.kind === 'pause') {
-      const summary = session.getSummary();
+      const summary = activeSession.getSummary();
       const inFlight = Array.isArray(result.inFlightActions) ? result.inFlightActions.length : 0;
       output(`[已暂停] 状态=paused，在途动作待核实=${inFlight}。输入“继续”恢复。`);
       onInterrupt('pause', { source, result });
@@ -1046,7 +1100,7 @@ export function createLiveReplRuntime({
       return { outcome: 'applied', intent, executed: false, result };
     }
 
-    const summary = session.getSummary();
+    const summary = activeSession.getSummary();
     if (summary.instructions.length === 1) {
       output(`[状态:running] 任务 ${summary.taskId} 已启动（来源 ${source}）。`);
     } else {
@@ -1069,12 +1123,12 @@ export function createLiveReplRuntime({
       return { outcome: 'applied', intent, executed: false, result };
     }
 
-    const planned = session.planStep({ label: rawText, atMs: nextAt() });
+    const planned = activeSession.planStep({ label: rawText, atMs: nextAt() });
     if (!planned.accepted) {
       output(`[阻塞] 步骤规划被拒（${planned.reason}）。`);
       return { outcome: 'applied', intent, executed: false, blocked: planned.reason, result };
     }
-    const dispatched = session.dispatchStep({ stepId: planned.step.id, atMs: nextAt() });
+    const dispatched = activeSession.dispatchStep({ stepId: planned.step.id, atMs: nextAt() });
     if (!dispatched.dispatched) {
       output(`[阻塞] 步骤派发被拒（${dispatched.reason}）。`);
       return { outcome: 'applied', intent, executed: false, blocked: dispatched.reason, result };
@@ -1096,15 +1150,16 @@ export function createLiveReplRuntime({
     let completed = false;
     const complete = outcome => {
       if (completed) return null;
+      if (activeGeneration !== generation || activeSession !== session) return null;
       completed = true;
       try {
-        return session.resolveInFlight({ actionId, outcome, atMs: nextAt() });
+        return activeSession.resolveInFlight({ actionId, outcome, atMs: nextAt() });
       } catch {
         return null;
       }
     };
     if (typeof executeGoal === 'function') {
-      await executeGoal(plan, { session, actionId, source, complete });
+      await executeGoal(plan, { session: activeSession, actionId, source, complete });
     } else {
       complete('unknown');
     }
@@ -1130,8 +1185,9 @@ export function createLiveReplRuntime({
     handleUtterance,
     observe,
     getSummary: () => session.getSummary(),
+    getAssemblerState: () => assembler.getState(),
     getRedlines: () => computeRedlines(session, {
-      duplicateViolations: 0,
+      duplicateViolations,
       supersededStepIds,
     }),
   };
@@ -1353,11 +1409,11 @@ async function runCli() {
       ...(opts.startUrl ? { page: opts.startUrl } : {}),
       ...(opts.targetApp ? { app: opts.targetApp } : {}),
     },
-    authorizedLanes: [],
-    lane: null,
-    viewport: null,
-    voiceAvailable: true,
-    taskIdPrefix: 'live-repl',
+    authorizedLanes: opts.lanes,
+    lane: opts.lane || null,
+    viewport: opts.viewport || null,
+    voiceAvailable: opts.voiceAvailable,
+    taskIdPrefix: opts.taskId || 'live-repl',
     canExecute: () => !runningTask,
     onInterrupt: (kind, info) => {
       if (runningTask && activeAbort) {
@@ -1455,7 +1511,11 @@ async function runCli() {
     if (!exiting) rl.prompt();
   };
 
-  console.log(`AAP 实时交互端（默认文本优先${opts.voice ? ' + 实时语音监听' : ''}，输入 /help 查看命令）`);
+  const initialSummary = liveRuntime.getSummary();
+  const voiceState = opts.voiceAvailable === false ? 'unavailable' : 'available';
+  console.log(
+    `AAP 实时交互端（默认文本优先${opts.voice ? ' + 实时语音监听' : ''}，任务=${initialSummary.taskId}，视口=${initialSummary.viewport ?? 'default'}，泳道=${initialSummary.lane ?? 'default'}，授权泳道=${initialSummary.authorizedLanes.join(',') || 'none'}，语音=${voiceState}，输入 /help 查看命令）`,
+  );
   if (opts.voice) toggleVoice(true);
 
   const onSigInt = () => {
