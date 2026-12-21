@@ -111,6 +111,7 @@ test('baseline script produces fail-closed evidence and --analyze rejects tamper
   assert.equal(order.appliedReplay.sideEffectsAfter, 1);
   assert.equal(order.lostReceipt.rejected, true);
   assert.equal(order.lostReceipt.effect, 'unknown');
+  assert.equal(order.lostReceipt.errorCode, null);
   assert.equal(order.lostReceipt.sideEffectsBefore, 1);
   assert.equal(order.lostReceipt.sideEffectsAfter, 2);
   assert.equal(order.lostReceipt.autoReplayBlocked, true);
@@ -171,7 +172,8 @@ test('baseline script produces fail-closed evidence and --analyze rejects tamper
   assert.equal(typeof coordinate.traceCompiledRecipe.compilerPromotionEligible, 'boolean');
 
   assert.equal(doc.negativeProbes.tamper.rejected, true);
-  assert.ok(doc.negativeProbes.tamper.cases.length >= 15);
+  assert.equal(doc.negativeProbes.tamper.cases.length, 22);
+  assert.equal(new Set(doc.negativeProbes.tamper.cases.map(item => item.id)).size, 22);
   assert.ok(doc.negativeProbes.tamper.cases.every(item => item.rejected === true));
 
   assert.equal(doc.cleanup.ok, true);
@@ -210,6 +212,18 @@ test('baseline script produces fail-closed evidence and --analyze rejects tamper
     }],
     ['side-effect-leak', d => {
       d.scenarios.controlDriftReverify.driftFailure.orderCountAfter = 1;
+    }],
+    ['tamper-cases-shrink', d => {
+      d.negativeProbes.tamper.cases = d.negativeProbes.tamper.cases.slice(0, 15);
+    }],
+    ['tamper-case-forged-id', d => {
+      d.negativeProbes.tamper.cases[0].id = 'forged-case';
+    }],
+    ['tamper-case-not-rejected', d => {
+      d.negativeProbes.tamper.cases[0].rejected = false;
+    }],
+    ['lost-receipt-error-code', d => {
+      d.scenarios.orderFormUploadSubmit.lostReceipt.errorCode = 'RECIPE_BATCH_FAILED';
     }],
   ];
   for (const [id, mutate] of mutations) {

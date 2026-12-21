@@ -61,7 +61,7 @@
 ### 负向探针 `negativeProbes.replay` 与 `negativeProbes.tamper`
 
 - `negativeProbes.replay` 汇总已应用重放、未知写入零重放、对账后重放、控件漂移后重放与多匹配拒绝的期望；任一失败即门禁失败。
-- `negativeProbes.tamper` 在内存中克隆基线证据并施加至少 22 类篡改（删除场景、重放计数非 0、未知重放未阻断、对账非法输入被接受、副作用泄漏、坐标升格未阻断或派发非 0、trace 编译配方未拒绝、缺失负向探针/限制、门禁/清理字段篡改、schema 版本/commit/时间戳篡改、外网或模型请求计数被改等），每类都必须被 `validateBaselineDocument` 拒绝。
+- `negativeProbes.tamper` 在内存中克隆基线证据并施加固定 22 类篡改（删除场景、重放计数非 0、未知重放未阻断、对账非法输入被接受、副作用泄漏、坐标升格未阻断或派发非 0、trace 编译配方未拒绝、缺失负向探针/限制、门禁/清理字段篡改、schema 版本/commit/时间戳篡改、外网或模型请求计数被改等），每类都必须被 `validateBaselineDocument` 拒绝；`--analyze` 对 `cases` 的数量与固定 id 集合做精确校验，不接受任意 15 条占位记录。
 
 ## CLI 与门禁
 
@@ -75,16 +75,17 @@ node --test tests/okr-business-replay-baseline.test.mjs mcp/browser_task/browser
 - `--out` 必填且必须解析到仓库外；仓库内路径、缺值、未知参数、`--analyze` 与 `--out` 同用均按 `UsageError` 返回退出码 2。
 - 门禁失败（任一场景检查、负向探针或 `validateBaselineDocument` 校验失败）时脚本以退出码 1 结束，并且**不写**证据文件。
 - `--analyze` 只读校验已有证据；文件不可读、非 JSON 或校验失败返回非 0（当前为 2），并对篡改/样本缺失/畸形输入 fail-closed。
-- `gate.ok` 为 `true` 且校验通过后才原子性写入证据 JSON（含 `schemaVersion`、`taskId`、`generatedAt`、`commit`/`commitInfo`、`environment`、`scenarios`、`negativeProbes`、`summary`、`cleanup`、`gate` 与 `limitations`）。
+- `gate.ok` 为 `true` 且校验通过后才通过 `mkdir` + `writeFile` 直接写入证据 JSON（非临时文件 + rename 的原子替换；写入失败返回退出码 1，含 `schemaVersion`、`taskId`、`generatedAt`、`commit`/`commitInfo`、`environment`、`scenarios`、`negativeProbes`、`summary`、`cleanup`、`gate` 与 `limitations`）。
 
 ## 关键校验不变量
 
 - `commit` 为 40 位小写十六进制且等于 `commitInfo.sha`；`commitInfo.dirty` 如实记录运行工作树状态（测试可在脏工作树运行，不据此误判；提交后重跑证据会记录干净状态）。
+- 回执丢失响应的 `lostReceipt.errorCode` 固定记录为 `null`：真实 `browser_batch` 在传输中断分支未携带分类错误码，该分支以 `effect='unknown'`、账本 `unknown`、后端回读 `applied` 与零自动重放共同判定；validator 明确要求该字段为 `null`，防止伪造错误码混入。
 - `environment.syntheticOnly=true`、`externalNetworkRequests=0`、`modelRequests=0`、`realBrowserUsed=false`、`realChromeExtensionUsed=false`、`realModelUsed=false`、`loopbackOnly=true`、`loopbackServersClosed=true`、`realFileContentTransferred=false`。
 - 两个场景的 `autoReplayCount` 与 `summary.autoReplayCount` 必须为 0；每个重放/未知写入的副作用计数与派发计数必须守恒；`driftFailure.orderCountAfter === orderCountBefore`。
 - `negativeProbes.replay`、`negativeProbes.coordinatePromotion`、`negativeProbes.tamper` 的 `rejected` 必须全部为 `true`；`summary.coordinatePromotionBlocked=true`、`summary.allNegativeProbesRejected=true`。
 - `cleanup.ok=true`、`cleanup.absent=true`、`cleanup.residue=[]`、`cleanup.errors=[]`、`cleanup.loopbackServersClosed=true`、`cleanup.mockSessionFactoryCleared=true`；运行结束会删除全部临时目录并复查不存在，关闭全部回环服务器并清除 mock session 全局。
-- 证据 `negativeProbes.tamper.cases` 至少 15 条且每条 `rejected=true`；缺失或畸形任何必需字段都会让 `validateBaselineDocument` 返回 `ok:false` 并附带失败清单。
+- 证据 `negativeProbes.tamper.cases` 固定为 22 条，数量、固定 id 集合（与脚本 `TAMPER_MUTATION_IDS` 一致）均精确校验且每条 `rejected=true`；缺失或畸形任何必需字段都会让 `validateBaselineDocument` 返回 `ok:false` 并附带失败清单。
 
 ## 证据与复验
 

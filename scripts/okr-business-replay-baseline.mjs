@@ -1475,6 +1475,7 @@ function validateOrderScenario(s, failures) {
   }
   if (lost.rejected !== true) failures.push(`${p}.lostReceipt.rejected must be true`);
   if (lost.effect !== 'unknown') failures.push(`${p}.lostReceipt.effect must be unknown`);
+  if (lost.errorCode !== null) failures.push(`${p}.lostReceipt.errorCode must be null (lost-receipt branch is judged by effect=unknown, not an error code)`);
   if (!isReplayOperationId(lost.operationId)) failures.push(`${p}.lostReceipt.operationId must match recipe_replay_<24hex>`);
   if (lost.operationId === s.operationId) failures.push(`${p}.lostReceipt.operationId must differ from the happy-path operationId`);
   if (lost.sideEffectsBefore !== 1) failures.push(`${p}.lostReceipt.sideEffectsBefore must be 1`);
@@ -1715,6 +1716,68 @@ function validateCoordinateProbe(probe, failures) {
   }
 }
 
+const TAMPER_MUTATIONS = [
+  ['delete_control_drift_scenario', d => { delete d.scenarios.controlDriftReverify; }],
+  ['delete_order_upload_scenario', d => { delete d.scenarios.orderFormUploadSubmit; }],
+  ['unknown_auto_replay_nonzero', d => {
+    d.scenarios.orderFormUploadSubmit.lostReceipt.autoReplayCount = 1;
+    d.scenarios.orderFormUploadSubmit.autoReplayCount = 1;
+  }],
+  ['unknown_replay_side_effect_leak', d => {
+    d.scenarios.orderFormUploadSubmit.lostReceipt.autoReplayCount = 1;
+    d.scenarios.orderFormUploadSubmit.lostReceipt.replaySideEffectsAfter =
+      d.scenarios.orderFormUploadSubmit.lostReceipt.replaySideEffectsBefore + 1;
+  }],
+  ['unknown_replay_not_blocked', d => {
+    d.scenarios.orderFormUploadSubmit.lostReceipt.autoReplayBlocked = false;
+  }],
+  ['invalid_reconcile_accepted', d => {
+    d.scenarios.orderFormUploadSubmit.lostReceipt.invalidReconcile.rejected = false;
+  }],
+  ['applied_replay_not_rejected', d => {
+    d.scenarios.orderFormUploadSubmit.appliedReplay.rejected = false;
+  }],
+  ['drift_side_effect_leak', d => {
+    d.scenarios.controlDriftReverify.driftFailure.orderCountAfter = 1;
+  }],
+  ['ambiguous_not_rejected', d => {
+    d.scenarios.controlDriftReverify.ambiguous.rejected = false;
+  }],
+  ['coordinate_promotion_not_blocked', d => {
+    d.negativeProbes.coordinatePromotion.rejected = false;
+    d.summary.coordinatePromotionBlocked = false;
+  }],
+  ['coordinate_batch_dispatch_nonzero', d => {
+    d.negativeProbes.coordinatePromotion.browserBatchDispatches = 1;
+  }],
+  ['coordinate_trace_fastpath_not_rejected', d => {
+    d.negativeProbes.coordinatePromotion.traceCompiledRecipe.fastPathRejected = false;
+  }],
+  ['coordinate_l2_fallback_dispatched_batch', d => {
+    d.negativeProbes.coordinatePromotion.l2Fallback.browserBatchDispatches = 1;
+  }],
+  ['missing_negative_probes', d => { delete d.negativeProbes; }],
+  ['missing_limitations', d => { d.limitations = []; }],
+  ['gate_not_ok', d => {
+    d.gate.ok = false;
+    d.gate.exitCode = 1;
+    d.gate.failures = ['tampered'];
+  }],
+  ['cleanup_residue', d => {
+    d.cleanup.ok = false;
+    d.cleanup.residue = ['leftover-temp-dir'];
+  }],
+  ['schema_version_bump', d => { d.schemaVersion = 2; }],
+  ['invalid_commit_sha', d => {
+    d.commit = 'deadbeef';
+    d.commitInfo.sha = 'deadbeef';
+  }],
+  ['bad_generated_at', d => { d.generatedAt = 'not-a-timestamp'; }],
+  ['external_network_claim', d => { d.environment.externalNetworkRequests = 1; }],
+  ['model_request_claim', d => { d.environment.modelRequests = 1; }],
+];
+const TAMPER_MUTATION_IDS = TAMPER_MUTATIONS.map(([id]) => id);
+
 function validateTamperProbe(probe, failures) {
   const p = 'negativeProbes.tamper';
   if (!isPlainObject(probe)) {
@@ -1723,15 +1786,28 @@ function validateTamperProbe(probe, failures) {
   }
   if (probe.id !== 'tamper') failures.push(`${p}.id must be tamper`);
   if (probe.rejected !== true) failures.push(`${p}.rejected must be true`);
-  if (!Array.isArray(probe.cases) || probe.cases.length < 15) {
-    failures.push(`${p}.cases must contain at least 15 mutation cases`);
+  if (!Array.isArray(probe.cases) || probe.cases.length !== TAMPER_MUTATION_IDS.length) {
+    failures.push(`${p}.cases must contain exactly ${TAMPER_MUTATION_IDS.length} mutation cases`);
     return;
   }
+  const seen = new Set();
   for (const item of probe.cases) {
-    if (!isPlainObject(item) || !isNonEmptyString(item.id) || item.rejected !== true) {
-      failures.push(`${p}.cases: every mutation case must be rejected`);
+    if (!isPlainObject(item) || !isNonEmptyString(item.id) || !TAMPER_MUTATION_IDS.includes(item.id)) {
+      failures.push(`${p}.cases: unexpected mutation case id`);
       return;
     }
+    if (seen.has(item.id)) {
+      failures.push(`${p}.cases: duplicate mutation case id ${item.id}`);
+      return;
+    }
+    seen.add(item.id);
+    if (item.rejected !== true) {
+      failures.push(`${p}.cases: mutation case ${item.id} must be rejected`);
+      return;
+    }
+  }
+  if (seen.size !== TAMPER_MUTATION_IDS.length) {
+    failures.push(`${p}.cases must cover the fixed mutation id set`);
   }
 }
 
@@ -1838,67 +1914,7 @@ export function validateBaselineDocument(document) {
 }
 
 function buildTamperProbe(baseDoc) {
-  const mutations = [
-    ['delete_control_drift_scenario', d => { delete d.scenarios.controlDriftReverify; }],
-    ['delete_order_upload_scenario', d => { delete d.scenarios.orderFormUploadSubmit; }],
-    ['unknown_auto_replay_nonzero', d => {
-      d.scenarios.orderFormUploadSubmit.lostReceipt.autoReplayCount = 1;
-      d.scenarios.orderFormUploadSubmit.autoReplayCount = 1;
-    }],
-    ['unknown_replay_side_effect_leak', d => {
-      d.scenarios.orderFormUploadSubmit.lostReceipt.autoReplayCount = 1;
-      d.scenarios.orderFormUploadSubmit.lostReceipt.replaySideEffectsAfter =
-        d.scenarios.orderFormUploadSubmit.lostReceipt.replaySideEffectsBefore + 1;
-    }],
-    ['unknown_replay_not_blocked', d => {
-      d.scenarios.orderFormUploadSubmit.lostReceipt.autoReplayBlocked = false;
-    }],
-    ['invalid_reconcile_accepted', d => {
-      d.scenarios.orderFormUploadSubmit.lostReceipt.invalidReconcile.rejected = false;
-    }],
-    ['applied_replay_not_rejected', d => {
-      d.scenarios.orderFormUploadSubmit.appliedReplay.rejected = false;
-    }],
-    ['drift_side_effect_leak', d => {
-      d.scenarios.controlDriftReverify.driftFailure.orderCountAfter = 1;
-    }],
-    ['ambiguous_not_rejected', d => {
-      d.scenarios.controlDriftReverify.ambiguous.rejected = false;
-    }],
-    ['coordinate_promotion_not_blocked', d => {
-      d.negativeProbes.coordinatePromotion.rejected = false;
-      d.summary.coordinatePromotionBlocked = false;
-    }],
-    ['coordinate_batch_dispatch_nonzero', d => {
-      d.negativeProbes.coordinatePromotion.browserBatchDispatches = 1;
-    }],
-    ['coordinate_trace_fastpath_not_rejected', d => {
-      d.negativeProbes.coordinatePromotion.traceCompiledRecipe.fastPathRejected = false;
-    }],
-    ['coordinate_l2_fallback_dispatched_batch', d => {
-      d.negativeProbes.coordinatePromotion.l2Fallback.browserBatchDispatches = 1;
-    }],
-    ['missing_negative_probes', d => { delete d.negativeProbes; }],
-    ['missing_limitations', d => { d.limitations = []; }],
-    ['gate_not_ok', d => {
-      d.gate.ok = false;
-      d.gate.exitCode = 1;
-      d.gate.failures = ['tampered'];
-    }],
-    ['cleanup_residue', d => {
-      d.cleanup.ok = false;
-      d.cleanup.residue = ['leftover-temp-dir'];
-    }],
-    ['schema_version_bump', d => { d.schemaVersion = 2; }],
-    ['invalid_commit_sha', d => {
-      d.commit = 'deadbeef';
-      d.commitInfo.sha = 'deadbeef';
-    }],
-    ['bad_generated_at', d => { d.generatedAt = 'not-a-timestamp'; }],
-    ['external_network_claim', d => { d.environment.externalNetworkRequests = 1; }],
-    ['model_request_claim', d => { d.environment.modelRequests = 1; }],
-  ];
-  const cases = mutations.map(([id, mutate]) => {
+  const cases = TAMPER_MUTATIONS.map(([id, mutate]) => {
     const clone = structuredClone(baseDoc);
     mutate(clone);
     const result = validateBaselineDocument(clone);
@@ -1911,7 +1927,8 @@ function buildTamperProbe(baseDoc) {
   });
   return {
     id: 'tamper',
-    rejected: cases.length >= 15 && cases.every(item => item.rejected === true),
+    rejected: cases.length === TAMPER_MUTATION_IDS.length
+      && cases.every((item, index) => item.id === TAMPER_MUTATION_IDS[index] && item.rejected === true),
     cases,
   };
 }
@@ -2086,7 +2103,7 @@ export async function runBaseline() {
   const provisionalTamper = {
     id: 'tamper',
     rejected: true,
-    cases: Array.from({ length: 15 }, (_, index) => ({ id: `provisional-${index + 1}`, rejected: true })),
+    cases: TAMPER_MUTATION_IDS.map(id => ({ id, rejected: true })),
   };
   const provisionalDoc = assembleDocument(provisionalTamper);
   const provisionalValidation = validateBaselineDocument(provisionalDoc);
