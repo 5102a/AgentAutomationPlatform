@@ -228,6 +228,8 @@ test('CLI positive path writes deterministic JSON evidence and exits 0; unknown 
     const payload = JSON.parse(textA);
     assert.equal(payload.ok, true);
     assert.equal(payload.snapshot.source.commitShort, 'f63838c');
+    assert.equal(payload.snapshot.docSha256Verified, true);
+    assert.equal(payload.snapshot.docContentVerified, true);
     assert.equal(payload.statusCounts.passed, 0);
     assert.equal(payload.acceptanceTable.length, 26);
 
@@ -380,6 +382,109 @@ test('negative: tampered snapshot sha256 or doc content fails closed via CLI', a
     const resultB = await runCli(['--doc', docCopy, '--out', outB]);
     assert.equal(resultB.code, 1);
     assert.equal(await exists(outB), false);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('negative: duplicate item references inside a KR are rejected; cross-KR references count once globally', async () => {
+  const { snapshot, state } = await loadFixtures();
+  const duplicated = clone(snapshot);
+  const kr21 = duplicated.krs.find(kr => kr.id === 'KR2.1');
+  kr21.items = ['WEB-07', 'WEB-07', 'DESK-04', 'SDK-02'];
+  assert.throws(() => validateSnapshot(duplicated), /KR2\.1.*重复|重复.*KR2\.1/);
+
+  const dir = await mkdtemp(join(tmpdir(), 'aap-acceptance-trace-'));
+  try {
+    const snapshotPath = join(dir, 'duplicated-kr-items.json');
+    await writeFile(snapshotPath, JSON.stringify(duplicated), 'utf8');
+    const outPath = join(dir, 'out.json');
+    const result = await runCli(['--snapshot', snapshotPath, '--out', outPath]);
+    assert.equal(result.code, 1);
+    assert.equal(await exists(outPath), false);
+    assert.match(result.stderr, /KR2\.1|重复/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+
+  // 同一验收项可被主责 KR 与贯穿 KR 同时引用：全局只计一次，KR 行内各自只计一次
+  const report = buildReport({ snapshot, state });
+  assert.equal(report.realPass.total, 26);
+  assert.equal(report.evidenceCompleteness.fieldsTotal, 130);
+  assert.equal(report.krTable.reduce((total, kr) => total + kr.stats.items, 0), 56);
+  assert.deepEqual(
+    report.krTable.filter(kr => kr.items.includes('SDK-01')).map(kr => kr.id),
+    ['KR1.5', 'KR2.3', 'KR3.1'],
+  );
+  for (const kr of report.krTable) {
+    assert.equal(new Set(kr.items).size, kr.items.length, `${kr.id} items must stay unique`);
+  }
+  const kr21Row = report.krTable.find(kr => kr.id === 'KR2.1');
+  assert.deepEqual(kr21Row.items, ['WEB-07', 'DESK-04', 'SDK-02']);
+  assert.equal(kr21Row.stats.items, 3);
+  assert.equal(kr21Row.stats.reworkRounds, 3);
+  assert.equal(kr21Row.stats.evidenceFieldsTotal, 15);
+  const matrixKr21 = report.matrix.rows.find(row => row.krId === 'KR2.1');
+  assert.equal(matrixKr21.relations.filter(relation => relation === 'cross_cutting').length, 3);
+});
+
+test('negative: tampered snapshot body or source commit fails closed even when sha256 is unchanged', async () => {
+  const { snapshot } = await loadFixtures();
+  const dir = await mkdtemp(join(tmpdir(), 'aap-acceptance-trace-'));
+  try {
+    const bodyTampered = clone(snapshot);
+    bodyTampered.krs.find(kr => kr.id === 'KR2.1').criteria = '被篡改的达标条件';
+    validateSnapshot(bodyTampered);
+    const krPath = join(dir, 'tampered-kr-body.json');
+    await writeFile(krPath, JSON.stringify(bodyTampered), 'utf8');
+    const outKr = join(dir, 'out-kr.json');
+    const krResult = await runCli(['--snapshot', krPath, '--out', outKr]);
+    assert.equal(krResult.code, 1);
+    assert.equal(await exists(outKr), false);
+    assert.match(krResult.stderr, /正文|内容|不一致|主线文档/);
+
+    const itemTampered = clone(snapshot);
+    itemTampered.acceptanceItems[0].passCriteria = '被篡改的通过标准';
+    validateSnapshot(itemTampered);
+    const itemPath = join(dir, 'tampered-item-body.json');
+    await writeFile(itemPath, JSON.stringify(itemTampered), 'utf8');
+    const outItem = join(dir, 'out-item.json');
+    const itemResult = await runCli(['--snapshot', itemPath, '--out', outItem]);
+    assert.equal(itemResult.code, 1);
+    assert.equal(await exists(outItem), false);
+    assert.match(itemResult.stderr, /正文|内容|不一致|主线文档/);
+
+    const badCommit = clone(snapshot);
+    badCommit.source.commit = '1'.repeat(40);
+    assert.throws(() => validateSnapshot(badCommit), /commit|提交/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('negative: state snapshotId binding is enforced', async () => {
+  const { snapshot, state } = await loadFixtures();
+  const missingField = clone(state);
+  delete missingField.basis.mainlineSnapshotId;
+  assert.throws(() => validateState(missingField, snapshot), /snapshotId|绑定/);
+
+  const mismatched = clone(state);
+  mismatched.basis.mainlineSnapshotId = 'AAP-MAINLINE-20261220-acceptance-trace-v0';
+  assert.throws(() => validateState(mismatched, snapshot), /snapshotId|不一致/);
+
+  const missingBasis = clone(state);
+  delete missingBasis.basis;
+  assert.throws(() => validateState(missingBasis, snapshot), /basis|snapshotId|绑定/);
+
+  const dir = await mkdtemp(join(tmpdir(), 'aap-acceptance-trace-'));
+  try {
+    const statePath = join(dir, 'mismatched-state.json');
+    await writeFile(statePath, JSON.stringify(mismatched), 'utf8');
+    const outPath = join(dir, 'out.json');
+    const result = await runCli(['--state', statePath, '--out', outPath]);
+    assert.equal(result.code, 1);
+    assert.equal(await exists(outPath), false);
+    assert.match(result.stderr, /snapshotId|绑定|不一致/);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

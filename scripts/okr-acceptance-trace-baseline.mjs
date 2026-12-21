@@ -9,7 +9,9 @@
  *  - 16 KR × 26 项验收逐项状态表、首次通过/返工统计、证据完整率与 JSON 证据（--out <仓库外路径>）。
  *
  * fail-closed 红线：
- *  - 快照/状态缺字段、类型错误、重复 ID（重复计数）、覆盖不足 26 项、快照 sha256 与主线文档不一致；
+ *  - 快照/状态缺字段、类型错误、重复 ID（重复计数）、单条 KR items 内重复引用、覆盖不足 26 项；
+ *  - 快照 sha256 / 完整 40 位 commit / snapshotId 与主线文档正文解析结果逐字段不一致；
+ *  - 状态 basis.mainlineSnapshotId 缺失或与快照 snapshotId 不等；
  *  - 伪通过：未运行项标通过、离线/合成证据计为真实通过、缺授权项标通过、无证据标通过、证据清单不完整；
  *  - firstPass=true 但 status!=passed 或 rework>0（一次失败后的成功不补记为首试通过）。
  * 任一项触发即抛 TraceValidationError，CLI 以退出码 1 结束且不写 --out 文件。
@@ -30,7 +32,15 @@ export const EXPECTED_ACCEPTANCE_ITEM_COUNT = 26;
 export const EXPECTED_PRIMARY_KR_COUNT = 8;
 export const EXPECTED_CROSS_CUTTING_KR_COUNT = 8;
 export const EXPECTED_CATEGORY_COUNT = 5;
+export const EXPECTED_OBJECTIVE_COUNT = 3;
+export const EXPECTED_QUANTITATIVE_ROW_COUNT = 12;
+export const EXPECTED_SOURCE_PATH = 'docs/AAP-MAINLINE-20261220.md';
+export const EXPECTED_SOURCE_COMMIT = 'f63838cb5406c403864f75514ef098a0a27196ef';
 export const EXPECTED_SOURCE_COMMIT_SHORT = 'f63838c';
+export const EXPECTED_SOURCE_BRANCH = '5102a/aap-mainline-docs-01';
+export const EXPECTED_SOURCE_SHA256 = '0b721cfc0f3800785ea87eb4e2f3d8182aec7fb03e76272ae679b9bdd0af1dfc';
+export const EXPECTED_SOURCE_BYTES = 34700;
+export const EXPECTED_SNAPSHOT_ID = 'AAP-MAINLINE-20261220-acceptance-trace-v1';
 
 export const REQUIRED_EVIDENCE_FIELDS = Object.freeze([
   'requirement',
@@ -113,14 +123,33 @@ export function validateSnapshot(snapshot) {
   if (snapshot.schemaVersion !== SNAPSHOT_SCHEMA_VERSION) {
     report(`快照 schemaVersion 必须为 ${SNAPSHOT_SCHEMA_VERSION}`);
   }
+  if (snapshot.snapshotId !== EXPECTED_SNAPSHOT_ID) {
+    report(`快照 snapshotId 必须为 ${EXPECTED_SNAPSHOT_ID}`);
+  }
+  if (typeof snapshot.generatedAt !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(snapshot.generatedAt)) {
+    report('快照 generatedAt 缺失或格式非法');
+  }
   if (!isPlainObject(snapshot.source)) {
     report('快照缺少 source');
   } else {
-    if (snapshot.source.path !== 'docs/AAP-MAINLINE-20261220.md') report('快照 source.path 不符');
-    if (snapshot.source.commitShort !== EXPECTED_SOURCE_COMMIT_SHORT) report(`快照 source.commitShort 必须为 ${EXPECTED_SOURCE_COMMIT_SHORT}`);
-    if (!isNonEmptyString(snapshot.source.commit)) report('快照 source.commit 缺失');
-    if (typeof snapshot.source.sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(snapshot.source.sha256)) {
-      report('快照 source.sha256 缺失或非法');
+    if (snapshot.source.path !== EXPECTED_SOURCE_PATH) report(`快照 source.path 必须为 ${EXPECTED_SOURCE_PATH}`);
+    if (snapshot.source.title !== 'AAP 主线 OKR 与验收标准') report('快照 source.title 不符');
+    if (snapshot.source.version !== '1.0') report('快照 source.version 不符');
+    if (snapshot.source.date !== '2026-12-20') report('快照 source.date 不符');
+    if (snapshot.source.commit !== EXPECTED_SOURCE_COMMIT) {
+      report(`快照 source.commit 必须固定为 ${EXPECTED_SOURCE_COMMIT}`);
+    }
+    if (snapshot.source.commitShort !== EXPECTED_SOURCE_COMMIT_SHORT) {
+      report(`快照 source.commitShort 必须为 ${EXPECTED_SOURCE_COMMIT_SHORT}`);
+    }
+    if (snapshot.source.branch !== EXPECTED_SOURCE_BRANCH) {
+      report(`快照 source.branch 必须为 ${EXPECTED_SOURCE_BRANCH}`);
+    }
+    if (snapshot.source.sha256 !== EXPECTED_SOURCE_SHA256) {
+      report(`快照 source.sha256 必须为 ${EXPECTED_SOURCE_SHA256}`);
+    }
+    if (snapshot.source.bytes !== EXPECTED_SOURCE_BYTES) {
+      report(`快照 source.bytes 必须为 ${EXPECTED_SOURCE_BYTES}`);
     }
   }
 
@@ -146,8 +175,29 @@ export function validateSnapshot(snapshot) {
     if (krIds.has(kr.id)) report(`快照 KR ID 重复：${kr.id}`);
     krIds.add(kr.id);
     if (!isNonEmptyString(kr.name)) report(`KR ${kr.id} 缺少 name`);
+    if (!isNonEmptyString(kr.objective) || !/^O\d+$/.test(kr.objective)) report(`KR ${kr.id} objective 非法`);
+    if (!['P0', 'P1', 'P2', '贯穿'].includes(kr.order)) report(`KR ${kr.id} order 非法`);
     if (!['primary', 'cross_cutting'].includes(kr.role)) report(`KR ${kr.id} role 非法`);
-    if (!isStringArray(kr.items) || kr.items.length === 0) report(`KR ${kr.id} items 缺失`);
+    if (kr.order === '贯穿' && kr.role !== 'cross_cutting') report(`KR ${kr.id} 贯穿 order 与 role 不一致`);
+    if (kr.order !== '贯穿' && kr.role !== 'primary') report(`KR ${kr.id} 优先级 order 与 role 不一致`);
+    if (!isNonEmptyString(kr.criteria)) report(`KR ${kr.id} 缺少 criteria`);
+    if (!isNonEmptyString(kr.gap)) report(`KR ${kr.id} 缺少 gap`);
+    if (kr.quantitative !== null && kr.quantitative !== undefined) {
+      if (!isPlainObject(kr.quantitative)
+        || !isNonEmptyString(kr.quantitative.measurement)
+        || !isNonEmptyString(kr.quantitative.floor)) {
+        report(`KR ${kr.id} quantitative 非法`);
+      }
+    }
+    if (!isStringArray(kr.items) || kr.items.length === 0) {
+      report(`KR ${kr.id} items 缺失`);
+    } else {
+      const uniqueItems = new Set(kr.items);
+      if (uniqueItems.size !== kr.items.length) {
+        const duplicates = [...new Set(kr.items.filter((id, index) => kr.items.indexOf(id) !== index))];
+        report(`KR ${kr.id} items 存在重复引用：${duplicates.join(', ')}`);
+      }
+    }
   }
 
   const itemIds = new Set();
@@ -160,9 +210,14 @@ export function validateSnapshot(snapshot) {
     itemIds.add(item.id);
     if (!isNonEmptyString(item.name)) report(`验收项 ${item.id} 缺少 name`);
     if (!snapshot.categories.includes(item.category)) report(`验收项 ${item.id} 分类非法：${item.category}`);
+    if (!isNonEmptyString(item.howToTest)) report(`验收项 ${item.id} 缺少 howToTest`);
+    if (!isNonEmptyString(item.passCriteria)) report(`验收项 ${item.id} 缺少 passCriteria`);
+    if (!isNonEmptyString(item.evidenceRequired)) report(`验收项 ${item.id} 缺少 evidenceRequired`);
     if (!krIds.has(item.primaryKr)) report(`验收项 ${item.id} primaryKr 不存在：${item.primaryKr}`);
     if (!Array.isArray(item.crossCuttingKrs) || !item.crossCuttingKrs.every(id => krIds.has(id))) {
       report(`验收项 ${item.id} crossCuttingKrs 非法`);
+    } else if (new Set(item.crossCuttingKrs).size !== item.crossCuttingKrs.length) {
+      report(`验收项 ${item.id} crossCuttingKrs 含重复引用`);
     }
   }
 
@@ -201,11 +256,13 @@ export function validateSnapshot(snapshot) {
 
   const counts = snapshot.counts;
   if (!isPlainObject(counts)
+    || counts.objectives !== EXPECTED_OBJECTIVE_COUNT
     || counts.krs !== EXPECTED_KR_COUNT
     || counts.acceptanceItems !== EXPECTED_ACCEPTANCE_ITEM_COUNT
     || counts.primaryKrs !== EXPECTED_PRIMARY_KR_COUNT
     || counts.crossCuttingKrs !== EXPECTED_CROSS_CUTTING_KR_COUNT
-    || counts.categories !== EXPECTED_CATEGORY_COUNT) {
+    || counts.categories !== EXPECTED_CATEGORY_COUNT
+    || counts.quantitativeRows !== EXPECTED_QUANTITATIVE_ROW_COUNT) {
     report('快照 counts 与固定口径不一致');
   }
 
@@ -223,12 +280,305 @@ export function verifySnapshotDocHash(snapshot, docBytesOrSha) {
   return sha;
 }
 
+function splitMarkdownTableRow(line) {
+  const trimmed = line.trim();
+  if (!trimmed.startsWith('|') || !trimmed.endsWith('|')) return null;
+  return trimmed.slice(1, -1).split('|').map(cell => cell.trim());
+}
+
+function isMarkdownSeparatorRow(cells) {
+  return Array.isArray(cells) && cells.length > 0 && cells.every(cell => /^:?-{3,}:?$/.test(cell));
+}
+
+function sameJsonValue(left, right) {
+  return JSON.stringify(left) === JSON.stringify(right);
+}
+
+/**
+ * 从主线文档正文解析出快照应包含的 KR、量化要求与 26 项验收内容。
+ * 解析失败（缺章节/缺行/重复 ID/主责不唯一）直接抛 TraceValidationError，供运行时 fail-closed 比对。
+ */
+export function parseMainlineDocument(docInput) {
+  const docBytes = Buffer.isBuffer(docInput) ? docInput : Buffer.from(String(docInput), 'utf8');
+  const text = docBytes.toString('utf8');
+  const lines = text.split(/\r?\n/);
+  const parseErrors = [];
+  const fail = message => parseErrors.push(message);
+
+  const titleMatch = lines[0]?.match(/^#\s+(.+?)\s*$/);
+  const title = titleMatch?.[1] ?? null;
+  const headerLine = lines.find(line => /^版本\s+/.test(line)) ?? '';
+  const headerMatch = headerLine.match(/^版本\s+(\S+)\s*·\s*(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日\s*·\s*(\S+)\s*$/);
+  const version = headerMatch?.[1] ?? null;
+  const date = headerMatch
+    ? `${headerMatch[2]}-${String(headerMatch[3]).padStart(2, '0')}-${String(headerMatch[4]).padStart(2, '0')}`
+    : null;
+  const docId = headerMatch?.[5] ?? null;
+  if (!title) fail('缺少文档标题');
+  if (!headerMatch) fail('缺少版本/日期/文档编号行');
+
+  const krs = [];
+  const rawItems = [];
+  const quantRows = new Map();
+  let section = null;
+  let objective = null;
+  let category = null;
+
+  for (const line of lines) {
+    const h2 = line.match(/^##\s+(.+)$/);
+    if (h2) {
+      const heading = h2[1].trim();
+      const objectiveMatch = heading.match(/^(O\d+)\b/);
+      if (objectiveMatch) {
+        section = 'krs';
+        objective = objectiveMatch[1];
+        category = null;
+      } else if (heading.startsWith('保留的量化要求与历史基线')) {
+        section = 'quantitative';
+        objective = null;
+        category = null;
+      } else if (heading.startsWith('四、逐项验收清单')) {
+        section = 'acceptance';
+        objective = null;
+        category = null;
+      } else {
+        section = 'other';
+        objective = null;
+        category = null;
+      }
+      continue;
+    }
+    if (section === 'acceptance') {
+      const h3 = line.match(/^###\s+(.+)$/);
+      if (h3) {
+        category = h3[1].trim();
+        continue;
+      }
+    }
+    const cells = splitMarkdownTableRow(line);
+    if (!cells || isMarkdownSeparatorRow(cells)) continue;
+
+    if (section === 'krs' && cells.length === 5 && /^KR\d+\.\d+\s+/.test(cells[0])) {
+      const krMatch = cells[0].match(/^(KR\d+\.\d+)\s+(.+)$/);
+      const order = cells[1];
+      if (!krMatch) {
+        fail(`KR 表行无法解析：${cells[0]}`);
+        continue;
+      }
+      if (!['P0', 'P1', 'P2', '贯穿'].includes(order)) fail(`KR ${krMatch[1]} 顺序非法：${order}`);
+      const items = cells[2].split('、').map(item => item.trim()).filter(Boolean);
+      if (items.length === 0) fail(`KR ${krMatch[1]} 验收项为空`);
+      krs.push({
+        id: krMatch[1],
+        name: krMatch[2],
+        objective,
+        order,
+        role: order === '贯穿' ? 'cross_cutting' : 'primary',
+        items,
+        criteria: cells[3],
+        gap: cells[4],
+        quantitative: null,
+      });
+    } else if (section === 'quantitative' && cells.length === 3 && /^\d+\.\d+$/.test(cells[0])) {
+      quantRows.set(`KR${cells[0]}`, { measurement: cells[1], floor: cells[2] });
+    } else if (section === 'acceptance' && cells.length === 4 && category) {
+      const itemMatch = cells[0].match(/^\*\*([A-Z]+-\d{2})\*\*\s+(.+)$/);
+      if (!itemMatch) continue;
+      rawItems.push({
+        id: itemMatch[1],
+        name: itemMatch[2],
+        category,
+        howToTest: cells[1],
+        passCriteria: cells[2],
+        evidenceRequired: cells[3],
+      });
+    }
+  }
+
+  if (krs.length !== EXPECTED_KR_COUNT) fail(`KR 表解析数量为 ${krs.length}，期望 ${EXPECTED_KR_COUNT}`);
+  if (rawItems.length !== EXPECTED_ACCEPTANCE_ITEM_COUNT) {
+    fail(`验收项表解析数量为 ${rawItems.length}，期望 ${EXPECTED_ACCEPTANCE_ITEM_COUNT}`);
+  }
+  if (quantRows.size !== EXPECTED_QUANTITATIVE_ROW_COUNT) {
+    fail(`量化要求表解析数量为 ${quantRows.size}，期望 ${EXPECTED_QUANTITATIVE_ROW_COUNT}`);
+  }
+
+  const krIds = new Set();
+  for (const kr of krs) {
+    if (krIds.has(kr.id)) fail(`KR 表含重复 ID：${kr.id}`);
+    krIds.add(kr.id);
+  }
+  const itemIds = new Set();
+  for (const item of rawItems) {
+    if (itemIds.has(item.id)) fail(`验收项表含重复 ID：${item.id}`);
+    itemIds.add(item.id);
+  }
+  for (const [krId, quantitative] of quantRows) {
+    const kr = krs.find(candidate => candidate.id === krId);
+    if (!kr) fail(`量化要求表引用未知 KR：${krId}`);
+    else kr.quantitative = quantitative;
+  }
+
+  const categories = [...new Set(rawItems.map(item => item.category))];
+  if (categories.length !== EXPECTED_CATEGORY_COUNT) {
+    fail(`验收项分类数量为 ${categories.length}，期望 ${EXPECTED_CATEGORY_COUNT}`);
+  }
+
+  const acceptanceItems = rawItems.map(item => {
+    const primaryOwners = krs.filter(kr => kr.role === 'primary' && kr.items.includes(item.id));
+    const crossOwners = krs.filter(kr => kr.role === 'cross_cutting' && kr.items.includes(item.id));
+    if (primaryOwners.length !== 1) fail(`验收项 ${item.id} 主责 KR 数量为 ${primaryOwners.length}`);
+    return {
+      ...item,
+      primaryKr: primaryOwners[0]?.id ?? null,
+      crossCuttingKrs: crossOwners.map(kr => kr.id),
+    };
+  });
+
+  const counts = {
+    objectives: new Set(krs.map(kr => kr.objective)).size,
+    krs: krs.length,
+    primaryKrs: krs.filter(kr => kr.role === 'primary').length,
+    crossCuttingKrs: krs.filter(kr => kr.role === 'cross_cutting').length,
+    acceptanceItems: acceptanceItems.length,
+    categories: categories.length,
+    quantitativeRows: quantRows.size,
+  };
+  if (counts.objectives !== EXPECTED_OBJECTIVE_COUNT) fail(`目标数量为 ${counts.objectives}，期望 ${EXPECTED_OBJECTIVE_COUNT}`);
+  if (counts.primaryKrs !== EXPECTED_PRIMARY_KR_COUNT) fail(`主责 KR 数量为 ${counts.primaryKrs}，期望 ${EXPECTED_PRIMARY_KR_COUNT}`);
+  if (counts.crossCuttingKrs !== EXPECTED_CROSS_CUTTING_KR_COUNT) {
+    fail(`贯穿 KR 数量为 ${counts.crossCuttingKrs}，期望 ${EXPECTED_CROSS_CUTTING_KR_COUNT}`);
+  }
+  if (parseErrors.length) throw new TraceValidationError(parseErrors.map(message => `主线文档解析失败：${message}`));
+
+  return {
+    snapshotId: `${docId}-acceptance-trace-v1`,
+    docId,
+    source: {
+      path: EXPECTED_SOURCE_PATH,
+      title,
+      version,
+      date,
+      sha256: sha256Hex(docBytes),
+      bytes: docBytes.length,
+    },
+    counts,
+    categories,
+    krs,
+    acceptanceItems,
+  };
+}
+
+function compareSnapshotCollection(label, actualList, expectedList, fields, mismatches) {
+  const actualArray = Array.isArray(actualList) ? actualList : [];
+  const actualIds = actualArray.map(entry => entry?.id);
+  const expectedIds = expectedList.map(entry => entry.id);
+  if (!sameJsonValue(actualIds, expectedIds)) {
+    mismatches.push(`快照${label}顺序或 ID 集合与主线文档不一致`);
+  }
+  const actualById = new Map(actualArray.map(entry => [entry?.id, entry]));
+  const expectedIdSet = new Set(expectedIds);
+  for (const expected of expectedList) {
+    const actual = actualById.get(expected.id);
+    if (!actual) {
+      mismatches.push(`快照缺少主线文档定义的${label} ${expected.id}`);
+      continue;
+    }
+    for (const field of fields) {
+      if (!sameJsonValue(actual[field], expected[field])) {
+        mismatches.push(
+          `快照${label} ${expected.id}.${field} 与主线文档不一致：期望 ${JSON.stringify(expected[field])}，实际 ${JSON.stringify(actual[field])}`,
+        );
+      }
+    }
+  }
+  for (const actual of actualArray) {
+    if (!expectedIdSet.has(actual?.id)) mismatches.push(`快照含主线文档未定义的${label} ${actual?.id}`);
+  }
+}
+
+/**
+ * 运行时正文保真锚定：校验主线文档 sha256，并从正文解析 KR 表、量化表与 26 项验收表逐字段比对快照。
+ * 任何正文/字段/commit 不一致都 fail-closed 抛 TraceValidationError。
+ */
+export function verifySnapshotAgainstDocument(snapshot, docInput) {
+  const docBytes = Buffer.isBuffer(docInput) ? docInput : Buffer.from(String(docInput), 'utf8');
+  const parsed = parseMainlineDocument(docBytes);
+  const mismatches = [];
+  const sha256 = parsed.source.sha256;
+
+  if (snapshot?.source?.sha256 !== sha256) {
+    mismatches.push(`主线文档 sha256 与快照不一致：期望 ${snapshot?.source?.sha256}，实际 ${sha256}`);
+  }
+  const expectedSource = {
+    path: EXPECTED_SOURCE_PATH,
+    title: parsed.source.title,
+    version: parsed.source.version,
+    date: parsed.source.date,
+    commit: EXPECTED_SOURCE_COMMIT,
+    commitShort: EXPECTED_SOURCE_COMMIT_SHORT,
+    branch: EXPECTED_SOURCE_BRANCH,
+    sha256,
+    bytes: parsed.source.bytes,
+  };
+  for (const [field, expected] of Object.entries(expectedSource)) {
+    if (snapshot?.source?.[field] !== expected) {
+      mismatches.push(
+        `快照 source.${field} 与主线文档不一致：期望 ${JSON.stringify(expected)}，实际 ${JSON.stringify(snapshot?.source?.[field])}`,
+      );
+    }
+  }
+  if (snapshot?.snapshotId !== parsed.snapshotId || snapshot?.snapshotId !== EXPECTED_SNAPSHOT_ID) {
+    mismatches.push(
+      `快照 snapshotId 与主线文档不一致：期望 ${parsed.snapshotId}，实际 ${JSON.stringify(snapshot?.snapshotId)}`,
+    );
+  }
+  for (const [key, expected] of Object.entries(parsed.counts)) {
+    if (snapshot?.counts?.[key] !== expected) {
+      mismatches.push(
+        `快照 counts.${key} 与主线文档不一致：期望 ${expected}，实际 ${JSON.stringify(snapshot?.counts?.[key])}`,
+      );
+    }
+  }
+  if (!sameJsonValue(snapshot?.categories, parsed.categories)) {
+    mismatches.push('快照 categories 与主线文档验收分类不一致');
+  }
+  compareSnapshotCollection(
+    'KR',
+    snapshot?.krs,
+    parsed.krs,
+    ['name', 'objective', 'order', 'role', 'items', 'criteria', 'gap', 'quantitative'],
+    mismatches,
+  );
+  compareSnapshotCollection(
+    '验收项',
+    snapshot?.acceptanceItems,
+    parsed.acceptanceItems,
+    ['name', 'category', 'howToTest', 'passCriteria', 'evidenceRequired', 'primaryKr', 'crossCuttingKrs'],
+    mismatches,
+  );
+
+  if (mismatches.length) {
+    const shown = mismatches.slice(0, 20);
+    if (mismatches.length > shown.length) shown.push(`…另有 ${mismatches.length - shown.length} 处不一致`);
+    throw new TraceValidationError(['快照正文与主线文档内容不一致', ...shown]);
+  }
+  return { sha256, bytes: parsed.source.bytes };
+}
+
 export function validateState(state, snapshot) {
   const errors = [];
   const report = message => errors.push(message);
   if (!isPlainObject(state)) throw new TraceValidationError(['追踪状态必须是 JSON 对象']);
   if (state.schemaVersion !== STATE_SCHEMA_VERSION) {
     report(`状态 schemaVersion 必须为 ${STATE_SCHEMA_VERSION}`);
+  }
+  if (!isPlainObject(state.basis)) {
+    report('状态缺少 basis，无法绑定快照 snapshotId');
+  } else if (!isNonEmptyString(state.basis.mainlineSnapshotId)) {
+    report('状态缺少 basis.mainlineSnapshotId，无法绑定快照 snapshotId');
+  } else if (state.basis.mainlineSnapshotId !== snapshot.snapshotId) {
+    report(`状态 basis.mainlineSnapshotId 与快照 snapshotId 不一致：状态 ${state.basis.mainlineSnapshotId}，快照 ${snapshot.snapshotId}`);
   }
   if (!Array.isArray(state.items)) {
     throw new TraceValidationError([...errors, '状态缺少 items 数组']);
@@ -414,14 +764,15 @@ export function computeTrace(snapshot, state) {
   const pendingAuthorization = acceptanceTable.filter(row => row.authorization === 'pending').map(row => row.id);
 
   const krTable = snapshot.krs.map(kr => {
-    const scoped = kr.items.map(id => records.find(row => row.id === id)).filter(Boolean);
+    const uniqueItemIds = [...new Set(kr.items)];
+    const scoped = uniqueItemIds.map(id => records.find(row => row.id === id)).filter(Boolean);
     return {
       id: kr.id,
       name: kr.name,
       objective: kr.objective,
       order: kr.order,
       role: kr.role,
-      items: [...kr.items],
+      items: uniqueItemIds,
       quantitative: Boolean(kr.quantitative),
       quantitativeFloor: kr.quantitative?.floor ?? null,
       stats: summarizeItems(scoped),
@@ -472,6 +823,7 @@ export function computeTrace(snapshot, state) {
       snapshotId: snapshot.snapshotId,
       source: { ...snapshot.source },
       docSha256Verified: false,
+      docContentVerified: false,
     },
     stateMetadata: {
       schemaVersion: state.schemaVersion,
@@ -508,7 +860,7 @@ export function computeTrace(snapshot, state) {
       byPrimaryKr: Object.fromEntries(
         snapshot.krs.filter(kr => kr.role === 'primary').map(kr => [
           kr.id,
-          kr.items.reduce((total, id) => total + (stateById.get(id)?.rework ?? 0), 0),
+          [...new Set(kr.items)].reduce((total, id) => total + (stateById.get(id)?.rework ?? 0), 0),
         ]),
       ),
     },
@@ -539,15 +891,23 @@ export function computeTrace(snapshot, state) {
   };
 }
 
-export function buildReport({ snapshot, state, docSha256 } = {}) {
+export function buildReport({ snapshot, state, docSha256, docBytes } = {}) {
   validateSnapshot(snapshot);
+  let verifiedSha = null;
+  let contentVerified = false;
+  if (docBytes !== undefined && docBytes !== null) {
+    const result = verifySnapshotAgainstDocument(snapshot, docBytes);
+    verifiedSha = result.sha256;
+    contentVerified = true;
+  }
   validateState(state, snapshot);
-  if (docSha256 !== undefined && docSha256 !== null) {
-    verifySnapshotDocHash(snapshot, docSha256);
+  if (verifiedSha === null && docSha256 !== undefined && docSha256 !== null) {
+    verifiedSha = verifySnapshotDocHash(snapshot, docSha256);
   }
   const report = computeTrace(snapshot, state);
-  report.snapshot.docSha256Verified = Boolean(docSha256);
-  if (docSha256) report.snapshot.source.sha256 = docSha256;
+  report.snapshot.docSha256Verified = Boolean(verifiedSha);
+  report.snapshot.docContentVerified = contentVerified;
+  if (verifiedSha) report.snapshot.source.sha256 = verifiedSha;
   return report;
 }
 
@@ -625,7 +985,7 @@ function usageText() {
     `  --out <path>       写入完整 JSON 证据（建议仓库外 okr-evidence/ 路径）`,
     `  --state <path>     追踪状态 JSON（默认 ${DEFAULT_STATE_PATH}）`,
     `  --snapshot <path>  固定快照 JSON（默认 ${DEFAULT_SNAPSHOT_PATH}）`,
-    `  --doc <path>       主线文档（默认 ${DEFAULT_DOC_PATH}；校验 sha256）`,
+    `  --doc <path>       主线文档（默认 ${DEFAULT_DOC_PATH}；校验 sha256 与正文逐字段一致性）`,
     '  --json             在 stdout 输出完整 JSON（默认输出 Markdown 摘要）',
     '  --help, -h         显示帮助',
     '',
@@ -672,9 +1032,8 @@ export async function main(argv = process.argv.slice(2)) {
   } catch (error) {
     throw new TraceValidationError([`无法读取主线文档：${docPath}（${error.code ?? error.message}）`]);
   }
-  const docSha256 = verifySnapshotDocHash(snapshot, docBytes);
   const state = await readJsonFile(statePath, '追踪状态');
-  const report = buildReport({ snapshot, state, docSha256 });
+  const report = buildReport({ snapshot, state, docBytes });
 
   if (options.out) {
     const outPath = resolve(options.out);

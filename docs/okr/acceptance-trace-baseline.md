@@ -20,10 +20,10 @@
 
 快照派生规则（均来自主线文档原文）：
 
-- **16 条 KR**：`## O1/O2/O3` 三节表格逐行抽取；`顺序` 为 `P0`/`P1`/`P2` 的 8 条为主责 KR，`贯穿` 的 8 条为贯穿 KR。
+- **16 条 KR**：`## O1/O2/O3` 三节表格逐行抽取；`顺序` 为 `P0`/`P1`/`P2` 的 8 条为主责 KR，`贯穿` 的 8 条为贯穿 KR。单条 KR 的 `items` 内重复引用 fail-closed；同一验收项被 1 条主责 KR 与多条贯穿 KR 同时引用属于合法口径，全局 26 项统计各计一次，KR 行内统计按去重后的唯一引用项计算。
 - **26 项验收**：`## 四、逐项验收清单` 的 5 个分类表逐项抽取（编号、需求、怎么测、通过标准、留存证据）；按「唯一主责 KR」规则，每项恰好归属 1 条主责 KR 的 `验收项` 列，并记录引用它的贯穿 KR 列表。
 - **量化要求**：`## 保留的量化要求与历史基线` 的 12 行（原 12 条 KR；1.5–1.8 四条新增产品结果无原量化行）按 KR 编号挂到对应 KR。
-- **运行时校验**：脚本读取主线文档并复算 sha256，与快照 `source.sha256` 不一致即退出码 1，拒绝使用漂移或篡改的快照。
+- **运行时校验**：脚本读取主线文档，校验 sha256、`source.commit` 完整 40 位哈希、`source.branch`、`source.bytes` 与 `snapshotId`；同时从正文解析 16 条 KR、12 行量化要求与 26 项验收表，与快照逐字段比对（含 KR 的 `items`/`criteria`/`gap`/`quantitative` 与验收项的 `howToTest`/`passCriteria`/`evidenceRequired`/`primaryKr`/`crossCuttingKrs`）。任一字段或正文不一致即退出码 1，拒绝使用漂移或篡改的快照；JSON 证据中记录 `snapshot.docSha256Verified=true` 与 `snapshot.docContentVerified=true`。
 
 ## 追踪状态口径
 
@@ -50,8 +50,8 @@
    - 无证据（`evidence=[]`）标 `passed`；
    - 证据清单任一字段不为 `true` 标 `passed`。
 3. **首试与返工矛盾**：`firstPass=true` 但 `status!=passed`，或 `firstPass=true` 且 `rework>0`（一次失败后的成功不得补记为首试通过）。
-4. **重复计数**：状态中重复验收项 ID、数量不等于 26、缺项/多项、未知 ID；快照中重复 KR ID、重复验收项 ID 或主责归属不唯一。
-5. **快照漂移**：主线文档 sha256 与快照不一致、快照结构或计数不符。
+4. **重复计数**：状态中重复验收项 ID、数量不等于 26、缺项/多项、未知 ID；快照中重复 KR ID、重复验收项 ID、单条 KR `items` 内重复引用或主责归属不唯一。同一验收项在多个 KR 间被引用（主责 + 贯穿）合法，但全局统计只计一次，`krTable` 行内引用去重且与矩阵计数一致。
+5. **快照漂移与绑定**：主线文档 sha256、完整 40 位 `source.commit`、`source.branch`、`source.bytes` 或 `snapshotId` 与固定值不一致；主线文档正文解析结果（KR 表、量化表、26 项验收表）与快照任一字段不一致；状态 `basis.mainlineSnapshotId` 缺失或与快照 `snapshotId` 不等。
 
 ## 当前统计（2026-12-21 离线/合成追踪）
 
@@ -82,7 +82,7 @@
 | KR3.3 统一设计系统与视觉回归 | 贯穿 | WEB-02、WEB-03、DESK-04、LIVE-02 | 0/4 | 0 | 4 | 16/20 |
 | KR3.4 构建效率与验证可靠性 | 贯穿 | SDK-05、WEB-07、DESK-03 | 0/3 | 0 | 2 | 10/15 |
 
-> 说明：KR 行内统计只覆盖该 KR 引用的验收项；全局统计对 26 项各计一次（主责矩阵单元格总数 = 26），不按 KR 重复累加。
+> 说明：KR 行内统计只覆盖该 KR 引用的唯一验收项（单条 KR 内重复引用直接 fail-closed，行内计算同时按唯一 ID 去重）；同一验收项可同时出现在 1 条主责 KR 与多条贯穿 KR 中，但全局统计对 26 项各计一次（主责矩阵单元格总数 = 26），不按 KR 重复累加。
 
 ## 命令与退出码
 
@@ -99,7 +99,7 @@ pnpm run check:docs
 pnpm run check:harness
 ```
 
-CLI 选项：`--out <path>`（写完整 JSON 证据）、`--state <path>`、`--snapshot <path>`、`--doc <path>`、`--json`、`--help`。输出确定性（无墙钟时间戳），重复运行字节一致。退出码：`0` 成功；`1` fail-closed 校验失败或运行错误（不写 `--out`，stdout 不输出 `ok: true`）；`2` 参数错误。
+CLI 选项：`--out <path>`（写完整 JSON 证据）、`--state <path>`、`--snapshot <path>`、`--doc <path>`（校验 sha256 与正文逐字段一致性）、`--json`、`--help`。输出确定性（无墙钟时间戳），重复运行字节一致。退出码：`0` 成功；`1` fail-closed 校验失败或运行错误（不写 `--out`，stdout 不输出 `ok: true`）；`2` 参数错误。
 
 ## 如实披露与局限
 
