@@ -1,5 +1,7 @@
 # Hub 空闲性能基线（AAP-OKR-PERF-60M-01）
 
+> **当前状态（2026-12-22，pending / 未达标）**：正式 60m Hub 空闲基线未执行、无冻结门禁结论；2026-12-21 与 2026-12-22 两个安静窗口均因 CommitFree 低于 20 GiB 硬门槛按 fail-closed 未启动、未写证据；item 115 保持 Waiting/pending。详见 §6.5。
+
 本文定义 60 分钟 Hub 空闲基线的运行模式、冻结口径与门禁。相关工具：被测基线 `scripts/okr-perf-baseline.mjs`（自身原子落盘结果 JSON）、脱离 worker 生命周期的监督器 `scripts/okr-perf-supervisor.py`、独立冻结闸门 `scripts/okr-perf-freeze-gate.mjs`；回归：`tests/okr-perf-baseline.test.ts`。
 
 ## 1. 运行模式（runMode）
@@ -133,6 +135,15 @@ node scripts/okr-perf-freeze-gate.mjs --prefix <证据前缀>
 - 干扰来源：61 次进程快照的 `topCommitConsumers` 显示主机同时存在非 AAP 负载——`rustc.exe`（峰值 2.750 GiB commit）、`java.exe`（1.940 GiB）、`ffmpeg.exe`（1.674 GiB，22 次快照）、`node.exe`（1.635 GiB）、`chrome.exe`（1.538 GiB）、`omp.exe`（1.163 GiB）；被测 AAP 进程树 commit 峰值约 160 MiB（`167813120` 字节）。
 - 缺陷与修复：首个样本 `hostCpuBusyPct=null`（`sequence=1`，08:12:32.247 CST）单独即可让任何正式运行不可冻结。监督器已在 main `e3c33dd`（PR #57，原分支 `fix/okr-perf-first-sample-cpu`）修复——记录首样本前先预热 CPU 计数器（上限 3 × 0.05 s），采样读数为零增量时重试（上限 20 × 0.05 s），仍不可测才记 `null` 并保留 `cpuUnavailableSampleCount` 与 formal 的 `host_cpu_sample_unavailable`；闸门 fail-closed 判定未放宽。
 - **本次运行不得作为正式基线**；正式基线必须在满足 §6.1 的新干净窗口重跑并通过闸门后才可冻结。
+
+### 6.5 2026-12-21/22 正式 60m 启动预检（均未启动，状态 pending / 未达标）
+
+依据协调者 2026-12-22 转达的首席裁决，如实登记：
+
+- **状态**：KR2.3 正式 60m Hub 空闲基线 pending / 未达标；正式基线未执行、无冻结门禁结论；item 115 保持 Waiting/pending。不得宣称 KR2.3 通过。
+- **2026-12-21 01:30 窗口**：01:31 实测 PhysFree 47.63 GB / CommitFree 13.86 GB；01:38:40 formal preflight `passed=false`（PhysFree 50.224 GiB 通过，CommitFree 18.753 GiB < 20 GiB），按 fail-closed 未启动监督器、未写证据文件、未改门槛。
+- **2026-12-22 01:30–02:45 备用窗口**：`origin/main` `90ff520` 已含 `warm_up_cpu_counters` 修复；01:18 采样 PhysFree 45.83 GiB / CommitFree 15.08 GiB / CPU 30s 均值 20.17%；01:27:46 复采 PhysFree 46.65 GiB / CommitFree 14.92 GiB / CPU 30s 均值 14.14%；01:30 启动预检实测 PhysFree 47.27 GiB（> 15 GiB 达标）/ CommitFree 15.02 GiB（< 20 GiB 不达标）。三次采样 CommitFree 均低于硬门槛，按 fail-closed 未启动监督器、未写证据文件、未改门槛、未手动结束进程凑门槛。
+- **后续启动条件**：新的安静窗口且 PhysFree > 15 GiB、CommitFree > 21 GiB（预留 1 GiB 余量），由下一阶段统一安排；不在本阶段继续安排重跑。
 
 ## 7. 验证命令
 
