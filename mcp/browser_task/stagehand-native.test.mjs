@@ -14,6 +14,7 @@ import { runInNewContext } from 'node:vm';
 import WebSocket, { WebSocketServer } from 'ws';
 import { createIsolatedLaneRelay } from './stagehand-isolated-lane.mjs';
 import { connectStagehandNative } from './stagehand-native-client.mjs';
+import { listenLoopback } from './test/loopback-port.mjs';
 import {
   chromeLocalStatePaths,
   extensionIdFromManifestKey,
@@ -113,8 +114,7 @@ test('isolated lane relay forwards a paused Service Worker to Stagehand before N
     sockets.close();
     cdp.close();
   });
-  cdp.listen(0, '127.0.0.1');
-  await once(cdp, 'listening');
+  await listenLoopback(cdp);
   const headers = { 'x-test-lane': 'probe' };
   const relay = await createIsolatedLaneRelay('http://127.0.0.1:' + cdp.address().port, headers);
   t.after(() => relay.close());
@@ -873,7 +873,7 @@ test('connectStagehandNative reuses pre-warmed about:blank standby tabs cleanly 
     }
     res.writeHead(404).end();
   });
-  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  await listenLoopback(server);
   t.after(() => {
     server.closeAllConnections?.();
     return new Promise(resolve => server.close(resolve));

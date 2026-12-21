@@ -1,7 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { once } from 'node:events';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -11,6 +10,7 @@ import { z } from 'zod';
 import { runBrowserBatch } from './browser-batch.mjs';
 import { createAapHub } from '../hub.mjs';
 import { openStateKernel } from '../shared/state-kernel.mjs';
+import { listenLoopback } from './test/loopback-port.mjs';
 
 // ---------------------------------------------------------------------------
 // Minimal fake DOM/window so the real page-side resolver in browser-batch.mjs
@@ -488,9 +488,7 @@ function makeSession(dom, { onAfterEvaluate } = {}) {
 
 async function startLoopbackServer(handler) {
   const server = createServer(handler);
-  server.listen(0, '127.0.0.1');
-  await once(server, 'listening');
-  const { port } = server.address();
+  const port = await listenLoopback(server);
   return {
     baseUrl: `http://127.0.0.1:${port}`,
     async close() {
