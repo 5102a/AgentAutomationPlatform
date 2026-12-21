@@ -2057,6 +2057,15 @@ async function respond(port, { id, op, task, method, params, sessionId, keepOpen
       if (!tab || tab.closing || tab.id === undefined) throw new Error('Task tab session is unavailable');
       const mainInfo = await chrome.tabs.get(tab.id).catch(() => null);
       if (!mainInfo) throw new Error('Main task tab no longer exists.');
+      let childUrl = '';
+      if (requestedUrl !== undefined && requestedUrl !== null) {
+        const candidate = String(requestedUrl).trim();
+        if (candidate) {
+          const { attachable, reason } = classifyAttachableUrl(candidate);
+          if (!attachable) throw new Error('Invalid child tab URL: ' + (reason || 'invalid_url'));
+          childUrl = candidate;
+        }
+      }
       const deferNavForRules = Boolean(tab.laneUrlPrefixes) || ((!tab.userOwned || Boolean(tab.laneHeaders)) && hasActiveManualHeaders());
       const activateChild = Boolean(tab.foreground);
       let created;
@@ -2064,7 +2073,7 @@ async function respond(port, { id, op, task, method, params, sessionId, keepOpen
       try {
         created = await chrome.tabs.create({
           windowId: mainInfo.windowId,
-          url: deferNavForRules ? 'about:blank' : requestedUrl || 'about:blank',
+          url: deferNavForRules ? 'about:blank' : childUrl || 'about:blank',
           active: activateChild,
           openerTabId: tab.id,
         });
@@ -2084,7 +2093,7 @@ async function respond(port, { id, op, task, method, params, sessionId, keepOpen
           await syncManualHeaderRulesIfActive();
           if (tab.laneUrlPrefixes) await installScopedLaneHeaders(tab, created.id);
           if (tab.closing) throw new Error('The scoped lane task is closing.');
-          if (requestedUrl) opened = await chrome.tabs.update(created.id, { url: requestedUrl });
+          if (childUrl) opened = await chrome.tabs.update(created.id, { url: childUrl });
         } catch (error) {
           tab.popups.delete(created.id);
           tab.attachedTabs?.delete(created.id);
@@ -2097,7 +2106,7 @@ async function respond(port, { id, op, task, method, params, sessionId, keepOpen
       }
       result = {
         tabId: created.id,
-        url: opened?.url || opened?.pendingUrl || requestedUrl || '',
+        url: opened?.url || opened?.pendingUrl || childUrl || '',
         title: opened?.title || '',
         networkObserved: Boolean(tab.networkEnabledTabs?.has(created.id)),
       };

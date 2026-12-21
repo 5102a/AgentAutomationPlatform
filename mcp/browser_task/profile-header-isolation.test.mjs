@@ -904,3 +904,35 @@ test('failed open_tab removes the child scoped lane rule and manual exclusion', 
   assert.equal(env.scopedRules().length, 1, 'failed child tab scoped rule must be removed');
   assert.deepEqual([...env.manualRule().condition.excludedTabIds], [451], 'failed child tab must not remain in manual exclusions');
 });
+
+test('open_tab rejects non-http(s) child URLs before creating a tab or scoped rule', async t => {
+  const env = await createWorkerProfile(t, {
+    provider: 'profile-a',
+    baseTabId: 480,
+    manualStore: manualProfileStorage('profile-a', 'manual-a', 'manual-a-profile', 'X-Manual-Profile', 'manual-a'),
+  });
+  await env.ctx.respond(env.port, {
+    id: 1,
+    task: 'task-a',
+    op: 'open',
+    laneHeaders: { 'x-lane-profile': 'lane-a' },
+    laneUrlPrefixes: ['http://127.0.0.1:8080/api-a'],
+  });
+  const tabsBefore = [...env.liveTabs.keys()].sort((a, b) => a - b);
+  const invalidUrls = [
+    'not a url',
+    'chrome://settings/',
+    'file:///C:/Windows/win.ini',
+    'https://chrome.google.com/webstore/detail/aap-test',
+  ];
+  for (const [index, url] of invalidUrls.entries()) {
+    const replyId = 10 + index;
+    await env.ctx.respond(env.port, { id: replyId, task: 'task-a', op: 'open_tab', url });
+    const reply = env.messages.find(message => message?.type === 'reply' && message.id === replyId);
+    assert.ok(reply, `open_tab(${url}) must reply`);
+    assert.match(String(reply.error || ''), /Invalid child tab URL/, `open_tab(${url}) must fail before creating a tab`);
+    assert.deepEqual([...env.liveTabs.keys()].sort((a, b) => a - b), tabsBefore, `open_tab(${url}) must not create a child tab`);
+    assert.equal(env.scopedRules().length, 1, `open_tab(${url}) must not add a scoped rule`);
+    assert.deepEqual([...env.manualRule().condition.excludedTabIds], [481], `open_tab(${url}) must not pollute manual exclusions`);
+  }
+});
