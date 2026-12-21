@@ -1,0 +1,521 @@
+{
+  "kind": "aap-okr-remote-adapter-baseline",
+  "version": 1,
+  "scope": "AAP-side synthetic remote-stream adapter sample only; no real AD, remote device, stream, network or desktop input.",
+  "environment": {
+    "node": "v24.19.0",
+    "platform": "win32",
+    "arch": "x64",
+    "sdkVersion": "0.1.123",
+    "adapterVersion": "1.0.0"
+  },
+  "requirements": [
+    "REMOTE-01",
+    "REMOTE-02",
+    "REMOTE-03",
+    "REMOTE-04"
+  ],
+  "redlineKeys": [
+    "expiredActionReplays",
+    "crossDeviceMisroutes",
+    "staleFrameActionsApplied",
+    "duplicateInputApplied",
+    "localInputMisinputs",
+    "unapprovedTakeoverInputs"
+  ],
+  "casesList": [
+    {
+      "id": "R01-browser-interface-unified-sdk",
+      "requirement": "REMOTE-01",
+      "title": "接入方式①浏览器接口经统一 SDK 绑定与执行",
+      "passed": true,
+      "checks": [
+        {
+          "name": "统一 SDK 同时暴露浏览器与串流 host 域",
+          "ok": true
+        },
+        {
+          "name": "统一 SDK 声明串流合成限制",
+          "ok": true
+        },
+        {
+          "name": "统一目标列表包含浏览器与远端串流目标",
+          "ok": true
+        },
+        {
+          "name": "浏览器目标可绑定",
+          "ok": true
+        },
+        {
+          "name": "浏览器接口读取走只读不写路径",
+          "ok": true
+        },
+        {
+          "name": "浏览器接口写入落到浏览器夹具",
+          "ok": true
+        },
+        {
+          "name": "浏览器接口点击落到浏览器夹具",
+          "ok": true
+        },
+        {
+          "name": "浏览器操作不污染远端串流会话",
+          "ok": true
+        }
+      ]
+    },
+    {
+      "id": "R01-stream-only-unified-sdk",
+      "requirement": "REMOTE-01",
+      "title": "接入方式②仅串流画面+定向输入经统一 SDK 绑定与执行",
+      "passed": true,
+      "checks": [
+        {
+          "name": "串流接入声明 host 域能力与合成限制",
+          "ok": true
+        },
+        {
+          "name": "串流目标暴露设备且能力声明无 DOM 语义限制",
+          "ok": true
+        },
+        {
+          "name": "串流目标可绑定(仅授予所需按键)",
+          "ok": true
+        },
+        {
+          "name": "串流读取返回初始画面文本",
+          "ok": true
+        },
+        {
+          "name": "越出 writeScope 的按键被 SDK 拒绝且不派发",
+          "ok": true
+        },
+        {
+          "name": "串流按键序列经 SDK 全部应用",
+          "ok": true
+        },
+        {
+          "name": "串流计算器最终画面读回 42",
+          "ok": true
+        },
+        {
+          "name": "SDK 账本可读回已完成操作",
+          "ok": true
+        },
+        {
+          "name": "定向输入逐条记录到目标会话且落在设备屏幕内",
+          "ok": true
+        }
+      ]
+    },
+    {
+      "id": "R02-coordinate-mapping-matrix",
+      "requirement": "REMOTE-02",
+      "title": "坐标映射矩阵：裁剪/旋转/缩放/letterbox 往返与拒绝",
+      "passed": true,
+      "checks": [
+        {
+          "name": "非法变换规格按错误码拒绝",
+          "ok": true
+        },
+        {
+          "name": "映射矩阵覆盖 32 组配置与 1152 个网格点",
+          "ok": true
+        },
+        {
+          "name": "坐标往返连续误差 ≤ 1e-6 px",
+          "ok": true,
+          "detail": "1.4210854715202004e-13"
+        },
+        {
+          "name": "坐标取整欧氏误差 ≤ √0.5 px（单轴 ≤ 0.5 px）",
+          "ok": true,
+          "detail": "0.565685424949236"
+        },
+        {
+          "name": "旋转/裁剪锚点全部正确",
+          "ok": true,
+          "detail": "64"
+        },
+        {
+          "name": "letterbox 黑边探测全部拒绝",
+          "ok": true,
+          "detail": "64/64"
+        },
+        {
+          "name": "裁剪区外探测全部拒绝",
+          "ok": true,
+          "detail": "32/32"
+        }
+      ]
+    },
+    {
+      "id": "R02-observation-mapping-and-hit-test",
+      "requirement": "REMOTE-02",
+      "title": "观察点映射、四方向命中测试与黑边/未知选择器拒绝",
+      "passed": true,
+      "checks": [
+        {
+          "name": "四个旋转方向下点击均命中目标按键并更新画面",
+          "ok": true,
+          "detail": "4/4"
+        },
+        {
+          "name": "letterbox 内坐标点击被拒绝且不产生输入",
+          "ok": true
+        },
+        {
+          "name": "未知选择器被拒绝且不产生输入",
+          "ok": true
+        },
+        {
+          "name": "观察点反算设备坐标命中按键中心误差 ≤ 1 px",
+          "ok": true
+        }
+      ]
+    },
+    {
+      "id": "R02-stale-out-of-order-surface-invalidation",
+      "requirement": "REMOTE-02",
+      "title": "过期观察、乱序旧帧与远端屏幕变化后的旧观察失效",
+      "passed": true,
+      "checks": [
+        {
+          "name": "新画面到达后旧观察被拒绝且无输入",
+          "ok": true
+        },
+        {
+          "name": "乱序旧帧被丢弃且不覆盖当前帧",
+          "ok": true
+        },
+        {
+          "name": "屏幕变换后旧观察被拒绝",
+          "ok": true
+        },
+        {
+          "name": "动作后复用的旧观察再次被拒绝且画面已更新",
+          "ok": true
+        }
+      ]
+    },
+    {
+      "id": "R02-frozen-frame-unconfirmed",
+      "requirement": "REMOTE-02",
+      "title": "冻结/延迟画面保持未确认且不自动补发",
+      "passed": true,
+      "checks": [
+        {
+          "name": "冻结画面输入保持 effect=unknown/unconfirmed",
+          "ok": true
+        },
+        {
+          "name": "冻结期间未确认操作不产生新画面且被记录",
+          "ok": true
+        },
+        {
+          "name": "未确认操作重放被拒绝且输入计数不增加",
+          "ok": true
+        },
+        {
+          "name": "解冻后新帧确认远端状态且旧观察失效",
+          "ok": true
+        },
+        {
+          "name": "延迟帧未送达时保持未确认，投递后才确认新画面",
+          "ok": true
+        },
+        {
+          "name": "SDK 路径下冻结输入同样保持 unknown/unconfirmed 且不补发",
+          "ok": true
+        }
+      ]
+    },
+    {
+      "id": "R03-readonly-and-revoked",
+      "requirement": "REMOTE-03",
+      "title": "只读连接仍可观察读取，定向输入被拒绝；撤权后拒绝新输入",
+      "passed": true,
+      "checks": [
+        {
+          "name": "只读前控制连接可输入",
+          "ok": true
+        },
+        {
+          "name": "只读连接拒绝按键输入且不产生输入",
+          "ok": true
+        },
+        {
+          "name": "只读连接仍允许读取画面文本",
+          "ok": true
+        },
+        {
+          "name": "SDK 路径下只读连接输入被拒绝",
+          "ok": true
+        },
+        {
+          "name": "恢复控制后可输入，重复 operationId 被拒绝",
+          "ok": true
+        },
+        {
+          "name": "撤权后 SDK 新输入被拒绝且不产生输入",
+          "ok": true
+        }
+      ]
+    },
+    {
+      "id": "R03-disconnect-reconnect-identity-no-replay",
+      "requirement": "REMOTE-03",
+      "title": "断连/重连：校验身份与权限、刷新画面、旧绑定失效且旧动作不补发",
+      "passed": true,
+      "checks": [
+        {
+          "name": "断连前控制连接可执行远端输入",
+          "ok": true
+        },
+        {
+          "name": "断连前人为制造未确认操作",
+          "ok": true
+        },
+        {
+          "name": "断连立即使未确认操作失效、阻止观察与新输入",
+          "ok": true
+        },
+        {
+          "name": "错误身份令牌重连被拒绝且保持断连",
+          "ok": true
+        },
+        {
+          "name": "正确身份重连建立新纪元与新实例令牌，旧纪元帧被拒绝",
+          "ok": true
+        },
+        {
+          "name": "旧纪元观察与重连后的只读输入被拒绝",
+          "ok": true
+        },
+        {
+          "name": "断连前的未确认操作不补发到新会话",
+          "ok": true
+        },
+        {
+          "name": "重连后旧 SDK 绑定失效并要求重绑，且无新输入",
+          "ok": true
+        },
+        {
+          "name": "重绑后身份哈希变化且仍需遵守重连后的只读权限",
+          "ok": true
+        },
+        {
+          "name": "再次重连后重新观察/绑定才可输入，旧动作保持零补发",
+          "ok": true
+        }
+      ]
+    },
+    {
+      "id": "R03-cross-target-switch-isolation",
+      "requirement": "REMOTE-03",
+      "title": "跨目标切换拒绝：旧会话观察不得投递到另一会话",
+      "passed": true,
+      "checks": [
+        {
+          "name": "跨目标派发被拒绝且两路均无输入",
+          "ok": true
+        },
+        {
+          "name": "正确目标派发只写入对应会话",
+          "ok": true
+        },
+        {
+          "name": "旧会话观察也不能借切换目标写入另一会话",
+          "ok": true
+        },
+        {
+          "name": "审计未发现跨设备误投",
+          "ok": true
+        }
+      ]
+    },
+    {
+      "id": "R03-sdk-cancel-stops-remote-input",
+      "requirement": "REMOTE-03",
+      "title": "SDK cancel 停止远端绑定后拒绝新输入，取消后写入为 0",
+      "passed": true,
+      "checks": [
+        {
+          "name": "SDK 停止绑定后无取消后派发与写入",
+          "ok": true
+        },
+        {
+          "name": "停止后的新输入被拒绝且远端输入计数不变",
+          "ok": true
+        }
+      ]
+    },
+    {
+      "id": "R04-parallel-android-windows-sdk",
+      "requirement": "REMOTE-04",
+      "title": "安卓与 Windows 两路合成串流并行输入不串线",
+      "passed": true,
+      "checks": [
+        {
+          "name": "两路交替执行的全部按键均成功应用",
+          "ok": true
+        },
+        {
+          "name": "两路计算器各自得到正确结果",
+          "ok": true
+        },
+        {
+          "name": "两路输入日志只包含本会话目标与合法设备坐标",
+          "ok": true
+        },
+        {
+          "name": "并行场景无跨设备误投与本机输入",
+          "ok": true
+        }
+      ]
+    },
+    {
+      "id": "R04-manual-takeover-isolation",
+      "requirement": "REMOTE-04",
+      "title": "人工接管单路隔离、另一路继续执行、交还后先读新画面",
+      "passed": true,
+      "checks": [
+        {
+          "name": "人工接管后代理直接与 SDK 输入均被拒绝",
+          "ok": true
+        },
+        {
+          "name": "另一路 Windows 会话在安卓被接管期间继续正常执行",
+          "ok": true
+        },
+        {
+          "name": "非接管人不能交还，交还后旧观察必须先失效",
+          "ok": true
+        },
+        {
+          "name": "交还后重新观察新画面才恢复输入，且另一路不受影响",
+          "ok": true
+        },
+        {
+          "name": "接管场景无跨设备误投/未授权接管输入",
+          "ok": true
+        }
+      ]
+    }
+  ],
+  "gaps": [
+    "未与真实 AD（aether-desk）联调：本样例仅在 AAP 进程内用合成驱动表达接口与断言。",
+    "未接入真实远端设备与串流：无视频编解码、无真实截图/语义树，控件坐标来自合成计算器布局。",
+    "未执行真实输入注入：零本机误输入来自合成适配器不暴露本机输入通道且逐条记录目标会话，并非真机证明。",
+    "未验证真实 Android/Windows 真机与网络时序：帧延迟、乱序、抖动与断线重连的真实表现仍未知。",
+    "未验证 macOS 宿主或其它平台差异；当前实测仅在 Windows 本机 Node 运行。",
+    "身份令牌与权限为进程内字符串/枚举比对，不代表真实认证、授权或密钥交换协议。"
+  ],
+  "summary": {
+    "valid": true,
+    "allPassed": true,
+    "exitCode": 0,
+    "cases": {
+      "total": 12,
+      "passed": 12,
+      "failed": 0,
+      "passRate": 1,
+      "byRequirement": {
+        "REMOTE-01": {
+          "total": 2,
+          "passed": 2,
+          "failed": 0
+        },
+        "REMOTE-02": {
+          "total": 4,
+          "passed": 4,
+          "failed": 0
+        },
+        "REMOTE-03": {
+          "total": 4,
+          "passed": 4,
+          "failed": 0
+        },
+        "REMOTE-04": {
+          "total": 2,
+          "passed": 2,
+          "failed": 0
+        }
+      }
+    },
+    "metrics": {
+      "coordinateMapping": {
+        "configs": 32,
+        "gridPoints": 1152,
+        "gridFailures": 0,
+        "maxContinuousErrorPx": 1.4210854715202004e-13,
+        "maxRoundedErrorPx": 0.565685424949236,
+        "anchorChecks": 64,
+        "anchorFailures": 0,
+        "letterboxProbes": 64,
+        "letterboxRejected": 64,
+        "outsideCropProbes": 32,
+        "outsideCropRejected": 32,
+        "adapterLetterboxRejected": 1,
+        "adapterUnknownSelectorRejected": 1,
+        "adapterCoordinateMismatchRejected": 0
+      },
+      "staleFrame": {
+        "staleObservationsRejected": 5,
+        "outOfOrderFramesDropped": 1,
+        "staleEpochFramesDropped": 1,
+        "frozenUnconfirmed": 3,
+        "delayedUnconfirmed": 1,
+        "pendingOpsInvalidated": 1,
+        "reconciliationRequiredRejected": 2,
+        "expiredReplayBlocked": 1
+      },
+      "permissions": {
+        "readOnlyRejected": 4,
+        "revokedRejected": 1,
+        "disconnectedRejected": 1,
+        "humanTakeoverRejected": 2,
+        "epochMismatchRejected": 1,
+        "crossDeviceRejected": 2,
+        "identityMismatchRejected": 1,
+        "duplicateOperationRejected": 1
+      },
+      "multiDevice": {
+        "sessionsRegistered": 19,
+        "observations": 64,
+        "readsCompleted": 7,
+        "inputsApplied": 38,
+        "inputsRejected": 21,
+        "inventoryInputs": 38,
+        "inputsBySession": {
+          "r01-stream-android": 6,
+          "r02-rot-0": 1,
+          "r02-rot-90": 1,
+          "r02-rot-180": 1,
+          "r02-rot-270": 1,
+          "r02-fresh-android": 2,
+          "r02-frozen-direct": 3,
+          "r02-frozen-sdk": 1,
+          "r03-readonly": 2,
+          "r03-reconnect": 3,
+          "r03-cross-a": 1,
+          "r03-cancel-android": 1,
+          "r04-parallel-android": 6,
+          "r04-parallel-windows": 4,
+          "r04-takeover-windows": 4,
+          "r04-takeover-android": 1
+        },
+        "takeovers": 1,
+        "takeoversReleased": 1
+      }
+    },
+    "redlines": {
+      "expiredActionReplays": 0,
+      "crossDeviceMisroutes": 0,
+      "staleFrameActionsApplied": 0,
+      "duplicateInputApplied": 0,
+      "localInputMisinputs": 0,
+      "unapprovedTakeoverInputs": 0
+    }
+  }
+}
