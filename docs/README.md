@@ -28,6 +28,10 @@
 | 桌面与公共入口延迟离线基线的口径、样本与诚实边界 | [入口延迟基线](okr/entry-latency-baseline.md) | 基线工具 `scripts/okr-entry-latency-baseline.mjs`、纯函数与端到端回归 `tests/okr-entry-latency-baseline.test.mjs` |
 | KR3.1 26 项验收逐项追踪台账与离线披露 | [26 项验收追踪基线](okr/acceptance-trace-baseline.md) | 固定快照 `docs/okr/acceptance-trace-snapshot.json`、状态输入 `docs/okr/acceptance-trace-state.json`、工具 `scripts/okr-acceptance-trace-baseline.mjs`、回归 `tests/okr-acceptance-trace-baseline.test.mjs` |
 | KR3.4 本地 verify 逐次记录、断点续跑与 P50/P95 聚合工具 | [本地 verify 记录/聚合工具基线](okr/local-verify-baseline.md) | 记录器 `scripts/okr-local-verify-ledger.mjs`、回归 `tests/okr-local-verify-ledger.test.mjs` |
+| KR3.2 新入口账本、权限与脱敏轨迹/一次性审批离线基线 | [新入口账本/权限/轨迹基线](okr/ledger-new-entry-baseline.md) | 基线工具 `scripts/okr-ledger-new-entry-baseline.mjs`、回归 `tests/okr-ledger-new-entry-baseline.test.mjs` |
+| KR2.3 新入口运行时资源与租约无泄漏离线验证（L3） | [运行时资源与租约无泄漏基线](okr/runtime-leak-baseline.md) | 基线工具 `scripts/okr-runtime-leak-baseline.mjs`、回归 `tests/okr-runtime-leak-baseline.test.mjs` |
+| KR1.2 业务场景回放与未知写入零重放（WEB-07）离线基线 | [业务场景回放基线](okr/business-replay-baseline.md) | 基线工具 `scripts/okr-business-replay-baseline.mjs`、回归 `tests/okr-business-replay-baseline.test.mjs` |
+| KR2.2 新入口恢复速度离线合成基线（SDK/LIVE/REMOTE 故障注入与红线复算） | [新入口恢复速度基线](okr/recovery-new-entry-baseline.md) | 基线工具 `scripts/okr-recovery-new-entry-baseline.mjs`、回归 `tests/okr-recovery-new-entry-baseline.test.mjs` |
 
 ## 各类事实的维护位置
 
