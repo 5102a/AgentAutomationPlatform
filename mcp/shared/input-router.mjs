@@ -136,8 +136,9 @@ export function classifyLiveUtterance(rawText) {
 const CANCEL_CONTROL_RE = /^(?:停止|取消|中止|终止|别动|住手|停|stop|cancel|abort|halt|freeze)(?:操作|任务|执行|运行|吧|一下|了)?$/i;
 const PAUSE_CONTROL_RE = /^(?:暂停|先暂停|停一下|先停一下|等一下|pause|hold\s*on|wait)(?:操作|任务|执行|运行|吧|一下|了)?$/i;
 const RESUME_CONTROL_RE = /^(?:继续|恢复|接着做|接着|继续执行|继续任务|恢复执行|continue|resume|go\s+on)(?:操作|任务|执行|运行|吧|一下|了)?$/i;
-const VIEWPORT_MOBILE_RE = /(?:改成|改为|切换到|切到|换到|换成|用|使用)?\s*(?:移动|手机|mobile)\s*(?:视口|视图|模式|版式|viewport)/i;
-const VIEWPORT_DESKTOP_RE = /(?:改成|改为|切换到|切到|换到|换成|用|使用)?\s*(?:桌面|电脑|desktop)\s*(?:视口|视图|模式|版式|viewport)/i;
+// 视口改口必须是完整改口句（锚定 + 明确改动动词），避免普通目标句（如“帮我检查移动视口下的页面布局”）被误判。
+const VIEWPORT_AMEND_RE = /^(?:(?:请|帮我|麻烦)\s*)?(?:(?:把|将)\s*)?(?:(?:桌面|电脑|desktop|移动|手机|mobile)\s*)?(?:视口|视图|模式|版式|viewport)?\s*(?:改成|改为|改到|换到|换成|切换到|切到|切换成|转成|转为)\s*(移动|手机|mobile|桌面|电脑|desktop)\s*(?:视口|视图|模式|版式|viewport)?$/i;
+const VIEWPORT_AMEND_MOBILE_VALUES = new Set(['移动', '手机', 'mobile']);
 const LANE_AMEND_RE = /(?:改到|改去|换到|换去|切换到|切到|改用|转(?:到|去))\s*(?:另一个|其他|另一)?\s*(?:已授权)?\s*泳道\s*([A-Za-z0-9_.-]+)/i;
 const LANE_AMEND_EN_RE = /(?:switch|move|change)\s+(?:to\s+)?(?:the\s+)?(?:authorized\s+)?lane\s+([A-Za-z0-9_.-]+)/i;
 const LANE_AMBIGUOUS_RE = /(?:改到|改去|换到|换去|切换到|切到)\s*(?:另一个|其他|另一)?\s*(?:已授权)?\s*泳道$/;
@@ -169,11 +170,10 @@ export function classifyLiveControlIntent(rawText) {
   if (RESUME_CONTROL_RE.test(stripped)) return { ...base, kind: 'resume' };
   if (CANCEL_CONTROL_RE.test(stripped)) return { ...base, kind: 'cancel' };
 
-  if (VIEWPORT_MOBILE_RE.test(text)) {
-    return { ...base, kind: 'amend', scope: 'viewport', value: 'mobile' };
-  }
-  if (VIEWPORT_DESKTOP_RE.test(text)) {
-    return { ...base, kind: 'amend', scope: 'viewport', value: 'desktop' };
+  const viewportMatch = VIEWPORT_AMEND_RE.exec(stripped);
+  if (viewportMatch) {
+    const rawValue = viewportMatch[1].toLowerCase();
+    return { ...base, kind: 'amend', scope: 'viewport', value: VIEWPORT_AMEND_MOBILE_VALUES.has(rawValue) ? 'mobile' : 'desktop' };
   }
   const laneMatch = LANE_AMEND_RE.exec(text) || LANE_AMEND_EN_RE.exec(text);
   if (laneMatch) {
@@ -260,6 +260,7 @@ export async function transcribeVoiceInput(voice, {
 
   if (Array.isArray(voice.chunks) && voice.chunks.length > 0) {
     const seenChunkIds = new Set();
+    const seenParts = new Set();
     const parts = [];
     for (const item of voice.chunks) {
       const rawPart = typeof item === 'string' ? item : item?.text;
@@ -271,7 +272,8 @@ export async function transcribeVoiceInput(voice, {
         seenChunkIds.add(key);
       }
       const normalizedPart = rawPart.replace(/\s+/g, ' ').trim();
-      if (parts.length > 0 && parts[parts.length - 1] === normalizedPart) continue;
+      if (seenParts.has(normalizedPart)) continue;
+      seenParts.add(normalizedPart);
       parts.push(normalizedPart);
     }
     const merged = parts.join(' ').replace(/\s+/g, ' ').trim();
@@ -414,7 +416,8 @@ export async function normalizeTaskCommandInput({
     const aborted = utterance.kind === 'abort';
     return {
       inputSource: 'text',
-      abortedByVoice: aborted,
+      aborted,
+      abortSource: aborted ? 'text' : null,
       resolvedGoal: aborted ? '' : candidateText,
       utterance,
       controlIntent: classifyLiveControlIntent(candidateText),
@@ -432,7 +435,8 @@ export async function normalizeTaskCommandInput({
     if (utterance.kind === 'abort') {
       return {
         inputSource: 'voice',
-        abortedByVoice: true,
+        aborted: true,
+        abortSource: 'voice',
         resolvedGoal: '',
         transcript: transcribed.transcript,
         utterance,
@@ -443,7 +447,8 @@ export async function normalizeTaskCommandInput({
     }
     return {
       inputSource: 'voice',
-      abortedByVoice: false,
+      aborted: false,
+      abortSource: null,
       resolvedGoal: utterance.text,
       transcript: transcribed.transcript,
       utterance,

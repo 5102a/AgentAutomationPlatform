@@ -39,7 +39,7 @@ export const LIVE_INVARIANTS = Object.freeze([
   {
     liveId: 'LIVE-02',
     invariant: 'live_02_realtime_cursor_states',
-    description: '实时反馈与虚拟光标：浏览器与桌面合成事件区分计划位置/执行中/已验证结果，光标跟随目标且不阻塞交互。',
+    description: '实时反馈与虚拟光标：浏览器与桌面合成事件区分计划位置/执行中/已验证结果，事件携带非阻塞/跟随目标常量契约字段（不代表真实叠加层交互验证）。',
   },
   {
     liveId: 'LIVE-03',
@@ -49,12 +49,12 @@ export const LIVE_INVARIANTS = Object.freeze([
   {
     liveId: 'LIVE-04',
     invariant: 'live_04_midrun_amendment',
-    description: '执行中改口：视口/已授权泳道改口立即反馈并废止冲突旧步骤、保留已完成步骤、重核目标后继续；越权泳道拒绝；歧义只澄清不丢指令。',
+    description: '执行中改口：视口/已授权泳道改口立即反馈并废止冲突旧步骤、保留已完成步骤、重核目标后继续；越权泳道拒绝；歧义只澄清不丢指令；普通目标不得被误判为改口。',
   },
   {
     liveId: 'LIVE-05',
     invariant: 'live_05_voice_segmentation_and_idempotency',
-    description: '语音分段与重复：partial 不提交；重复 segmentId/内容只保留一次；短暂停顿累积、静默达阈值提交一次；中途改口作废旧片段；重复提交只生效一次。',
+    description: '语音分段与重复：partial 只预览不提交且同 segmentId 的 final 可正常提交；重复 segmentId/内容（含控制词）只保留一次；短暂停顿累积、静默达阈值提交一次；中途改口作废旧片段；重复提交只生效一次。',
   },
 ]);
 
@@ -74,7 +74,7 @@ export const GAPS = Object.freeze([
   },
   {
     id: 'real-browser-desktop-cursor-overlay',
-    reason: '光标三态是进程内合成事件（blocking=false/followsTarget=true），未在真实浏览器页面或真实桌面叠加层渲染，也未验证不遮挡真实交互。',
+    reason: '光标三态是进程内合成事件（blocking=false/followsTarget=true 为常量契约字段），未在真实浏览器页面或真实桌面叠加层渲染，也未验证不遮挡真实交互。',
   },
   {
     id: 'real-device-stop-latency',
@@ -502,7 +502,7 @@ function collectLive02Cases(recorder, command, stats) {
     const events = session.getSummary().cursorEvents;
     const states = events.map(item => item.state);
     assert(states.join(',') === 'planned,planned,executing,verified,verified', `browser cursor states: ${states.join(',')}`);
-    assert(events.every(item => item.blocking === false && item.followsTarget === true), 'cursor must be non-blocking and follow target');
+    assert(events.every(item => item.blocking === false && item.followsTarget === true), 'cursor event constant contract fields must be non-blocking/followsTarget');
     const saveEvents = events.filter(item => item.targetId === 'btn-save');
     assert(saveEvents.some(item => item.state === 'verified'), 'operated target not verified');
     const cancelEvents = events.filter(item => item.targetId === 'btn-cancel');
@@ -514,6 +514,7 @@ function collectLive02Cases(recorder, command, stats) {
       unoperatedTargetStates: [...new Set(cancelEvents.map(item => item.state))],
       blocking: false,
       followsTarget: true,
+      contractFields: 'constant_non_blocking_follows_target',
       movedBounds: moved.bounds,
     };
   });
@@ -533,7 +534,7 @@ function collectLive02Cases(recorder, command, stats) {
     const events = session.getSummary().cursorEvents.filter(item => item.surface === 'desktop');
     const states = [...new Set(events.map(item => item.state))];
     assert(['planned', 'executing', 'verified'].every(state => states.includes(state)), `desktop cursor states incomplete: ${states.join(',')}`);
-    assert(events.every(item => item.blocking === false && item.followsTarget === true), 'desktop cursor must be non-blocking');
+    assert(events.every(item => item.blocking === false && item.followsTarget === true), 'desktop cursor event constant contract fields must be non-blocking/followsTarget');
     assert(events.some(item => item.windowId === 'win-2'), 'window switch not recorded');
     stats.cursorStateCoverage.desktop = states;
     return {
@@ -541,6 +542,7 @@ function collectLive02Cases(recorder, command, stats) {
       windows: [...new Set(events.map(item => item.windowId))],
       blocking: false,
       followsTarget: true,
+      contractFields: 'constant_non_blocking_follows_target',
     };
   });
 }
@@ -762,6 +764,10 @@ function collectLive04Cases(recorder, command, stats) {
   recorder.add('live04.input_router_amendment_classification', command, () => {
     const viewport = classifyLiveControlIntent('把桌面视口改成移动视口');
     assert(viewport.kind === 'amend' && viewport.scope === 'viewport' && viewport.value === 'mobile', 'viewport intent mismatch');
+    const desktopViewport = classifyLiveControlIntent('把移动视口改成桌面视口');
+    assert(desktopViewport.kind === 'amend' && desktopViewport.scope === 'viewport' && desktopViewport.value === 'desktop', 'reverse viewport intent mismatch');
+    const switchedViewport = classifyLiveControlIntent('切换到桌面视口');
+    assert(switchedViewport.kind === 'amend' && switchedViewport.scope === 'viewport' && switchedViewport.value === 'desktop', 'switch viewport intent mismatch');
     const lane = classifyLiveControlIntent('改到泳道 lane-b');
     assert(lane.kind === 'amend' && lane.scope === 'lane' && lane.value === 'lane-b', 'lane intent mismatch');
     const ambiguousLane = classifyLiveControlIntent('改到另一个泳道');
@@ -770,18 +776,52 @@ function collectLive04Cases(recorder, command, stats) {
     assert(ambiguous.kind === 'clarify' && ambiguous.reason === 'ambiguous_target', 'ambiguous target intent mismatch');
     const goalAmend = classifyLiveControlIntent('不对，改到浏览器打开订单页');
     assert(goalAmend.kind === 'amend' && goalAmend.scope === 'goal' && goalAmend.value === '浏览器打开订单页', 'goal amendment mismatch');
-    return { viewport: viewport.value, lane: lane.value, clarifyReasons: [ambiguousLane.reason, ambiguous.reason], goalAmend: goalAmend.value };
+    return {
+      viewport: viewport.value,
+      reverseViewport: desktopViewport.value,
+      switchedViewport: switchedViewport.value,
+      lane: lane.value,
+      clarifyReasons: [ambiguousLane.reason, ambiguous.reason],
+      goalAmend: goalAmend.value,
+    };
+  });
+
+  recorder.add('live04.ordinary_goal_not_misclassified_as_viewport_amend', command, () => {
+    const samples = [
+      '帮我检查移动视口下的页面布局',
+      '打开移动视口文档',
+      '修复 desktop viewport 回归问题',
+    ];
+    for (const sample of samples) {
+      const classified = classifyLiveControlIntent(sample);
+      assert(classified.kind === 'goal', `ordinary goal misclassified: ${sample} -> ${classified.kind}`);
+    }
+    const session = newSession({ surface: 'desktop', viewport: 'desktop' });
+    const started = session.handleInput({ source: 'text', text: samples[0], atMs: 5000 });
+    assert(started.accepted === true, `ordinary goal failed to start task: ${started.reason || 'unknown'}`);
+    session.planStep({ id: 'step-layout', label: '检查布局', atMs: 5010 });
+    const supplemented = session.handleInput({ source: 'text', text: samples[1], atMs: 5020 });
+    assert(supplemented.accepted === true, `ordinary follow-up failed: ${supplemented.reason || 'unknown'}`);
+    const summary = session.getSummary();
+    const pendingStep = summary.steps.find(step => step.id === 'step-layout');
+    assert(summary.viewport === 'desktop', `viewport unexpectedly changed: ${summary.viewport}`);
+    assert(pendingStep && pendingStep.status === 'pending', 'ordinary goal superseded pending step');
+    return {
+      ordinaryGoalsClassifiedAsGoal: samples.length,
+      viewport: summary.viewport,
+      pendingStepRetained: pendingStep.status === 'pending',
+    };
   });
 }
 
 function collectLive05Cases(recorder, command, stats) {
   recorder.add('live05.partial_and_duplicate_segments_apply_once', command, () => {
     const assembler = createUtteranceAssembler({ silenceCommitMs: DEFAULT_SEGMENT_SILENCE_MS });
-    const partial = assembler.ingestSegment({ segmentId: 'p1', text: '打开', final: false, atMs: 0 });
+    const partial = assembler.ingestSegment({ segmentId: 's1', text: '打开', final: false, atMs: 0 });
     assert(partial.committed === false && partial.preview === '打开', 'partial segment committed prematurely');
     assert(assembler.getState().committed.length === 0, 'partial segment created a commit');
     const first = assembler.ingestSegment({ segmentId: 's1', text: '打开记事本', final: true, atMs: 1000 });
-    assert(first.accepted === true && first.committed === false, 'final segment committed before silence threshold');
+    assert(first.accepted === true && first.committed === false, 'partial/final same segmentId was rejected or committed before silence threshold');
     const dupId = assembler.ingestSegment({ segmentId: 's1', text: '打开记事本', final: true, atMs: 1010 });
     assert(dupId.accepted === false && dupId.duplicate === true && dupId.duplicateOf === 'segment_id', 'duplicate segment id not ignored');
     const dupContent = assembler.ingestSegment({ segmentId: 's2', text: '打开记事本', final: true, atMs: 1020 });
@@ -797,6 +837,7 @@ function collectLive05Cases(recorder, command, stats) {
     stats.duplicateEffectiveAppliedCounts.push(state.totalApplied);
     return {
       preview: partial.preview,
+      partialFinalSameSegmentId: true,
       committed: state.committed.length,
       appliedCount: state.committed[0].appliedCount,
       duplicateSegmentsIgnored: 2,
@@ -823,6 +864,10 @@ function collectLive05Cases(recorder, command, stats) {
     const stop = stopAssembler.ingestSegment({ segmentId: 'c2', text: '停止', final: true, atMs: 3050 });
     assert(stop.committed === true && stop.immediate === true && stop.intent.kind === 'cancel', 'stop segment not committed immediately');
     assert(stop.supersededSegments.join(',') === '打开记事本', 'stop did not supersede pending segment');
+    const duplicateStop = stopAssembler.ingestSegment({ segmentId: 'c3', text: '停止', final: true, atMs: 3060 });
+    assert(duplicateStop.accepted === false && duplicateStop.duplicate === true && duplicateStop.duplicateOf === 'content' && duplicateStop.committed === false, 'duplicate control segment was not deduped');
+    const stopState = stopAssembler.getState();
+    assert(stopState.totalApplied === 1 && stopState.committed.length === 1, 'duplicate control segment applied more than once');
     assert(stopAssembler.flush({ atMs: 3100 }).committed === false, 'stop left pending segments');
     return {
       amendedText: committed.text,
@@ -831,6 +876,7 @@ function collectLive05Cases(recorder, command, stats) {
       appliedCount: committed.appliedCount,
       stopImmediate: stop.immediate,
       stopSuperseded: stop.supersededSegments,
+      duplicateControlIgnored: duplicateStop.duplicateOf,
     };
   });
 

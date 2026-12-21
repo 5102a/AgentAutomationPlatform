@@ -630,6 +630,7 @@ export function createLiveControlSession(options = {}) {
       label: payload.label ?? null,
       bounds: normalizeBounds(payload.bounds),
       atMs: at,
+      // 常量契约字段：合成事件声明“非阻塞/跟随目标”契约，不代表真实叠加层渲染或交互行为测量。
       blocking: false,
       followsTarget: true,
       moved: Boolean(payload.moved),
@@ -908,13 +909,18 @@ export function createUtteranceAssembler({ silenceCommitMs = DEFAULT_SEGMENT_SIL
       return { accepted: false, duplicate: true, duplicateOf: 'segment_id', committed: false, preview: state.preview, atMs };
     }
     if (!final) {
-      if (id) state.seenSegmentIds.add(id);
+      // partial 仅更新预览，不占用已见 segmentId；同一 id 的 final 仍须被正常接收。
       state.preview = normalized;
       state.lastSegmentAtMs = atMs;
       return { accepted: true, final: false, committed: false, preview: state.preview, atMs };
     }
     const intent = classify(normalized);
     if (['pause', 'resume', 'cancel'].includes(intent.kind)) {
+      const controlFingerprint = `${intent.kind}:${normalized}`;
+      if (state.committedFingerprints.has(controlFingerprint)) {
+        if (id) state.seenSegmentIds.add(id);
+        return { accepted: false, duplicate: true, duplicateOf: 'content', committed: false, preview: state.preview, atMs };
+      }
       if (id) state.seenSegmentIds.add(id);
       const superseded = supersedePendingSegments(atMs, id || `control:${intent.kind}`);
       const commitId = `utt-${++state.commitSeq}`;
@@ -929,7 +935,7 @@ export function createUtteranceAssembler({ silenceCommitMs = DEFAULT_SEGMENT_SIL
         immediate: true,
       };
       state.committed.push(record);
-      state.committedFingerprints.add(`${intent.kind}:${normalized}`);
+      state.committedFingerprints.add(controlFingerprint);
       state.preview = '';
       state.lastSegmentAtMs = atMs;
       return {

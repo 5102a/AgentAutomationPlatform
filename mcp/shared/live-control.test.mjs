@@ -73,7 +73,8 @@ test('LIVE-01 语音发起、文字补充、语音指向同一任务且不重启
   assert.equal(noVoice.getSummary().taskId, 'task-no-voice');
 });
 
-test('LIVE-02 浏览器与桌面合成光标区分计划/执行中/已验证，跟随目标且不阻塞交互', () => {
+test('LIVE-02 浏览器与桌面合成光标区分计划/执行中/已验证，事件携带非阻塞/跟随目标常量契约字段', () => {
+  // blocking/followsTarget 是合成事件的常量契约字段，不代表真实叠加层渲染或交互行为验证。
   assert.deepEqual([...LIVE_CURSOR_STATES], ['planned', 'executing', 'verified']);
   const session = newSession({ surface: 'browser' });
   session.startTask({ source: 'voice', text: '指出保存按钮并操作', atMs: 100 });
@@ -305,16 +306,29 @@ test('LIVE-04 执行中改口废止冲突步骤并重核目标，越权泳道拒
   assert.equal(summary.counters.supersededStepsExecuted, 0);
   assert.equal(summary.completedSteps.includes('step-done'), true);
   assert.equal(summary.clarifications.length, 1);
+
+  const ordinary = newSession({ surface: 'desktop', viewport: 'desktop' });
+  const startedOrdinary = ordinary.handleInput({ source: 'text', text: '帮我检查移动视口下的页面布局', atMs: 5000 });
+  assert.equal(startedOrdinary.accepted, true);
+  assert.equal(startedOrdinary.intent.kind, 'goal');
+  ordinary.planStep({ id: 'step-layout', label: '检查布局', atMs: 5010 });
+  const supplementOrdinary = ordinary.handleInput({ source: 'text', text: '打开移动视口文档', atMs: 5020 });
+  assert.equal(supplementOrdinary.accepted, true);
+  assert.equal(supplementOrdinary.intent.kind, 'goal');
+  const ordinarySummary = ordinary.getSummary();
+  assert.equal(ordinarySummary.viewport, 'desktop');
+  assert.equal(ordinarySummary.steps.find(step => step.id === 'step-layout').status, 'pending');
 });
 
 test('LIVE-05 语音分段、重复转写、停顿与中途改口只生效一次', () => {
   assert.equal(DEFAULT_SEGMENT_SILENCE_MS, 500);
   const assembler = createUtteranceAssembler({ silenceCommitMs: DEFAULT_SEGMENT_SILENCE_MS });
-  const partial = assembler.ingestSegment({ segmentId: 'p1', text: '打开', final: false, atMs: 0 });
+  const partial = assembler.ingestSegment({ segmentId: 's1', text: '打开', final: false, atMs: 0 });
   assert.equal(partial.committed, false);
   assert.equal(partial.preview, '打开');
   assert.equal(assembler.getState().committed.length, 0);
 
+  // 真实流式 STT 常见同一 utterance 的 partial 与 final 复用同一 segmentId，final 不得被当作重复丢弃。
   const first = assembler.ingestSegment({ segmentId: 's1', text: '打开记事本', final: true, atMs: 1000 });
   assert.equal(first.accepted, true);
   assert.equal(first.committed, false);
@@ -367,6 +381,13 @@ test('LIVE-05 语音分段、重复转写、停顿与中途改口只生效一次
   assert.equal(stop.immediate, true);
   assert.equal(stop.intent.kind, 'cancel');
   assert.deepEqual(stop.supersededSegments, ['打开记事本']);
+  const duplicateStop = stopAssembler.ingestSegment({ segmentId: 'c3', text: '停止', final: true, atMs: 3060 });
+  assert.equal(duplicateStop.accepted, false);
+  assert.equal(duplicateStop.duplicate, true);
+  assert.equal(duplicateStop.duplicateOf, 'content');
+  assert.equal(duplicateStop.committed, false);
+  assert.equal(stopAssembler.getState().committed.length, 1);
+  assert.equal(stopAssembler.getState().totalApplied, 1);
   assert.equal(stopAssembler.flush({ atMs: 3100 }).committed, false);
 
   const session = newSession();

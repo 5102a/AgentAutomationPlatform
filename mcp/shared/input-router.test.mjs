@@ -105,10 +105,26 @@ test('classifyLiveControlIntent distinguishes pause/resume/cancel/amend/clarify 
   assert.equal(viewport.kind, 'amend');
   assert.equal(viewport.scope, 'viewport');
   assert.equal(viewport.value, 'mobile');
+  const mobileToDesktop = classifyLiveControlIntent('把移动视口改成桌面视口');
+  assert.equal(mobileToDesktop.kind, 'amend');
+  assert.equal(mobileToDesktop.scope, 'viewport');
+  assert.equal(mobileToDesktop.value, 'desktop');
   const desktopViewport = classifyLiveControlIntent('切换到桌面视口');
   assert.equal(desktopViewport.kind, 'amend');
   assert.equal(desktopViewport.scope, 'viewport');
   assert.equal(desktopViewport.value, 'desktop');
+  const mobileViewport = classifyLiveControlIntent('改成手机视口');
+  assert.equal(mobileViewport.kind, 'amend');
+  assert.equal(mobileViewport.scope, 'viewport');
+  assert.equal(mobileViewport.value, 'mobile');
+  for (const ordinaryGoal of [
+    '帮我检查移动视口下的页面布局',
+    '打开移动视口文档',
+    '修复 desktop viewport 回归问题',
+  ]) {
+    const classified = classifyLiveControlIntent(ordinaryGoal);
+    assert.equal(classified.kind, 'goal', `ordinary goal misclassified: ${ordinaryGoal} -> ${classified.kind}`);
+  }
 
   const lane = classifyLiveControlIntent('改到泳道 lane-b');
   assert.equal(lane.kind, 'amend');
@@ -141,12 +157,14 @@ test('classifyLiveControlIntent distinguishes pause/resume/cancel/amend/clarify 
 test('normalizeTaskCommandInput flags text abort/pause controls and dedupes repeated voice chunks', async () => {
   const textStop = await normalizeTaskCommandInput({ goal: '停止操作', env: {} });
   assert.equal(textStop.inputSource, 'text');
-  assert.equal(textStop.abortedByVoice, true);
+  assert.equal(textStop.aborted, true);
+  assert.equal(textStop.abortSource, 'text');
   assert.equal(textStop.resolvedGoal, '');
   assert.equal(textStop.controlIntent.kind, 'cancel');
 
   const textPause = await normalizeTaskCommandInput({ goal: '暂停', env: {} });
-  assert.equal(textPause.abortedByVoice, true);
+  assert.equal(textPause.aborted, true);
+  assert.equal(textPause.abortSource, 'text');
   assert.equal(textPause.controlIntent.kind, 'pause');
 
   const duplicated = await normalizeTaskCommandInput({
@@ -165,13 +183,21 @@ test('normalizeTaskCommandInput flags text abort/pause controls and dedupes repe
   assert.equal(duplicated.inputSource, 'voice');
   assert.equal(duplicated.resolvedGoal, '打开记事本 并保存');
   assert.equal(duplicated.controlIntent.kind, 'goal');
+
+  const nonAdjacent = await normalizeTaskCommandInput({
+    goal: '__voice__',
+    voice: { chunks: ['打开记事本', '保存', '打开记事本'] },
+    env: {},
+  });
+  assert.equal(nonAdjacent.resolvedGoal, '打开记事本 保存');
 });
 
 test('normalizeTaskCommandInput defaults to text-first and converts voice transcript/chunks/HTTP/command STT back into text', async t => {
   // 1. Text-first passthrough (0ms)
   const textOnly = await normalizeTaskCommandInput({ goal: 'Read page title', env: {} });
   assert.equal(textOnly.inputSource, 'text');
-  assert.equal(textOnly.abortedByVoice, false);
+  assert.equal(textOnly.aborted, false);
+  assert.equal(textOnly.abortSource, null);
   assert.equal(textOnly.resolvedGoal, 'Read page title');
   assert.equal(textOnly.sttLatencyMs, 0);
 
@@ -182,7 +208,8 @@ test('normalizeTaskCommandInput defaults to text-first and converts voice transc
     env: {},
   });
   assert.equal(fromChunks.inputSource, 'voice');
-  assert.equal(fromChunks.abortedByVoice, false);
+  assert.equal(fromChunks.aborted, false);
+  assert.equal(fromChunks.abortSource, null);
   assert.equal(fromChunks.resolvedGoal, '打开 记事本并输入 Hello World');
 
   // 3. Voice barge-in abort
@@ -191,7 +218,8 @@ test('normalizeTaskCommandInput defaults to text-first and converts voice transc
     env: {},
   });
   assert.equal(voiceAbort.inputSource, 'voice');
-  assert.equal(voiceAbort.abortedByVoice, true);
+  assert.equal(voiceAbort.aborted, true);
+  assert.equal(voiceAbort.abortSource, 'voice');
 
   // 4. Local HTTP mock Whisper STT server
   let seenAuth = '';
@@ -299,6 +327,29 @@ test('scripts/aap-live.mjs --dry-run-route supports text-first and voice-to-text
   assert.equal(voicePlan.args.advanced.speedTier, 'accurate');
   assert.equal(voicePlan.args.advanced.model, 'D1.3 Ultra');
   assert.equal(voicePlan.args.advanced.thinking, 'medium');
+
+  const { stdout: textAbortOut } = await execFileAsync(process.execPath, [
+    LIVE_SCRIPT,
+    '--goal', '停止操作',
+    '--dry-run-route',
+  ], { env: cleanEnv, windowsHide: true });
+  const textAbortPlan = JSON.parse(textAbortOut);
+  assert.equal(textAbortPlan.inputSource, 'text');
+  assert.equal(textAbortPlan.aborted, true);
+  assert.equal(textAbortPlan.abortSource, 'text');
+  assert.equal(textAbortPlan.resolvedGoal, '');
+  assert.equal(textAbortPlan.controlIntent.kind, 'cancel');
+
+  const { stdout: voiceAbortOut } = await execFileAsync(process.execPath, [
+    LIVE_SCRIPT,
+    '--voice-transcript', '停止操作',
+    '--dry-run-route',
+  ], { env: cleanEnv, windowsHide: true });
+  const voiceAbortPlan = JSON.parse(voiceAbortOut);
+  assert.equal(voiceAbortPlan.inputSource, 'voice');
+  assert.equal(voiceAbortPlan.aborted, true);
+  assert.equal(voiceAbortPlan.abortSource, 'voice');
+  assert.equal(voiceAbortPlan.controlIntent.kind, 'cancel');
 });
 
 test('HUB_TOOLS stays under 5000B and hub forwards speedTier/model/voice options cleanly', async t => {
