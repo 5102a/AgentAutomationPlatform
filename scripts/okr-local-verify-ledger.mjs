@@ -26,10 +26,11 @@ export const VALIDATION_SCHEMA = 'aap.okr.local-verify-validation.v1';
 export const AGGREGATE_SCHEMA = 'aap.okr.local-verify-aggregate.v1';
 
 const REPO_ROOT = fileURLToPath(new URL('../', import.meta.url));
-const ISO_TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
+const ISO_TIMESTAMP = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(Z|[+-](\d{2}):(\d{2}))$/;
 const RUN_FILE = /^run-(\d+)\.json$/;
 const REQUIRED_STRING_FIELDS = ['command', 'commit', 'nodeVersion', 'platform'];
 const REQUIRED_TIME_FIELDS = ['startedAt', 'finishedAt'];
+const RUN_OUTCOMES = new Set(['passed', 'failed', 'signaled', 'spawn_error']);
 
 export class UsageError extends Error {
   constructor(message) {
@@ -80,24 +81,52 @@ export function classifyFailure(run) {
 }
 
 function isValidTimestamp(value) {
-  if (typeof value !== 'string' || !ISO_TIMESTAMP.test(value)) return false;
+  if (typeof value !== 'string') return false;
+  const match = ISO_TIMESTAMP.exec(value);
+  if (!match) return false;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = Number(match[6]);
+  if (month < 1 || month > 12) return false;
+  const leap = (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
+  const daysInMonth = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1];
+  if (day < 1 || day > daysInMonth) return false;
+  if (hour > 23 || minute > 59 || second > 59) return false;
+  if (match[8] !== 'Z') {
+    const offsetHour = Number(match[9]);
+    const offsetMinute = Number(match[10]);
+    if (offsetHour > 23 || offsetMinute > 59) return false;
+  }
   return Number.isFinite(Date.parse(value));
 }
 
 export function validateLedger({ runs, expectedRuns, plan = null, loadErrors = [] }) {
   const errors = [...loadErrors];
-  if (!Number.isInteger(expectedRuns) || expectedRuns < 1) {
+  const hasExpected = Number.isInteger(expectedRuns) && expectedRuns >= 1;
+  if (expectedRuns !== null && expectedRuns !== undefined && !hasExpected) {
     throw new UsageError('expectedRuns 必须是正整数');
   }
-  if (plan && plan.expectedRuns !== undefined && plan.expectedRuns !== expectedRuns) {
-    errors.push({
-      code: 'expected_mismatch',
-      message: `期望次数 ${expectedRuns} 与计划文件 ${plan.expectedRuns} 不一致`,
-    });
+  if (plan) {
+    if (plan.schema !== undefined && plan.schema !== PLAN_SCHEMA) {
+      errors.push({ code: 'invalid_schema', message: `plan schema 非法：${String(plan.schema)}` });
+    }
+    if (plan.expectedRuns === undefined) {
+      errors.push({ code: 'invalid_plan', message: 'plan 缺少 expectedRuns' });
+    } else if (!Number.isInteger(plan.expectedRuns) || plan.expectedRuns < 1) {
+      errors.push({ code: 'invalid_plan', message: `plan 中的 expectedRuns 必须是正整数：${String(plan.expectedRuns)}` });
+    } else if (hasExpected && plan.expectedRuns !== expectedRuns) {
+      errors.push({
+        code: 'expected_mismatch',
+        message: `期望次数 ${expectedRuns} 与计划文件 ${plan.expectedRuns} 不一致`,
+      });
+    }
   }
   if (!Array.isArray(runs)) {
     errors.push({ code: 'invalid_input', message: '记录必须是数组' });
-    return { ok: false, errors, expectedRuns, runCount: 0 };
+    return { ok: false, errors, expectedRuns: hasExpected ? expectedRuns : null, runCount: 0 };
   }
 
   const seen = new Map();
@@ -107,6 +136,11 @@ export function validateLedger({ runs, expectedRuns, plan = null, loadErrors = [
       continue;
     }
     const index = run.index;
+    if (run.schema === undefined || run.schema === null) {
+      errors.push({ code: 'missing_field', index, field: 'schema', message: '缺少字段 schema' });
+    } else if (run.schema !== RUN_SCHEMA) {
+      errors.push({ code: 'invalid_schema', index, message: `run schema 非法：${String(run.schema)}` });
+    }
     if (!Number.isInteger(index) || index < 1) {
       errors.push({ code: 'invalid_index', message: `第 ${position + 1} 条记录 index 非法：${String(index)}` });
     } else {
@@ -114,7 +148,7 @@ export function validateLedger({ runs, expectedRuns, plan = null, loadErrors = [
       if (seen.get(index) === 2) {
         errors.push({ code: 'duplicate_index', index, message: `重复的 run index=${index}` });
       }
-      if (index > expectedRuns) {
+      if (hasExpected && index > expectedRuns) {
         errors.push({ code: 'unexpected_index', index, message: `run index=${index} 超出期望次数 ${expectedRuns}` });
       }
     }
@@ -138,21 +172,47 @@ export function validateLedger({ runs, expectedRuns, plan = null, loadErrors = [
     } else if (run.exitCode !== 0) {
       errors.push({ code: 'nonzero_exit', index, message: `第 ${index} 次退出码非 0：${run.exitCode}` });
     }
+    if (run.signal !== undefined && run.signal !== null && typeof run.signal !== 'string') {
+      errors.push({ code: 'invalid_field_type', index, field: 'signal', message: 'signal 必须是字符串或 null' });
+    }
+    if (run.error !== undefined && run.error !== null && typeof run.error !== 'string') {
+      errors.push({ code: 'invalid_field_type', index, field: 'error', message: 'error 必须是字符串或 null' });
+    }
+    if (run.failureClass !== undefined && run.failureClass !== null && typeof run.failureClass !== 'string') {
+      errors.push({ code: 'invalid_field_type', index, field: 'failureClass', message: 'failureClass 必须是字符串或 null' });
+    }
+    if (run.outcome !== undefined && (typeof run.outcome !== 'string' || !RUN_OUTCOMES.has(run.outcome))) {
+      errors.push({ code: 'invalid_field_type', index, field: 'outcome', message: `outcome 非法：${String(run.outcome)}` });
+    }
+    if (run.dirty !== undefined && run.dirty !== null && typeof run.dirty !== 'boolean') {
+      errors.push({ code: 'invalid_field_type', index, field: 'dirty', message: 'dirty 必须是布尔值或 null' });
+    }
+    if (run.branch !== undefined && (typeof run.branch !== 'string' || run.branch.trim() === '')) {
+      errors.push({ code: 'invalid_field_type', index, field: 'branch', message: 'branch 必须是非空字符串' });
+    }
+    if (run.arch !== undefined && (typeof run.arch !== 'string' || run.arch.trim() === '')) {
+      errors.push({ code: 'invalid_field_type', index, field: 'arch', message: 'arch 必须是非空字符串' });
+    }
+    if (run.recordedAt !== undefined && !isValidTimestamp(run.recordedAt)) {
+      errors.push({ code: 'malformed_timestamp', index, field: 'recordedAt', message: `时间戳畸形 recordedAt=${String(run.recordedAt)}` });
+    }
     if (isValidTimestamp(run.startedAt) && isValidTimestamp(run.finishedAt)
       && Date.parse(run.finishedAt) < Date.parse(run.startedAt)) {
       errors.push({ code: 'invalid_time_order', index, message: `finishedAt 早于 startedAt（index=${index}）` });
     }
   }
 
-  // 在没有重复 index 时报缺失；重复时仍逐个列出缺失 index。
-  for (let index = 1; index <= expectedRuns; index += 1) {
-    if (!seen.has(index)) {
-      errors.push({ code: 'missing_runs', index, message: `缺少第 ${index} 次记录（期望 ${expectedRuns} 次）` });
+  // 只能在期望次数可确定时判定缺次；期望次数不可得时由 loadErrors/plan 错误 fail-closed。
+  if (hasExpected) {
+    for (let index = 1; index <= expectedRuns; index += 1) {
+      if (!seen.has(index)) {
+        errors.push({ code: 'missing_runs', index, message: `缺少第 ${index} 次记录（期望 ${expectedRuns} 次）` });
+      }
     }
   }
 
   errors.sort((a, b) => (a.index ?? 0) - (b.index ?? 0) || String(a.code).localeCompare(String(b.code)));
-  return { ok: errors.length === 0, errors, expectedRuns, runCount: runs.length };
+  return { ok: errors.length === 0, errors, expectedRuns: hasExpected ? expectedRuns : null, runCount: runs.length };
 }
 
 export function aggregateLedger({ runs, expectedRuns, plan = null, loadErrors = [] }) {
@@ -185,7 +245,8 @@ export function aggregateLedger({ runs, expectedRuns, plan = null, loadErrors = 
   const sampleCount = sorted.length;
   const passedCount = sorted.filter(run => run.exitCode === 0).length;
   const failedCount = nonzeroExitCount;
-  const allPassed = validation.ok && sampleCount === expectedRuns && failedCount === 0;
+  const expected = Number.isInteger(expectedRuns) && expectedRuns >= 1 ? expectedRuns : null;
+  const allPassed = validation.ok && expected !== null && sampleCount === expected && failedCount === 0;
 
   return {
     schema: AGGREGATE_SCHEMA,
@@ -202,9 +263,9 @@ export function aggregateLedger({ runs, expectedRuns, plan = null, loadErrors = 
         nodeVersion: plan.nodeVersion ?? null,
         platform: plan.platform ?? null,
       }
-      : { expectedRuns, command: null, commit: null, branch: null, nodeVersion: null, platform: null },
+      : { expectedRuns: expected, command: null, commit: null, branch: null, nodeVersion: null, platform: null },
     summary: {
-      expectedRuns,
+      expectedRuns: expected,
       sampleCount,
       passedCount,
       failedCount,
@@ -309,26 +370,32 @@ async function writeJsonAtomic(path, value) {
   }
 }
 
-function gitCommit() {
+function gitState() {
   const head = spawnSync('git', ['rev-parse', 'HEAD'], {
     cwd: REPO_ROOT, encoding: 'utf8', windowsHide: true,
   });
-  const commit = head.status === 0 ? head.stdout.trim() : '';
-  return commit || 'unknown';
-}
-
-function gitState() {
-  const branch = spawnSync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], {
+  const status = spawnSync('git', ['status', '--porcelain=v1', '--branch'], {
     cwd: REPO_ROOT, encoding: 'utf8', windowsHide: true,
   });
-  const status = spawnSync('git', ['status', '--porcelain'], {
-    cwd: REPO_ROOT, encoding: 'utf8', windowsHide: true,
-  });
-  return {
-    commit: gitCommit(),
-    branch: branch.status === 0 ? branch.stdout.trim() : 'unknown',
-    dirty: status.status === 0 ? status.stdout.trim() !== '' : null,
-  };
+  let branch = 'unknown';
+  let dirty = null;
+  if (status.status === 0) {
+    const lines = status.stdout.split(/\r?\n/);
+    const header = lines[0] ?? '';
+    if (header.startsWith('## ')) {
+      let rest = header.slice(3).trim();
+      if (rest.startsWith('No commits yet on ')) rest = rest.slice('No commits yet on '.length);
+      else if (rest.startsWith('Initial commit on ')) rest = rest.slice('Initial commit on '.length);
+      const dots = rest.indexOf('...');
+      if (dots >= 0) rest = rest.slice(0, dots);
+      const space = rest.indexOf(' [');
+      if (space >= 0) rest = rest.slice(0, space);
+      branch = rest || 'unknown';
+    }
+    dirty = lines.slice(1).some(line => line.trim() !== '');
+  }
+  const commit = head.status === 0 ? (head.stdout.trim() || 'unknown') : 'unknown';
+  return { commit, branch, dirty };
 }
 
 function runCommand(command) {
@@ -366,7 +433,14 @@ function runCommand(command) {
 async function loadPlan(ledgerDir) {
   try {
     const text = await readFile(join(ledgerDir, 'plan.json'), 'utf8');
-    return { plan: JSON.parse(text), error: null };
+    const parsed = JSON.parse(text);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { plan: null, error: { code: 'invalid_plan', message: 'plan.json 必须是 JSON 对象' } };
+    }
+    if (parsed.schema !== PLAN_SCHEMA) {
+      return { plan: null, error: { code: 'invalid_plan', message: `plan.json schema 非法：${String(parsed.schema)}` } };
+    }
+    return { plan: parsed, error: null };
   } catch (error) {
     if (error?.code === 'ENOENT') return { plan: null, error: null };
     return { plan: null, error: { code: 'invalid_plan', message: `plan.json 无法解析：${error.message}` } };
@@ -433,8 +507,18 @@ async function loadInput(inputPath) {
       return { runs: parsed, plan: null, loadErrors: [], kind: 'json-array' };
     }
     if (parsed && typeof parsed === 'object' && Array.isArray(parsed.runs)) {
+      if (parsed.plan !== undefined && (!parsed.plan || typeof parsed.plan !== 'object' || Array.isArray(parsed.plan))) {
+        return {
+          runs: parsed.runs,
+          plan: null,
+          loadErrors: [{ code: 'invalid_input', message: '输入 JSON 的 plan 必须是对象' }],
+          kind: 'json-invalid-plan',
+        };
+      }
       const expectedRuns = parsed.expectedRuns ?? parsed.plan?.expectedRuns ?? parsed.meta?.expectedRuns;
-      const plan = parsed.plan ?? (expectedRuns !== undefined ? { expectedRuns } : null);
+      const plan = parsed.plan
+        ? { ...(expectedRuns !== undefined ? { expectedRuns } : {}), ...parsed.plan }
+        : (expectedRuns !== undefined ? { expectedRuns } : null);
       return { runs: parsed.runs, plan, loadErrors: [], kind: 'json-object' };
     }
     return {
@@ -453,19 +537,17 @@ async function loadInput(inputPath) {
   }
 }
 
-function resolveExpected({ plan, explicitExpected }) {
+function resolveExpected({ plan, explicitExpected, loadErrors = [] }) {
   const parsedExplicit = explicitExpected === undefined ? null : parsePositiveInt(explicitExpected, '--expected');
-  const planExpected = plan?.expectedRuns;
-  if (parsedExplicit === null && planExpected === undefined) {
-    throw new UsageError('缺少期望次数：请提供 --expected 或在 plan.json/输入 JSON 中写入 expectedRuns');
+  if (parsedExplicit !== null) return { expectedRuns: parsedExplicit, plan };
+  if (plan) {
+    const planExpected = plan.expectedRuns;
+    return { expectedRuns: Number.isInteger(planExpected) && planExpected >= 1 ? planExpected : null, plan };
   }
-  if (planExpected !== undefined && (!Number.isInteger(planExpected) || planExpected < 1)) {
-    throw new UsageError('plan.json 中的 expectedRuns 必须是正整数');
+  if (loadErrors.some(error => error.code === 'missing_plan' || error.code === 'invalid_plan')) {
+    return { expectedRuns: null, plan: null };
   }
-  if (parsedExplicit !== null && planExpected !== undefined && parsedExplicit !== planExpected) {
-    return { expectedRuns: parsedExplicit, plan };
-  }
-  return { expectedRuns: parsedExplicit ?? planExpected, plan };
+  throw new UsageError('缺少期望次数：请提供 --expected 或在 plan.json/输入 JSON 中写入 expectedRuns');
 }
 
 async function recordCommand(options) {
@@ -554,7 +636,7 @@ async function recordCommand(options) {
   for (let index = startIndex; index <= plan.expectedRuns; index += 1) {
     console.error(`[local-verify-ledger] run ${index}/${plan.expectedRuns}: ${command}`);
     const result = await runCommand(command);
-    const commit = gitCommit();
+    const git = gitState();
     const failureClass = classifyFailure(result);
     const record = {
       schema: RUN_SCHEMA,
@@ -568,9 +650,9 @@ async function recordCommand(options) {
       outcome: failureClass === 'passed' ? 'passed' : (result.signal ? 'signaled' : (result.error ? 'spawn_error' : 'failed')),
       failureClass: failureClass === 'passed' ? null : failureClass,
       error: result.error,
-      commit,
-      dirty: plan.dirty,
-      branch: plan.branch,
+      commit: git.commit,
+      dirty: git.dirty,
+      branch: git.branch,
       nodeVersion: process.version,
       platform: process.platform,
       arch: process.arch,
@@ -633,7 +715,9 @@ async function validateCommand(options) {
     console.log(JSON.stringify({ schema: VALIDATION_SCHEMA, ...validation }, null, 2));
     return 1;
   }
-  const { expectedRuns, plan } = resolveExpected({ plan: loaded.plan, explicitExpected: options.expected });
+  const { expectedRuns, plan } = resolveExpected({
+    plan: loaded.plan, explicitExpected: options.expected, loadErrors: loaded.loadErrors,
+  });
   const validation = validateLedger({
     runs: loaded.runs, expectedRuns, plan, loadErrors: loaded.loadErrors,
   });
@@ -651,7 +735,9 @@ async function aggregateCommand(options) {
     console.log(JSON.stringify(aggregated, null, 2));
     return 1;
   }
-  const { expectedRuns, plan } = resolveExpected({ plan: loaded.plan, explicitExpected: options.expected });
+  const { expectedRuns, plan } = resolveExpected({
+    plan: loaded.plan, explicitExpected: options.expected, loadErrors: loaded.loadErrors,
+  });
   const aggregated = aggregateLedger({
     runs: loaded.runs, expectedRuns, plan, loadErrors: loaded.loadErrors,
   });

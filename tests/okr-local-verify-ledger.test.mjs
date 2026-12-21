@@ -177,6 +177,70 @@ test('aggregation computes nearest-rank P50/P95, failure classes and instability
   assert.equal(clean.summary.mixedOutcomes, false);
 });
 
+test('validation rejects nonexistent calendar dates, invalid clock fields and bad offsets', () => {
+  const nonexistent = [
+    '2026-02-30T10:00:00.000Z',
+    '2026-02-29T10:00:00.000Z',
+    '2100-02-29T10:00:00.000Z',
+    '2026-04-31T10:00:00.000Z',
+    '2026-12-21T24:00:00.000Z',
+    '2026-12-21T10:60:00.000Z',
+    '2026-12-21T10:00:60.000Z',
+    '2026-12-21T10:00:00+14:60',
+  ];
+  for (const startedAt of nonexistent) {
+    const startedMs = Date.parse('2026-12-21T10:00:00.000Z');
+    const result = validateLedger({
+      runs: [makeRun(1, {
+        startedAt,
+        finishedAt: new Date(startedMs + 1000).toISOString(),
+      })],
+      expectedRuns: 1,
+    });
+    assert.equal(result.ok, false, startedAt);
+    assert.ok(result.errors.some(error => error.code === 'malformed_timestamp'), startedAt);
+  }
+  const leapDays = ['2024-02-29T10:00:00.000Z', '2000-02-29T10:00:00.000Z', '2026-12-21T10:00:00+08:00'];
+  for (const startedAt of leapDays) {
+    const result = validateLedger({
+      runs: [makeRun(1, { startedAt, finishedAt: '2026-12-21T11:00:00.000Z' })],
+      expectedRuns: 1,
+    });
+    assert.equal(result.ok, true, startedAt);
+  }
+});
+
+test('validation rejects imported records with missing or invalid schema and wrong field types', () => {
+  const wrongSchema = validateLedger({ runs: [makeRun(1, { schema: 'aap.okr.local-verify-run.v0' })], expectedRuns: 1 });
+  assert.equal(wrongSchema.ok, false);
+  assert.ok(wrongSchema.errors.some(error => error.code === 'invalid_schema'));
+
+  const missingSchema = makeRun(1);
+  delete missingSchema.schema;
+  const noSchema = validateLedger({ runs: [missingSchema], expectedRuns: 1 });
+  assert.equal(noSchema.ok, false);
+  assert.ok(noSchema.errors.some(error => error.code === 'missing_field' && error.field === 'schema'));
+
+  const badTypes = validateLedger({
+    runs: [makeRun(1, { dirty: 'yes', branch: 42, signal: 9, outcome: 'weird' })],
+    expectedRuns: 1,
+  });
+  assert.equal(badTypes.ok, false);
+  const typeFields = badTypes.errors
+    .filter(error => error.code === 'invalid_field_type')
+    .map(error => error.field)
+    .sort();
+  assert.deepEqual(typeFields, ['branch', 'dirty', 'outcome', 'signal']);
+
+  const badPlanSchema = validateLedger({
+    runs: [makeRun(1)],
+    expectedRuns: 1,
+    plan: { schema: 'wrong-plan-schema', expectedRuns: 1 },
+  });
+  assert.equal(badPlanSchema.ok, false);
+  assert.ok(badPlanSchema.errors.some(error => error.code === 'invalid_schema'));
+});
+
 test('CLI record writes every run field and validate/aggregate return rc=0 for clean records', async () => {
   await withTempDir(async dir => {
     const ledgerDir = join(dir, 'ledger');
@@ -325,6 +389,94 @@ test('CLI fails closed on nonzero exits, missing runs, duplicates, malformed tim
     const invalidJson = runCli(['validate', '--in', invalidJsonDir]);
     assert.equal(invalidJson.status, 1);
     assert.ok(JSON.parse(invalidJson.stdout).errors.some(error => error.code === 'invalid_json'));
+  });
+});
+
+test('CLI reports missing or broken plan.json as validation failure rc=1 instead of usage error', async () => {
+  await withTempDir(async dir => {
+    const noPlanDir = join(dir, 'no-plan');
+    await mkdir(noPlanDir, { recursive: true });
+    await writeFile(join(noPlanDir, 'run-001.json'), JSON.stringify(makeRun(1)), 'utf8');
+    const missing = runCli(['validate', '--in', noPlanDir]);
+    assert.equal(missing.status, 1, missing.stderr);
+    assert.ok(JSON.parse(missing.stdout).errors.some(error => error.code === 'missing_plan'));
+    const missingAggregate = runCli(['aggregate', '--in', noPlanDir, '--out', join(dir, 'no-plan-agg.json')]);
+    assert.equal(missingAggregate.status, 1);
+    const missingAggregateJson = JSON.parse(await readFile(join(dir, 'no-plan-agg.json'), 'utf8'));
+    assert.ok(missingAggregateJson.validation.errors.some(error => error.code === 'missing_plan'));
+
+    const badJsonDir = join(dir, 'bad-json-plan');
+    await mkdir(badJsonDir, { recursive: true });
+    await writeFile(join(badJsonDir, 'plan.json'), '{broken', 'utf8');
+    await writeFile(join(badJsonDir, 'run-001.json'), JSON.stringify(makeRun(1)), 'utf8');
+    const badJson = runCli(['validate', '--in', badJsonDir]);
+    assert.equal(badJson.status, 1);
+    assert.ok(JSON.parse(badJson.stdout).errors.some(error => error.code === 'invalid_plan'));
+
+    const wrongSchemaDir = join(dir, 'wrong-schema-plan');
+    await mkdir(wrongSchemaDir, { recursive: true });
+    await writeFile(join(wrongSchemaDir, 'plan.json'), JSON.stringify({
+      schema: 'wrong-plan-schema', expectedRuns: 1, command: 'pnpm run verify',
+    }), 'utf8');
+    await writeFile(join(wrongSchemaDir, 'run-001.json'), JSON.stringify(makeRun(1)), 'utf8');
+    const wrongSchema = runCli(['validate', '--in', wrongSchemaDir]);
+    assert.equal(wrongSchema.status, 1);
+    assert.ok(JSON.parse(wrongSchema.stdout).errors.some(error => error.code === 'invalid_plan'));
+
+    const noExpectedDir = join(dir, 'no-expected-plan');
+    await mkdir(noExpectedDir, { recursive: true });
+    await writeFile(join(noExpectedDir, 'plan.json'), JSON.stringify({ schema: 'aap.okr.local-verify-plan.v1', command: 'pnpm run verify' }), 'utf8');
+    await writeFile(join(noExpectedDir, 'run-001.json'), JSON.stringify(makeRun(1)), 'utf8');
+    const noExpected = runCli(['validate', '--in', noExpectedDir]);
+    assert.equal(noExpected.status, 1);
+    assert.ok(JSON.parse(noExpected.stdout).errors.some(error => error.code === 'invalid_plan'));
+    const noExpectedWithFlag = runCli(['validate', '--in', noExpectedDir, '--expected', '1']);
+    assert.equal(noExpectedWithFlag.status, 1);
+    assert.ok(JSON.parse(noExpectedWithFlag.stdout).errors.some(error => error.code === 'invalid_plan'));
+
+    const jsonSchemaPath = join(dir, 'bad-schema.json');
+    await writeFile(jsonSchemaPath, JSON.stringify({ expectedRuns: 1, runs: [makeRun(1, { schema: 'wrong' })] }), 'utf8');
+    const jsonSchema = runCli(['validate', '--in', jsonSchemaPath]);
+    assert.equal(jsonSchema.status, 1);
+    assert.ok(JSON.parse(jsonSchema.stdout).errors.some(error => error.code === 'invalid_schema'));
+    const jsonSchemaAggregate = runCli(['aggregate', '--in', jsonSchemaPath, '--out', join(dir, 'bad-schema-agg.json')]);
+    assert.equal(jsonSchemaAggregate.status, 1);
+    const jsonBadTypePath = join(dir, 'bad-type.json');
+    await writeFile(jsonBadTypePath, JSON.stringify({ expectedRuns: 1, runs: [makeRun(1, { dirty: 'yes' })] }), 'utf8');
+    const jsonBadType = runCli(['validate', '--in', jsonBadTypePath]);
+    assert.equal(jsonBadType.status, 1);
+    assert.ok(JSON.parse(jsonBadType.stdout).errors.some(error => error.code === 'invalid_field_type'));
+  });
+});
+
+test('CLI record captures per-run git commit, branch and dirty state instead of reusing the plan snapshot', async () => {
+  await withTempDir(async dir => {
+    const ledgerDir = join(dir, 'ledger');
+    const first = runCli(['record', '--out', ledgerDir, '--runs', '1', '--command', PASS_COMMAND]);
+    assert.equal(first.status, 0, first.stderr);
+
+    const planPath = join(ledgerDir, 'plan.json');
+    const plan = JSON.parse(await readFile(planPath, 'utf8'));
+    await writeFile(planPath, JSON.stringify({
+      ...plan,
+      dirty: !plan.dirty,
+      branch: 'fake-branch-from-plan-snapshot',
+      commit: '0'.repeat(40),
+    }), 'utf8');
+
+    const resumed = runCli(['record', '--out', ledgerDir, '--runs', '2', '--resume', '--command', PASS_COMMAND]);
+    assert.equal(resumed.status, 0, resumed.stderr);
+
+    const gitBranch = spawnSync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { cwd: repoRoot, encoding: 'utf8', windowsHide: true }).stdout.trim();
+    const gitStatus = spawnSync('git', ['status', '--porcelain'], { cwd: repoRoot, encoding: 'utf8', windowsHide: true }).stdout.trim();
+    const gitHead = spawnSync('git', ['rev-parse', 'HEAD'], { cwd: repoRoot, encoding: 'utf8', windowsHide: true }).stdout.trim();
+    const runTwo = JSON.parse(await readFile(join(ledgerDir, 'run-002.json'), 'utf8'));
+    assert.equal(runTwo.branch, gitBranch);
+    assert.notEqual(runTwo.branch, 'fake-branch-from-plan-snapshot');
+    assert.equal(runTwo.dirty, gitStatus !== '');
+    assert.equal(runTwo.commit, gitHead);
+    assert.notEqual(runTwo.commit, '0'.repeat(40));
+    assert.equal(typeof runTwo.dirty, 'boolean');
   });
 });
 
