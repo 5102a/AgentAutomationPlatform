@@ -30,6 +30,7 @@ AAP 是任意 Personal Agent（Claude Code、Codex、T3 Code、Pi、OMP、Antigr
 | [mcp/shared/](../mcp/shared/) | `aap-paths`、`state-kernel`、`header-profiles`、`recipe-compiler`、`cross-process-lease`、`atomic-fs`、`artifact-gc`、`messages-client`、`gateway-auth`、`trace-engine`、`trace-index`、`video-encoder` | 纯 `node:*`（`check-harness` 强制） |
 | [mcp/browser_task/](../mcp/browser_task/) | Browser Use MCP、MV3 Chrome 扩展、Native Host 与含 9 项手机验收的 74 题[常规 Benchmark](browser-use-spec.md#常规-browser-use-benchmark) | 独立子目录按需安装 |
 | [mcp/computer_use/](../mcp/computer_use/) | Computer Use MCP、Win C# Helper / macOS Helper 与 65 题 Benchmark | 独立子目录按需安装 |
+| [sdk/](../sdk/index.mjs) | 公共 SDK（能力发现、目标身份绑定、无害动作执行、账本/轨迹读回与停止；内置合成 fixture 驱动） | 纯 `node:*` + 仓内共享底座 |
 | [src/cli/](../src/cli/) | 极简本机 CLI、热更新引擎、体检自愈、配方与 Trace 分析 | 纯 `node:*` 且总行数 `<= 3,800` |
 | [scripts/aap-bundle.mjs](../scripts/aap-bundle.mjs) | 统一跨平台 Release 资产打包与 SHA-256 校验 | 纯 `node:*` |
 | [scripts/windows.pyw](../scripts/windows.pyw) | Windows 无黑框隐藏执行链（`exec-argv`/`media-argv`/`tree-argv`） | Python 标准库 |

@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { createAapHub, HUB_TOOLS } from '../hub.mjs';
 import { normalizeSpeedTier, resolveSharedGatewayConfig, resolveTaskModelProfile } from './gateway-auth.mjs';
-import { classifyLiveUtterance, normalizeTaskCommandInput, resolveVoiceSttConfig, transcribeVoiceInput } from './input-router.mjs';
+import { classifyLiveControlIntent, classifyLiveUtterance, normalizeTaskCommandInput, resolveVoiceSttConfig, transcribeVoiceInput } from './input-router.mjs';
 import { openStateKernel } from './state-kernel.mjs';
 
 const execFileAsync = promisify(execFile);
@@ -87,11 +87,117 @@ test('classifyLiveUtterance classifies Chinese/English abort, slash controls, UR
   assert.equal(desktopGoal.routeDomain, 'desktop');
 });
 
+test('classifyLiveControlIntent distinguishes pause/resume/cancel/amend/clarify and falls back to goal routing', () => {
+  assert.equal(classifyLiveControlIntent('暂停').kind, 'pause');
+  assert.equal(classifyLiveControlIntent('暂停操作！').kind, 'pause');
+  assert.equal(classifyLiveControlIntent('pause').kind, 'pause');
+  assert.equal(classifyLiveControlIntent('继续').kind, 'resume');
+  assert.equal(classifyLiveControlIntent('继续执行').kind, 'resume');
+  assert.equal(classifyLiveControlIntent('resume').kind, 'resume');
+  assert.equal(classifyLiveControlIntent('停止操作！').kind, 'cancel');
+  assert.equal(classifyLiveControlIntent('取消').kind, 'cancel');
+  assert.equal(classifyLiveControlIntent('stop').kind, 'cancel');
+  assert.equal(classifyLiveControlIntent('/stop').kind, 'cancel');
+  assert.equal(classifyLiveControlIntent('/pause').kind, 'pause');
+  assert.equal(classifyLiveControlIntent('/resume').kind, 'resume');
+
+  const viewport = classifyLiveControlIntent('把桌面视口改成移动视口');
+  assert.equal(viewport.kind, 'amend');
+  assert.equal(viewport.scope, 'viewport');
+  assert.equal(viewport.value, 'mobile');
+  const mobileToDesktop = classifyLiveControlIntent('把移动视口改成桌面视口');
+  assert.equal(mobileToDesktop.kind, 'amend');
+  assert.equal(mobileToDesktop.scope, 'viewport');
+  assert.equal(mobileToDesktop.value, 'desktop');
+  const desktopViewport = classifyLiveControlIntent('切换到桌面视口');
+  assert.equal(desktopViewport.kind, 'amend');
+  assert.equal(desktopViewport.scope, 'viewport');
+  assert.equal(desktopViewport.value, 'desktop');
+  const mobileViewport = classifyLiveControlIntent('改成手机视口');
+  assert.equal(mobileViewport.kind, 'amend');
+  assert.equal(mobileViewport.scope, 'viewport');
+  assert.equal(mobileViewport.value, 'mobile');
+  for (const ordinaryGoal of [
+    '帮我检查移动视口下的页面布局',
+    '打开移动视口文档',
+    '修复 desktop viewport 回归问题',
+  ]) {
+    const classified = classifyLiveControlIntent(ordinaryGoal);
+    assert.equal(classified.kind, 'goal', `ordinary goal misclassified: ${ordinaryGoal} -> ${classified.kind}`);
+  }
+
+  const lane = classifyLiveControlIntent('改到泳道 lane-b');
+  assert.equal(lane.kind, 'amend');
+  assert.equal(lane.scope, 'lane');
+  assert.equal(lane.value, 'lane-b');
+  const ambiguousLane = classifyLiveControlIntent('改到另一个泳道');
+  assert.equal(ambiguousLane.kind, 'clarify');
+  assert.equal(ambiguousLane.reason, 'ambiguous_lane');
+
+  const clarify = classifyLiveControlIntent('不对，换成那个');
+  assert.equal(clarify.kind, 'clarify');
+  assert.equal(clarify.reason, 'ambiguous_target');
+  const clarifyButton = classifyLiveControlIntent('改一下那个按钮');
+  assert.equal(clarifyButton.kind, 'clarify');
+  assert.equal(clarifyButton.reason, 'ambiguous_target');
+
+  const amendGoal = classifyLiveControlIntent('不对，改到浏览器打开订单页');
+  assert.equal(amendGoal.kind, 'amend');
+  assert.equal(amendGoal.scope, 'goal');
+  assert.equal(amendGoal.value, '浏览器打开订单页');
+
+  const goal = classifyLiveControlIntent('打开 https://example.com 查看状态');
+  assert.equal(goal.kind, 'goal');
+  assert.equal(goal.routeDomain, 'browser');
+  const desktopGoal = classifyLiveControlIntent('在记事本窗口输入 hello 并保存');
+  assert.equal(desktopGoal.kind, 'goal');
+  assert.equal(desktopGoal.routeDomain, 'desktop');
+});
+
+test('normalizeTaskCommandInput flags text abort/pause controls and dedupes repeated voice chunks', async () => {
+  const textStop = await normalizeTaskCommandInput({ goal: '停止操作', env: {} });
+  assert.equal(textStop.inputSource, 'text');
+  assert.equal(textStop.aborted, true);
+  assert.equal(textStop.abortSource, 'text');
+  assert.equal(textStop.resolvedGoal, '');
+  assert.equal(textStop.controlIntent.kind, 'cancel');
+
+  const textPause = await normalizeTaskCommandInput({ goal: '暂停', env: {} });
+  assert.equal(textPause.aborted, true);
+  assert.equal(textPause.abortSource, 'text');
+  assert.equal(textPause.controlIntent.kind, 'pause');
+
+  const duplicated = await normalizeTaskCommandInput({
+    goal: '__voice__',
+    voice: {
+      chunks: [
+        '打开记事本',
+        '打开记事本',
+        { id: 'c1', text: '并保存' },
+        { id: 'c1', text: '并保存' },
+        { text: '并保存' },
+      ],
+    },
+    env: {},
+  });
+  assert.equal(duplicated.inputSource, 'voice');
+  assert.equal(duplicated.resolvedGoal, '打开记事本 并保存');
+  assert.equal(duplicated.controlIntent.kind, 'goal');
+
+  const nonAdjacent = await normalizeTaskCommandInput({
+    goal: '__voice__',
+    voice: { chunks: ['打开记事本', '保存', '打开记事本'] },
+    env: {},
+  });
+  assert.equal(nonAdjacent.resolvedGoal, '打开记事本 保存');
+});
+
 test('normalizeTaskCommandInput defaults to text-first and converts voice transcript/chunks/HTTP/command STT back into text', async t => {
   // 1. Text-first passthrough (0ms)
   const textOnly = await normalizeTaskCommandInput({ goal: 'Read page title', env: {} });
   assert.equal(textOnly.inputSource, 'text');
-  assert.equal(textOnly.abortedByVoice, false);
+  assert.equal(textOnly.aborted, false);
+  assert.equal(textOnly.abortSource, null);
   assert.equal(textOnly.resolvedGoal, 'Read page title');
   assert.equal(textOnly.sttLatencyMs, 0);
 
@@ -102,7 +208,8 @@ test('normalizeTaskCommandInput defaults to text-first and converts voice transc
     env: {},
   });
   assert.equal(fromChunks.inputSource, 'voice');
-  assert.equal(fromChunks.abortedByVoice, false);
+  assert.equal(fromChunks.aborted, false);
+  assert.equal(fromChunks.abortSource, null);
   assert.equal(fromChunks.resolvedGoal, '打开 记事本并输入 Hello World');
 
   // 3. Voice barge-in abort
@@ -111,7 +218,8 @@ test('normalizeTaskCommandInput defaults to text-first and converts voice transc
     env: {},
   });
   assert.equal(voiceAbort.inputSource, 'voice');
-  assert.equal(voiceAbort.abortedByVoice, true);
+  assert.equal(voiceAbort.aborted, true);
+  assert.equal(voiceAbort.abortSource, 'voice');
 
   // 4. Local HTTP mock Whisper STT server
   let seenAuth = '';
@@ -219,6 +327,29 @@ test('scripts/aap-live.mjs --dry-run-route supports text-first and voice-to-text
   assert.equal(voicePlan.args.advanced.speedTier, 'accurate');
   assert.equal(voicePlan.args.advanced.model, 'D1.3 Ultra');
   assert.equal(voicePlan.args.advanced.thinking, 'medium');
+
+  const { stdout: textAbortOut } = await execFileAsync(process.execPath, [
+    LIVE_SCRIPT,
+    '--goal', '停止操作',
+    '--dry-run-route',
+  ], { env: cleanEnv, windowsHide: true });
+  const textAbortPlan = JSON.parse(textAbortOut);
+  assert.equal(textAbortPlan.inputSource, 'text');
+  assert.equal(textAbortPlan.aborted, true);
+  assert.equal(textAbortPlan.abortSource, 'text');
+  assert.equal(textAbortPlan.resolvedGoal, '');
+  assert.equal(textAbortPlan.controlIntent.kind, 'cancel');
+
+  const { stdout: voiceAbortOut } = await execFileAsync(process.execPath, [
+    LIVE_SCRIPT,
+    '--voice-transcript', '停止操作',
+    '--dry-run-route',
+  ], { env: cleanEnv, windowsHide: true });
+  const voiceAbortPlan = JSON.parse(voiceAbortOut);
+  assert.equal(voiceAbortPlan.inputSource, 'voice');
+  assert.equal(voiceAbortPlan.aborted, true);
+  assert.equal(voiceAbortPlan.abortSource, 'voice');
+  assert.equal(voiceAbortPlan.controlIntent.kind, 'cancel');
 });
 
 test('HUB_TOOLS stays under 5000B and hub forwards speedTier/model/voice options cleanly', async t => {

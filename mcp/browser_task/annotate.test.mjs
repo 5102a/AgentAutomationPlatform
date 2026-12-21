@@ -32,7 +32,7 @@ test('all four annotation labels keep numbered dots and measured bounds on a nar
   const items = ['bug', 'warning', 'ok', 'info'].map((severity, i) => ({
     severity, label: '窄屏文字可读性检查', box: { x: 270, y: 60 + 140 * i, width: 40, height: 30 },
   }));
-  const placed = render({ containerId: ANNOTATE_CONTAINER_ID, items, styles: SEVERITY_STYLES });
+  const { placed } = render({ containerId: ANNOTATE_CONTAINER_ID, items, styles: SEVERITY_STYLES });
   const labels = document.body.children[0].children.filter(node => node['data-aap-label']);
   assert.equal(labels.length, items.length);
   for (const [i, label] of labels.entries()) {

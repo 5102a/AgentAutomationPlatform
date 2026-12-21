@@ -15,6 +15,13 @@ function readBinaryStamp(command) {
   }
 }
 
+export function buildHelperSpawnOptions() {
+  return {
+    stdio: ['pipe', 'pipe', 'pipe'],
+    windowsHide: true,
+  };
+}
+
 /**
  * 管理常驻 Desktop Helper 子进程（NDJSON over stdio）。
  * - 单进程串行或并发请求按 id 精准匹配；
@@ -106,10 +113,7 @@ export class HelperClient {
 
   _spawnChild() {
     this.binaryStamp = readBinaryStamp(this.launchSpec.command);
-    const child = spawn(this.launchSpec.command, this.launchSpec.args, {
-      stdio: ['pipe', 'pipe', 'pipe'],
-      windowsHide: true,
-    });
+    const child = spawn(this.launchSpec.command, this.launchSpec.args, buildHelperSpawnOptions());
     this.child = child;
 
     let stderrTail = '';
