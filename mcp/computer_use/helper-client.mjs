@@ -30,11 +30,14 @@ export function buildHelperSpawnOptions() {
  * - 全程设置 windowsHide: true，遵守 AAP 跨平台隐藏链约束。
  */
 export class HelperClient {
-  constructor(launchSpec, { requestTimeoutMs = 20_000, forceKillDelayMs = 600, env = process.env } = {}) {
+  constructor(launchSpec, { requestTimeoutMs = 20_000, forceKillDelayMs = 600, env = process.env, timers = {} } = {}) {
     this.launchSpec = launchSpec;
     this.requestTimeoutMs = requestTimeoutMs;
     this.forceKillDelayMs = forceKillDelayMs;
     this.env = env;
+    // RPC 超时定时器可注入（确定性测试用）；默认使用全局定时器。进程强杀兜底定时器不注入。
+    this.setTimeout = timers.setTimeout ?? ((fn, ms) => setTimeout(fn, ms));
+    this.clearTimeout = timers.clearTimeout ?? (handle => clearTimeout(handle));
     this.child = null;
     this.rl = null;
     this.binaryStamp = null;
@@ -141,7 +144,7 @@ export class HelperClient {
       const entry = this.pending.get(msg.id);
       if (!entry) return;
       this.pending.delete(msg.id);
-      clearTimeout(entry.timer);
+      this.clearTimeout(entry.timer);
       if (msg.ok) {
         entry.resolve(msg.result);
       } else {
@@ -157,7 +160,7 @@ export class HelperClient {
       const entries = [...this.pending.values()];
       this.pending.clear();
       for (const entry of entries) {
-        clearTimeout(entry.timer);
+        this.clearTimeout(entry.timer);
         const err = new Error(`${reason}${stderrTail ? ` (${stderrTail.trim()})` : ''}`);
         err.code = 'HELPER_EXITED';
         entry.reject(err);
@@ -234,7 +237,7 @@ export class HelperClient {
     const entries = [...this.pending.values()];
     this.pending.clear();
     for (const entry of entries) {
-      clearTimeout(entry.timer);
+      this.clearTimeout(entry.timer);
       entry.reject(err);
     }
     void this._terminateChild(child);
@@ -258,7 +261,7 @@ export class HelperClient {
     try {
       const res = await new Promise((resolve, reject) => {
         const cleanup = () => {
-          clearTimeout(timer);
+          this.clearTimeout(timer);
           signal?.removeEventListener('abort', onAbort);
         };
         const onAbort = () => {
@@ -272,7 +275,7 @@ export class HelperClient {
           }
           reject(err);
         };
-        const timer = setTimeout(() => {
+        const timer = this.setTimeout(() => {
           if (!this.pending.has(id)) return;
           this.pending.delete(id);
           cleanup();
@@ -337,7 +340,7 @@ export class HelperClient {
     const entries = [...this.pending.values()];
     this.pending.clear();
     for (const entry of entries) {
-      clearTimeout(entry.timer);
+      this.clearTimeout(entry.timer);
       entry.reject(closeErr);
     }
     const child = this.child;

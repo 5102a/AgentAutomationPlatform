@@ -35,6 +35,7 @@
 | KR2.3 新入口运行时资源与租约无泄漏离线验证（L3） | [运行时资源与租约无泄漏基线](okr/runtime-leak-baseline.md) | 基线工具 `scripts/okr-runtime-leak-baseline.mjs`、回归 `tests/okr-runtime-leak-baseline.test.mjs` |
 | KR1.2 业务场景回放与未知写入零重放（WEB-07）离线基线 | [业务场景回放基线](okr/business-replay-baseline.md) | 基线工具 `scripts/okr-business-replay-baseline.mjs`、回归 `tests/okr-business-replay-baseline.test.mjs` |
 | KR2.2 新入口恢复速度离线合成基线（SDK/LIVE/REMOTE 故障注入与红线复算） | [新入口恢复速度基线](okr/recovery-new-entry-baseline.md) | 基线工具 `scripts/okr-recovery-new-entry-baseline.mjs`、回归 `tests/okr-recovery-new-entry-baseline.test.mjs` |
+| KR3.4 verify 3 项 flake 根因修复（HelperClient 超时测试、loopback bad port） | [verify flake 修复记录](okr/verify-flake-remediation.md) | 测试夹具 `mcp/browser_task/test/loopback-port.mjs`、定时器注入 `mcp/computer_use/helper-client.mjs` |
 
 ## 各类事实的维护位置
 

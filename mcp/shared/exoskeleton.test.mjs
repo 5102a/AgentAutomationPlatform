@@ -878,6 +878,8 @@ test('HelperClient poisons hung child on timeout: retries readonly once, fails m
     const rl = readline.createInterface({ input: process.stdin });
     rl.on('line', line => {
       const req = JSON.parse(line);
+      if (req.method === 'cancel') return;
+      process.stdout.write(JSON.stringify({ event: 'helper_request', method: req.method, run: count }) + '\\n');
       if (req.method === 'list_windows' && count === 1) {
         // 第 1 次启动故意挂死不回包
         return;
@@ -890,21 +892,107 @@ test('HelperClient poisons hung child on timeout: retries readonly once, fails m
     });
   `, 'utf8');
 
-  const client = new HelperClient({ command: process.execPath, args: [fakeHelper] }, { requestTimeoutMs: 450 });
+  // 注入手动定时器：确认请求已送达子进程后再显式触发超时，
+  // 不与 Node 子进程冷启动耗时竞态，超时预算与重试语义仍由真实 HelperClient 判定。
+  const timers = [];
+  const manualTimers = {
+    setTimeout(fn, ms) {
+      const handle = { fn, ms, cleared: false };
+      timers.push(handle);
+      return handle;
+    },
+    clearTimeout(handle) {
+      if (handle) handle.cleared = true;
+    },
+  };
+  const client = new HelperClient(
+    { command: process.execPath, args: [fakeHelper] },
+    { requestTimeoutMs: 450, forceKillDelayMs: 80, timers: manualTimers },
+  );
+  const seen = [];
+  const waiters = [];
+  client.onEvent(event => {
+    seen.push(event);
+    for (let i = waiters.length - 1; i >= 0; i -= 1) {
+      if (waiters[i].method === event.method && waiters[i].run === event.run) {
+        waiters.splice(i, 1)[0].resolve();
+      }
+    }
+  });
+  const waitForRequest = (method, run) => {
+    if (seen.some(event => event.method === method && event.run === run)) return Promise.resolve();
+    return new Promise(resolve => waiters.push({ method, run, resolve }));
+  };
+  const fireNextTimeout = () => {
+    const handle = timers.find(entry => !entry.cleared && !entry.fired);
+    assert.ok(handle, 'expected a pending helper RPC timeout');
+    handle.fired = true;
+    handle.fn();
+  };
   t.after(async () => {
     await client.close();
     await rm(dir, { recursive: true, force: true }).catch(() => {});
   });
 
   // 只读超时 → 强杀重启 → 自动重试第 2 次成功
-  const snap = await client.call('list_windows');
+  const pendingSnapshot = client.call('list_windows');
+  await waitForRequest('list_windows', 1);
+  assert.equal(timers.length, 1);
+  assert.equal(timers[0].ms, 450);
+  fireNextTimeout();
+  const snap = await pendingSnapshot;
   assert.equal(snap.run, 2);
+  assert.equal(timers.length, 2);
+  assert.equal(timers[1].ms, 450);
 
   // 写动作超时 → 强杀重启，但绝不重发，返回 effect=unknown
+  const pendingAction = client.call('perform_action', { action: 'click', x: 10, y: 10 });
+  await waitForRequest('perform_action', 2);
+  fireNextTimeout();
+  await assert.rejects(
+    () => pendingAction,
+    err => err?.code === 'HELPER_TIMEOUT_AFTER_DISPATCH' && err?.effect === 'unknown',
+  );
+  assert.equal(Number(await readFile(marker, 'utf8')), 2, 'mutating timeout must not respawn or retry the helper');
+});
+
+test('HelperClient real-timer timeout poisons a warm hung child and never retries mutating calls', async t => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'aap-helper-real-timeout-'));
+  const marker = path.join(dir, 'run-count.txt');
+  const fakeHelper = path.join(dir, 'fake-helper.mjs');
+  await writeFile(fakeHelper, `
+    import fs from 'node:fs';
+    import readline from 'node:readline';
+    const marker = ${JSON.stringify(marker)};
+    const count = fs.existsSync(marker) ? Number(fs.readFileSync(marker, 'utf8')) + 1 : 1;
+    fs.writeFileSync(marker, String(count));
+    const rl = readline.createInterface({ input: process.stdin });
+    rl.on('line', line => {
+      const req = JSON.parse(line);
+      if (req.method === 'cancel') return;
+      if (req.method === 'perform_action') return;
+      process.stdout.write(JSON.stringify({ id: req.id, ok: true, result: { run: count } }) + '\\n');
+    });
+  `, 'utf8');
+  const client = new HelperClient(
+    { command: process.execPath, args: [fakeHelper] },
+    { requestTimeoutMs: 600, forceKillDelayMs: 80 },
+  );
+  t.after(async () => {
+    await client.close();
+    await rm(dir, { recursive: true, force: true }).catch(() => {});
+  });
+
+  // 先用宽松预算预热子进程，使超时计时开始时 Helper 已就绪，避免冷启动耗时影响。
+  const health = await client.call('health', {}, { timeoutMs: 15_000 });
+  assert.equal(health.run, 1);
+  const started = performance.now();
   await assert.rejects(
     () => client.call('perform_action', { action: 'click', x: 10, y: 10 }),
     err => err?.code === 'HELPER_TIMEOUT_AFTER_DISPATCH' && err?.effect === 'unknown',
   );
+  assert.ok(performance.now() - started >= 550, 'timeout should honor the configured request budget');
+  assert.equal(Number(await readFile(marker, 'utf8')), 1, 'mutating timeout must not respawn or retry the helper');
 });
 
 test('P0-P2: dual-locator recipe compilation, step_items_non_empty assertion & Hub L2/Desktop passthrough', async t => {
