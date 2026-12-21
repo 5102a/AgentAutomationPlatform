@@ -1433,7 +1433,7 @@ function attachTelemetry(browserCdp, telemetry, getSessionId) {
   });
 }
 
-function buildChromeArgs(profileDir) {
+function buildChromeArgs(profileDir, { windowSize = '420,590' } = {}) {
   return [
     '--headless=new',
     `--user-data-dir=${profileDir}`,
@@ -1449,7 +1449,7 @@ function buildChromeArgs(profileDir) {
     '--mute-audio',
     '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1, EXCLUDE localhost',
     '--remote-debugging-port=0',
-    '--window-size=420,590',
+    `--window-size=${windowSize}`,
     'about:blank',
   ];
 }
