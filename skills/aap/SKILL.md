@@ -37,12 +37,13 @@ Web 走查用 `aap_discover(topic="browser.review")`。Hub `browser_task` 传 `a
 ## 二、安全护栏与人机接力铁律（严禁绕过）
 
 1. **写操作防双写**：带业务副作用的提交/付款/发布务必传入稳定 `operationId`（`operation.id`）。用 `aap_resume({op:'status',traceId})` 查账。若返回 `RECONCILIATION_REQUIRED` 或 `effect: "unknown"`，**绝不允许自动重试**——先只读核验权威终态，无法确认则带截图问人类。
-2. **业务审批与交权**：遇 `approval_required`，展示写预演、触发的护栏与精确 `grantScope`。用户经宿主 MCP Elicitation 或人工运行 `aap recipe approve <approvalId>` 批准后，携原 `operationId` / `approvalId` 在授权范围内续跑。点位白名单和写入配额仍生效，越界返回 `SCOPE_VIOLATION_BLOCKED`。
-   - `USER_ACCESS_REQUIRED` 或遇到登录、MFA、验证码及平台风控时，停在原步骤交用户完成。同一会话只读回验后，按原授权续跑。
-   - `SENSITIVE_WINDOW_BLOCKED`、`FOREGROUND_LOCKED_BY_ELEVATED_WINDOW` 或 `HUMAN_TAKEOVER_DETECTED` 时停止交互。待用户处理并交回控制后，先回读状态。有未确认的写入时先执行上文的终态核验。
-3. **跨进程物理互斥与轻边界协同**：多宿主并发操作桌面及共享登录态同路由写入（`serializeRouteWrites`）由 OS 跨进程文件租约锁自动排队；不要强杀或绕过锁文件。浏览器流程遇 `OS_BOUNDARY_HANDOFF`（原生文件选择弹窗）优先用 `upload`，若为非 DOM 系统弹窗或 `EXTERNAL_PROTOCOL_HANDOFF`（`vscode://`、`zoommtg://` 等原生协议）则按需切至 `desktop_inspect`/`desktop_act` 或交还人工。
-4. **JIT 热路径固化与防膨胀治理**：`aap_discover(topic='recipes', origin=<url>)` 按当前站点按需披露高健康分活跃配方（零上下文膨胀）。仅对 `aap_trace(mode='optimize')` 中 `readyForPromotion` 的同流程候选，用 `aap_recipe(op='compile_from_trace'|'save', mergeSimilar=true)` 或 `aap recipe compile-from-trace <traceId> --name <name> --merge` 自动提取参数占位符、后置断言并同构合并升版；滑窗连续失败 3 次自动熔断交还强模型原地自愈，沉睡/僵尸配方由 `aap_recipe(op='prune')` 或 `aap doctor --gc` 自动归档与清理。遇阻排障调用 `aap_trace(mode='detail', traceId)` 查看时间瀑布与根因 `diagnosis`。无独立错误码的 `execution_error` 按下文「单条失败细分」排查；若未启动 L2 网关（`L2_GATEWAY_UNAVAILABLE`），直接由宿主大脑驱动 L0+L1 闭环。
-5. **一需求一插件 Header Profile（调试验收联动规范）**：每个 Chrome Profile（`provider`）的 AAP 插件独立维护一套持久化 Header Profile 组（落盘 `stagehand-native-<provider>.headers.json`，关浏览器/重启不丢失）。当某需求需要带泳道/灰度/测试请求头（或用户贴出 `curl` / Header JSON）做浏览器调试验收时：
+2. **业务审批与交权**：遇 `approval_required`，展示写预演与精确 `grantScope`。用户经宿主 MCP Elicitation 或 `aap recipe approve <approvalId>` 批准后，携原 `operationId`/`approvalId` 在授权范围内续跑；点位白名单与写入配额仍生效，越界返回 `SCOPE_VIOLATION_BLOCKED`。
+   - `USER_ACCESS_REQUIRED` 或遇登录、MFA、验证码及平台风控时交用户完成，同一会话只读回验后按原授权续跑。
+   - `SENSITIVE_WINDOW_BLOCKED`、`FOREGROUND_LOCKED_BY_ELEVATED_WINDOW` 或 `HUMAN_TAKEOVER_DETECTED` 时停止交互，待用户交回后先回读状态。有未确认写入时先执行上文的终态核验。
+3. **桌面后台零干扰**：`background:true` 仅放行只读观察/等待/标注工具与现存窗口 `e#` 无障碍动作，其余报 `BACKGROUND_FOREGROUND_REQUIRED`。
+4. **跨进程物理互斥与轻边界协同**：多宿主并发操作桌面及共享登录态同路由写入（`serializeRouteWrites`）由 OS 跨进程文件租约锁自动排队；不要强杀或绕过锁文件。浏览器流程遇 `OS_BOUNDARY_HANDOFF`（文件弹窗）优先用 `upload`，若非 DOM 弹窗或 `EXTERNAL_PROTOCOL_HANDOFF`（`vscode://`、`zoommtg://` 等原生协议）可切至 `desktop_inspect`/`desktop_act` 或交还人工。
+5. **JIT 热路径固化与防膨胀治理**：`aap_discover(topic='recipes', origin=<url>)` 按站点按需披露活跃配方（零上下文膨胀）。仅对 `aap_trace(mode='optimize')` 的 `readyForPromotion` 候选，用 `aap_recipe(op='compile_from_trace'|'save', mergeSimilar=true)` 或 `aap recipe compile-from-trace <traceId> --name <name> --merge` 自动提取参数占位符与后置断言并合并升版；滑窗连续失败 3 次自动熔断交还强模型原地自愈，沉睡/僵尸配方由 `aap_recipe(op='prune')` 或 `aap doctor --gc` 自动归档与清理。遇阻排障调用 `aap_trace(mode='detail', traceId)` 查看时间瀑布与根因 `diagnosis`。无独立错误码的 `execution_error` 按下文「单条失败细分」排查；若未启动 L2 网关（`L2_GATEWAY_UNAVAILABLE`），直接由宿主大脑驱动 L0+L1 闭环。
+6. **一需求一插件 Header Profile（调试验收联动规范）**：每个 Chrome Profile（`provider`）的 AAP 插件独立维护一套持久化 Header Profile 组（落盘 `stagehand-native-<provider>.headers.json`，关浏览器/重启不丢失）。当某需求需要带泳道/灰度/测试请求头（或用户贴出 `curl` / Header JSON）做浏览器调试验收时：
    - **优先先建持久化需求 Profile，再引用执行**：先在验收所用的 Chrome Profile 下调用 `browser_headers({ op: "upsert" | "import_curl" | "import_json", provider, name: "<需求标识>", headers: [...], activateForManualTabs: false })` 沉淀为该浏览器 Profile 的插件配置（自动热推到插件下拉框，默认不抢占用户当前手动页；仅在用户希望立刻手动切换查看时设 `activateForManualTabs: true`）。
    - **执行验收与手动看页严格隔离**：在 `browser_task`（统一 Hub 放 `advanced.lanePreset`）、`browser_batch` / `browser_extract` / `browser_inspect` 中传 `provider` + `lanePreset: "<需求标识>"` 执行验收。MCP 任务 Tab 通过 DNR `excludedTabIds` 始终忽略插件面板的手动 Profile 选择与一键启停开关（含空配置），避免多需求并行或手动看页相互干扰。
    - 扩展新建默认键为 `x-tt-env`。「导入 / 导出」自动识别 K-V、cURL、JSON。Hub 传 `op="import", params={input: text}` 或 `op="export", params={format: "kv"}`。独立 MCP 直接传 `input` 或 `format`。默认脱敏。Hub 导出全部 Profile 用 `params={format: "json", scope: "all"}`。
@@ -54,8 +55,8 @@ Web 走查用 `aap_discover(topic="browser.review")`。Hub `browser_task` 传 `a
 
 - **MCP 接入管理**：`aap mcp list --json` / `aap mcp install aap --client all` / `aap mcp install --all --client all`。
 - **全链路体检与零运维清理**：`aap doctor --fix --gc --json`（巡检 `state/aap.db`、清理过期审批与隐式残留、回收僵死锁、按配额滚动清理旧截图/录屏/Trace，并重载在线 Chrome 扩展）。
-- **不断线热更新与回滚**：`aap update --client all --json`（本地开发热切用 `--source local --only mcp,extension,native-host`），新版本异常时 `supervisor.mjs` 自动回切上一稳定版，也可手工 `aap update rollback`。按 `activeUpdate.sources` 核对局部组件来源。中断后先核对状态，下一次更新或回滚会恢复未提交的本地切换。外部注册失败需另行对账。
-- **单条失败细分**：保留错误码，只用人工脱敏摘要跑 `aap trace suggest --sample <file> --json`，默认离线。仅当 `reason=unresolved`、区分遮挡和数据不符会改变核查步骤、无矛盾或缺证且明确获准外发该样本时，加 `--mode prepare`。有 `request` 才按原参数调用 System One `choose_one` 一次，将原请求和实际回执 `{request,reply}` 存入私有本地文件，原样本加 `--mode replay --receipt <file>` 离线复核。宿主已注入授权回调时可改用 `--mode system-one`，勿重复提交。禁传历史轨迹，超时或缺账先停下核账，建议仅供人工复核。
+- **不断线热更新与回滚**：`aap update --client all --json`（本地开发热切用 `--source local --only mcp,extension,native-host`），新版本异常时 `supervisor.mjs` 自动回切上一稳定版，也可手工 `aap update rollback`。按 `activeUpdate.sources` 核对局部组件来源。中断后先核对状态，下次更新或回滚会恢复未提交切换。外部注册失败需另行对账。
+- **单条失败细分**：保留错误码，只用人工脱敏摘要跑 `aap trace suggest --sample <file> --json`，默认离线。仅当 `reason=unresolved`、区分遮挡和数据不符会改变核查步骤、无矛盾或缺证且明确获准外发该样本时，加 `--mode prepare`。有 `request` 才按原参数调用 System One `choose_one` 一次，将原请求和实际回执 `{request,reply}` 存私有文件，原样本加 `--mode replay --receipt <file>` 离线复核。有授权回调时可用 `--mode system-one`，勿重复提交。禁传历史轨迹，超时或缺账先停下核账，建议仅供人工复核。
 - 桌面 `completed` 可为自报。核对 `completionStatus`，可用 `advanced.verify:[{text}]` 验证目标窗口。
 - **Trace 诊断**：`aap trace list --json` / `aap trace show <traceId> --tree --events --json` / `aap trace analyze --by-version --compare <vA>..<vB> --json` / `aap trace runtime --json`。先看 `coverage` 和 `versionComparison.comparable`。
 - **配方、审批、策略与版本**：`aap recipe list|show|save|compile-from-trace|prune|remove|policies|policy-set|approve|reconcile|policy-mode --json`；`aap version --json`。

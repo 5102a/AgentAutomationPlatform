@@ -7,7 +7,11 @@ import {
   checkFocusScope,
   checkSensitiveWindow,
   checkWindowGuard,
+  createBackgroundForegroundRequiredError,
+  createHumanTakeoverStateMachine,
   detectHumanTakeover,
+  evaluateBackgroundAction,
+  evaluateBackgroundHelperCall,
   findOwnedForegroundWindow,
   isAppRestrictionEnabled,
   matchesAppName,
@@ -250,6 +254,37 @@ const WINDOWS_APP_ALIASES = new Map([
 const MACOS_APP_ALIASES_CI = new Map([...MACOS_APP_ALIASES.entries()].map(([k, v]) => [k.toLowerCase(), v]));
 const WINDOWS_APP_ALIASES_CI = new Map([...WINDOWS_APP_ALIASES.entries()].map(([k, v]) => [k.toLowerCase(), v]));
 
+/**
+ * Desktop helper RPC boundary. Marks dispatch only after scope/argument checks pass,
+ * and in strict background mode rejects non-background perform_action calls fail-closed.
+ */
+export function createDesktopHelperFacade(client, { background = false, onBeforeFirstMutation } = {}) {
+  let dispatchStarted = false;
+  return {
+    get dispatchStarted() { return dispatchStarted; },
+    onEvent: client.onEvent?.bind(client),
+    async call(method, params, options) {
+      if (background && method === 'perform_action') {
+        const verdict = evaluateBackgroundHelperCall(method, params);
+        if (!verdict.ok) {
+          const action = params?.action;
+          throw createBackgroundForegroundRequiredError(
+            action || 'perform_action',
+            'helper boundary blocked a non-background action in strict background mode',
+            { reason: action || 'perform_action', category: 'foreground_only' },
+          );
+        }
+      }
+      if (!dispatchStarted && method === 'perform_action'
+        && !['clipboard_read', 'wait', 'wait_for_visual', 'wait_for_settle'].includes(params.action)) {
+        onBeforeFirstMutation?.();
+        dispatchStarted = true;
+      }
+      return client.call(method, params, options);
+    },
+  };
+}
+
 export function resolveDesktopAppCandidates(appName, platform = process.platform) {
   const trimmed = String(appName ?? '').trim();
   if (!trimmed) return [];
@@ -304,32 +339,63 @@ export async function runDesktopAgentTask({
   onProgress,
   onBeforeFirstMutation,
 }) {
-  // Move the ledger to dispatching only after scope and argument checks, at the helper boundary.
-  let dispatchStarted = false;
-  const helper = {
-    onEvent: client.onEvent?.bind(client),
-    async call(method, params, options) {
-      if (!dispatchStarted && method === 'perform_action'
-        && !['clipboard_read', 'wait', 'wait_for_visual', 'wait_for_settle'].includes(params.action)) {
-        onBeforeFirstMutation?.();
-        dispatchStarted = true;
-      }
-      return client.call(method, params, options);
-    },
+  const backgroundErrorForVerdict = verdict => {
+    const err = new Error(verdict.message);
+    err.code = verdict.code;
+    err.action = verdict.action;
+    err.reason = verdict.reason;
+    err.category = verdict.category;
+    err.foregroundOnly = true;
+    err.effect = 'not_dispatched';
+    return err;
   };
+
+  // Move the ledger to dispatching only after scope and argument checks, at the helper boundary.
+  const helper = createDesktopHelperFacade(client, { background, onBeforeFirstMutation });
 
   const recConfig = normalizeDesktopRecordVideo(
     recordVideo,
     path.join(config.stateDir || path.dirname(config.screenshotRoot), 'recordings'),
   );
+  if (background && (guideMode !== 'off' || recConfig)) {
+    const feature = guideMode !== 'off' ? `guideMode="${guideMode}"` : 'recordVideo';
+    throw createBackgroundForegroundRequiredError(
+      feature,
+      `strict background mode does not support guide overlays or video recording (${feature})`,
+      { reason: 'foreground_only_feature', category: guideMode !== 'off' ? 'guide_overlay' : 'screen_recording' },
+    );
+  }
+  const effectiveShowIndicator = background ? false : showIndicator;
 
   const startedAt = performance.now();
   const userAbortController = new AbortController();
+  const takeoverMachine = createHumanTakeoverStateMachine();
+  let humanTakeoverSnapshot = null;
+  let foregroundRequiredObserved = false;
+  let a11yElementsObserved = 0;
+  let lastObservationA11yCount = null;
   let userAbortedReason = null;
   let revokedByHuman = false;
   let helperCapabilities = {};
   let latestDirtyRegions = [];
   const userNextWaiters = new Set();
+  const currentGroundingSummary = () => {
+    const a11yEnabled = groundingMode !== 'vision';
+    const screenOnly = !a11yEnabled || lastObservationA11yCount === 0;
+    return { mode: groundingMode, a11yEnabled, a11yElementsObserved, screenOnly };
+  };
+  const takeoverSummary = extra => {
+    const snap = takeoverMachine.snapshot();
+    return {
+      state: snap.state,
+      epoch: snap.epoch,
+      reason: snap.takeover?.reason ?? 'human_takeover',
+      source: snap.takeover?.source ?? 'helper_event',
+      requiresReobservationToResume: true,
+      resume: 'Start a new desktop_task; it must re-observe before dispatching any new action plan.',
+      ...extra,
+    };
+  };
   const unsubscribeEvents = typeof helper.onEvent === 'function'
     ? helper.onEvent(ev => {
         if (ev?.event === 'user_abort') {
@@ -338,6 +404,10 @@ export async function runDesktopAgentTask({
         } else if (ev?.event === 'safety_revoked') {
           revokedByHuman = Boolean(ev.humanTakeover);
           userAbortedReason = ev.reason || 'safety_revoked';
+          if (revokedByHuman) {
+            takeoverMachine.claimTakeover({ reason: userAbortedReason, source: 'helper_event' });
+            humanTakeoverSnapshot = takeoverSummary();
+          }
           userAbortController.abort(new Error(`Safety revoked Computer Use (${userAbortedReason})`));
         } else if (ev?.event === 'user_next') {
           for (const resolve of userNextWaiters) resolve(ev.reason || 'hotkey');
@@ -765,6 +835,9 @@ export async function runDesktopAgentTask({
               observationDelta: (canSkipImage && !fusedCap) ? 'metadata_only' : 'full',
             },
           }).catch(() => {});
+          lastObservationA11yCount = fusedA11y?.elements?.length ?? 0;
+          a11yElementsObserved = Math.max(a11yElementsObserved, lastObservationA11yCount);
+          takeoverMachine.observe({ tag });
           return { winSnap, cap: fusedCap, a11y: fusedA11y, ocrElements: latestOcrElements, spec: fusedSpec, verified: verifiedFused };
         }
       } catch (fusedErr) {
@@ -811,6 +884,9 @@ export async function runDesktopAgentTask({
         a11yCount: a11y.elements.length,
         a11yTruncated: Boolean(a11y?.truncated),
       });
+      lastObservationA11yCount = a11y.elements.length;
+      a11yElementsObserved = Math.max(a11yElementsObserved, lastObservationA11yCount);
+      takeoverMachine.observe({ tag });
       return { verified: true };
     }
     const spec = resolveAdaptiveCaptureSpec({
@@ -891,17 +967,25 @@ export async function runDesktopAgentTask({
       ocrCount: latestOcrElements.length,
       hasRegion: Boolean(region),
     });
+    lastObservationA11yCount = a11y?.elements?.length ?? 0;
+    a11yElementsObserved = Math.max(a11yElementsObserved, lastObservationA11yCount);
+    takeoverMachine.observe({ tag });
     return { winSnap, cap, a11y, ocrElements: latestOcrElements, spec, verified };
   };
 
   /**
    * 执行单步动作（供 click/type_text/hotkey/scroll/wait 与 act_batch 共享）。
-   * - background=true 时优先 L1 后台 AX（零焦点/鼠标干扰）；
-   * - 回退物理键鼠时自动开启 L2 微借用（动作前记用户前景 PID 与光标，若 borrowContext 未托管则动作后自动归还）。
+   * - background=true 为严格零干扰模式：仅允许已通过 evaluateBackgroundAction 的后台 UIA 语义动作，
+   *   AX 失败或前台专属动作 fail-closed，绝不回退物理键鼠；
+   * - background=false 执行物理动作前按需聚焦目标窗口（前台模式）。
    */
-  const executeSingleAction = async (actType, rawActInput, stepNum, borrowCtx = null, prefetchedWinSnap = null) => {
+  const executeSingleAction = async (actType, rawActInput, stepNum, prefetchedWinSnap = null) => {
     const actInput = normalizeDesktopActionItem(rawActInput, actType);
     actType = actInput.type || actType;
+    if (background) {
+      const backgroundVerdict = evaluateBackgroundAction(actType, actInput);
+      if (!backgroundVerdict.ok) throw backgroundErrorForVerdict(backgroundVerdict);
+    }
     const isA11yId = typeof actInput.elementId === 'string' && actInput.elementId.startsWith('e');
     const canAxClick = isA11yId
       && actType === 'click'
@@ -912,111 +996,64 @@ export async function runDesktopAgentTask({
       && !actInput.submit;
 
     const runWithMicroBorrow = async fn => {
-      if (!background) {
-        if (targetApp || effectiveWindowId !== undefined) {
-          const snap = prefetchedWinSnap || latestWinSnap || await helper.call('list_windows', {}, { signal: deadline });
-          const scopeCheck = checkFocusScope(snap, {
-            targetApp: allowedApps.length ? allowedApps : undefined,
-            targetWindowId: effectiveWindowId,
-          });
-          const needsExactWindowFocus = effectiveWindowId !== undefined && snap.focusedWindowId !== effectiveWindowId;
-          if (!scopeCheck.ok || needsExactWindowFocus) {
-            const matched = resolveMatchingWindow(snap);
-            if (needsExactWindowFocus || (matched && (matched.windowId !== undefined || matched.appName || matched.pid))) {
-              if (needsExactWindowFocus) {
-                await helper.call('perform_action', {
-                  action: 'focus_app',
-                  windowId: effectiveWindowId,
-                }, { signal: deadline }).catch(async err => {
-                  if (isElevatedFocusLockError(err)) throw err;
-                  if (matched?.windowId !== undefined || matched?.appName) {
-                    await helper.call('perform_action', {
-                      action: 'focus_app',
-                      ...(matched.windowId !== undefined ? { windowId: matched.windowId } : {}),
-                      ...(matched.appName ? { appName: matched.appName } : {}),
-                    }, { signal: deadline });
-                  }
-                });
-              } else if (matched.windowId !== undefined || matched.appName) {
-                await helper.call('perform_action', {
-                  action: 'focus_app',
-                  ...(matched.windowId !== undefined ? { windowId: matched.windowId } : {}),
-                  ...(matched.appName ? { appName: matched.appName } : {}),
-                }, { signal: deadline });
-              } else if (matched.pid) {
-                await helper.call('perform_action', { action: 'focus_pid', pid: matched.pid }, { signal: deadline });
-              }
-              await new Promise(r => setTimeout(r, 35));
-              const refocusedSnap = await helper.call('list_windows', {}, { signal: deadline });
-              latestWinSnap = refocusedSnap;
-              const postGuard = checkWindowGuard(refocusedSnap, {
-                targetApp: allowedApps.length ? allowedApps : undefined,
-                targetWindowId: effectiveWindowId,
+      if (background) {
+        throw createBackgroundForegroundRequiredError(
+          'physical_input',
+          'strict background mode refuses foreground focus, physical input, and cursor restoration',
+          { reason: 'micro_borrow_blocked', category: 'physical_input' },
+        );
+      }
+      if (targetApp || effectiveWindowId !== undefined) {
+        const snap = prefetchedWinSnap || latestWinSnap || await helper.call('list_windows', {}, { signal: deadline });
+        const scopeCheck = checkFocusScope(snap, {
+          targetApp: allowedApps.length ? allowedApps : undefined,
+          targetWindowId: effectiveWindowId,
+        });
+        const needsExactWindowFocus = effectiveWindowId !== undefined && snap.focusedWindowId !== effectiveWindowId;
+        if (!scopeCheck.ok || needsExactWindowFocus) {
+          const matched = resolveMatchingWindow(snap);
+          if (needsExactWindowFocus || (matched && (matched.windowId !== undefined || matched.appName || matched.pid))) {
+            if (needsExactWindowFocus) {
+              await helper.call('perform_action', {
+                action: 'focus_app',
+                windowId: effectiveWindowId,
+              }, { signal: deadline }).catch(async err => {
+                if (isElevatedFocusLockError(err)) throw err;
+                if (matched?.windowId !== undefined || matched?.appName) {
+                  await helper.call('perform_action', {
+                    action: 'focus_app',
+                    ...(matched.windowId !== undefined ? { windowId: matched.windowId } : {}),
+                    ...(matched.appName ? { appName: matched.appName } : {}),
+                  }, { signal: deadline });
+                }
               });
-              if (!postGuard.ok && (postGuard.code === 'SENSITIVE_WINDOW_BLOCKED' || isAppRestrictionEnabled(process.env))) {
-                throw Object.assign(new Error(postGuard.message), { code: postGuard.code });
-              }
+            } else if (matched.windowId !== undefined || matched.appName) {
+              await helper.call('perform_action', {
+                action: 'focus_app',
+                ...(matched.windowId !== undefined ? { windowId: matched.windowId } : {}),
+                ...(matched.appName ? { appName: matched.appName } : {}),
+              }, { signal: deadline });
+            } else if (matched.pid) {
+              await helper.call('perform_action', { action: 'focus_pid', pid: matched.pid }, { signal: deadline });
+            }
+            await new Promise(r => setTimeout(r, 35));
+            const refocusedSnap = await helper.call('list_windows', {}, { signal: deadline });
+            latestWinSnap = refocusedSnap;
+            const postGuard = checkWindowGuard(refocusedSnap, {
+              targetApp: allowedApps.length ? allowedApps : undefined,
+              targetWindowId: effectiveWindowId,
+            });
+            if (!postGuard.ok && (postGuard.code === 'SENSITIVE_WINDOW_BLOCKED' || isAppRestrictionEnabled(process.env))) {
+              throw Object.assign(new Error(postGuard.message), { code: postGuard.code });
             }
           }
         }
-        return await fn();
       }
-      if (borrowCtx) {
-        if (!borrowCtx.borrowed) {
-          const snap = prefetchedWinSnap || await helper.call('list_windows', {}, { signal: deadline });
-          const matched = resolveMatchingWindow(snap);
-          borrowCtx.prevPid = snap.focusedPid;
-          borrowCtx.prevCursor = snap.cursor;
-          borrowCtx.borrowed = true;
-          const targetWinId = effectiveWindowId ?? matched?.windowId;
-          const needsWinFocus = targetWinId !== undefined && snap.focusedWindowId !== targetWinId;
-          if (needsWinFocus) {
-            await helper.call('perform_action', { action: 'focus_app', windowId: targetWinId }, { signal: deadline }).catch(async err => {
-              if (isElevatedFocusLockError(err)) throw err;
-              if (matched && snap.focusedPid && matched.pid !== snap.focusedPid) {
-                await helper.call('perform_action', { action: 'focus_pid', pid: matched.pid }, { signal: deadline });
-              }
-            });
-          } else if (matched && snap.focusedPid && matched.pid !== snap.focusedPid) {
-            await helper.call('perform_action', { action: 'focus_pid', pid: matched.pid }, { signal: deadline });
-          }
-        }
-        return await fn();
-      }
-      // Single-action micro-borrow: borrow and immediately restore
-      const snap = prefetchedWinSnap || await helper.call('list_windows', {}, { signal: deadline });
-      const matched = resolveMatchingWindow(snap);
-      const prevPid = snap.focusedPid;
-      const prevCursor = snap.cursor;
-      const targetWinId = effectiveWindowId ?? matched?.windowId;
-      const needsWinFocus = targetWinId !== undefined && snap.focusedWindowId !== targetWinId;
-      const switchedPid = Boolean(matched && prevPid && matched.pid !== prevPid);
-      const switched = switchedPid || needsWinFocus;
-      if (needsWinFocus) {
-        await helper.call('perform_action', { action: 'focus_app', windowId: targetWinId }, { signal: deadline }).catch(async err => {
-          if (isElevatedFocusLockError(err)) throw err;
-          if (switchedPid) {
-            await helper.call('perform_action', { action: 'focus_pid', pid: matched.pid }, { signal: deadline });
-          }
-        });
-      } else if (switchedPid) {
-        await helper.call('perform_action', { action: 'focus_pid', pid: matched.pid }, { signal: deadline });
-      }
-      try {
-        return await fn();
-      } finally {
-        if (!revokedByHuman) {
-          if (prevCursor) {
-            await helper.call('perform_action', { action: 'move', x: prevCursor.x, y: prevCursor.y, isRestore: true }, { timeoutMs: 2000 }).catch(() => {});
-          }
-          if (switched && prevPid) {
-            await helper.call('perform_action', { action: 'focus_pid', pid: prevPid, isRestore: true }, { timeoutMs: 2000 }).catch(() => {});
-          }
-        }
-      }
+      return await fn();
     };
 
     const AX_NON_PRESSABLE_ROLES = new Set(['text_field', 'text_area', 'static_text', 'scroll_bar', 'window', 'pane', 'group', 'image']);
+    const semanticAxMode = background ? 'background_ax' : 'semantic_ax';
     const actStart = performance.now();
     const explicitAxAction = (actType === 'ax_expand' || actType === 'ax_collapse' || actType === 'ax_toggle' || actType === 'ax_select')
       ? actType
@@ -1038,19 +1075,27 @@ export async function runDesktopAgentTask({
         const res = await helper.call('perform_action', axParams, { signal: deadline });
         const durationMs = Math.round(performance.now() - actStart);
         await captureRecordingFrame({ normX: el.normX, normY: el.normY, button: 'left', ring: true, hudText: `${explicitAxAction}: ${el.title || actInput.elementId}` });
-        actionLog.push({ step: stepNum, tool: explicitAxAction, mode: 'background_ax', targeting: 'a11y_id', durationMs, elementId: actInput.elementId, ...(res?.note ? { note: res.note } : {}) });
+        actionLog.push({ step: stepNum, tool: explicitAxAction, mode: semanticAxMode, targeting: 'a11y_id', durationMs, elementId: actInput.elementId, ...(res?.note ? { note: res.note } : {}) });
         await trace.record('action', {
           step: stepNum,
           action: explicitAxAction,
           elementId: actInput.elementId,
           elementMeta: compactElementMeta(el),
-          executionMode: 'background_ax',
+          executionMode: semanticAxMode,
           targeting: 'a11y_id',
           durationMs,
-          background: true,
+          background: Boolean(background),
         });
         return res;
       } catch (axErr) {
+        if (background && ['A11Y_ACTION_UNSUPPORTED', 'A11Y_ELEMENT_NOT_FOUND'].includes(axErr?.code)) {
+          await trace.record('background_ax_fallback_blocked', { step: stepNum, action: explicitAxAction, elementId: actInput.elementId, reason: axErr.code }).catch(() => {});
+          throw createBackgroundForegroundRequiredError(
+            explicitAxAction,
+            `UIA action failed (${axErr.code}); silent physical fallback is disabled in strict background mode`,
+            { reason: axErr.code, category: 'background_ax' },
+          );
+        }
         if (!['A11Y_ACTION_UNSUPPORTED', 'A11Y_ELEMENT_NOT_FOUND'].includes(axErr?.code) || !el.center) {
           throw axErr;
         }
@@ -1167,6 +1212,17 @@ export async function runDesktopAgentTask({
       const targetRole = String(latestA11y?.elements?.find(item => item.id === actInput.elementId)?.role || '').toLowerCase();
       let axPressToggleFallback = false;
       let axFallbackWindowId = effectiveWindowId;
+      if (background) {
+        const targetEl = latestA11y?.elements?.find(item => item.id === actInput.elementId);
+        if (!targetEl) throw new Error(`Element "${actInput.elementId}" not found in latest accessibility snapshot.`);
+        if (AX_NON_PRESSABLE_ROLES.has(targetRole)) {
+          throw createBackgroundForegroundRequiredError(
+            actType,
+            `accessibility element "${actInput.elementId}" has role "${targetRole}" without a background UIA press pattern; physical fallback is disabled`,
+            { reason: 'non_pressable_role', category: 'background_ax' },
+          );
+        }
+      }
       if (canAxClick && !AX_NON_PRESSABLE_ROLES.has(targetRole)) {
         const el = latestA11y?.elements?.find(item => item.id === actInput.elementId);
         if (!el) throw new Error(`Element "${actInput.elementId || '(missing)'}" not found in latest accessibility snapshot (got keys: [${Object.keys(actInput).join(', ')}]).`);
@@ -1190,25 +1246,40 @@ export async function runDesktopAgentTask({
             ring: true,
             hudText: `Click: ${el.title || actInput.elementId}`,
           });
-          actionLog.push({ step: stepNum, tool: actType, mode: 'background_ax', targeting: 'a11y_id', durationMs, elementId: actInput.elementId });
+          actionLog.push({ step: stepNum, tool: actType, mode: semanticAxMode, targeting: 'a11y_id', durationMs, elementId: actInput.elementId });
           await trace.record('action', {
             step: stepNum,
             action: 'ax_press',
             elementId: actInput.elementId,
             elementMeta: compactElementMeta(el),
-            executionMode: 'background_ax',
+            executionMode: semanticAxMode,
             targeting: 'a11y_id',
             durationMs,
-            background: true,
+            background: Boolean(background),
           });
           return res;
         } catch (axErr) {
+          if (background && ['A11Y_ACTION_UNSUPPORTED', 'A11Y_ELEMENT_NOT_FOUND'].includes(axErr?.code)) {
+            await trace.record('background_ax_fallback_blocked', { step: stepNum, action: 'ax_press', elementId: actInput.elementId, reason: axErr.code }).catch(() => {});
+            throw createBackgroundForegroundRequiredError(
+              'ax_press',
+              `UIA press failed (${axErr.code}); silent physical click fallback is disabled in strict background mode`,
+              { reason: axErr.code, category: 'background_ax' },
+            );
+          }
           if (!['A11Y_ACTION_UNSUPPORTED', 'A11Y_ELEMENT_NOT_FOUND'].includes(axErr?.code)) throw axErr;
           if (axErr?.code === 'A11Y_ACTION_UNSUPPORTED' && el.toggleState && (targetRole === 'list_item' || targetRole === 'tree_item')) {
             axPressToggleFallback = true;
           }
           await trace.record('ax_fallback_physical', { step: stepNum, elementId: actInput.elementId, reason: axErr.message });
         }
+      }
+      if (background) {
+        throw createBackgroundForegroundRequiredError(
+          actType,
+          'strict background mode refuses the physical mouse click fallback path',
+          { reason: 'physical_path_blocked', category: 'physical_input' },
+        );
       }
       let logicalPt;
       let targeting = 'raw_coord';
@@ -1375,21 +1446,36 @@ export async function runDesktopAgentTask({
           const res = await helper.call('perform_action', axParams, { signal: deadline });
           const durationMs = Math.round(performance.now() - actStart);
           await captureRecordingFrame({ hudText: `Type: ${String(actInput.text ?? '').slice(0, 28)}` });
-          actionLog.push({ step: stepNum, tool: 'type_text', mode: 'background_ax', targeting: 'a11y_id', durationMs, ...sanitizeActionForTrace(axParams) });
+          actionLog.push({ step: stepNum, tool: 'type_text', mode: semanticAxMode, targeting: 'a11y_id', durationMs, ...sanitizeActionForTrace(axParams) });
           await trace.record('action', {
             step: stepNum,
-            executionMode: 'background_ax',
+            executionMode: semanticAxMode,
             targeting: 'a11y_id',
             elementMeta: compactElementMeta(axTargetEl),
             durationMs,
             ...sanitizeActionForTrace(axParams),
-            background: true,
+            background: Boolean(background),
           });
           return res;
         } catch (axErr) {
+          if (background && ['A11Y_ACTION_UNSUPPORTED', 'A11Y_ELEMENT_NOT_FOUND'].includes(axErr?.code)) {
+            await trace.record('background_ax_fallback_blocked', { step: stepNum, action: 'ax_set_value', elementId: actInput.elementId, reason: axErr.code }).catch(() => {});
+            throw createBackgroundForegroundRequiredError(
+              'ax_set_value',
+              `UIA value set failed (${axErr.code}); physical typing fallback is disabled in strict background mode`,
+              { reason: axErr.code, category: 'background_ax' },
+            );
+          }
           if (!['A11Y_ACTION_UNSUPPORTED', 'A11Y_ELEMENT_NOT_FOUND'].includes(axErr?.code)) throw axErr;
           await trace.record('ax_fallback_physical', { step: stepNum, elementId: actInput.elementId, reason: axErr.message });
         }
+      }
+      if (background) {
+        throw createBackgroundForegroundRequiredError(
+          actType,
+          'strict background mode refuses physical keyboard typing fallback',
+          { reason: 'physical_path_blocked', category: 'physical_input' },
+        );
       }
       if (actInput.elementId && !focusTargetEl?.center) {
         throw new Error(`Element "${actInput.elementId}" has no clickable bounds for physical text entry.`);
@@ -1415,11 +1501,12 @@ export async function runDesktopAgentTask({
       const durationMs = Math.round(performance.now() - actStart);
       await captureRecordingFrame({ hudText: `Type: ${String(actInput.text ?? '').slice(0, 28)}${actInput.submit ? ' ↵' : ''}` });
       const execMode = background ? 'micro_borrow' : 'physical';
-      actionLog.push({ step: stepNum, tool: 'type_text', mode: execMode, targeting: focusTargetEl ? 'a11y_id' : 'none', durationMs, ...sanitizeActionForTrace(params), submit: Boolean(actInput.submit) });
+      const focusTargeting = focusTargetEl ? (axTargetEl ? 'a11y_id' : 'ocr_id') : 'none';
+      actionLog.push({ step: stepNum, tool: 'type_text', mode: execMode, targeting: focusTargeting, durationMs, ...sanitizeActionForTrace(params), submit: Boolean(actInput.submit) });
       await trace.record('action', {
         step: stepNum,
         executionMode: execMode,
-        targeting: focusTargetEl ? 'a11y_id' : 'none',
+        targeting: focusTargeting,
         ...(focusTargetEl ? { elementMeta: compactElementMeta(focusTargetEl) } : {}),
         durationMs,
         ...sanitizeActionForTrace(params),
@@ -1577,13 +1664,16 @@ export async function runDesktopAgentTask({
     const completionStatus = payload.completed
       ? (payload.verifiedBy ? 'verified' : 'self_reported')
       : payload.actions?.some(action => !['wait', 'clipboard_read'].includes(action.tool) && action.action !== 'read')
-        ? 'partial' : dispatchStarted ? 'unknown' : 'incomplete';
-    const effect = !dispatchStarted ? 'not_dispatched'
+        ? 'partial' : helper.dispatchStarted ? 'unknown' : 'incomplete';
+    const effect = !helper.dispatchStarted ? 'not_dispatched'
       : payload.verifiedBy === 'batch' || (payload.verifiedBy === 'goal' && goalInitiallyUnmet) ? 'applied' : 'unknown';
     return {
       ...payload,
       completionStatus,
       effect,
+      grounding: currentGroundingSummary(),
+      ...(foregroundRequiredObserved ? { foregroundRequired: true } : {}),
+      ...(humanTakeoverSnapshot ? { humanTakeover: humanTakeoverSnapshot } : {}),
       ...(annotatedShots.length ? { annotations: annotatedShots } : {}),
       ...(recording ? { recording } : {}),
       timings: { totalMs, ...summary.breakdownMs },
@@ -1666,6 +1756,18 @@ export async function runDesktopAgentTask({
         allowedApps.push(existingMatch.appName);
       }
     } else {
+      if (background) {
+        await trace.record('blocked', {
+          code: 'BACKGROUND_FOREGROUND_REQUIRED',
+          reason: 'background_target_window_missing',
+          targetApp,
+        }).catch(() => {});
+        throw createBackgroundForegroundRequiredError(
+          'focus_app',
+          `targetApp "${targetApp}" has no existing visible window; launching or focusing it requires foreground mode`,
+          { reason: 'target_window_missing', category: 'foreground_focus' },
+        );
+      }
       const candidates = resolveDesktopAppCandidates(targetApp, beforeFocus.platform || process.platform);
       let focused = false;
       let lastFocusErr = null;
@@ -1701,7 +1803,7 @@ export async function runDesktopAgentTask({
       .some(candidate => matchesAppName(w.appName, candidate))));
   // A matching final value proves current state only. Require a comparable pre-dispatch observation for an effect.
   const before = initialObs.a11y;
-  if (verify && !dispatchStarted && goalWindow && effectiveWindowId === goalId
+  if (verify && !helper.dispatchStarted && goalWindow && effectiveWindowId === goalId
     && before?.elements?.length && !before.truncated
     && (before.windowId == null || before.windowId === goalId)
     && (before.pid == null || before.pid === goalWindow.pid)) {
@@ -1739,7 +1841,7 @@ export async function runDesktopAgentTask({
     });
   fullTools = filterPlatformTools(fullTools);
   activeTools = filterPlatformTools(activeTools);
-  if (showIndicator && platformCaps.overlayAnnotations) {
+  if (effectiveShowIndicator && platformCaps.overlayAnnotations) {
     const ovRes = await helper.call('overlay_show', {
       title: 'AAP Computer Use 运行中',
       detail: `${goal.slice(0, 42)} · Ctrl+Alt+F12 退出`,
@@ -1965,7 +2067,7 @@ export async function runDesktopAgentTask({
       const previousCount = stagnantCount;
       stagnantCount = 0;
       stepCount += 1;
-      if (showIndicator && overlayShownByTask) {
+      if (effectiveShowIndicator && overlayShownByTask) {
         void helper.call('overlay_update', {
           detail: `Step ${stepCount}/${maxSteps}: ${call.name} · Ctrl+Alt+F12 退出`,
         }).catch(() => {});
@@ -2005,13 +2107,51 @@ export async function runDesktopAgentTask({
           if (process.env.AAP_STRICT_HUMAN_TAKEOVER === '1' && !background && expectedCursor && preActionWinSnap?.cursor && call.name !== 'clipboard') {
             const takeover = detectHumanTakeover(expectedCursor, preActionWinSnap.cursor, HUMAN_INTERRUPT_THRESHOLD_PX);
             if (takeover) {
-              const msg = `Human mouse movement detected (${takeover.distancePx}px away from expected cursor). Yielding control immediately.`;
-              await trace.record('human_takeover', { distancePx: takeover.distancePx, expectedCursor, actualCursor: preActionWinSnap.cursor });
+              takeoverMachine.claimTakeover({ reason: 'cursor_movement', source: 'cursor' });
+              const summary = takeoverSummary({
+                distancePx: takeover.distancePx,
+                expectedCursor,
+                actualCursor: preActionWinSnap.cursor,
+              });
+              humanTakeoverSnapshot = summary;
+              const msg = `Human mouse movement detected (${takeover.distancePx}px away from expected cursor). Yielding control immediately. Start a new desktop_task and re-observe before dispatching again.`;
+              await trace.record('human_takeover', {
+                step: stepCount,
+                ...summary,
+                expectedCursor,
+                actualCursor: preActionWinSnap.cursor,
+              });
+              await trace.record('user_aborted', {
+                reason: 'cursor_movement',
+                humanTakeover: true,
+                steps: stepCount,
+                state: summary.state,
+                epoch: summary.epoch,
+                requiresReobservationToResume: true,
+              });
+              actionLog.push({
+                step: stepCount,
+                tool: 'human_takeover',
+                mode: 'blocked',
+                targeting: 'none',
+                effect: 'not_dispatched',
+                state: summary.state,
+                epoch: summary.epoch,
+                reason: summary.reason,
+                source: summary.source,
+                requiresReobservationToResume: true,
+                distancePx: takeover.distancePx,
+              });
               return await finalizeResult({
                 completed: false,
                 blocked: 'human_takeover',
                 answer: msg,
-                error: takeover,
+                error: {
+                  ...takeover,
+                  state: summary.state,
+                  epoch: summary.epoch,
+                  requiresReobservationToResume: true,
+                },
                 steps: stepCount,
                 actions: actionLog,
                 modelRequests,
@@ -2025,6 +2165,15 @@ export async function runDesktopAgentTask({
       }
 
       try {
+        if (background) {
+          const backgroundTool = call.name === 'clipboard'
+            ? (input.action === 'read' ? 'clipboard_read' : 'clipboard_write')
+            : call.name;
+          const backgroundVerdict = ['list_windows', 'observe', 'switch_display', 'wait', 'wait_for', 'annotate', 'finish', 'act_batch'].includes(backgroundTool)
+            ? { ok: true }
+            : evaluateBackgroundAction(backgroundTool, input);
+          if (!backgroundVerdict.ok) throw backgroundErrorForVerdict(backgroundVerdict);
+        }
         if (preActionWinSnap && ownedWindowAnchorId !== undefined && effectiveWindowId !== undefined &&
             !preActionWinSnap.windows?.some(window => window.windowId === effectiveWindowId)) {
           throw Object.assign(new Error('The owned window closed before this action was dispatched.'), { code: 'WINDOW_NOT_FOUND' });
@@ -2124,37 +2273,25 @@ export async function runDesktopAgentTask({
             && checks.every(check => typeof check?.text === 'string' && check.text.trim()
               && (check.title === undefined || (typeof check.title === 'string' && check.title.trim())));
           const changedChecks = hasChecks && latestA11y && checks.some(check => !matchesResult(latestA11y, check));
-          const borrowCtx = { borrowed: false, prevPid: null, prevCursor: null };
           const completedInBatch = [];
           const batchNotes = [];
           let batchError = null;
           let failedIndex = -1;
-          try {
-            for (let i = 0; i < batch.length; i++) {
-              const item = normalizeDesktopActionItem(batch[i]);
-              batch[i] = item;
-              try {
-                await narrateAction(item.type, item, stepCount);
-                const stepRes = await executeSingleAction(item.type, item, stepCount, borrowCtx, i === 0 ? preActionWinSnap : null);
-                completedInBatch.push(`${item.type}${item.elementId ? `(${item.elementId})` : item.appName ? `(${item.appName})` : ''}`);
-                if (item.type === 'clipboard_read' && stepRes?.text !== undefined) {
-                  batchNotes.push(`Clipboard text: ${JSON.stringify(stepRes.text)}`);
-                }
-              } catch (err) {
-                if (isElevatedFocusLockError(err)) throw err;
-                batchError = err;
-                failedIndex = i;
-                break;
+          for (let i = 0; i < batch.length; i++) {
+            const item = normalizeDesktopActionItem(batch[i]);
+            batch[i] = item;
+            try {
+              await narrateAction(item.type, item, stepCount);
+              const stepRes = await executeSingleAction(item.type, item, stepCount, i === 0 ? preActionWinSnap : null);
+              completedInBatch.push(`${item.type}${item.elementId ? `(${item.elementId})` : item.appName ? `(${item.appName})` : ''}`);
+              if (item.type === 'clipboard_read' && stepRes?.text !== undefined) {
+                batchNotes.push(`Clipboard text: ${JSON.stringify(stepRes.text)}`);
               }
-            }
-          } finally {
-            if (borrowCtx.borrowed && !revokedByHuman) {
-              if (borrowCtx.prevCursor) {
-                await helper.call('perform_action', { action: 'move', x: borrowCtx.prevCursor.x, y: borrowCtx.prevCursor.y, isRestore: true }, { timeoutMs: 2000 }).catch(() => {});
-              }
-              if (borrowCtx.prevPid) {
-                await helper.call('perform_action', { action: 'focus_pid', pid: borrowCtx.prevPid, isRestore: true }, { timeoutMs: 2000 }).catch(() => {});
-              }
+            } catch (err) {
+              if (isElevatedFocusLockError(err)) throw err;
+              batchError = err;
+              failedIndex = i;
+              break;
             }
           }
           if (batchError) {
@@ -2812,7 +2949,7 @@ export async function runDesktopAgentTask({
             ? (latestA11y.elements.find(item => item.id === input.elementId) ?? null)
             : null;
           const beforeStateSig = compactA11yStateSignature(latestA11y);
-          await executeSingleAction(call.name, input, stepCount, null, preActionWinSnap);
+          await executeSingleAction(call.name, input, stepCount, preActionWinSnap);
           const useA11yFirstSingleFollowup = process.env.AAP_DESKTOP_A11Y_FIRST === '1'
             && taskRoute.skipFollowupImages
             && lastActionErrorStreak === 0
@@ -2825,7 +2962,7 @@ export async function runDesktopAgentTask({
           });
           if (expectedCursor) expectedCursor = postObs.winSnap.cursor ?? expectedCursor;
           const lastLog = actionLog.at(-1);
-          const axVerify = (preActionEl && lastLog?.mode === 'background_ax' && (call.name === 'click' || call.name === 'type_text'))
+          const axVerify = (preActionEl && (lastLog?.mode === 'background_ax' || lastLog?.mode === 'semantic_ax') && (call.name === 'click' || call.name === 'type_text'))
             ? verifyDesktopAxOutcome({
                 action: call.name === 'type_text' ? 'ax_set_value' : 'ax_press',
                 elementId: input.elementId,
@@ -2897,7 +3034,14 @@ export async function runDesktopAgentTask({
         }
         stagnantCount = previousCount + 1;
         lastActionErrorStreak += 1;
-        await trace.record('action_error', { step: stepCount, tool: call.name, code: err.code, message: err.message });
+        if (err.code === 'BACKGROUND_FOREGROUND_REQUIRED' || err.foregroundOnly) foregroundRequiredObserved = true;
+        await trace.record('action_error', {
+          step: stepCount,
+          tool: call.name,
+          code: err.code,
+          message: err.message,
+          ...(err.foregroundOnly ? { foregroundOnly: true, effect: err.effect || 'not_dispatched' } : {}),
+        });
         const ownedWindowClosed = err.code === 'WINDOW_NOT_FOUND' && ownedWindowAnchorId !== undefined;
         const escalateOnDuplicateOrStreak = err.code === 'DUPLICATE_INEFFECTIVE_CLICK' || lastActionErrorStreak >= 2;
         if (ownedWindowClosed || escalateOnDuplicateOrStreak) {
@@ -2995,7 +3139,38 @@ export async function runDesktopAgentTask({
           traceId: trace.id,
         });
       }
-      await trace.record('user_aborted', { reason: userAbortedReason, humanTakeover: revokedByHuman, steps: stepCount }).catch(() => {});
+      if (revokedByHuman) {
+        if (!humanTakeoverSnapshot || takeoverMachine.state !== 'human_takeover') {
+          takeoverMachine.claimTakeover({ reason: userAbortedReason, source: 'helper_event' });
+        }
+        humanTakeoverSnapshot = takeoverSummary();
+        actionLog.push({
+          step: stepCount,
+          tool: 'human_takeover',
+          mode: 'blocked',
+          targeting: 'none',
+          effect: 'not_dispatched',
+          state: humanTakeoverSnapshot.state,
+          epoch: humanTakeoverSnapshot.epoch,
+          reason: humanTakeoverSnapshot.reason,
+          source: humanTakeoverSnapshot.source,
+          requiresReobservationToResume: true,
+        });
+        await trace.record('human_takeover', {
+          step: stepCount,
+          ...humanTakeoverSnapshot,
+        }).catch(() => {});
+      }
+      await trace.record('user_aborted', {
+        reason: userAbortedReason,
+        humanTakeover: revokedByHuman,
+        steps: stepCount,
+        ...(revokedByHuman ? {
+          state: humanTakeoverSnapshot?.state,
+          epoch: humanTakeoverSnapshot?.epoch,
+          requiresReobservationToResume: true,
+        } : {}),
+      }).catch(() => {});
       return await finalizeResult({
         completed: false,
         blocked: revokedByHuman ? 'human_takeover' : 'user_cancelled',
