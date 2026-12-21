@@ -1,6 +1,6 @@
 # 公共 SDK
 
-AAP 公共 SDK 为外部应用提供稳定、零第三方依赖的编程入口：查询能力、绑定浏览器 / 桌面 / 宿主目标、在范围内执行无害动作、读回账本与轨迹，以及停止绑定并拒绝停止后的新派发。入口为 [sdk/index.mjs](../sdk/index.mjs)，通过包导出 `agent-automation-platform/sdk`（或根入口 `agent-automation-platform`）加载；内置合成 fixture 驱动位于 [sdk/synthetic-driver.mjs](../sdk/synthetic-driver.mjs)，回归测试位于 [tests/sdk.test.mjs](../tests/sdk.test.mjs)。离线版本兼容契约与旧版调用方样例位于 [sdk/compat/compat.mjs](../sdk/compat/compat.mjs)、[sdk/compat/contract-v1.json](../sdk/compat/contract-v1.json)、[sdk/compat/legacy-caller-v1.mjs](../sdk/compat/legacy-caller-v1.mjs) 与 [sdk/compat/ad-adapter-sample-v1.mjs](../sdk/compat/ad-adapter-sample-v1.mjs)，验收基线见 [SDK 兼容基线](okr/sdk-compat-baseline.md)。
+AAP 公共 SDK 为外部应用提供稳定、零第三方依赖的编程入口：查询能力、绑定浏览器 / 桌面 / 宿主目标、在范围内执行无害动作、读回账本与轨迹，以及停止绑定并拒绝停止后的新派发。入口为 [sdk/index.mjs](../sdk/index.mjs)，通过包导出 `agent-automation-platform/sdk`（或根入口 `agent-automation-platform`）加载；内置合成 fixture 驱动位于 [sdk/synthetic-driver.mjs](../sdk/synthetic-driver.mjs)，回归测试位于 [tests/sdk.test.mjs](../tests/sdk.test.mjs)。离线版本兼容契约与旧版调用方样例位于 [sdk/compat/compat.mjs](../sdk/compat/compat.mjs)、[sdk/compat/contract-v1.json](../sdk/compat/contract-v1.json)、[sdk/compat/legacy-caller-v1.mjs](../sdk/compat/legacy-caller-v1.mjs) 与 [sdk/compat/ad-adapter-sample-v1.mjs](../sdk/compat/ad-adapter-sample-v1.mjs)；独立项目离线安装、兼容升级与回滚样例位于 [examples/sdk-install/app.mjs](../examples/sdk-install/app.mjs)、[examples/sdk-install/contract-check.mjs](../examples/sdk-install/contract-check.mjs)、[scripts/okr-sdk-install-sample.mjs](../scripts/okr-sdk-install-sample.mjs) 与 [tests/okr-sdk-install-sample.test.mjs](../tests/okr-sdk-install-sample.test.mjs)，验收基线见 [SDK 兼容基线](okr/sdk-compat-baseline.md)。
 
 ## 快速开始
 
@@ -125,18 +125,44 @@ try {
 
 | 项目 | 当前状态 | 说明 |
 | --- | --- | --- |
-| 同 major 内离线兼容升级 | 支持（已测） | 冻结 v1.0.0 夹具 + 旧版调用方/AD 样例在当前 `1.1.0` 上原样通过 |
+| 同 major 内离线兼容升级 | 支持（已测） | 冻结 v1.0.0 夹具 + 旧版调用方/AD 样例在当前 `1.1.0` 上原样通过；本地 `npm pack` tarball 离线安装→升级→回滚样例见下文（离线模拟） |
 | 跨 major（1.x ↔ 2.x）兼容 | 不支持 | 版本检查返回 `major_mismatch`，表面检查列出缺失项；v2 未实现 |
-| 真实发布通道旧版→新版升级/回滚/热切 | 未实测（待验证） | 离线切片无已发布旧版安装包与发布通道；`scripts/aap-bundle.mjs` 暂未纳入 `sdk/` |
+| 真实发布通道旧版→新版升级/回滚/热切 | 未实测（待验证/待授权） | 本切片新增本地 `npm pack` tarball 离线模拟样例，但无已发布旧版安装包与真实发布通道；`scripts/aap-bundle.mjs` 暂未纳入 `sdk/` |
 | 非导出包子路径（如 `agent-automation-platform/sdk/compat/...`） | 不支持 | `exports` 仅暴露 `.`、`./sdk`、`./package.json`，其余子路径被 Node 以 `ERR_PACKAGE_PATH_NOT_EXPORTED` 拒绝；`sdk/compat/*` 仅为仓库内夹具/样例，不是公共导入入口 |
 | 非 Node 运行时或 Node < 22.18.0 | 不支持 | 依赖 `node:*` 与内置 SQLite 能力，见 `package.json` 的 `engines` |
 | 真实浏览器/桌面驱动适配 | 未实现 | 仅内置合成 fixture 驱动，遵守 HOST-SAFE-01 |
 | 跨设备/多机账本共享与租约 | 未验证 | 账本与租约按本机数据目录/跨进程文件租约工作 |
 
+## 独立项目离线安装、兼容升级与回滚样例（SDK-01 / SDK-05）
+
+离线样例由 [scripts/okr-sdk-install-sample.mjs](../scripts/okr-sdk-install-sample.mjs) 驱动，在空临时项目里只通过包名 `agent-automation-platform/sdk` 消费公共入口，全程不联网、不发布 registry、不触碰真实全局 npm 缓存（使用临时 `npm_config_cache` 与临时项目目录，符合 HOST-SAFE-01）：
+
+```sh
+node scripts/okr-sdk-install-sample.mjs --out <仓库外路径>.json
+node --test tests/okr-sdk-install-sample.test.mjs
+```
+
+流程与判定（18 个步骤，全部 `exitCode=0` 且 `ok=true` 才算通过，任一失败即 fail-closed 返回非 0）：
+
+1. **本地打包**：在仓库执行 `npm pack --offline --ignore-scripts` 生成当前 `v1.1.0` 契约 tarball（依赖 [package.json](../package.json) 的 `files` 最小闭包：`sdk/`、`mcp/hub.mjs`、`mcp/shared/` 运行所需模块），并用 `tar -tzf` 校验必需文件齐全（缺任一文件即判失败）。
+2. **离线模拟 v1.0.0 基线包**：复制当前源码并在临时目录固定 `SDK_CONTRACT_VERSION = '1.0.0'`、包版本追加 `-sim-v1` 后本地打包；这是**离线模拟**旧版包，不是真实已发布安装包。
+3. **离线安装与独立项目调用**：在空临时项目 `npm install --offline --no-save` 基线 tarball，复制样例调用方（`app.mjs`、`contract-check.mjs`、`legacy-caller-v1.mjs`）并记录其 SHA-256；`app.mjs` 通过 `agent-automation-platform/sdk` 完成 `capabilities → listTargets → bindTarget → read_text/set_text/click → readResult → events → cancel/停止后 BINDING_STOPPED → close`；`legacy-caller-v1.mjs` 原样通过；`contract-check.mjs` 确认安装包版本、契约版本 `1.0.0`、冻结 v1 表面零缺口。
+4. **兼容升级（不改调用代码）**：离线安装当前 tarball 覆盖升级到 `1.1.0`；重新计算调用方 SHA-256 与基线完全一致；旧版 `legacy-caller-v1.mjs` 与新 `app.mjs` 原样通过；`contract-check.mjs` 确认 `v1Compatibility.compatible === true`、`v1Surface.ok === true`。
+5. **v2 破坏性变更提前检测**：升级后用 [sdk/compat/contract-v2-breaking.json](../sdk/compat/contract-v2-breaking.json) 调用已安装包内的校验逻辑，确认 `checkCallerCompatibility('2.0.0')` 返回 `compatible: false`、`reason: 'major_mismatch'`，且表面检查列出 `entryExports.createAapSdkV2`、`sdkMethods.executeAction`、`capabilityFields.budget`、`errorCodes.OP_DUPLICATE` 四项缺口；不安装、不实现 v2 API。
+6. **回滚**：再次离线安装基线 tarball，确认安装包与契约版本回到 `1.0.0`，旧版 `legacy-caller-v1.mjs` 与新 `app.mjs` 原样通过，调用方 SHA-256 仍与基线一致；最后清理临时工作区（项目、cache、pack 产物、基线暂存）。
+
+实测（2026-12-21，离线模拟）：当前 tarball `sha256=31569fe4bdaf6593a392dad450aa74ece8ca1997c472f2335cff14bd0d4ed579`（142331 字节），基线模拟包 `sha256=3dfdef44b9b13eaa954657001913bcf145a722bdf1000820eccad7cf2ff9fd11`；18/18 步骤通过、全部结论为真；`node --test tests/okr-sdk-install-sample.test.mjs` 8 pass / 0 fail（含缺文件、升级破坏旧调用方、v2 未提前检测、回滚安装失败与 CLI 参数 5 类负向 fail-closed 用例）。红阶段先写测试、实现前运行该测试返回退出码 1（`0 pass / 1 fail`，因 `scripts/okr-sdk-install-sample.mjs` 尚不存在而模块加载失败）。
+
+**诚实披露与残余缺口**：
+- 本样例是**离线模拟**：仅使用本地 `npm pack` 生成的 tarball、空临时项目与临时 `npm_config_cache`，不访问 registry、不联网、不改真实全局 npm 缓存、不发布任何包。
+- v1.0.0 基线包由当前源码复制后仅修改契约版本常量与 `-sim-v1` 包版本得到，不是真实发布的旧版包。
+- 真实发布通道（npm/GitHub Release）的旧版→新版升级、回滚与热切实测仍**待验证、待授权**；本样例不代表真实发布通道已通过。
+- v2.0.0 仅通过 `contract-v2-breaking.json` 做安装前检测，v2 API 未实现、未安装；仅验证合成 fixture 驱动，真实浏览器/桌面驱动与跨平台 npm 差异未验证。
+
 ## 首版边界
 
 - 真实驱动适配：首版仅内置合成 fixture 驱动；真实浏览器/桌面驱动适配器未实现，属于后续缺口（本切片遵守 HOST-SAFE-01，不触碰真实桌面、焦点、键鼠或剪贴板）。
-- SDK-05 升级/回滚/热切实测：离线契约夹具、旧版调用方样例与兼容/不兼容版本检测已建立（见“版本与兼容策略”）；但真实发布通道（npm/GitHub Release 安装包）旧版→新版升级、回滚与热切实测未进行，标为待验证。`scripts/aap-bundle.mjs` 暂未纳入 `sdk/` 打包，需先明确平台包与 MCP 组件的打包依赖关系再补齐实测。
+- SDK-05 升级/回滚/热切实测：离线契约夹具、旧版调用方样例与兼容/不兼容版本检测已建立（见“版本与兼容策略”）；本地 `npm pack` tarball 的离线安装→兼容升级→v2 提前检测→回滚模拟样例已建立（见“独立项目离线安装、兼容升级与回滚样例”，仍属离线模拟）。真实发布通道（npm/GitHub Release 安装包）旧版→新版升级、回滚与热切实测未进行，标为待验证/待授权。`scripts/aap-bundle.mjs` 暂未纳入 `sdk/` 打包，需先明确平台包与 MCP 组件的打包依赖关系再补齐实测。
 - 包导出边界：`package.json` 的 `exports` 仅暴露 `.`、`./sdk` 与 `./package.json`，包名导入只允许这两个入口与包清单；未列出的包子路径会被 Node 以 `ERR_PACKAGE_PATH_NOT_EXPORTED` 拒绝。仓库内的兼容样例（`sdk/compat/*.mjs`）通过包名自引用 `agent-automation-platform/sdk` 验证导出入口；外部消费者如需其他入口应显式扩展 `exports`。
 - 读操作账本状态为 `completed` / `not_dispatched`；写操作状态为 `applied` / `applied`。无法确认效果时状态为 `unknown`、`unconfirmed: true`，调用方应先核验目标终态再决定是否重试。
 - SDK 公开错误码与事件字段属于公共契约，变更需同步更新本文档、[skills/aap/SKILL.md](../skills/aap/SKILL.md) 与 [tests/sdk.test.mjs](../tests/sdk.test.mjs)。
@@ -148,5 +174,7 @@ node --test tests/sdk.test.mjs
 node scripts/run-node-test.mjs tests/sdk.test.mjs
 node sdk/compat/legacy-caller-v1.mjs
 node sdk/compat/ad-adapter-sample-v1.mjs
+node scripts/okr-sdk-install-sample.mjs --out <仓库外路径>.json
+node --test tests/okr-sdk-install-sample.test.mjs
 pnpm run build && pnpm run check && pnpm run check:docs && pnpm run check:harness
 ```
