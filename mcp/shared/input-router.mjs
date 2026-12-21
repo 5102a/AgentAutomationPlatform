@@ -133,6 +133,75 @@ export function classifyLiveUtterance(rawText) {
   };
 }
 
+const CANCEL_CONTROL_RE = /^(?:停止|取消|中止|终止|别动|住手|停|stop|cancel|abort|halt|freeze)(?:操作|任务|执行|运行|吧|一下|了)?$/i;
+const PAUSE_CONTROL_RE = /^(?:暂停|先暂停|停一下|先停一下|等一下|pause|hold\s*on|wait)(?:操作|任务|执行|运行|吧|一下|了)?$/i;
+const RESUME_CONTROL_RE = /^(?:继续|恢复|接着做|接着|继续执行|继续任务|恢复执行|continue|resume|go\s+on)(?:操作|任务|执行|运行|吧|一下|了)?$/i;
+const VIEWPORT_MOBILE_RE = /(?:改成|改为|切换到|切到|换到|换成|用|使用)?\s*(?:移动|手机|mobile)\s*(?:视口|视图|模式|版式|viewport)/i;
+const VIEWPORT_DESKTOP_RE = /(?:改成|改为|切换到|切到|换到|换成|用|使用)?\s*(?:桌面|电脑|desktop)\s*(?:视口|视图|模式|版式|viewport)/i;
+const LANE_AMEND_RE = /(?:改到|改去|换到|换去|切换到|切到|改用|转(?:到|去))\s*(?:另一个|其他|另一)?\s*(?:已授权)?\s*泳道\s*([A-Za-z0-9_.-]+)/i;
+const LANE_AMEND_EN_RE = /(?:switch|move|change)\s+(?:to\s+)?(?:the\s+)?(?:authorized\s+)?lane\s+([A-Za-z0-9_.-]+)/i;
+const LANE_AMBIGUOUS_RE = /(?:改到|改去|换到|换去|切换到|切到)\s*(?:另一个|其他|另一)?\s*(?:已授权)?\s*泳道$/;
+const CORRECTION_PREFIX_RE = /^(?:不对|错了|不是|更正|纠正|不对啊|不是这样)[，,、:：\s]*(.*)$/u;
+const AMEND_VERB_RE = /^(?:改成|改为|改到|改去|换到|换去|换成|换一个|换一下|改一下|改)(?:一下)?\s*(.*)$/u;
+const DEMONSTRATIVE_TARGET_RE = /^(?:那个|这个|它|那边|那里|上面那个|下面那个|前面那个|后面那个|that|this|it|there)(?:控件|按钮|目标|窗口|页面|位置|东西)?$/i;
+
+/**
+ * 细分实时控制意图（LIVE-03/04/05）：
+ * - pause/resume/cancel 区分暂停、继续与终止（停止指令优先）；
+ * - amend 覆盖视口改口、泳道改口与目标改口；
+ * - clarify 只澄清歧义（指代不明/未指明泳道），不丢弃原指令；
+ * - 其余回落至 classifyLiveUtterance（goal/control）。
+ */
+export function classifyLiveControlIntent(rawText) {
+  const text = String(rawText ?? '').replace(/\s+/g, ' ').trim();
+  const stripped = text.replace(/[。！？.!?,，；;：:\s]+$/gu, '').trim();
+  const base = { text: stripped || text, rawText: String(rawText ?? '') };
+
+  const slash = /^\/([a-z-]+)(?:\s+(.+))?$/i.exec(text);
+  if (slash) {
+    const action = slash[1].toLowerCase();
+    if (action === 'pause') return { ...base, kind: 'pause' };
+    if (action === 'resume') return { ...base, kind: 'resume' };
+    if (action === 'stop' || action === 'cancel') return { ...base, kind: 'cancel' };
+  }
+
+  if (PAUSE_CONTROL_RE.test(stripped)) return { ...base, kind: 'pause' };
+  if (RESUME_CONTROL_RE.test(stripped)) return { ...base, kind: 'resume' };
+  if (CANCEL_CONTROL_RE.test(stripped)) return { ...base, kind: 'cancel' };
+
+  if (VIEWPORT_MOBILE_RE.test(text)) {
+    return { ...base, kind: 'amend', scope: 'viewport', value: 'mobile' };
+  }
+  if (VIEWPORT_DESKTOP_RE.test(text)) {
+    return { ...base, kind: 'amend', scope: 'viewport', value: 'desktop' };
+  }
+  const laneMatch = LANE_AMEND_RE.exec(text) || LANE_AMEND_EN_RE.exec(text);
+  if (laneMatch) {
+    return { ...base, kind: 'amend', scope: 'lane', value: laneMatch[1] };
+  }
+  if (LANE_AMBIGUOUS_RE.test(stripped)) {
+    return { ...base, kind: 'clarify', reason: 'ambiguous_lane' };
+  }
+
+  const correction = CORRECTION_PREFIX_RE.exec(text);
+  const verbOnly = correction ? null : AMEND_VERB_RE.exec(text);
+  if (correction || verbOnly) {
+    let rest = correction ? correction[1].trim() : verbOnly[1].trim();
+    const nestedVerb = AMEND_VERB_RE.exec(rest);
+    if (nestedVerb) rest = nestedVerb[1].trim();
+    rest = rest.replace(/[。！？.!?,，；;：:\s]+$/gu, '').trim();
+    if (!rest || DEMONSTRATIVE_TARGET_RE.test(rest)) {
+      return { ...base, kind: 'clarify', reason: 'ambiguous_target' };
+    }
+    if (BROWSER_HINT_RE.test(rest) || DESKTOP_HINT_RE.test(rest) || /https?:\/\//i.test(rest)) {
+      return { ...base, kind: 'amend', scope: 'goal', value: rest };
+    }
+    return { ...base, kind: 'clarify', reason: 'ambiguous_target' };
+  }
+
+  return { ...classifyLiveUtterance(rawText), rawText: String(rawText ?? '') };
+}
+
 /**
  * 解析语音转文本（STT）配置，支持显式参数、AAP_STT_* 与 OpenAI 兼容环境变量。
  */
@@ -190,12 +259,22 @@ export async function transcribeVoiceInput(voice, {
   }
 
   if (Array.isArray(voice.chunks) && voice.chunks.length > 0) {
-    const merged = voice.chunks
-      .map(item => (typeof item === 'string' ? item : item?.text))
-      .filter(part => typeof part === 'string' && part.trim())
-      .join(' ')
-      .replace(/\s+/g, ' ')
-      .trim();
+    const seenChunkIds = new Set();
+    const parts = [];
+    for (const item of voice.chunks) {
+      const rawPart = typeof item === 'string' ? item : item?.text;
+      if (typeof rawPart !== 'string' || !rawPart.trim()) continue;
+      const chunkId = typeof item === 'object' && item ? (item.id ?? item.segmentId) : undefined;
+      if (chunkId !== undefined && chunkId !== null) {
+        const key = String(chunkId);
+        if (seenChunkIds.has(key)) continue;
+        seenChunkIds.add(key);
+      }
+      const normalizedPart = rawPart.replace(/\s+/g, ' ').trim();
+      if (parts.length > 0 && parts[parts.length - 1] === normalizedPart) continue;
+      parts.push(normalizedPart);
+    }
+    const merged = parts.join(' ').replace(/\s+/g, ' ').trim();
     return {
       transcript: merged,
       sttBackend: 'transcript',
@@ -331,11 +410,14 @@ export async function normalizeTaskCommandInput({
   );
 
   if (candidateText && !useVoice) {
+    const utterance = classifyLiveUtterance(candidateText);
+    const aborted = utterance.kind === 'abort';
     return {
       inputSource: 'text',
-      abortedByVoice: false,
-      resolvedGoal: candidateText,
-      utterance: classifyLiveUtterance(candidateText),
+      abortedByVoice: aborted,
+      resolvedGoal: aborted ? '' : candidateText,
+      utterance,
+      controlIntent: classifyLiveControlIntent(candidateText),
       sttLatencyMs: 0,
     };
   }
@@ -346,6 +428,7 @@ export async function normalizeTaskCommandInput({
       throw Object.assign(new Error('Voice input produced an empty transcript.'), { code: 'VOICE_EMPTY_TRANSCRIPT' });
     }
     const utterance = classifyLiveUtterance(transcribed.transcript);
+    const controlIntent = classifyLiveControlIntent(transcribed.transcript);
     if (utterance.kind === 'abort') {
       return {
         inputSource: 'voice',
@@ -353,6 +436,7 @@ export async function normalizeTaskCommandInput({
         resolvedGoal: '',
         transcript: transcribed.transcript,
         utterance,
+        controlIntent,
         sttBackend: transcribed.sttBackend,
         sttLatencyMs: transcribed.sttLatencyMs,
       };
@@ -363,6 +447,7 @@ export async function normalizeTaskCommandInput({
       resolvedGoal: utterance.text,
       transcript: transcribed.transcript,
       utterance,
+      controlIntent,
       sttBackend: transcribed.sttBackend,
       sttLatencyMs: transcribed.sttLatencyMs,
     };
