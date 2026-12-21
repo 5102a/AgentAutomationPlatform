@@ -125,7 +125,7 @@ node scripts/okr-perf-freeze-gate.mjs --prefix <证据前缀>
 
 ### 6.4 2026-12-20 正式 60m 尝试（受污染，**不得作为正式基线**）
 
-- 证据前缀：`formal-60m-hub-idle-baseline-20261220-0815`（位于 `C:/Users/lc5102a/.orca/bots/aap/okr-evidence/`，含 result、monitor、sidecar `*.runmeta.json` 与运行回执 `*.run-report.md`）。
+- 证据前缀：`formal-60m-hub-idle-baseline-20261220-0815`（位于仓库外默认证据目录 `~/.orca/bots/aap/okr-evidence/`，含 result、monitor、sidecar `*.runmeta.json` 与运行回执 `*.run-report.md`）。
 - 运行形态：detached `origin/main b0bd01b9abe920bd579f44ce0117d5026a64966a`，`--run-mode formal --idle-seconds 3600 --runs 15 --detach`，未传 `--contamination-*`；窗口 08:12:32 → 09:12:41 CST（result `collectedAt 2026-12-20T00:12:32.286Z`、`durationMs 3,608,264.773`）；formal preflight PhysFree 46.492 GiB / CommitFree 25.354 GiB（来源：本次受污染尝试的 `formal-60m-hub-idle-baseline-20261220-0815.monitor.json` 的 `preflight` 字段，`checkedAt 2026-12-20T08:12:32.236+08:00`，`passed=true`，门槛 15 / 20 GiB）。
 - 运行结果：exitcode `0`、冷启动 15/15、idle 3574 样本（首 130.019 ms、末 3,600,023.172 ms、最大间隔 1,034.487 ms）、监督器 1805 样本（最大间隔 2.125 s、`at` 偏差最大 15 ms）、进程快照 61、PhysFree min 39.394 GiB、CommitFree min 17.405 GiB、告警 0、硬停未触发、临时目录已删除、residual 进程 0 / 租约文件 0。
 - 主机 CPU：`hostCpuBusyPct` min 5.984 / mean 25.395 / max 99.373；固定 30 s / 40 % 规则下共 **20 个热窗口**，最高窗口均值 **77.039 %**，时段 08:27、08:51–08:53、09:00–09:01、09:11–09:12 CST。

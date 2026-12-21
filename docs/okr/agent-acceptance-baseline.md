@@ -27,9 +27,11 @@
 
 ## 冻结输入来源（仓库外只读快照）
 
-- `C:\Users\lc5102a\.orca\bots\aap\okr-evidence\agent-acceptance-source-item34.json`（120,921 字节，SHA-256：`9ec7b147dfafb083dcd539c2ce506c7d03c9ac1ffe3523298fbfa7d58718dc7e`）
+快照位于仓库外默认证据目录 `~/.orca/bots/aap/okr-evidence/`（由 `os.homedir()` 自动推断）：
+
+- `~/.orca/bots/aap/okr-evidence/agent-acceptance-source-item34.json`（120,921 字节，SHA-256：`9ec7b147dfafb083dcd539c2ce506c7d03c9ac1ffe3523298fbfa7d58718dc7e`）
   - 记录 `GOAL-OKR-01` item 34 的 43 条 dispatch 关联与前 50 条事件（`e247..e868`；`item.lastEventId` 为 `e1307`，`nextCursor` 为 `e868`）。
-- `C:\Users\lc5102a\.orca\bots\aap\okr-evidence\agent-acceptance-source-work.json`（20,576 字节，SHA-256：`4860f57232819eca4eaff01eaa05147dd507840c7944ecfb98d8d4ac3b1a5363`）
+- `~/.orca/bots/aap/okr-evidence/agent-acceptance-source-work.json`（20,576 字节，SHA-256：`4860f57232819eca4eaff01eaa05147dd507840c7944ecfb98d8d4ac3b1a5363`）
   - 导出时刻 `orca bot work list --json` 的 42 条 worker 记录（另含未关联到 item 34 的 `ctx_0e507e33f812`）。
 
 ## 固定 20 任务纳入规则（可复现、禁按结果挑选）
@@ -110,7 +112,7 @@
 node --check scripts/okr-agent-acceptance-baseline.mjs
 node scripts/okr-agent-acceptance-baseline.mjs --self-test
 node scripts/okr-agent-acceptance-baseline.mjs --json
-node scripts/okr-agent-acceptance-baseline.mjs --json --out C:\Users\lc5102a\.orca\bots\aap\okr-evidence\agent-acceptance-baseline.json
+node scripts/okr-agent-acceptance-baseline.mjs --json --out "$env:USERPROFILE\.orca\bots\aap\okr-evidence\agent-acceptance-baseline.json"
 node --test tests/okr-agent-acceptance-baseline.test.ts
 node scripts/check-node.mjs
 node scripts/check-docs.mjs
