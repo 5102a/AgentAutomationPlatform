@@ -60,3 +60,4 @@ Web 走查用 `aap_discover(topic="browser.review")`。Hub `browser_task` 传 `a
 - 桌面 `completed` 可为自报。核对 `completionStatus`，可用 `advanced.verify:[{text}]` 验证目标窗口。
 - **Trace 诊断**：`aap trace list --json` / `aap trace show <traceId> --tree --events --json` / `aap trace analyze --by-version --compare <vA>..<vB> --json` / `aap trace runtime --json`。先看 `coverage` 和 `versionComparison.comparable`。
 - **配方、审批、策略与版本**：`aap recipe list|show|save|compile-from-trace|prune|remove|policies|policy-set|approve|reconcile|policy-mode --json`；`aap version --json`。
+- `agent-automation-platform/sdk`（docs/sdk.md）
