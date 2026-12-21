@@ -34,6 +34,9 @@ import {
   createUnifiedRemoteSdk,
 } from '../examples/remote-adapter/sdk-driver.mjs';
 import {
+  DUAL_EXTRA_REDLINE_KEYS,
+  DUAL_INSTANCE_GAPS,
+  DUAL_INSTANCE_VERSION,
   runDualInstanceSample,
 } from '../examples/remote-adapter/dual-instance.mjs';
 import { SDK_VERSION } from '../sdk/index.mjs';
@@ -48,6 +51,11 @@ export const REDLINE_KEYS = Object.freeze([
   'duplicateInputApplied',
   'localInputMisinputs',
   'unapprovedTakeoverInputs',
+]);
+
+const DUAL_REQUIRED_REDLINE_KEYS = Object.freeze([
+  ...REDLINE_KEYS,
+  ...DUAL_EXTRA_REDLINE_KEYS,
 ]);
 
 export const CASE_COUNT = 12;
@@ -1339,68 +1347,72 @@ export function classifyOutcome(document) {
   }
   let dualInstanceFailed = 0;
   let dualRedlineTotal = 0;
-  if (document.dualInstance !== undefined) {
-    const dual = document.dualInstance;
-    if (!dual || typeof dual !== 'object' || Array.isArray(dual)) {
-      problems.push('dualInstance 必须为对象');
+  const dual = document.dualInstance;
+  if (!dual || typeof dual !== 'object' || Array.isArray(dual)) {
+    problems.push('缺少或非法 dualInstance');
+  } else {
+    if (!Array.isArray(dual.checks) || dual.checks.length === 0) {
+      problems.push('dualInstance.checks 必须为非空数组');
     } else {
-      if (!Array.isArray(dual.checks) || dual.checks.length === 0) {
-        problems.push('dualInstance.checks 必须为非空数组');
-      } else {
-        let checksValid = true;
-        for (const [index, check] of dual.checks.entries()) {
-          if (!check || typeof check !== 'object' || typeof check.ok !== 'boolean') {
-            checksValid = false;
-            problems.push(`dualInstance.checks[${index}].ok 必须为布尔`);
-          }
-        }
-        if (checksValid && typeof dual.passed === 'boolean') {
-          const expectedPassed = dual.checks.every(check => check.ok === true);
-          if (dual.passed !== expectedPassed) problems.push('dualInstance.passed 与 checks 不一致');
+      let checksValid = true;
+      for (const [index, check] of dual.checks.entries()) {
+        if (!check || typeof check !== 'object' || typeof check.ok !== 'boolean') {
+          checksValid = false;
+          problems.push(`dualInstance.checks[${index}].ok 必须为布尔`);
         }
       }
-      if (typeof dual.passed !== 'boolean') {
-        problems.push('dualInstance.passed 非布尔');
-      } else if (dual.passed === false) {
-        dualInstanceFailed = 1;
+      if (checksValid && typeof dual.passed === 'boolean') {
+        const expectedPassed = dual.checks.every(check => check.ok === true);
+        if (dual.passed !== expectedPassed) problems.push('dualInstance.passed 与 checks 不一致');
       }
-      const dualRedlines = dual.redlines && typeof dual.redlines === 'object' && !Array.isArray(dual.redlines)
-        ? dual.redlines
-        : null;
-      if (!dualRedlines) {
-        problems.push('缺少 dualInstance.redlines');
-      } else {
-        const keys = new Set([...REDLINE_KEYS, ...Object.keys(dualRedlines)]);
-        for (const key of keys) {
-          const value = dualRedlines[key];
-          if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
-            problems.push(`dualInstance.redline ${key} 非有效非负数`);
-          } else {
-            dualRedlineTotal += value;
-          }
-        }
-      }
-      if (summary.dualInstance !== undefined) {
-        const dualSummary = summary.dualInstance;
-        if (!dualSummary || typeof dualSummary !== 'object' || Array.isArray(dualSummary)) {
-          problems.push('summary.dualInstance 必须为对象');
+    }
+    if (typeof dual.passed !== 'boolean') {
+      problems.push('dualInstance.passed 非布尔');
+    } else if (dual.passed === false) {
+      dualInstanceFailed = 1;
+    }
+    const dualRedlines = dual.redlines && typeof dual.redlines === 'object' && !Array.isArray(dual.redlines)
+      ? dual.redlines
+      : null;
+    if (!dualRedlines) {
+      problems.push('缺少 dualInstance.redlines');
+    } else {
+      const keys = new Set([...DUAL_REQUIRED_REDLINE_KEYS, ...Object.keys(dualRedlines)]);
+      for (const key of keys) {
+        const value = dualRedlines[key];
+        if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
+          problems.push(`dualInstance.redline ${key} 非有效非负数`);
         } else {
-          const checksTotal = Array.isArray(dual.checks) ? dual.checks.length : -1;
-          const checksPassed = Array.isArray(dual.checks)
-            ? dual.checks.filter(check => check && check.ok === true).length
-            : -1;
-          if (dualSummary.passed !== dual.passed) problems.push('summary.dualInstance.passed 与 dualInstance 不一致');
-          if (dualSummary.checksTotal !== checksTotal) problems.push('summary.dualInstance.checksTotal 与 dualInstance 不一致');
-          if (dualSummary.checksPassed !== checksPassed) problems.push('summary.dualInstance.checksPassed 与 dualInstance 不一致');
-          if (!dualSummary.redlines || typeof dualSummary.redlines !== 'object' || Array.isArray(dualSummary.redlines)) {
-            problems.push('缺少 summary.dualInstance.redlines');
-          } else if (dualRedlines) {
-            for (const key of new Set([...REDLINE_KEYS, ...Object.keys(dualRedlines), ...Object.keys(dualSummary.redlines)])) {
-              if (dualSummary.redlines[key] !== dualRedlines[key]) {
-                problems.push(`summary.dualInstance.redlines.${key} 与 dualInstance 不一致`);
-              }
-            }
-          }
+          dualRedlineTotal += value;
+        }
+      }
+    }
+  }
+  const dualSummary = summary.dualInstance;
+  if (!dualSummary || typeof dualSummary !== 'object' || Array.isArray(dualSummary)) {
+    problems.push('缺少或非法 summary.dualInstance');
+  } else if (dual && typeof dual === 'object' && !Array.isArray(dual)) {
+    const checksTotal = Array.isArray(dual.checks) ? dual.checks.length : -1;
+    const checksPassed = Array.isArray(dual.checks)
+      ? dual.checks.filter(check => check && check.ok === true).length
+      : -1;
+    if (dualSummary.passed !== dual.passed) problems.push('summary.dualInstance.passed 与 dualInstance 不一致');
+    if (dualSummary.checksTotal !== checksTotal) problems.push('summary.dualInstance.checksTotal 与 dualInstance 不一致');
+    if (dualSummary.checksPassed !== checksPassed) problems.push('summary.dualInstance.checksPassed 与 dualInstance 不一致');
+    const dualRedlines = dual.redlines && typeof dual.redlines === 'object' && !Array.isArray(dual.redlines)
+      ? dual.redlines
+      : null;
+    if (!dualSummary.redlines || typeof dualSummary.redlines !== 'object' || Array.isArray(dualSummary.redlines)) {
+      problems.push('缺少 summary.dualInstance.redlines');
+    } else if (dualRedlines) {
+      const keys = new Set([
+        ...DUAL_REQUIRED_REDLINE_KEYS,
+        ...Object.keys(dualRedlines),
+        ...Object.keys(dualSummary.redlines),
+      ]);
+      for (const key of keys) {
+        if (dualSummary.redlines[key] !== dualRedlines[key]) {
+          problems.push(`summary.dualInstance.redlines.${key} 与 dualInstance 不一致`);
         }
       }
     }
@@ -1419,7 +1431,10 @@ export function classifyOutcome(document) {
   };
 }
 
-export async function runRemoteBaseline() {
+export async function runRemoteBaseline(options = {}) {
+  const runDualInstance = typeof options.runDualInstance === 'function'
+    ? options.runDualInstance
+    : runDualInstanceSample;
   const ctx = createBaselineContext();
   const cases = defineCases();
   const results = [];
@@ -1460,7 +1475,7 @@ export async function runRemoteBaseline() {
 
   let dualInstance;
   try {
-    dualInstance = await runDualInstanceSample();
+    dualInstance = await runDualInstance();
   } catch (error) {
     const redlines = {};
     for (const key of REDLINE_KEYS) redlines[key] = 0;
@@ -1468,13 +1483,13 @@ export async function runRemoteBaseline() {
     redlines.foreignSessionInputs = 0;
     dualInstance = {
       kind: 'aap-okr-remote-dual-instance-sample',
-      version: 1,
+      version: DUAL_INSTANCE_VERSION,
       scope: 'AAP-side synthetic dual independent-instance parallel sample only; no real AD, remote device, stream, network or desktop input.',
       checks: [{ name: 'dual instance sample execution threw', ok: false, detail: String(error?.stack || error) }],
       passed: false,
       metrics: {},
       redlines,
-      gaps: [...GAPS],
+      gaps: [...DUAL_INSTANCE_GAPS],
     };
   }
   const dualChecksPassed = dualInstance.checks.filter(item => item.ok === true).length;

@@ -5,6 +5,8 @@ import { test } from 'node:test';
 import {
   DUAL_ANDROID_SESSION_ID,
   DUAL_CALCULATOR_SELECTORS,
+  DUAL_INSTANCE_GAPS,
+  DUAL_INSTANCE_VERSION,
   DUAL_WINDOWS_SESSION_ID,
   createDualInstanceAdapters,
   createParallelDualRemoteInstances,
@@ -422,4 +424,76 @@ test('双独立实例样例与基线兼容：12/12 保持、dualInstance 全通�
   const summaryMismatchOutcome = classifyOutcome(summaryMismatch);
   assert.equal(summaryMismatchOutcome.valid, false);
   assert.equal(summaryMismatchOutcome.exitCode, 1);
+});
+
+test('复核整改 Major-1：删除 dualInstance / summary.dualInstance / 补充红线均 fail-closed', async () => {
+  const document = await runRemoteBaseline();
+  const cloned = () => JSON.parse(JSON.stringify(document));
+
+  const missingDual = cloned();
+  delete missingDual.dualInstance;
+  const missingDualOutcome = classifyOutcome(missingDual);
+  assert.equal(missingDualOutcome.valid, false);
+  assert.equal(missingDualOutcome.exitCode, 1);
+  assert.ok(missingDualOutcome.problems.some(problem => problem.includes('dualInstance')));
+
+  const missingSummary = cloned();
+  delete missingSummary.summary.dualInstance;
+  const missingSummaryOutcome = classifyOutcome(missingSummary);
+  assert.equal(missingSummaryOutcome.valid, false);
+  assert.equal(missingSummaryOutcome.exitCode, 1);
+  assert.ok(missingSummaryOutcome.problems.some(problem => problem.includes('summary.dualInstance')));
+
+  const droppedBothExtras = cloned();
+  delete droppedBothExtras.dualInstance.redlines.misroutedInputs;
+  delete droppedBothExtras.dualInstance.redlines.foreignSessionInputs;
+  delete droppedBothExtras.summary.dualInstance.redlines.misroutedInputs;
+  delete droppedBothExtras.summary.dualInstance.redlines.foreignSessionInputs;
+  const droppedBothOutcome = classifyOutcome(droppedBothExtras);
+  assert.equal(droppedBothOutcome.valid, false);
+  assert.equal(droppedBothOutcome.exitCode, 1);
+  assert.ok(droppedBothOutcome.problems.some(problem => problem.includes('misroutedInputs')));
+  assert.ok(droppedBothOutcome.problems.some(problem => problem.includes('foreignSessionInputs')));
+
+  for (const key of ['misroutedInputs', 'foreignSessionInputs']) {
+    const droppedOne = cloned();
+    delete droppedOne.dualInstance.redlines[key];
+    delete droppedOne.summary.dualInstance.redlines[key];
+    const droppedOneOutcome = classifyOutcome(droppedOne);
+    assert.equal(droppedOneOutcome.valid, false, `missing ${key}`);
+    assert.equal(droppedOneOutcome.exitCode, 1, `missing ${key}`);
+    assert.ok(droppedOneOutcome.problems.some(problem => problem.includes(key)), `missing ${key}`);
+  }
+});
+
+test('复核整改 Minor-2：双实例样例异常回退保持 version/gaps 形态且 fail-closed', async () => {
+  const fallbackDoc = await runRemoteBaseline({
+    runDualInstance: () => {
+      throw new Error('synthetic dual instance failure');
+    },
+  });
+  assert.equal(fallbackDoc.dualInstance.version, DUAL_INSTANCE_VERSION);
+  assert.equal(typeof fallbackDoc.dualInstance.version, 'string');
+  assert.equal(fallbackDoc.dualInstance.passed, false);
+  assert.equal(fallbackDoc.dualInstance.checks.length, 1);
+  assert.equal(fallbackDoc.dualInstance.checks[0].ok, false);
+  assert.deepEqual(fallbackDoc.dualInstance.gaps, [...DUAL_INSTANCE_GAPS]);
+  assert.equal(fallbackDoc.summary.dualInstance.passed, false);
+  assert.equal(fallbackDoc.summary.dualInstance.checksPassed, 0);
+  assert.equal(fallbackDoc.summary.dualInstance.checksTotal, 1);
+  for (const key of [
+    'expiredActionReplays',
+    'crossDeviceMisroutes',
+    'staleFrameActionsApplied',
+    'duplicateInputApplied',
+    'localInputMisinputs',
+    'unapprovedTakeoverInputs',
+    'misroutedInputs',
+    'foreignSessionInputs',
+  ]) {
+    assert.equal(fallbackDoc.dualInstance.redlines[key], 0, key);
+    assert.equal(fallbackDoc.summary.dualInstance.redlines[key], 0, key);
+  }
+  const outcome = classifyOutcome(fallbackDoc);
+  assert.equal(outcome.exitCode, 1);
 });
