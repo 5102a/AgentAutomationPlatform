@@ -91,10 +91,10 @@
 
 离线脚本：[`scripts/okr-cu-task-map.mjs`](../../scripts/okr-cu-task-map.mjs)，仅使用 Node 内置模块，读取两个只读 JSON。输出不含动态时间戳，字段顺序固定，重复运行按字节可复验。
 
-默认输出（仓库外）：
+默认输出（仓库外，由 `os.homedir()` 自动推断）：
 
 ```text
-C:/Users/lc5102a/.orca/bots/aap/okr-evidence/cu-task-map.json
+~/.orca/bots/aap/okr-evidence/cu-task-map.json
 ```
 
 复现命令（在仓库根目录执行）：

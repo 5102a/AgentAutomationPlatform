@@ -99,6 +99,7 @@ export function reviewInk(request) {
   const controls = {};
   const buttons = {};
   const history = [], future = [];
+  const boundNodes = new Map();
   const copy = value => structuredClone(value);
   const abort = new AbortController();
   const clamp = (v, max) => Math.max(0, Math.min(v, max));
@@ -184,13 +185,20 @@ export function reviewInk(request) {
         continue;
       }
       if (m.selector) {
-        const node = target(m.selector);
-        if (node?.getBoundingClientRect) {
+        let node = boundNodes.get(m.id);
+        if (!boundNodes.has(m.id)) {
+          const found = target(m.selector);
+          node = found?.getBoundingClientRect ? found : null;
+          boundNodes.set(m.id, node);
+        }
+        if (node && node.isConnected !== false && typeof node.getBoundingClientRect === 'function') {
           m.box = boxOf(node.getBoundingClientRect());
           delete m.missing;
           continue;
         }
         m.missing = true;
+        if (!m.box && m.points?.length) m.box = bounds(m.points);
+        continue;
       }
       if (!m.box && m.points?.length) m.box = bounds(m.points);
       if (sx !== scrollX || sy !== scrollY) translate(m, sx - scrollX, sy - scrollY);
@@ -1006,6 +1014,7 @@ export function reviewInk(request) {
       sync();
       if (Array.isArray(input)) {
         marks = copy(input);
+        boundNodes.clear();
         for (const mark of marks) mark.id ??= uid();
         selected = [];
         history.length = future.length = 0;

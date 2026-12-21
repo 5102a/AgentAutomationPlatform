@@ -127,7 +127,7 @@ test('annotate auto-avoids overlapping adjacent labels and supports fullPage doc
     createElementNS: (_ns, tag) => makeEl(tag),
   };
   try {
-    const placed = renderAnnotationsInPage({
+    const { placed } = renderAnnotationsInPage({
       containerId: ANNOTATE_CONTAINER_ID,
       styles: SEVERITY_STYLES,
       fullPage: true,
