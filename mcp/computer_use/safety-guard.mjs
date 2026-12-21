@@ -167,6 +167,93 @@ export function normalizedToLogical(normX, normY, logicalBounds) {
   };
 }
 
+export const HUMAN_TAKEOVER_STATES = Object.freeze({
+  IDLE: 'idle',
+  AUTOMATING: 'automating',
+  HUMAN_TAKEOVER: 'human_takeover',
+  AWAITING_REOBSERVATION: 'awaiting_reobservation',
+});
+
+/**
+ * 人工接管与交还状态机（纯状态，不持有任何桌面句柄）：
+ * - idle/automating 下任何观察成功后才允许按当前 epoch 派发动作；
+ * - 人工接管后立即进入 human_takeover 并递增 epoch，阻止后续一切动作派发；
+ * - 交还后进入 awaiting_reobservation，必须重新观察并携带新 epoch 的计划才能继续，
+ *   旧计划与接管前观察的 elementId/bounds 不可直接复用。
+ */
+export function createHumanTakeoverStateMachine() {
+  let state = HUMAN_TAKEOVER_STATES.IDLE;
+  let epoch = 0;
+  let takeover = null;
+  let observedEpoch = null;
+  const events = [];
+  const pushEvent = (type, extra = {}) => {
+    events.push({ type, at: Date.now(), state, epoch, ...extra });
+  };
+  const snapshot = () => ({
+    state,
+    epoch,
+    takeover: takeover ? { ...takeover } : null,
+    requiresReobservationToResume: state === HUMAN_TAKEOVER_STATES.HUMAN_TAKEOVER
+      || state === HUMAN_TAKEOVER_STATES.AWAITING_REOBSERVATION,
+    events: events.map(event => ({ ...event })),
+  });
+  return {
+    get state() { return state; },
+    get epoch() { return epoch; },
+    snapshot,
+    observe(meta = {}) {
+      if (state === HUMAN_TAKEOVER_STATES.HUMAN_TAKEOVER) {
+        return { ok: false, code: 'HUMAN_TAKEOVER_ACTIVE', state };
+      }
+      if (state === HUMAN_TAKEOVER_STATES.AWAITING_REOBSERVATION) {
+        state = HUMAN_TAKEOVER_STATES.AUTOMATING;
+        observedEpoch = epoch;
+        pushEvent('observation', { tag: meta.tag, reobservedAfterTakeover: true });
+        return { ok: true, state, epoch };
+      }
+      if (state === HUMAN_TAKEOVER_STATES.IDLE) {
+        state = HUMAN_TAKEOVER_STATES.AUTOMATING;
+      }
+      observedEpoch = epoch;
+      pushEvent('observation', { tag: meta.tag });
+      return { ok: true, state, epoch };
+    },
+    authorizeDispatch(action, { planEpoch = epoch } = {}) {
+      if (state === HUMAN_TAKEOVER_STATES.IDLE) {
+        return { ok: false, code: 'OBSERVATION_REQUIRED', state };
+      }
+      if (state === HUMAN_TAKEOVER_STATES.HUMAN_TAKEOVER) {
+        return { ok: false, code: 'HUMAN_TAKEOVER_ACTIVE', state };
+      }
+      if (state === HUMAN_TAKEOVER_STATES.AWAITING_REOBSERVATION) {
+        return { ok: false, code: 'REOBSERVATION_REQUIRED', state, requiresReobservation: true };
+      }
+      if (observedEpoch !== epoch || planEpoch !== epoch) {
+        return { ok: false, code: 'STALE_PLAN', state, epoch, planEpoch };
+      }
+      return { ok: true, state, epoch, action };
+    },
+    claimTakeover({ reason = 'human_takeover', source = 'helper_event', detail = null } = {}) {
+      if (state === HUMAN_TAKEOVER_STATES.HUMAN_TAKEOVER) return snapshot();
+      epoch += 1;
+      state = HUMAN_TAKEOVER_STATES.HUMAN_TAKEOVER;
+      observedEpoch = null;
+      takeover = { reason, source, ...(detail ? { detail } : {}) };
+      pushEvent('human_takeover', { reason, source });
+      return snapshot();
+    },
+    handBack({ source = 'user' } = {}) {
+      if (state !== HUMAN_TAKEOVER_STATES.HUMAN_TAKEOVER) {
+        return { ok: false, code: 'NOT_IN_HUMAN_TAKEOVER', state };
+      }
+      state = HUMAN_TAKEOVER_STATES.AWAITING_REOBSERVATION;
+      pushEvent('hand_back', { source });
+      return { ok: true, state, epoch, requiresReobservation: true };
+    },
+  };
+}
+
 /**
  * 检测用户是否主动移动了鼠标（人工抢占熔断）。
  */

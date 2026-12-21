@@ -171,7 +171,14 @@ function defaultDesktopRecovery(code) {
     'PERMISSION_DENIED',
     'DESKTOP_UNAVAILABLE',
     'HUMAN_TAKEOVER_DETECTED',
+    'BLOCKED_HUMAN_TAKEOVER',
   ]);
+  if (code === 'HUMAN_TAKEOVER_DETECTED' || code === 'BLOCKED_HUMAN_TAKEOVER') {
+    return {
+      mode: 'human',
+      action: 'User took over the desktop. Do not replay the interrupted action plan; start a new desktop_task and re-observe before dispatching.',
+    };
+  }
   if (humanCodes.has(code)) {
     return {
       mode: 'human',

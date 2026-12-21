@@ -56,6 +56,27 @@
 - **与 `desktop_act` / `desktop_batch` 的边界**：当前入口的 AX 支持集不同：`desktop_act` 的 action enum 与 `desktop_batch` 的 step enum 仅接受 `ax_press` / `ax_set_value`（其余 `ax_expand`/`ax_collapse`/`ax_toggle`/`ax_select` 会被 Zod 拒绝）；`desktop_task` 的 `act_batch` 才支持 `ax_expand` / `ax_collapse` / `ax_toggle` / `ax_select` 及 `click` / `type_text`。`desktop_act`/`desktop_batch` 的这两个显式 AX 动作走后台 UIA 路径、绕过自动焦点守卫且不自动 `focus_app`；其余物理、剪贴板、窗口管理、`show_desktop` 等动作属于显式前台能力（带可见副作用），由调用方自行选择，不在 `desktop_task background:true` 的零干扰保证内。
 - **残余风险与真机边界**：后台 UIA 模式不是安全沙箱；目标应用自身的回调副作用（例如触发新窗口或修改自身内容）不由本契约约束。Windows `DesktopHelper.Input.cs` 的 `ax_*` 分支不调用前台聚焦、`SendInput`、剪贴板、窗口激活或应用启动 API；其中 `ax_toggle` 在 UIA TogglePattern 不可用时的兜底仅为向目标窗口 `hostHwnd` 发送 `PostMessage` 的 `VK_SPACE` 窗口消息（非全局物理 `SendInput`）。合成测试覆盖 Node 策略、后台动作路径与 Windows Helper 源码静态边界；真实桌面 Helper 与原生 UIA/截图可用性仍需在 Windows 交互式桌面做真机回归，不在离线合成测试内执行。
 
+### 控件与视觉操作、前台受限与人工接管（DESK-04 / DESK-05）
+
+以下契约由**纯函数策略、合成 Helper、本地模拟网关**离线验收，不触发任何真实桌面捕获、输入注入或浮层显示（HOST-SAFE-01）：
+
+- **语义控件优先（DESK-04）**：前台模式下的 `e#` 控件动作（`click`→`ax_press`、`type_text`→`ax_set_value`、显式 `ax_expand`/`ax_collapse`/`ax_toggle`/`ax_select`）走 UIA 语义路径，动作账本与 Trace 标注 `executionMode: "semantic_ax"`、`targeting: "a11y_id"`、`background: false`；严格后台模式仍为 `background_ax` 且 `background: true`。前台 AX 不支持时记录 `ax_fallback_physical` 后物理回退（使用最新观察到的控件中心，`targeting: "a11y_id"`）；严格后台 AX 失败保持 `BACKGROUND_FOREGROUND_REQUIRED` 且零回退。
+- **仅视觉定位（DESK-04）**：`groundingMode: "vision"` 不调用 `accessibility_tree` / `observe_fused`，观察事件显式记录 `a11ySkipReason: "grounding_mode_vision"` 与 `a11yCount: 0`；OCR `t#` 点击或文本输入标 `targeting: "ocr_id"`（物理 `type_text` 同样区分 OCR 与 A11y），裸坐标标 `raw_coord`。结果回执附带 `grounding: { mode, a11yEnabled, a11yElementsObserved, screenOnly }`；仅视觉模式下 `verify` 在观察与派发前直接返回 `stopReason: "verification_unavailable"` 与 `effect: "not_dispatched"`。
+- **标注、引导与虚拟光标（DESK-04）**：`annotate` 只按最新 Accessibility 快照解析 `elementId` 的 bounds（刷新后目标消失则失败，不沿用旧 bounds），合成捕获校验 PNG 落盘、编号计数与回执文案，不产生真实 HUD 或浮层调用；`guide_step` 将最新观察 bounds 解析为引导标记，交还/结束时清理引导状态；虚拟光标与操作 HUD 仅通过录制帧 `capture` 的 `cursorOverlay` 参数写入捕获帧（`recording` 的 start/click/stop 帧携带归一化位置、光圈与 HUD 文案），编码后临时帧目录被清理，不创建真实覆盖窗口。
+- **前台受限策略（DESK-05）**：`background: true` 下混用前台动作与语义动作时，前台动作在派发前被拒绝；`action_error` 事件记录 `code: "BACKGROUND_FOREGROUND_REQUIRED"`、`foregroundOnly: true`、`effect: "not_dispatched"`，结果回执含 `foregroundRequired: true`。前台模式物理动作前可按需显式 `focus_app`；该聚焦调用不是被拒动作的静默回退。
+- **人工接管与交还状态机（DESK-05）**：`safety_revoked`（`humanTakeover: true`）或 `AAP_STRICT_HUMAN_TAKEOVER=1` 前台光标位移超过阈值（`HUMAN_INTERRUPT_THRESHOLD_PX`，默认 180px）时立即中止任务：不再请求下一轮模型，不派发后续动作；动作账本追加 `human_takeover` 阻塞项（`mode: "blocked"`、`targeting: "none"`、`effect: "not_dispatched"`），Trace 记录 `human_takeover` 与 `user_aborted`，结果回执带 `humanTakeover: { state, epoch, reason, source, requiresReobservationToResume, resume }`，`blocked: "human_takeover"`。纯状态机 `createHumanTakeoverStateMachine`（位于 [mcp/computer_use/safety-guard.mjs](../mcp/computer_use/safety-guard.mjs)）固定转换为 `idle → automating → human_takeover → awaiting_reobservation → automating`：接管时 epoch 递增并封锁派发；交还（`handBack`）后必须重新观察；旧 epoch 计划返回 `STALE_PLAN`，接管期间观察被忽略；不会自动重启或重放被中断的动作。当前实现不跨 `desktop_task` 调用保存状态，恢复方式是新起任务并重新观察，不是自动续跑。
+- **离线证据命令**：
+  ```powershell
+  node --test mcp/computer_use/test/desk04-controls-and-vision.test.mjs
+  node --test mcp/computer_use/test/desk05-foreground-and-takeover.test.mjs
+  node --test mcp/computer_use/test/background-zero-interference.test.mjs mcp/computer_use/test/safety-guard-and-trace.test.mjs mcp/computer_use/test/desktop-observation.test.mjs
+  node scripts/check-node.mjs
+  node scripts/check-docs.mjs
+  node scripts/check-harness.mjs
+  ```
+  合成夹具见 [mcp/computer_use/test/desktop-controls-harness.mjs](../mcp/computer_use/test/desktop-controls-harness.mjs)。执行记录与聚合口径在 [mcp/computer_use/agent-loop.mjs](../mcp/computer_use/agent-loop.mjs) 与 [mcp/shared/trace-engine.mjs](../mcp/shared/trace-engine.mjs)。
+- **未验证缺口与残余风险**：上述 DESK-04/05 验收全部为合成离线验证，未在 Windows 真实交互式桌面验证真实 UIA 控件、前台物理输入、真实标注 PNG 绘制、真实 Helper 接管信号、像素级虚拟光标/HUD 与真实引导浮层；DESK-02/03 的 macOS 原生实现与真机验证、DESK-01 的 65 题真实 WinForms 基准仍为阻塞项。合成测试不覆盖 Helper 自身崩溃/重启竞态与跨进程真实输入抢占的细微时序。
+
 ### macOS 桌面权限
 
 1. 在实际使用 AAP 的同一客户端运行 `aap_discover({ topic: "windows" })`，独立 Computer Use MCP 使用 `desktop_windows({})`。分别查看 `permissions.accessibilityTrusted` 和 `permissions.screenRecordingGranted`。这一步只做权限预检。

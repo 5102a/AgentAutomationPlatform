@@ -8,6 +8,7 @@ import {
   checkSensitiveWindow,
   checkWindowGuard,
   createBackgroundForegroundRequiredError,
+  createHumanTakeoverStateMachine,
   detectHumanTakeover,
   evaluateBackgroundAction,
   evaluateBackgroundHelperCall,
@@ -368,11 +369,33 @@ export async function runDesktopAgentTask({
 
   const startedAt = performance.now();
   const userAbortController = new AbortController();
+  const takeoverMachine = createHumanTakeoverStateMachine();
+  let humanTakeoverSnapshot = null;
+  let foregroundRequiredObserved = false;
+  let a11yElementsObserved = 0;
+  let lastObservationA11yCount = null;
   let userAbortedReason = null;
   let revokedByHuman = false;
   let helperCapabilities = {};
   let latestDirtyRegions = [];
   const userNextWaiters = new Set();
+  const currentGroundingSummary = () => {
+    const a11yEnabled = groundingMode !== 'vision';
+    const screenOnly = !a11yEnabled || (lastObservationA11yCount === 0 && groundingMode !== 'a11y');
+    return { mode: groundingMode, a11yEnabled, a11yElementsObserved, screenOnly };
+  };
+  const takeoverSummary = extra => {
+    const snap = takeoverMachine.snapshot();
+    return {
+      state: snap.state,
+      epoch: snap.epoch,
+      reason: snap.takeover?.reason ?? 'human_takeover',
+      source: snap.takeover?.source ?? 'helper_event',
+      requiresReobservationToResume: true,
+      resume: 'Start a new desktop_task; it must re-observe before dispatching any new action plan.',
+      ...extra,
+    };
+  };
   const unsubscribeEvents = typeof helper.onEvent === 'function'
     ? helper.onEvent(ev => {
         if (ev?.event === 'user_abort') {
@@ -381,6 +404,10 @@ export async function runDesktopAgentTask({
         } else if (ev?.event === 'safety_revoked') {
           revokedByHuman = Boolean(ev.humanTakeover);
           userAbortedReason = ev.reason || 'safety_revoked';
+          if (revokedByHuman) {
+            takeoverMachine.claimTakeover({ reason: userAbortedReason, source: 'helper_event' });
+            humanTakeoverSnapshot = takeoverSummary();
+          }
           userAbortController.abort(new Error(`Safety revoked Computer Use (${userAbortedReason})`));
         } else if (ev?.event === 'user_next') {
           for (const resolve of userNextWaiters) resolve(ev.reason || 'hotkey');
@@ -808,6 +835,9 @@ export async function runDesktopAgentTask({
               observationDelta: (canSkipImage && !fusedCap) ? 'metadata_only' : 'full',
             },
           }).catch(() => {});
+          lastObservationA11yCount = fusedA11y?.elements?.length ?? 0;
+          a11yElementsObserved = Math.max(a11yElementsObserved, lastObservationA11yCount);
+          takeoverMachine.observe({ tag });
           return { winSnap, cap: fusedCap, a11y: fusedA11y, ocrElements: latestOcrElements, spec: fusedSpec, verified: verifiedFused };
         }
       } catch (fusedErr) {
@@ -854,6 +884,9 @@ export async function runDesktopAgentTask({
         a11yCount: a11y.elements.length,
         a11yTruncated: Boolean(a11y?.truncated),
       });
+      lastObservationA11yCount = a11y.elements.length;
+      a11yElementsObserved = Math.max(a11yElementsObserved, lastObservationA11yCount);
+      takeoverMachine.observe({ tag });
       return { verified: true };
     }
     const spec = resolveAdaptiveCaptureSpec({
@@ -934,6 +967,9 @@ export async function runDesktopAgentTask({
       ocrCount: latestOcrElements.length,
       hasRegion: Boolean(region),
     });
+    lastObservationA11yCount = a11y?.elements?.length ?? 0;
+    a11yElementsObserved = Math.max(a11yElementsObserved, lastObservationA11yCount);
+    takeoverMachine.observe({ tag });
     return { winSnap, cap, a11y, ocrElements: latestOcrElements, spec, verified };
   };
 
@@ -1017,6 +1053,7 @@ export async function runDesktopAgentTask({
     };
 
     const AX_NON_PRESSABLE_ROLES = new Set(['text_field', 'text_area', 'static_text', 'scroll_bar', 'window', 'pane', 'group', 'image']);
+    const semanticAxMode = background ? 'background_ax' : 'semantic_ax';
     const actStart = performance.now();
     const explicitAxAction = (actType === 'ax_expand' || actType === 'ax_collapse' || actType === 'ax_toggle' || actType === 'ax_select')
       ? actType
@@ -1038,16 +1075,16 @@ export async function runDesktopAgentTask({
         const res = await helper.call('perform_action', axParams, { signal: deadline });
         const durationMs = Math.round(performance.now() - actStart);
         await captureRecordingFrame({ normX: el.normX, normY: el.normY, button: 'left', ring: true, hudText: `${explicitAxAction}: ${el.title || actInput.elementId}` });
-        actionLog.push({ step: stepNum, tool: explicitAxAction, mode: 'background_ax', targeting: 'a11y_id', durationMs, elementId: actInput.elementId, ...(res?.note ? { note: res.note } : {}) });
+        actionLog.push({ step: stepNum, tool: explicitAxAction, mode: semanticAxMode, targeting: 'a11y_id', durationMs, elementId: actInput.elementId, ...(res?.note ? { note: res.note } : {}) });
         await trace.record('action', {
           step: stepNum,
           action: explicitAxAction,
           elementId: actInput.elementId,
           elementMeta: compactElementMeta(el),
-          executionMode: 'background_ax',
+          executionMode: semanticAxMode,
           targeting: 'a11y_id',
           durationMs,
-          background: true,
+          background: Boolean(background),
         });
         return res;
       } catch (axErr) {
@@ -1209,16 +1246,16 @@ export async function runDesktopAgentTask({
             ring: true,
             hudText: `Click: ${el.title || actInput.elementId}`,
           });
-          actionLog.push({ step: stepNum, tool: actType, mode: 'background_ax', targeting: 'a11y_id', durationMs, elementId: actInput.elementId });
+          actionLog.push({ step: stepNum, tool: actType, mode: semanticAxMode, targeting: 'a11y_id', durationMs, elementId: actInput.elementId });
           await trace.record('action', {
             step: stepNum,
             action: 'ax_press',
             elementId: actInput.elementId,
             elementMeta: compactElementMeta(el),
-            executionMode: 'background_ax',
+            executionMode: semanticAxMode,
             targeting: 'a11y_id',
             durationMs,
-            background: true,
+            background: Boolean(background),
           });
           return res;
         } catch (axErr) {
@@ -1409,15 +1446,15 @@ export async function runDesktopAgentTask({
           const res = await helper.call('perform_action', axParams, { signal: deadline });
           const durationMs = Math.round(performance.now() - actStart);
           await captureRecordingFrame({ hudText: `Type: ${String(actInput.text ?? '').slice(0, 28)}` });
-          actionLog.push({ step: stepNum, tool: 'type_text', mode: 'background_ax', targeting: 'a11y_id', durationMs, ...sanitizeActionForTrace(axParams) });
+          actionLog.push({ step: stepNum, tool: 'type_text', mode: semanticAxMode, targeting: 'a11y_id', durationMs, ...sanitizeActionForTrace(axParams) });
           await trace.record('action', {
             step: stepNum,
-            executionMode: 'background_ax',
+            executionMode: semanticAxMode,
             targeting: 'a11y_id',
             elementMeta: compactElementMeta(axTargetEl),
             durationMs,
             ...sanitizeActionForTrace(axParams),
-            background: true,
+            background: Boolean(background),
           });
           return res;
         } catch (axErr) {
@@ -1464,11 +1501,12 @@ export async function runDesktopAgentTask({
       const durationMs = Math.round(performance.now() - actStart);
       await captureRecordingFrame({ hudText: `Type: ${String(actInput.text ?? '').slice(0, 28)}${actInput.submit ? ' ↵' : ''}` });
       const execMode = background ? 'micro_borrow' : 'physical';
-      actionLog.push({ step: stepNum, tool: 'type_text', mode: execMode, targeting: focusTargetEl ? 'a11y_id' : 'none', durationMs, ...sanitizeActionForTrace(params), submit: Boolean(actInput.submit) });
+      const focusTargeting = focusTargetEl ? (axTargetEl ? 'a11y_id' : 'ocr_id') : 'none';
+      actionLog.push({ step: stepNum, tool: 'type_text', mode: execMode, targeting: focusTargeting, durationMs, ...sanitizeActionForTrace(params), submit: Boolean(actInput.submit) });
       await trace.record('action', {
         step: stepNum,
         executionMode: execMode,
-        targeting: focusTargetEl ? 'a11y_id' : 'none',
+        targeting: focusTargeting,
         ...(focusTargetEl ? { elementMeta: compactElementMeta(focusTargetEl) } : {}),
         durationMs,
         ...sanitizeActionForTrace(params),
@@ -1633,6 +1671,9 @@ export async function runDesktopAgentTask({
       ...payload,
       completionStatus,
       effect,
+      grounding: currentGroundingSummary(),
+      ...(foregroundRequiredObserved ? { foregroundRequired: true } : {}),
+      ...(humanTakeoverSnapshot ? { humanTakeover: humanTakeoverSnapshot } : {}),
       ...(annotatedShots.length ? { annotations: annotatedShots } : {}),
       ...(recording ? { recording } : {}),
       timings: { totalMs, ...summary.breakdownMs },
@@ -2066,13 +2107,43 @@ export async function runDesktopAgentTask({
           if (process.env.AAP_STRICT_HUMAN_TAKEOVER === '1' && !background && expectedCursor && preActionWinSnap?.cursor && call.name !== 'clipboard') {
             const takeover = detectHumanTakeover(expectedCursor, preActionWinSnap.cursor, HUMAN_INTERRUPT_THRESHOLD_PX);
             if (takeover) {
-              const msg = `Human mouse movement detected (${takeover.distancePx}px away from expected cursor). Yielding control immediately.`;
-              await trace.record('human_takeover', { distancePx: takeover.distancePx, expectedCursor, actualCursor: preActionWinSnap.cursor });
+              takeoverMachine.claimTakeover({ reason: 'cursor_movement', source: 'cursor' });
+              const summary = takeoverSummary({
+                distancePx: takeover.distancePx,
+                expectedCursor,
+                actualCursor: preActionWinSnap.cursor,
+              });
+              humanTakeoverSnapshot = summary;
+              const msg = `Human mouse movement detected (${takeover.distancePx}px away from expected cursor). Yielding control immediately. Start a new desktop_task and re-observe before dispatching again.`;
+              await trace.record('human_takeover', {
+                step: stepCount,
+                ...summary,
+                expectedCursor,
+                actualCursor: preActionWinSnap.cursor,
+              });
+              actionLog.push({
+                step: stepCount,
+                tool: 'human_takeover',
+                mode: 'blocked',
+                targeting: 'none',
+                effect: 'not_dispatched',
+                state: summary.state,
+                epoch: summary.epoch,
+                reason: summary.reason,
+                source: summary.source,
+                requiresReobservationToResume: true,
+                distancePx: takeover.distancePx,
+              });
               return await finalizeResult({
                 completed: false,
                 blocked: 'human_takeover',
                 answer: msg,
-                error: takeover,
+                error: {
+                  ...takeover,
+                  state: summary.state,
+                  epoch: summary.epoch,
+                  requiresReobservationToResume: true,
+                },
                 steps: stepCount,
                 actions: actionLog,
                 modelRequests,
@@ -2883,7 +2954,7 @@ export async function runDesktopAgentTask({
           });
           if (expectedCursor) expectedCursor = postObs.winSnap.cursor ?? expectedCursor;
           const lastLog = actionLog.at(-1);
-          const axVerify = (preActionEl && lastLog?.mode === 'background_ax' && (call.name === 'click' || call.name === 'type_text'))
+          const axVerify = (preActionEl && (lastLog?.mode === 'background_ax' || lastLog?.mode === 'semantic_ax') && (call.name === 'click' || call.name === 'type_text'))
             ? verifyDesktopAxOutcome({
                 action: call.name === 'type_text' ? 'ax_set_value' : 'ax_press',
                 elementId: input.elementId,
@@ -2955,7 +3026,14 @@ export async function runDesktopAgentTask({
         }
         stagnantCount = previousCount + 1;
         lastActionErrorStreak += 1;
-        await trace.record('action_error', { step: stepCount, tool: call.name, code: err.code, message: err.message });
+        if (err.code === 'BACKGROUND_FOREGROUND_REQUIRED' || err.foregroundOnly) foregroundRequiredObserved = true;
+        await trace.record('action_error', {
+          step: stepCount,
+          tool: call.name,
+          code: err.code,
+          message: err.message,
+          ...(err.foregroundOnly ? { foregroundOnly: true, effect: err.effect || 'not_dispatched' } : {}),
+        });
         const ownedWindowClosed = err.code === 'WINDOW_NOT_FOUND' && ownedWindowAnchorId !== undefined;
         const escalateOnDuplicateOrStreak = err.code === 'DUPLICATE_INEFFECTIVE_CLICK' || lastActionErrorStreak >= 2;
         if (ownedWindowClosed || escalateOnDuplicateOrStreak) {
@@ -3053,7 +3131,38 @@ export async function runDesktopAgentTask({
           traceId: trace.id,
         });
       }
-      await trace.record('user_aborted', { reason: userAbortedReason, humanTakeover: revokedByHuman, steps: stepCount }).catch(() => {});
+      if (revokedByHuman) {
+        if (!humanTakeoverSnapshot || takeoverMachine.state !== 'human_takeover') {
+          takeoverMachine.claimTakeover({ reason: userAbortedReason, source: 'helper_event' });
+        }
+        humanTakeoverSnapshot = takeoverSummary();
+        actionLog.push({
+          step: stepCount,
+          tool: 'human_takeover',
+          mode: 'blocked',
+          targeting: 'none',
+          effect: 'not_dispatched',
+          state: humanTakeoverSnapshot.state,
+          epoch: humanTakeoverSnapshot.epoch,
+          reason: humanTakeoverSnapshot.reason,
+          source: humanTakeoverSnapshot.source,
+          requiresReobservationToResume: true,
+        });
+        await trace.record('human_takeover', {
+          step: stepCount,
+          ...humanTakeoverSnapshot,
+        }).catch(() => {});
+      }
+      await trace.record('user_aborted', {
+        reason: userAbortedReason,
+        humanTakeover: revokedByHuman,
+        steps: stepCount,
+        ...(revokedByHuman ? {
+          state: humanTakeoverSnapshot?.state,
+          epoch: humanTakeoverSnapshot?.epoch,
+          requiresReobservationToResume: true,
+        } : {}),
+      }).catch(() => {});
       return await finalizeResult({
         completed: false,
         blocked: revokedByHuman ? 'human_takeover' : 'user_cancelled',
