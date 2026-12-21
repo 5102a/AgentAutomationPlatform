@@ -2332,6 +2332,7 @@ chrome.debugger.onEvent.addListener(({ tabId, sessionId }, method, params) => {
       };
 
       const executeFulfillOrFail = (decision, captureMeta) => {
+        const captureFailReason = captureMeta.failReason || decision.failReason;
         send({
           type: 'event',
           task,
@@ -2341,13 +2342,14 @@ chrome.debugger.onEvent.addListener(({ tabId, sessionId }, method, params) => {
             url: reqUrl,
             method: reqMethod,
             phase,
-            action: decision.corsPreflight ? 'corsPreflight' : (decision.action || (decision.failReason ? 'fail' : 'fulfill')),
+            action: decision.corsPreflight ? 'corsPreflight' : (decision.action || (captureFailReason ? 'fail' : 'fulfill')),
             headers: withoutLaneHeaders(rawReqHeaders, tab.laneHeaders ?? {}),
             ...(reqPostData ? { postData: reqPostData.slice(0, 4096) } : {}),
             matchedPattern: captureMeta.matchedPattern,
-            status: decision.failReason ? 0 : (decision.status ?? 200),
+            status: captureMeta.status ?? (captureFailReason ? 0 : (decision.status ?? 200)),
             ...(decision.headers && typeof decision.headers === 'object' ? { responseHeaders: decision.headers } : {}),
-            ...(decision.failReason ? { failReason: decision.failReason } : {}),
+            ...(captureFailReason ? { failReason: captureFailReason } : {}),
+            ...(decision.handlerError ? { error: String(decision.handlerError).slice(0, 500) } : {}),
             ...(decision.delayMs ? { delayMs: decision.delayMs } : {}),
           },
         });
@@ -2369,7 +2371,7 @@ chrome.debugger.onEvent.addListener(({ tabId, sessionId }, method, params) => {
             requestId: params.requestId,
             responseCode: decision.status ?? 200,
             responseHeaders,
-            body: bodyBase64,
+            ...(bodyBase64 ? { body: bodyBase64 } : {}),
           });
         };
         if (decision.delayMs > 0) {
@@ -2427,6 +2429,30 @@ chrome.debugger.onEvent.addListener(({ tabId, sessionId }, method, params) => {
         break;
       }
 
+      // 命中但 handler 失败/超时/宿主不可用：Request 阶段 fail-closed（不静默走真实网络）；
+      // Response 阶段用 502 替换真实响应，避免真实响应体泄漏到页面。
+      const failHandler = (decision = {}) => {
+        const handlerError = String(decision.handlerError || 'Mock handler failed').slice(0, 500);
+        const matchedPattern = decision.matchedPattern || phaseCandidates[0]?.urlPattern || '';
+        if (phase === 'response') {
+          executeFulfillOrFail(
+            {
+              action: 'handlerError',
+              status: 502,
+              handlerError,
+              headers: { 'content-type': 'application/json', 'x-aap-mock-error': 'handlerError' },
+              body: JSON.stringify({ error: 'mock_handler_failed' }),
+            },
+            { matchedPattern, status: 502, failReason: decision.failReason || 'Failed' },
+          );
+          return;
+        }
+        executeFulfillOrFail(
+          { action: 'handlerError', failReason: decision.failReason || 'Failed', handlerError },
+          { matchedPattern, applyAutoCors: false },
+        );
+      };
+
       // 编码拦截器 / Response 改写路径：交给 Node.js Native Host 在隔离 vm 沙箱中评估，完全绕过 MV3 CSP 限制。
       void (async () => {
         try {
@@ -2477,6 +2503,10 @@ chrome.debugger.onEvent.addListener(({ tabId, sessionId }, method, params) => {
             ...(responsePayload ? { response: responsePayload } : {}),
           });
           if (tab.closing || tabs.get(task) !== tab) { release(); return; }
+          if (decision?.handlerError || decision?.action === 'handlerError') {
+            failHandler(decision);
+            return;
+          }
           if (!decision || decision.action === 'continue') {
             if (phase === 'request' && decision?.requestOverride) {
               const ov = decision.requestOverride;
@@ -2548,8 +2578,13 @@ chrome.debugger.onEvent.addListener(({ tabId, sessionId }, method, params) => {
             });
             return;
           }
-          release();
-        } catch {
+          failHandler({ ...decision, handlerError: 'Unsupported mock decision action: ' + String(decision.action) });
+        } catch (error) {
+          if (tab.closing || tabs.get(task) !== tab) { release(); return; }
+          if (phase === 'request') {
+            failHandler({ handlerError: String(error?.message || error || 'Mock evaluation failed') });
+            return;
+          }
           release();
         }
       })();

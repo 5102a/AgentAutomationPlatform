@@ -586,21 +586,21 @@ async function handleNative(message) {
   if (message.type === 'mock_eval') {
     const evalId = message.evalId;
     const targetTask = tasks.get(message.task);
-    if (!targetTask?.mockEvaluator) {
-      try { send({ type: 'mock_eval_reply', evalId, decision: { action: 'continue' } }); } catch {}
-      return;
-    }
     let decision;
-    try {
-      decision = targetTask.mockEvaluator.evaluate({
-        phase: message.phase,
-        request: message.request,
-        response: message.response ?? null,
-      });
-    } catch (error) {
-      decision = { action: 'continue', handlerError: String(error?.message || error).slice(0, 500) };
+    if (!targetTask?.mockEvaluator) {
+      decision = { action: 'fail', failReason: 'Failed', handlerError: 'Mock evaluator unavailable' };
+    } else {
+      try {
+        decision = targetTask.mockEvaluator.evaluate({
+          phase: message.phase,
+          request: message.request,
+          response: message.response ?? null,
+        });
+      } catch (error) {
+        decision = { action: 'fail', failReason: 'Failed', handlerError: String(error?.message || error).slice(0, 500) };
+      }
     }
-    if (decision?.handlerError) {
+    if (decision?.handlerError && targetTask?.diagnostics?.capturedRequests) {
       pushBounded(targetTask.diagnostics.capturedRequests, {
         url: String(message.request?.url || '').slice(0, 500),
         method: String(message.request?.method || 'GET').toUpperCase(),
@@ -618,7 +618,7 @@ async function handleNative(message) {
         send({
           type: 'mock_eval_reply',
           evalId,
-          decision: { action: 'continue' },
+          decision: { action: 'fail', failReason: 'Failed', handlerError: 'Mock reply delivery failed' },
           error: String(error?.message || error).slice(0, 200),
         });
       } catch {}

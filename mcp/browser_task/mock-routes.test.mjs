@@ -318,7 +318,7 @@ test('sandbox isolates handler from Node globals, catches syntax errors upfront,
     url: 'https://x.test/api/escape',
   });
 
-  // Infinite loop times out cleanly and falls back to continue
+  // Infinite loop times out cleanly and fails closed instead of falling back to the real network
   const loopRoutes = normalizeMockRoutes([
     {
       urlPattern: '*/api/loop*',
@@ -330,7 +330,8 @@ test('sandbox isolates handler from Node globals, catches syntax errors upfront,
     phase: 'request',
     request: { url: 'https://x.test/api/loop', method: 'GET', headers: {} },
   });
-  assert.equal(loopRes.action, 'continue');
+  assert.equal(loopRes.action, 'fail');
+  assert.equal(loopRes.failReason, 'Failed');
   assert.match(loopRes.handlerError || '', /timed out/i);
 });
 
