@@ -739,27 +739,31 @@ function inspectOrSet({ step, probe }) {
   const INTERACTIVE_SEMANTIC_SEL = 'a[href],button,input:not([type="hidden"]),textarea,select,[contenteditable="true"],[contenteditable=""],[draggable="true"],[role="button"],[role="link"],[role="textbox"],[role="searchbox"],[role="combobox"],[role="checkbox"],[role="radio"],[role="switch"],[role="tab"],[role="menuitem"],[role="option"],[role="slider"],[role="spinbutton"]';
   const ALL_SEMANTIC_SEL = `${INTERACTIVE_SEMANTIC_SEL},[role],label,h1,h2,h3,h4,p,span,div,li,td,th,output`;
 
-  const resolveBySemantic = target => {
-    const qRes = queryAllDeep(targetDoc, ALL_SEMANTIC_SEL, { pierceAlways: true });
-    const candidates = qRes.nodes;
+  const matchesSemanticTarget = (el, target) => {
     const exact = Boolean(target.exact);
     const wantedRole = target.role ? target.role.toLowerCase() : null;
+    if (wantedRole && inferRole(el) !== wantedRole) return false;
+    const ariaLabel = normalize(el.getAttribute('aria-label'));
+    const label = readLabel(el);
+    const placeholder = normalize(el.getAttribute('placeholder'));
+    const title = normalize(el.getAttribute('title'));
+    const text = normalize(el.innerText ?? el.textContent ?? '');
+    const accessibleName = ariaLabel || label || placeholder || text || title;
+    if (target.name && !textMatches(accessibleName, target.name, exact)) return false;
+    if (target.text && !textMatches(text, target.text, exact)) return false;
+    if (target.label && !textMatches(label || ariaLabel, target.label, exact)) return false;
+    if (target.placeholder && !textMatches(placeholder, target.placeholder, exact)) return false;
+    return true;
+  };
+
+  const resolveBySemantic = (target, scopedCandidates = null) => {
+    const candidates = Array.isArray(scopedCandidates)
+      ? scopedCandidates
+      : queryAllDeep(targetDoc, ALL_SEMANTIC_SEL, { pierceAlways: true }).nodes;
     const matched = [];
     for (const el of candidates) {
       if (!isVisible(el)) continue;
-      const role = inferRole(el);
-      if (wantedRole && role !== wantedRole) continue;
-      const ariaLabel = normalize(el.getAttribute('aria-label'));
-      const label = readLabel(el);
-      const placeholder = normalize(el.getAttribute('placeholder'));
-      const title = normalize(el.getAttribute('title'));
-      const text = normalize(el.innerText ?? el.textContent ?? '');
-      const accessibleName = ariaLabel || label || placeholder || text || title;
-
-      if (target.name && !textMatches(accessibleName, target.name, exact)) continue;
-      if (target.text && !textMatches(text, target.text, exact)) continue;
-      if (target.label && !textMatches(label || ariaLabel, target.label, exact)) continue;
-      if (target.placeholder && !textMatches(placeholder, target.placeholder, exact)) continue;
+      if (!matchesSemanticTarget(el, target)) continue;
       matched.push(el);
       if (matched.length >= 500) break;
     }
@@ -784,22 +788,43 @@ function inspectOrSet({ step, probe }) {
   };
 
   const resolveLocatorPair = (sel, tgt) => {
+    const mismatchStatus = step.op === 'wait' ? 'missing' : 'stale';
     if (sel) {
       const qRes = queryAllDeep(targetDoc, sel);
       if (!qRes.ok) return { status: 'invalid' };
       const matches = qRes.nodes;
-      if (matches.length === 1) {
-        const el = matches[0];
-        if (isVisible(el)) return { status: 'ok', el, matchedBy: 'selector' };
-      } else if (matches.length > 1) {
-        const visibleMatches = matches.filter(isVisible);
-        if (visibleMatches.length === 1) {
-          return { status: 'ok', el: visibleMatches[0], matchedBy: 'selector' };
-        }
-        if (visibleMatches.length > 1 && !tgt) {
+      const visibleMatches = matches.filter(isVisible);
+      if (!tgt) {
+        if (visibleMatches.length === 1) return { status: 'ok', el: visibleMatches[0], matchedBy: 'selector' };
+        if (visibleMatches.length > 1) {
           return { status: 'ambiguous', matchCount: visibleMatches.length, candidates: summarizeCandidates(visibleMatches) };
         }
+        return { status: 'missing' };
       }
+      if (visibleMatches.length === 0) {
+        // Selector still matches a hidden/changed node: fail closed instead of rebinding elsewhere.
+        if (matches.length > 0) return { status: mismatchStatus };
+        // Selector disappeared completely: explicit semantic re-location is allowed and reported as drift.
+        return resolveBySemantic(tgt);
+      }
+      if (visibleMatches.length === 1) {
+        if (matchesSemanticTarget(visibleMatches[0], tgt)) {
+          return { status: 'ok', el: visibleMatches[0], matchedBy: 'selector' };
+        }
+        return { status: mismatchStatus };
+      }
+      // Multiple visible selector matches: narrow within them using the semantic target.
+      const narrowed = resolveBySemantic(tgt, visibleMatches);
+      if (narrowed.status === 'ok') {
+        return {
+          status: 'ok',
+          el: narrowed.el,
+          matchedBy: 'selector',
+          ...(narrowed.resolvedSelector ? { resolvedSelector: narrowed.resolvedSelector } : {}),
+        };
+      }
+      if (narrowed.status === 'ambiguous') return narrowed;
+      return { status: mismatchStatus };
     }
     if (tgt) {
       return resolveBySemantic(tgt);
@@ -1884,6 +1909,14 @@ export async function runBrowserBatch(
                 ...(syncRes?.matchedBy === 'semantic' ? { matchedBy: 'semantic' } : {}),
                 ...(syncRes?.resolvedSelector ? { resolvedSelector: syncRes.resolvedSelector } : {}),
               };
+              if (syncRes?.matchedBy === 'semantic' && step.selector) {
+                driftDetected.push({
+                  stepIndex: index + 1,
+                  op: 'fill',
+                  oldSelector: step.selector,
+                  ...(syncRes?.resolvedSelector ? { resolvedSelector: syncRes.resolvedSelector } : {}),
+                });
+              }
               output.push(stepOut);
               await emitStep({
                 stepIndex: index + 1,

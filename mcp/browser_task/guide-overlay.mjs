@@ -26,6 +26,10 @@ export function renderGuideInPage({ containerId, themes, markers, banner, intera
     all: 'initial',
     position: 'fixed',
     inset: '0',
+    margin: '0',
+    padding: '0',
+    border: '0',
+    background: 'transparent',
     pointerEvents: 'none',
     zIndex: '2147483647',
     fontFamily: 'system-ui, -apple-system, Segoe UI, Roboto, sans-serif',
@@ -127,22 +131,37 @@ export function renderGuideInPage({ containerId, themes, markers, banner, intera
   let width, height;
   const shade = placed.length && element(root, 'spotlight', 'position:absolute;inset:0;background:#07152e8c');
   const frames = placed.map(() => element(root, 'frame', 'position:absolute;border:2px solid white;border-radius:11px;box-shadow:0 0 0 3px #ffffff3d;background:#ffffff14'));
-  (document.body || document.documentElement).appendChild(root);
+  const modalCandidate = typeof document.querySelector === 'function' ? document.querySelector('dialog:modal') : null;
+  const modal = typeof modalCandidate?.appendChild === 'function' ? modalCandidate : null;
+  (modal || document.body || document.documentElement)?.appendChild(root);
+  if (typeof root.showPopover === 'function'
+    && (modal || (typeof document.querySelector === 'function' && document.querySelector(':popover-open')))) {
+    try {
+      root.popover = 'manual';
+      root.showPopover();
+    } catch {}
+  }
 
   // Prefer the space immediately below the target. Measure wrapped text before
   // choosing another edge, and account for earlier cards on multi-marker steps.
   const occupied = [];
+  let offsetX = 0;
+  let offsetY = 0;
   const position = (node, r) => {
     const w = node.offsetWidth, h = node.offsetHeight;
+    const minX = offsetX + 10;
+    const maxX = Math.max(minX, offsetX + width - w - 10);
+    const minY = offsetY + 10;
+    const maxY = Math.max(minY, offsetY + height - h - 10);
     const candidates = [
       [r.x, r.y + r.height + 16], [r.x, r.y - h - 16],
       [r.x - w - 16, r.y + (r.height - h) / 2], [r.x + r.width + 16, r.y + (r.height - h) / 2],
-      [10, 10], [width - w - 10, 10], [10, height - h - 10], [width - w - 10, height - h - 10],
+      [minX, minY], [maxX, minY], [minX, maxY], [maxX, maxY],
     ];
     let best, score = Infinity;
     for (const [left, top] of candidates) {
-      const x = Math.max(10, Math.min(width - w - 10, Math.round(left)));
-      const y = Math.max(10, Math.min(height - h - 10, Math.round(top)));
+      const x = Math.max(minX, Math.min(maxX, Math.round(left)));
+      const y = Math.max(minY, Math.min(maxY, Math.round(top)));
       const overlap = occupied.reduce((sum, b) =>
         sum + Math.max(0, Math.min(x + w, b.x + b.width + 6) - Math.max(x, b.x - 6))
           * Math.max(0, Math.min(y + h, b.y + b.height + 6) - Math.max(y, b.y - 6)), 0);
@@ -168,7 +187,7 @@ export function renderGuideInPage({ containerId, themes, markers, banner, intera
     const header = element(card, 'header', 'display:flex;align-items:center;gap:8px;overflow:hidden;font-weight:650');
     if (step) {
       const badge = element(header, 'step', 'display:inline-flex;align-items:center;justify-content:center;min-width:23px;min-height:23px;padding:5px;flex:none;max-width:50%;border-radius:14px;color:white;font:600 12px/1 system-ui,sans-serif', step);
-      badge.style.background = (themes[style] || themes.action).badge;
+      badge.style.background = (themes?.[style] || themes?.action || { badge: '#6756f1' }).badge;
     }
     if (title) element(header, 'title', 'min-width:0', title);
     const detail = instruction && element(card, 'instruction', 'color:#586477;font-size:12px;line-height:1.6;overflow:hidden', instruction);
@@ -198,25 +217,42 @@ export function renderGuideInPage({ containerId, themes, markers, banner, intera
   for (const { anchor } of anchors) if (anchor) observer?.observe(anchor);
   let previous = [];
   let boxesValid = true;
+  let layoutWidth = 0;
+  let layoutHeight = 0;
+  let previousOffsetX = 0;
+  let previousOffsetY = 0;
   const layout = () => {
-    const vw = window.visualViewport?.width || window.innerWidth;
-    const vh = window.visualViewport?.height || window.innerHeight;
+    const visual = window.visualViewport;
+    offsetX = visual?.offsetLeft || 0;
+    offsetY = visual?.offsetTop || 0;
+    const vw = visual?.width || window.innerWidth;
+    const vh = visual?.height || window.innerHeight;
+    const nextLayoutWidth = window.innerWidth || vw;
+    const nextLayoutHeight = window.innerHeight || vh;
+    const viewRight = offsetX + vw;
+    const viewBottom = offsetY + vh;
     const rects = anchors.map(({ anchor, selector }, i) => {
       if (!anchor) return boxesValid ? placed[i].rect : null;
       if (!anchor.isConnected || clipped.has(anchor) || (selector && !anchor.matches(selector))) return null;
       if (anchor.checkVisibility && !anchor.checkVisibility({ checkVisibilityCSS: true, checkOpacity: true })) return null;
       const r = anchor.getBoundingClientRect();
-      if (r.width <= 0 || r.height <= 0 || r.right <= 0 || r.bottom <= 0 || r.left >= vw || r.top >= vh) return null;
+      if (r.width <= 0 || r.height <= 0 || r.right <= offsetX || r.bottom <= offsetY || r.left >= viewRight || r.top >= viewBottom) return null;
       return { x: Math.round(r.left), y: Math.round(r.top), width: Math.round(r.width), height: Math.round(r.height) };
     });
-    if (width === vw && height === vh && rects.every((r, i) =>
-      r === previous[i] || (r && previous[i] && r.x === previous[i].x && r.y === previous[i].y &&
-        r.width === previous[i].width && r.height === previous[i].height))) return;
+    if (width === vw && height === vh && layoutWidth === nextLayoutWidth && layoutHeight === nextLayoutHeight
+      && previousOffsetX === offsetX && previousOffsetY === offsetY
+      && rects.every((r, i) =>
+        r === previous[i] || (r && previous[i] && r.x === previous[i].x && r.y === previous[i].y &&
+          r.width === previous[i].width && r.height === previous[i].height))) return;
     previous = rects;
     width = vw;
     height = vh;
-    root.style.width = width + 'px';
-    root.style.height = height + 'px';
+    layoutWidth = nextLayoutWidth;
+    layoutHeight = nextLayoutHeight;
+    previousOffsetX = offsetX;
+    previousOffsetY = offsetY;
+    root.style.width = layoutWidth + 'px';
+    root.style.height = layoutHeight + 'px';
     const targets = rects.filter(Boolean);
     occupied.length = 0;
     occupied.push(...targets);
@@ -232,10 +268,10 @@ export function renderGuideInPage({ containerId, themes, markers, banner, intera
       frame.style.display = r ? 'block' : 'none';
       if (r) Object.assign(frame.style, { left: r.x - 4 + 'px', top: r.y - 4 + 'px', width: r.width + 8 + 'px', height: r.height + 8 + 'px' });
     });
-    const center = node => ({ x: (width - node.offsetWidth) / 2, y: 0, width: 0, height: 0 });
+    const center = node => ({ x: offsetX + (width - node.offsetWidth) / 2, y: offsetY, width: 0, height: 0 });
     if (bar) {
       bar.style.display = !targets.length && markers?.length ? 'none' : 'block';
-      if (bar.style.display !== 'none') position(bar, { ...center(bar), y: height });
+      if (bar.style.display !== 'none') position(bar, { ...center(bar), y: offsetY + height });
     }
     panels.forEach(({ card, header, detail, fallback, next }, i) => {
       const r = rects[i];
@@ -266,11 +302,15 @@ export function renderGuideInPage({ containerId, themes, markers, banner, intera
     if (timer != null) window.clearTimeout(timer);
     window.removeEventListener?.('scroll', invalidateBoxes, true);
     window.removeEventListener?.('resize', invalidateBoxes);
+    window.visualViewport?.removeEventListener?.('scroll', layout);
+    window.visualViewport?.removeEventListener?.('resize', layout);
   };
   if (anchors.some(a => a.anchor) && window.requestAnimationFrame) frameId = window.requestAnimationFrame(refresh);
   if (anchors.some(a => !a.anchor)) {
     window.addEventListener?.('scroll', invalidateBoxes, true);
     window.addEventListener?.('resize', invalidateBoxes);
+    window.visualViewport?.addEventListener?.('scroll', layout, { passive: true });
+    window.visualViewport?.addEventListener?.('resize', layout, { passive: true });
   }
   if (narrate) timer = window.setTimeout(() => {
     root.__aapDispose();

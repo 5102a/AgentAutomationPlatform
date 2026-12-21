@@ -82,7 +82,7 @@ function throwIfAborted(signal) {
   }
 }
 
-function delay(ms) {
+export function delay(ms) {
   return new Promise(resolve => setTimeout(resolve, ms));
 }
 
@@ -740,7 +740,7 @@ function createStaticServer(rootDir) {
   });
 }
 
-class CdpClient {
+export class CdpClient {
   constructor(wsUrl) {
     this.ws = new WebSocket(wsUrl);
     this.nextId = 0;
@@ -885,7 +885,7 @@ function isProcessAlive(pid) {
   }
 }
 
-async function waitForDebugEndpoint(profileDir, proc, timeoutMs, getStderr) {
+export async function waitForDebugEndpoint(profileDir, proc, timeoutMs, getStderr) {
   const portFile = path.join(profileDir, 'DevToolsActivePort');
   const deadline = performance.now() + timeoutMs;
   while (performance.now() < deadline) {
@@ -1433,7 +1433,7 @@ function attachTelemetry(browserCdp, telemetry, getSessionId) {
   });
 }
 
-function buildChromeArgs(profileDir) {
+function buildChromeArgs(profileDir, { windowSize = '420,590' } = {}) {
   return [
     '--headless=new',
     `--user-data-dir=${profileDir}`,
@@ -1449,12 +1449,12 @@ function buildChromeArgs(profileDir) {
     '--mute-audio',
     '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1, EXCLUDE localhost',
     '--remote-debugging-port=0',
-    '--window-size=420,590',
+    `--window-size=${windowSize}`,
     'about:blank',
   ];
 }
 
-async function cleanupResources({ browserCdp, chromeProc, server, profileDir, telemetry }) {
+export async function cleanupResources({ browserCdp, chromeProc, server, profileDir, telemetry }) {
   const result = {
     browserCloseRequested: false,
     browserExited: !chromeProc,

@@ -26,12 +26,15 @@ import {
 import { normalizeTaskCommandInput } from '../shared/input-router.mjs';
 import { extractTraceContextFromMeta } from '../shared/trace-engine.mjs';
 import {
+  BACKGROUND_AX_ACTION_NAMES,
+  BACKGROUND_FOREGROUND_REQUIRED_CODE,
   checkFocusScope,
   checkSensitiveWindow,
   checkWindowGuard,
   computeDesktopActionFingerprint,
   desktopGoalNeedsVerification,
   evaluateDesktopPolicyGate,
+  HUMAN_TAKEOVER_RECOVERY,
   isAppRestrictionEnabled,
   markDesktopOperationDispatching,
   matchesAppName,
@@ -169,7 +172,11 @@ function defaultDesktopRecovery(code) {
     'PERMISSION_DENIED',
     'DESKTOP_UNAVAILABLE',
     'HUMAN_TAKEOVER_DETECTED',
+    'BLOCKED_HUMAN_TAKEOVER',
   ]);
+  if (code === 'HUMAN_TAKEOVER_DETECTED' || code === 'BLOCKED_HUMAN_TAKEOVER') {
+    return { ...HUMAN_TAKEOVER_RECOVERY };
+  }
   if (humanCodes.has(code)) {
     return {
       mode: 'human',
@@ -180,6 +187,12 @@ function defaultDesktopRecovery(code) {
     return {
       mode: 'agent',
       action: 'Wait briefly for the active desktop task to finish and retry.',
+    };
+  }
+  if (code === BACKGROUND_FOREGROUND_REQUIRED_CODE) {
+    return {
+      mode: 'agent',
+      action: 'In strict background mode only existing-window Accessibility elementId actions are allowed; rerun desktop_task with background:false for explicit foreground actions.',
     };
   }
   return {
@@ -210,7 +223,7 @@ const WINDOW_MANAGE_ACTIONS = new Set([
 ]);
 const VISUAL_WAIT_ACTIONS = new Set(['wait_for_settle', 'wait_for_visual']);
 const CLIPBOARD_ACTIONS = new Set(['clipboard_read', 'clipboard_write']);
-const BACKGROUND_AX_ACTIONS = new Set(['ax_press', 'ax_set_value', 'ax_expand', 'ax_collapse', 'ax_toggle', 'ax_select']);
+const BACKGROUND_AX_ACTIONS = new Set(BACKGROUND_AX_ACTION_NAMES);
 const REBINDABLE_WINDOW_ERR_CODES = new Set(['WINDOW_NOT_FOUND', 'NO_TARGET_WINDOW', 'A11Y_WINDOW_NOT_FOUND']);
 
 function checkPlatformCapability(platform, capKey, featureDesc) {
@@ -1034,7 +1047,7 @@ server.registerTool('desktop_batch', {
   try {
     const hasMutating = steps.some(s => !['wait', 'wait_for_settle', 'clipboard_read'].includes(s.action));
     const onlyClipboard = hasMutating && steps.every(s => ['wait', 'wait_for_settle', 'clipboard_read', 'clipboard_write'].includes(s.action));
-    const onlyBackgroundAx = hasMutating && steps.every(s => ['wait', 'wait_for_settle', 'ax_press', 'ax_set_value'].includes(s.action));
+    const onlyBackgroundAx = hasMutating && steps.every(s => ['wait', 'wait_for_settle', ...BACKGROUND_AX_ACTION_NAMES].includes(s.action));
     if (hasMutating) {
       const gate = await runDesktopPolicyAndLedgerGate({
         tool: 'desktop_batch',
@@ -1383,7 +1396,7 @@ server.registerTool('desktop_task', {
     targetWindowId: z.number().int().optional().describe('Preferred target windowId (soft hint by default; pass strictAppScope=true to restrict to this window).'),
     strictAppScope: z.boolean().optional().describe('When true, restrict focus/actions strictly to targetApp/targetWindowId (default false).'),
     displayId: z.number().int().optional().describe('Restrict full-screen observation to a specific display ID in multi-monitor setups.'),
-    background: z.boolean().optional().describe('Strict background micro-borrow mode that restores previous app focus after every physical action (default false: preserves existing window order without forcing focus back and forth).'),
+    background: z.boolean().optional().describe('Strict zero-interference background mode (default false). When true, only background Accessibility elementId actions on an existing visible window are allowed (click/type_text with e# elementId, ax_expand/ax_collapse/ax_toggle/ax_select); physical input, focus_app/open_app, clipboard, window_manage, show_desktop, guideMode overlays and recordVideo are rejected fail-closed with BACKGROUND_FOREGROUND_REQUIRED.'),
     fidelity: z.enum(['auto', 'fast', 'high']).optional().describe('Adaptive visual fidelity: auto (default, adapts by A11y density, window size, and retry escalation), fast (768px JPEG), or high (1600px PNG).'),
     groundingMode: z.enum(['auto', 'a11y', 'vision', 'hybrid']).optional().describe('Element grounding strategy: auto (default), a11y (accessibility tree only), vision (pure screenshot + coordinate grid + OCR + ROI zoom, ideal for games/canvases/cross-platform apps), or hybrid (both A11y and vision/OCR).'),
     guideMode: z.enum(['off', 'narrate', 'copilot']).optional().describe('Real-time on-screen onboarding guide mode: off (default), narrate (display live step highlights while automating so screenshots/videos include onboarding callouts), or copilot (strictly read-only human-in-the-loop: draw click-through screen guide highlights and wait for the human to act before advancing).'),
@@ -1459,9 +1472,11 @@ server.registerTool('desktop_task', {
     trace.markIndexed?.();
     return errResult(code, message, { traceId: trace.id, effect: 'not_dispatched' });
   }
-  if (normalizedInput.abortedByVoice) {
+  if (normalizedInput.aborted) {
     const elapsedMs = Math.round(performance.now() - taskStartedAt);
-    await trace.record('task_failed', { code: 'TASK_CANCELLED', stopReason: 'user_cancelled', effect: 'not_dispatched', message: 'Desktop task cancelled by voice command.', elapsedMs }).catch(() => {});
+    const abortSource = normalizedInput.abortSource === 'voice' ? 'voice' : 'text';
+    const abortMessage = `Desktop task cancelled by ${abortSource} command.`;
+    await trace.record('task_failed', { code: 'TASK_CANCELLED', stopReason: 'user_cancelled', effect: 'not_dispatched', message: abortMessage, elapsedMs }).catch(() => {});
     await appendDesktopTraceIndex(config.traceRoot, {
       traceId: trace.id,
       ...traceCtx,
@@ -1472,14 +1487,40 @@ server.registerTool('desktop_task', {
       elapsedMs,
       ...(operationId ? { operationId } : {}),
       ...(targetApp ? { targetApp } : {}),
-      goal: String(normalizedInput.transcript || '[voice abort]').slice(0, 120),
+      goal: String(normalizedInput.transcript || `[${abortSource} abort]`).slice(0, 120),
       errorCode: 'TASK_CANCELLED',
-      errorSummary: 'Desktop task cancelled by voice command.',
+      errorSummary: abortMessage,
     }).catch(() => {});
     trace.markIndexed?.();
-    return errResult('TASK_CANCELLED', 'Desktop task cancelled by voice command.', { traceId: trace.id, effect: 'not_dispatched' });
+    return errResult('TASK_CANCELLED', abortMessage, { traceId: trace.id, effect: 'not_dispatched' });
   }
   resolvedGoal = normalizedInput.resolvedGoal;
+
+  const recordVideoEnabled = recordVideo === true || (recordVideo && typeof recordVideo === 'object' && recordVideo.enabled !== false);
+  if (background && (guideMode !== 'off' || recordVideoEnabled)) {
+    const code = BACKGROUND_FOREGROUND_REQUIRED_CODE;
+    const feature = guideMode !== 'off' ? `guideMode="${guideMode}"` : 'recordVideo';
+    const message = `${code}: ${feature} cannot run in strict background mode (guide overlays and video recording require foreground mode). No action was dispatched. Rerun desktop_task with background:false and explicitly choose foreground mode for this feature.`;
+    const elapsedMs = Math.round(performance.now() - taskStartedAt);
+    if (operationId) upsertDesktopOperation({ operationId, target: targetApp || 'desktop', state: 'not_dispatched', effect: 'not_dispatched', traceId: trace.id });
+    await trace.record('task_failed', { code, stopReason: 'error', effect: 'not_dispatched', message, elapsedMs }).catch(() => {});
+    await appendDesktopTraceIndex(config.traceRoot, {
+      traceId: trace.id,
+      ...traceCtx,
+      tool: 'desktop_task',
+      ok: false,
+      completed: false,
+      stopReason: 'error',
+      elapsedMs,
+      ...(operationId ? { operationId } : {}),
+      ...(targetApp ? { targetApp } : {}),
+      goal: resolvedGoal.slice(0, 120),
+      errorCode: code,
+      errorSummary: message.slice(0, 180),
+    }).catch(() => {});
+    trace.markIndexed?.();
+    return errResult(code, message, { traceId: trace.id, effect: 'not_dispatched' });
+  }
 
   const autoFastThinking = !speedTier
     && !thinkingOverride
@@ -1720,6 +1761,9 @@ server.registerTool('desktop_task', {
             : (result.stopReason?.toUpperCase() || 'DESKTOP_TASK_FAILED'))))
       : undefined;
     const elapsedMs = result.timings?.totalMs ?? Math.round(performance.now() - taskStartedAt);
+    const takeoverRecovery = errorCode === 'HUMAN_TAKEOVER_DETECTED' || errorCode === 'BLOCKED_HUMAN_TAKEOVER'
+      ? defaultDesktopRecovery(errorCode)
+      : undefined;
     const receipt = {
       completionStatus, stopReason, effect: taskEffect,
       ...(result.verifiedBy && { verifiedBy: result.verifiedBy }),
@@ -1772,6 +1816,10 @@ server.registerTool('desktop_task', {
 
     const enrichedResult = {
       ...result,
+      ...(takeoverRecovery && result.error
+        ? { error: { ...result.error, recovery: takeoverRecovery } }
+        : {}),
+      ...(takeoverRecovery ? { recovery: takeoverRecovery } : {}),
       speedTier: modelProfile.effectiveTier,
       model: effectiveConfig.route,
       ...(normalizedInput.inputSource === 'voice'

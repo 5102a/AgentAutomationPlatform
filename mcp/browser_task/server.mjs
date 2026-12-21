@@ -425,11 +425,12 @@ async function runBrowserTaskRequest({ parallel, lanePreset, laneHeaders, laneUr
       'Provide a non-empty text goal or valid voice transcript/audio STT configuration.',
     ));
   }
-  if (normalizedInput.abortedByVoice) {
+  if (normalizedInput.aborted) {
+    const abortSource = normalizedInput.abortSource === 'voice' ? 'voice' : 'text';
     return failedBrowserTask(browserFailure(
       'TASK_CANCELLED',
       'input',
-      'Browser task cancelled by voice command.',
+      `Browser task cancelled by ${abortSource} command.`,
       'human',
       'Speak or type a new task goal when ready.',
     ));

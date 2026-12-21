@@ -1,6 +1,6 @@
 # Chrome 扩展面板设计系统 QA 证据（AAP-OKR-DS-QA-01）
 
-关联目标：GOAL-OKR-01 / KR1.4、KR3.3。设计系统契约见 [design-system-aap.md](../design-system-aap.md)。
+关联目标：GOAL-OKR-01 / KR1.4、KR3.3。设计系统契约见 [design-system-aap.md](../design-system-aap.md)。KR3.3 的 54 张全量视觉矩阵（3 面板 × 3 宽度 × 2 主题 × 3 轮，固定提交 `41f9df17a5`）见 [design-system-visual-matrix.md](design-system-visual-matrix.md)；本文记录 `9660e52` 修复前后的 12 状态 QA。
 
 ## 1. QA 方法与隔离措施
 

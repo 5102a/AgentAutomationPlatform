@@ -1316,6 +1316,18 @@ function installScopedLaneHeaders(tab, tabId) {
   return installation;
 }
 
+async function removeScopedRuleForTab(tab, tabId) {
+  if (!tab?.scopedInstalls?.has(tabId)) return;
+  const installation = tab.scopedInstalls.get(tabId);
+  const [settled] = await Promise.allSettled([installation]);
+  if (settled?.status !== 'fulfilled' || !Array.isArray(settled.value) || settled.value.length === 0) {
+    if (tab.scopedInstalls.get(tabId) === installation) tab.scopedInstalls.delete(tabId);
+    return;
+  }
+  await dnr.updateSessionRules({ removeRuleIds: settled.value });
+  if (tab.scopedInstalls.get(tabId) === installation) tab.scopedInstalls.delete(tabId);
+}
+
 async function installPausedServiceWorkerLane(target, headers, resume) {
   // Chrome can defer both Network replies until this Service Worker resumes.
   const networkReady = Promise.all([
@@ -1363,6 +1375,7 @@ function closeTab(task, keepOpen = false) {
       if (tab.laneUrlPrefixes) {
         try {
           const installs = await Promise.allSettled(tab.scopedInstalls.values());
+          tab.scopedInstalls.clear();
           const removeRuleIds = installs.flatMap(item => item.status === 'fulfilled' ? item.value : []);
           if (removeRuleIds.length) await dnr.updateSessionRules({ removeRuleIds });
         } catch {
@@ -1504,7 +1517,7 @@ function closeTab(task, keepOpen = false) {
       }
     } finally {
       tabs.delete(task);
-      void syncManualHeaderRulesIfActive().catch(() => {});
+      await syncManualHeaderRulesIfActive().catch(() => {});
     }
   })();
 }
@@ -2044,6 +2057,15 @@ async function respond(port, { id, op, task, method, params, sessionId, keepOpen
       if (!tab || tab.closing || tab.id === undefined) throw new Error('Task tab session is unavailable');
       const mainInfo = await chrome.tabs.get(tab.id).catch(() => null);
       if (!mainInfo) throw new Error('Main task tab no longer exists.');
+      let childUrl = '';
+      if (requestedUrl !== undefined && requestedUrl !== null) {
+        const candidate = String(requestedUrl).trim();
+        if (candidate) {
+          const { attachable, reason } = classifyAttachableUrl(candidate);
+          if (!attachable) throw new Error('Invalid child tab URL: ' + (reason || 'invalid_url'));
+          childUrl = candidate;
+        }
+      }
       const deferNavForRules = Boolean(tab.laneUrlPrefixes) || ((!tab.userOwned || Boolean(tab.laneHeaders)) && hasActiveManualHeaders());
       const activateChild = Boolean(tab.foreground);
       let created;
@@ -2051,7 +2073,7 @@ async function respond(port, { id, op, task, method, params, sessionId, keepOpen
       try {
         created = await chrome.tabs.create({
           windowId: mainInfo.windowId,
-          url: deferNavForRules ? 'about:blank' : requestedUrl || 'about:blank',
+          url: deferNavForRules ? 'about:blank' : childUrl || 'about:blank',
           active: activateChild,
           openerTabId: tab.id,
         });
@@ -2071,15 +2093,20 @@ async function respond(port, { id, op, task, method, params, sessionId, keepOpen
           await syncManualHeaderRulesIfActive();
           if (tab.laneUrlPrefixes) await installScopedLaneHeaders(tab, created.id);
           if (tab.closing) throw new Error('The scoped lane task is closing.');
-          if (requestedUrl) opened = await chrome.tabs.update(created.id, { url: requestedUrl });
+          if (childUrl) opened = await chrome.tabs.update(created.id, { url: childUrl });
         } catch (error) {
-          await chrome.tabs.remove(created.id);
+          tab.popups.delete(created.id);
+          tab.attachedTabs?.delete(created.id);
+          tab.networkEnabledTabs?.delete(created.id);
+          await removeScopedRuleForTab(tab, created.id).catch(() => {});
+          await syncManualHeaderRulesIfActive().catch(() => {});
+          await chrome.tabs.remove(created.id).catch(() => {});
           throw error;
         }
       }
       result = {
         tabId: created.id,
-        url: opened?.url || opened?.pendingUrl || requestedUrl || '',
+        url: opened?.url || opened?.pendingUrl || childUrl || '',
         title: opened?.title || '',
         networkObserved: Boolean(tab.networkEnabledTabs?.has(created.id)),
       };
@@ -2305,6 +2332,7 @@ chrome.debugger.onEvent.addListener(({ tabId, sessionId }, method, params) => {
       };
 
       const executeFulfillOrFail = (decision, captureMeta) => {
+        const captureFailReason = captureMeta.failReason || decision.failReason;
         send({
           type: 'event',
           task,
@@ -2314,13 +2342,14 @@ chrome.debugger.onEvent.addListener(({ tabId, sessionId }, method, params) => {
             url: reqUrl,
             method: reqMethod,
             phase,
-            action: decision.corsPreflight ? 'corsPreflight' : (decision.action || (decision.failReason ? 'fail' : 'fulfill')),
+            action: decision.corsPreflight ? 'corsPreflight' : (decision.action || (captureFailReason ? 'fail' : 'fulfill')),
             headers: withoutLaneHeaders(rawReqHeaders, tab.laneHeaders ?? {}),
             ...(reqPostData ? { postData: reqPostData.slice(0, 4096) } : {}),
             matchedPattern: captureMeta.matchedPattern,
-            status: decision.failReason ? 0 : (decision.status ?? 200),
+            status: captureMeta.status ?? (captureFailReason ? 0 : (decision.status ?? 200)),
             ...(decision.headers && typeof decision.headers === 'object' ? { responseHeaders: decision.headers } : {}),
-            ...(decision.failReason ? { failReason: decision.failReason } : {}),
+            ...(captureFailReason ? { failReason: captureFailReason } : {}),
+            ...(decision.handlerError ? { error: String(decision.handlerError).slice(0, 500) } : {}),
             ...(decision.delayMs ? { delayMs: decision.delayMs } : {}),
           },
         });
@@ -2342,7 +2371,7 @@ chrome.debugger.onEvent.addListener(({ tabId, sessionId }, method, params) => {
             requestId: params.requestId,
             responseCode: decision.status ?? 200,
             responseHeaders,
-            body: bodyBase64,
+            ...(bodyBase64 ? { body: bodyBase64 } : {}),
           });
         };
         if (decision.delayMs > 0) {
@@ -2400,6 +2429,30 @@ chrome.debugger.onEvent.addListener(({ tabId, sessionId }, method, params) => {
         break;
       }
 
+      // 命中但 handler 失败/超时/宿主不可用：Request 阶段 fail-closed（不静默走真实网络）；
+      // Response 阶段用 502 替换真实响应，避免真实响应体泄漏到页面。
+      const failHandler = (decision = {}) => {
+        const handlerError = String(decision.handlerError || 'Mock handler failed').slice(0, 500);
+        const matchedPattern = decision.matchedPattern || phaseCandidates[0]?.urlPattern || '';
+        if (phase === 'response') {
+          executeFulfillOrFail(
+            {
+              action: 'handlerError',
+              status: 502,
+              handlerError,
+              headers: { 'content-type': 'application/json', 'x-aap-mock-error': 'handlerError' },
+              body: JSON.stringify({ error: 'mock_handler_failed' }),
+            },
+            { matchedPattern, status: 502, failReason: decision.failReason || 'Failed' },
+          );
+          return;
+        }
+        executeFulfillOrFail(
+          { action: 'handlerError', failReason: decision.failReason || 'Failed', handlerError },
+          { matchedPattern, applyAutoCors: false },
+        );
+      };
+
       // 编码拦截器 / Response 改写路径：交给 Node.js Native Host 在隔离 vm 沙箱中评估，完全绕过 MV3 CSP 限制。
       void (async () => {
         try {
@@ -2450,6 +2503,10 @@ chrome.debugger.onEvent.addListener(({ tabId, sessionId }, method, params) => {
             ...(responsePayload ? { response: responsePayload } : {}),
           });
           if (tab.closing || tabs.get(task) !== tab) { release(); return; }
+          if (decision?.handlerError || decision?.action === 'handlerError') {
+            failHandler(decision);
+            return;
+          }
           if (!decision || decision.action === 'continue') {
             if (phase === 'request' && decision?.requestOverride) {
               const ov = decision.requestOverride;
@@ -2521,8 +2578,13 @@ chrome.debugger.onEvent.addListener(({ tabId, sessionId }, method, params) => {
             });
             return;
           }
-          release();
-        } catch {
+          failHandler({ ...decision, handlerError: 'Unsupported mock decision action: ' + String(decision.action) });
+        } catch (error) {
+          if (tab.closing || tabs.get(task) !== tab) { release(); return; }
+          if (phase === 'request') {
+            failHandler({ handlerError: String(error?.message || error || 'Mock evaluation failed') });
+            return;
+          }
           release();
         }
       })();
@@ -2717,8 +2779,21 @@ chrome.tabs.onRemoved.addListener(tabId => {
     task.networkEnabledTabs?.delete(tabId);
     task.deviceMetricsOverrides?.delete(tabId);
     if (hadPopup) {
-      void syncManualHeaderRulesIfActive().catch(() => {});
-      send({ type: 'event', task: taskId, method: 'AAP.childTabClosed', params: { tabId } });
+      void (async () => {
+        let cleanupError = '';
+        try {
+          await removeScopedRuleForTab(task, tabId);
+        } catch (error) {
+          cleanupError = String(error?.message || error).slice(0, 160);
+        }
+        await syncManualHeaderRulesIfActive().catch(() => {});
+        send({
+          type: 'event',
+          task: taskId,
+          method: 'AAP.childTabClosed',
+          params: { tabId, ...(cleanupError ? { cleanupError } : {}) },
+        });
+      })();
     }
   }
   disconnected(tabId, 'tab_removed');
