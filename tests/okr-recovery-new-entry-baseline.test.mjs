@@ -1125,4 +1125,3 @@ test('真实仓库模块端到端基线：70 次合成故障注入全部恢复�
     rmSync(dir, { recursive: true, force: true });
   }
 });
-
