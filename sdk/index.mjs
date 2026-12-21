@@ -1,0 +1,999 @@
+/**
+ * AAP 公共 SDK 入口（零第三方依赖，纯 node:* + 仓内共享底座）。
+ *
+ * 对外提供：能力发现、显式目标绑定、范围内无害动作执行、账本/轨迹读回、
+ * 以及停止绑定并拒绝停止后新派发。绑定基于不可变目标身份（targetId + instanceToken），
+ * 不依赖焦点、标题或位置；原目标消失时立即失效并要求重新绑定。
+ */
+import { createHash, randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+
+import { createAapHub, HUB_TOOLS, HUB_VERSION } from '../mcp/hub.mjs';
+import { resolveAapLeasesDir, resolveAapStateDbPath } from '../mcp/shared/aap-paths.mjs';
+import { acquireCrossProcessLease } from '../mcp/shared/cross-process-lease.mjs';
+import { classifyTaskRoute } from '../mcp/shared/decision-router.mjs';
+import { openStateKernel } from '../mcp/shared/state-kernel.mjs';
+import { createUnifiedTrace } from '../mcp/shared/trace-engine.mjs';
+import { checkCallerCompatibility, SDK_CONTRACT_VERSION } from './compat/compat.mjs';
+import { createSyntheticFixtureDriver } from './synthetic-driver.mjs';
+
+const packageJson = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+export const SDK_VERSION = packageJson.version || '0.1.0';
+export { SDK_CONTRACT_VERSION, checkCallerCompatibility, createSyntheticFixtureDriver };
+
+const DOMAINS = ['browser', 'desktop', 'host'];
+const ACTION_DESCRIPTIONS = {
+  read_text: 'Read a field value inside the bound read scope without writing.',
+  set_text: 'Set a text field inside the bound write scope.',
+  click: 'Perform a harmless click/counter action inside the bound write scope.',
+};
+
+function clone(value) {
+  if (value === undefined) return undefined;
+  return JSON.parse(JSON.stringify(value));
+}
+
+function createDeferred() {
+  let resolve;
+  const promise = new Promise(done => { resolve = done; });
+  return { promise, resolve };
+}
+
+function structuredPayload(res) {
+  if (res?.structuredContent && typeof res.structuredContent === 'object') return res.structuredContent;
+  const text = res?.content?.[0]?.text;
+  if (typeof text === 'string' && text.trim().startsWith('{')) {
+    try { return JSON.parse(text); } catch {}
+  }
+  return null;
+}
+
+function toolResult(payload, isError = false) {
+  return {
+    ...(isError ? { isError: true } : {}),
+    content: [{ type: 'text', text: JSON.stringify(payload) }],
+    structuredContent: payload,
+  };
+}
+
+function normalizeAction(action) {
+  if (!action || typeof action !== 'object') return null;
+  const type = String(action.type || '');
+  const selector = action.selector === undefined || action.selector === null ? '' : String(action.selector);
+  if (!['read_text', 'set_text', 'click'].includes(type) || !selector) return null;
+  if (type === 'set_text' && typeof action.value !== 'string') return null;
+  return { type, selector, ...(type === 'set_text' ? { value: action.value } : {}) };
+}
+
+function toBrowserStep(action, instanceToken) {
+  const base = { selector: action.selector, sdkAction: action, sdkInstanceToken: instanceToken };
+  if (action.type === 'read_text') return { op: 'read', ...base };
+  if (action.type === 'set_text') return { op: 'fill', value: action.value, ...base };
+  return { op: 'click', ...base };
+}
+
+function toDesktopStep(action, instanceToken, sdkDomain = 'desktop') {
+  const base = { sdkAction: action, sdkInstanceToken: instanceToken, sdkDomain };
+  if (action.type === 'read_text') return { action: 'observe', ...base };
+  if (action.type === 'set_text') return { action: 'type_text', text: action.value, ...base };
+  return { action: 'click', ...base };
+}
+
+function actionFromStep(domain, step) {
+  if (!step || typeof step !== 'object') return null;
+  if (step.sdkAction && typeof step.sdkAction === 'object') return step.sdkAction;
+  if (domain === 'browser') {
+    const op = String(step.op || '');
+    if (op === 'read') return { type: 'read_text', selector: step.selector };
+    if (op === 'fill') return { type: 'set_text', selector: step.selector, value: step.value };
+    if (op === 'click') return { type: 'click', selector: step.selector };
+  } else {
+    const op = String(step.action || '');
+    if (op === 'observe') return { type: 'read_text', selector: step.selector || '#' };
+    if (op === 'type_text') return { type: 'set_text', selector: step.selector || '#', value: step.text ?? '' };
+    if (op === 'click') return { type: 'click', selector: step.selector || '#' };
+  }
+  return null;
+}
+
+function normalizeScope(raw, fallback) {
+  if (raw === undefined) return [...fallback];
+  if (!Array.isArray(raw)) return null;
+  const values = raw.map(item => String(item)).filter(Boolean);
+  return [...new Set(values)];
+}
+
+function selectorAllowed(selector, scope) {
+  return Array.isArray(scope) && (scope.includes('*') || scope.includes(selector));
+}
+
+function normalizeDevice(raw, fallback) {
+  if (raw && typeof raw === 'object') {
+    return {
+      id: String(raw.id || fallback.id),
+      screen: String(raw.screen || fallback.screen),
+    };
+  }
+  if (typeof raw === 'string' && raw.trim()) return { id: raw.trim(), screen: fallback.screen };
+  return { ...fallback };
+}
+
+function samePosition(a, b) {
+  if (!a || typeof a !== 'object' || !b || typeof b !== 'object') return false;
+  return ['x', 'y', 'width', 'height'].every(key => b[key] === undefined || Number(a[key]) === Number(b[key]));
+}
+
+function computeIdentityHash({ domain, targetId, instanceToken, app, device }) {
+  return createHash('sha256')
+    .update(JSON.stringify({ domain, targetId, instanceToken, app, device }))
+    .digest('hex');
+}
+
+function normalizeLimitation(lim) {
+  if (lim && typeof lim === 'object') {
+    return {
+      code: String(lim.code || 'LIMITATION'),
+      reason: String(lim.reason || lim.message || 'Driver declared a limitation.'),
+      ...(lim.domain ? { domain: String(lim.domain) } : {}),
+    };
+  }
+  return { code: 'LIMITATION', reason: String(lim) };
+}
+
+function publicTarget(target) {
+  if (!target || typeof target !== 'object') return null;
+  return {
+    targetId: target.targetId,
+    instanceToken: target.instanceToken,
+    domain: target.domain,
+    app: target.app,
+    title: target.title,
+    position: target.position ? { ...target.position } : null,
+    ...(target.url !== undefined ? { url: target.url } : {}),
+    focused: Boolean(target.focused),
+    ...(target.device ? { device: { ...target.device } } : {}),
+  };
+}
+
+function publicBinding(binding) {
+  return {
+    bindingId: binding.bindingId,
+    state: binding.state,
+    domain: binding.domain,
+    app: binding.app,
+    targetId: binding.targetId,
+    instanceToken: binding.instanceToken,
+    title: binding.title,
+    position: binding.position ? { ...binding.position } : null,
+    ...(binding.url !== undefined ? { url: binding.url } : {}),
+    identityHash: binding.identityHash,
+    device: { ...binding.device },
+    scope: { read: [...binding.scope.read], write: [...binding.scope.write] },
+    createdAt: binding.createdAt,
+    updatedAt: binding.updatedAt,
+  };
+}
+
+export function createAapSdk({ driver = createSyntheticFixtureDriver(), dataDir, env, dbPath } = {}) {
+  if (!driver || typeof driver !== 'object') throw new TypeError('createAapSdk requires a driver object.');
+  for (const method of ['capabilities', 'listTargets', 'inspectTarget', 'performAction']) {
+    if (typeof driver[method] !== 'function') throw new TypeError(`SDK driver must implement ${method}().`);
+  }
+
+  const resolvedEnv = env && typeof env === 'object' ? { ...process.env, ...env } : { ...process.env };
+  if (dataDir) resolvedEnv.AAP_DATA_DIR = dataDir;
+  const driverName = String(driver.name || 'custom');
+  const driverSynthetic = Boolean(driver.synthetic);
+  const defaultDevice = normalizeDevice(
+    typeof driver.getDevice === 'function' ? driver.getDevice() : null,
+    { id: `${driverName}-default`, screen: 'primary' },
+  );
+
+  const kernel = openStateKernel({ dbPath: dbPath || resolveAapStateDbPath(resolvedEnv) });
+  const bindings = new Map();
+  const operations = new Map();
+  const activeOperations = new Map();
+  const sdkEvents = [];
+  let eventSeq = 0;
+
+  function recordEvent(type, data = {}) {
+    const event = { seq: ++eventSeq, type, at: new Date().toISOString(), ...data };
+    sdkEvents.push(event);
+    return event;
+  }
+
+  async function callDownstream(kind, toolName, args = {}, ctx = {}) {
+    if (toolName === 'browser_tabs') {
+      const targets = await Promise.resolve(driver.listTargets({ domain: 'browser', app: args?.app }));
+      return toolResult({ ok: true, tabs: (targets || []).map(publicTarget).filter(Boolean) });
+    }
+    if (toolName === 'desktop_windows') {
+      const targets = await Promise.resolve(driver.listTargets({ domain: 'desktop', app: args?.app }));
+      return toolResult({ ok: true, windows: (targets || []).map(publicTarget).filter(Boolean) });
+    }
+    if (toolName === 'browser_batch' || toolName === 'desktop_batch') {
+      const steps = Array.isArray(args?.steps) ? args.steps : [];
+      const step = steps[0];
+      const domain = toolName === 'browser_batch'
+        ? 'browser'
+        : (step?.sdkDomain === 'host' ? 'host' : 'desktop');
+      const targetId = domain === 'browser' ? args?.attachTab : args?.targetWindowId;
+      const action = actionFromStep(domain, step);
+      const operationId = typeof args?.operationId === 'string' ? args.operationId : '';
+      if (!step || !action) {
+        const payload = {
+          ok: false,
+          error: { code: 'INVALID_BATCH', message: 'SDK expects exactly one supported action per execute call.' },
+          effect: 'not_dispatched',
+          operationId,
+          targetId: targetId ?? null,
+        };
+        return toolResult(payload, true);
+      }
+      const outcome = await Promise.resolve(driver.performAction({
+        domain,
+        targetId: typeof targetId === 'string' || typeof targetId === 'number' ? targetId : '',
+        action,
+        operationId,
+        signal: ctx?.signal,
+        expectedInstanceToken: step.sdkInstanceToken,
+      }));
+      if (outcome?.ok) {
+        const effect = outcome.effect || (action.type === 'read_text' ? 'not_dispatched' : 'applied');
+        return toolResult({
+          ok: true,
+          completedSteps: 1,
+          receipts: [{ ok: true, action: action.type, selector: action.selector, result: outcome.result, targetId: targetId ?? null }],
+          result: outcome.result ?? null,
+          effect,
+          operationId,
+          targetId: targetId ?? null,
+        });
+      }
+      const error = outcome?.error && typeof outcome.error === 'object'
+        ? outcome.error
+        : { code: 'ACTION_FAILED', message: 'Synthetic action failed.' };
+      const requiresRebind = Boolean(outcome?.requiresRebind || error.requiresRebind);
+      return toolResult({
+        ok: false,
+        error: { ...error, ...(requiresRebind ? { requiresRebind: true } : {}) },
+        effect: outcome?.effect || 'not_dispatched',
+        ...(requiresRebind ? { requiresRebind: true } : {}),
+        operationId,
+        targetId: targetId ?? null,
+      }, true);
+    }
+    return toolResult({
+      ok: false,
+      error: { code: 'UNSUPPORTED_TOOL', message: `SDK downstream adapter does not implement ${kind}:${toolName}.` },
+      effect: 'not_dispatched',
+    }, true);
+  }
+
+  const hub = createAapHub({
+    kernel,
+    callDownstream,
+    env: resolvedEnv,
+    probeGateway: async () => ({ available: false, gatewayUrl: '' }),
+  });
+
+  async function inspectLiveTarget(binding) {
+    const info = await Promise.resolve(driver.inspectTarget({ targetId: binding.targetId }));
+    if (!info || info.targetId !== binding.targetId) return null;
+    if (info.instanceToken && binding.instanceToken && info.instanceToken !== binding.instanceToken) return null;
+    if (info.domain && info.domain !== binding.domain) return null;
+    return info;
+  }
+
+  async function markTargetLost(binding, reason, operationId, trace) {
+    if (binding.state !== 'bound') return;
+    binding.state = 'rebind_required';
+    binding.updatedAt = Date.now();
+    recordEvent('target_lost', {
+      bindingId: binding.bindingId,
+      targetId: binding.targetId,
+      operationId: operationId || null,
+      reason,
+    });
+    if (trace) await trace.record('target_lost', { targetId: binding.targetId, operationId: operationId || null, reason }).catch(() => {});
+  }
+
+  async function resolveTargetForBinding(spec) {
+    const domain = spec.domain;
+    if (!DOMAINS.includes(domain)) {
+      return { ok: false, error: { code: 'INVALID_DOMAIN', message: `Unsupported domain: ${domain}` } };
+    }
+    if (spec.targetId !== undefined && spec.targetId !== null && spec.targetId !== '') {
+      const info = await Promise.resolve(driver.inspectTarget({ targetId: spec.targetId }));
+      if (!info || info.targetId !== spec.targetId) {
+        return { ok: false, error: { code: 'TARGET_NOT_FOUND', message: `Target ${spec.targetId} is not available.` } };
+      }
+      if (info.domain && info.domain !== domain) {
+        return { ok: false, error: { code: 'TARGET_DOMAIN_MISMATCH', message: `Target ${spec.targetId} belongs to ${info.domain}, not ${domain}.` } };
+      }
+      if (spec.app && info.app && spec.app !== info.app) {
+        return { ok: false, error: { code: 'TARGET_APP_MISMATCH', message: `Target ${spec.targetId} belongs to ${info.app}, not ${spec.app}.` } };
+      }
+      return { ok: true, target: info };
+    }
+    const targets = await Promise.resolve(driver.listTargets({ domain, app: spec.app }));
+    const selector = spec.selector && typeof spec.selector === 'object' ? spec.selector : {};
+    const matches = (targets || []).filter(target => {
+      if (spec.app && target.app !== spec.app) return false;
+      if (selector.title !== undefined && target.title !== selector.title) return false;
+      if (selector.app !== undefined && target.app !== selector.app) return false;
+      if (selector.url !== undefined && target.url !== selector.url) return false;
+      if (selector.position !== undefined && !samePosition(target.position, selector.position)) return false;
+      return true;
+    });
+    if (matches.length === 0) {
+      return { ok: false, error: { code: 'TARGET_NOT_FOUND', message: 'No target matched the binding selector.', selector } };
+    }
+    if (matches.length > 1) {
+      return {
+        ok: false,
+        error: {
+          code: 'TARGET_AMBIGUOUS',
+          message: 'Multiple targets matched; pass an explicit targetId instead of relying on focus or display name.',
+          candidates: matches.map(target => ({
+            targetId: target.targetId,
+            instanceToken: target.instanceToken,
+            app: target.app,
+            title: target.title,
+            position: target.position ? { ...target.position } : null,
+            focused: Boolean(target.focused),
+          })),
+        },
+      };
+    }
+    return { ok: true, target: matches[0] };
+  }
+
+  async function listTargets({ domain, app } = {}) {
+    if (domain && !DOMAINS.includes(domain)) {
+      return { ok: false, error: { code: 'INVALID_DOMAIN', message: `Unsupported domain: ${domain}` } };
+    }
+    const targets = await Promise.resolve(driver.listTargets({ ...(domain ? { domain } : {}), ...(app ? { app } : {}) }));
+    return { ok: true, targets: (targets || []).map(publicTarget).filter(Boolean) };
+  }
+
+  async function capabilities({ domain = 'browser', goal = '' } = {}) {
+    const driverCaps = (await Promise.resolve(driver.capabilities())) || {};
+    const discoverRes = await hub.callTool('aap_discover', {}).catch(() => null);
+    const discover = structuredPayload(discoverRes) || {};
+    const domains = {};
+    for (const name of DOMAINS) {
+      const raw = driverCaps.domains?.[name] || {};
+      const limitations = Array.isArray(raw.limitations) ? raw.limitations.map(normalizeLimitation) : [];
+      if (!raw.available) {
+        limitations.push({ code: 'DOMAIN_UNAVAILABLE', reason: `${name} is unavailable with the active driver.` });
+      }
+      domains[name] = {
+        available: Boolean(raw.available),
+        operations: Array.isArray(raw.operations) ? [...raw.operations] : [],
+        limitations: limitations.map(lim => ({ ...lim, domain: name })),
+      };
+    }
+    const operations = [];
+    for (const name of DOMAINS) {
+      for (const type of domains[name].operations) {
+        operations.push({
+          id: `${name}.${type}`,
+          domain: name,
+          type,
+          readOnly: type === 'read_text',
+          description: ACTION_DESCRIPTIONS[type] || type,
+        });
+      }
+    }
+    const limitations = [];
+    const pushLimitation = lim => {
+      if (!limitations.some(item => item.code === lim.code && item.domain === lim.domain)) limitations.push(lim);
+    };
+    for (const lim of Array.isArray(driverCaps.limitations) ? driverCaps.limitations : []) pushLimitation(normalizeLimitation(lim));
+    for (const name of DOMAINS) for (const lim of domains[name].limitations) pushLimitation(lim);
+    const routeDomain = domain === 'desktop' || domain === 'host' ? 'desktop' : 'browser';
+    return {
+      ok: true,
+      sdkVersion: SDK_VERSION,
+      contractVersion: SDK_CONTRACT_VERSION,
+      platform: { os: process.platform, arch: process.arch, node: process.versions.node },
+      driver: { name: driverName, synthetic: driverSynthetic },
+      hub: {
+        version: discover.hubVersion || HUB_VERSION,
+        tools: HUB_TOOLS.map(tool => tool.name),
+        tiers: discover.tiers || {},
+        advancedTopics: Array.isArray(discover.advancedTopics) ? discover.advancedTopics : [],
+      },
+      domains,
+      operations,
+      limitations,
+      route: classifyTaskRoute({ domain: routeDomain, goal: String(goal || '') }),
+    };
+  }
+
+  async function bindTarget(spec = {}) {
+    const domain = spec.domain || 'browser';
+    const resolved = await resolveTargetForBinding({ ...spec, domain });
+    if (!resolved.ok) return { ok: false, error: resolved.error };
+    const target = resolved.target;
+    const readScope = normalizeScope(spec.readScope, ['*']);
+    const writeScope = normalizeScope(spec.writeScope, []);
+    if (!readScope || !writeScope) {
+      return { ok: false, error: { code: 'INVALID_SCOPE', message: 'readScope and writeScope must be arrays of selectors.' } };
+    }
+    const targetDevice = normalizeDevice(target.device, defaultDevice);
+    const device = spec.device !== undefined ? normalizeDevice(spec.device, targetDevice) : targetDevice;
+    const instanceToken = String(target.instanceToken ?? target.targetId);
+    const identityHash = computeIdentityHash({
+      domain,
+      targetId: target.targetId,
+      instanceToken,
+      app: target.app ?? spec.app ?? '',
+      device,
+    });
+    const now = Date.now();
+    const binding = {
+      bindingId: `bind_${randomUUID()}`,
+      state: 'bound',
+      domain,
+      app: target.app ?? spec.app ?? '',
+      targetId: target.targetId,
+      instanceToken,
+      dispatchTarget: target.dispatchTarget ?? target.targetId,
+      title: target.title ?? '',
+      position: target.position ? { ...target.position } : null,
+      ...(target.url !== undefined ? { url: target.url } : {}),
+      identityHash,
+      device,
+      scope: { read: readScope, write: writeScope },
+      createdAt: now,
+      updatedAt: now,
+    };
+    bindings.set(binding.bindingId, binding);
+    recordEvent('binding_created', {
+      bindingId: binding.bindingId,
+      targetId: binding.targetId,
+      domain,
+      identityHash,
+      readScope,
+      writeScope,
+    });
+    return {
+      ok: true,
+      bindingId: binding.bindingId,
+      state: binding.state,
+      identityHash: binding.identityHash,
+      target: {
+        targetId: binding.targetId,
+        instanceToken: binding.instanceToken,
+        domain: binding.domain,
+        app: binding.app,
+        title: binding.title,
+        position: binding.position ? { ...binding.position } : null,
+        ...(binding.url !== undefined ? { url: binding.url } : {}),
+        device: { ...binding.device },
+      },
+      device: { ...binding.device },
+      scope: { read: [...binding.scope.read], write: [...binding.scope.write] },
+      createdAt: binding.createdAt,
+    };
+  }
+
+  function getBinding(bindingRef) {
+    const bindingId = typeof bindingRef === 'string' ? bindingRef : bindingRef?.bindingId;
+    const binding = bindingId ? bindings.get(bindingId) : null;
+    if (!binding) {
+      return { ok: false, error: { code: 'BINDING_NOT_FOUND', message: `Binding not found: ${bindingId || '(missing)'}` } };
+    }
+    return { ok: true, binding: publicBinding(binding) };
+  }
+
+  function rejectBeforeDispatch(binding, operationId, code, message, extra = {}) {
+    recordEvent('operation_refused', {
+      operationId: operationId || null,
+      bindingId: binding?.bindingId ?? null,
+      targetId: binding?.targetId ?? null,
+      code,
+    });
+    return {
+      ok: false,
+      operationId: operationId || null,
+      bindingId: binding?.bindingId ?? null,
+      targetId: binding?.targetId ?? null,
+      state: 'rejected',
+      effect: 'not_dispatched',
+      completed: false,
+      unconfirmed: false,
+      error: { code, message, ...(extra.error || {}) },
+      ...(extra.requiresRebind ? { requiresRebind: true } : {}),
+    };
+  }
+
+  async function execute(bindingRef, request = {}) {
+    const bindingId = typeof bindingRef === 'string' ? bindingRef : bindingRef?.bindingId;
+    const binding = bindingId ? bindings.get(bindingId) : null;
+    const operationId = typeof request.operationId === 'string' ? request.operationId.trim() : '';
+    const action = normalizeAction(request.action);
+    if (!binding) return rejectBeforeDispatch(null, operationId, 'BINDING_NOT_FOUND', `Binding not found: ${bindingId || '(missing)'}`);
+    if (!operationId) return rejectBeforeDispatch(binding, '', 'INVALID_ARGS', 'operationId is required.');
+    if (!action) return rejectBeforeDispatch(binding, operationId, 'INVALID_ACTION', 'action must be read_text, set_text, or click with a selector (set_text requires a string value).');
+    if (binding.state === 'stopped') {
+      return rejectBeforeDispatch(binding, operationId, 'BINDING_STOPPED', 'Binding was stopped; create a new binding before dispatching more actions.');
+    }
+    if (binding.state === 'rebind_required') {
+      return rejectBeforeDispatch(binding, operationId, 'REBIND_REQUIRED', 'Bound target is gone; rebind to a live target before dispatching.', {
+        error: { requiresRebind: true },
+        requiresRebind: true,
+      });
+    }
+    if (binding.state !== 'bound') {
+      return rejectBeforeDispatch(binding, operationId, 'BINDING_INVALID', `Binding state "${binding.state}" cannot execute.`);
+    }
+    const isWrite = action.type !== 'read_text';
+    const scope = isWrite ? binding.scope.write : binding.scope.read;
+    if (!selectorAllowed(action.selector, scope)) {
+      return rejectBeforeDispatch(binding, operationId, 'SCOPE_DENIED', `Selector "${action.selector}" is outside the bound ${isWrite ? 'write' : 'read'} scope.`);
+    }
+
+    const trace = await createUnifiedTrace({
+      domain: 'hub',
+      tool: 'aap_sdk_execute',
+      env: resolvedEnv,
+      meta: { bindingId, operationId, targetId: binding.targetId, domain: binding.domain, actionType: action.type },
+    });
+    await trace.record('sdk_operation_requested', {
+      bindingId,
+      operationId,
+      targetId: binding.targetId,
+      actionType: action.type,
+      selector: action.selector,
+      readOnly: !isWrite,
+    }).catch(() => {});
+
+    const reservation = kernel.reserveOperation({
+      operationId,
+      domain: binding.domain,
+      target: binding.targetId,
+      bindingHash: binding.identityHash,
+      traceId: trace.id,
+    });
+    if (!reservation.ok) {
+      const code = reservation.code || 'OPERATION_REJECTED';
+      const existingState = reservation.operation?.state;
+      const existingEffect = reservation.operation?.effect;
+      const existingUncertain = ['unknown', 'dispatching', 'cleanup_unverified'].includes(existingState)
+        || existingEffect === 'unknown';
+      const message = code === 'OPERATION_ALREADY_APPLIED'
+        ? `Operation ${operationId} was already applied; replay refused to avoid duplicate side effects.`
+        : code === 'OPERATION_BINDING_MISMATCH'
+          ? `Operation ${operationId} belongs to a different target binding.`
+          : code === 'RECONCILIATION_REQUIRED'
+            ? `Operation ${operationId} has an unconfirmed effect (${existingState || 'unknown'}); verify target state via readResult and issue a new operationId instead of replaying it.`
+            : `Operation ${operationId} cannot be reserved (${code}).`;
+      recordEvent('operation_refused', { operationId, bindingId, targetId: binding.targetId, code });
+      await trace.record('operation_rejected', { code }).catch(() => {});
+      await trace.finish({ ok: false, status: 'failed', errorCode: code, errorSummary: message }).catch(() => {});
+      return {
+        ok: false,
+        operationId,
+        bindingId,
+        targetId: binding.targetId,
+        state: existingState || 'rejected',
+        effect: 'not_dispatched',
+        completed: false,
+        unconfirmed: existingUncertain,
+        error: { code, message },
+        traceId: trace.id,
+        hubTraceId: '',
+        ledger: reservation.operation || null,
+      };
+    }
+
+    kernel.transitionOperation(operationId, { state: 'dispatching', effect: 'not_dispatched', traceId: trace.id });
+    const now = Date.now();
+    const opRecord = {
+      operationId,
+      bindingId,
+      targetId: binding.targetId,
+      domain: binding.domain,
+      action: { ...action },
+      state: 'dispatching',
+      effect: 'not_dispatched',
+      result: null,
+      error: null,
+      traceId: trace.id,
+      hubTraceId: '',
+      createdAt: now,
+      updatedAt: now,
+    };
+    operations.set(operationId, opRecord);
+    const controller = new AbortController();
+    const settled = createDeferred();
+    activeOperations.set(operationId, { controller, settled: settled.promise, bindingId });
+    let lease = null;
+
+    const settleFailure = async ({ code, message, effect = 'not_dispatched', requiresRebind = false, hubTraceId = '' }) => {
+      const state = code === 'TASK_CANCELLED' ? 'cancelled' : effect === 'unknown' ? 'unknown' : 'failed';
+      const unconfirmed = state === 'unknown' || effect === 'unknown';
+      const error = { code, message, ...(requiresRebind ? { requiresRebind: true } : {}) };
+      opRecord.state = state;
+      opRecord.effect = effect;
+      opRecord.error = error;
+      opRecord.hubTraceId = hubTraceId;
+      opRecord.updatedAt = Date.now();
+      try { kernel.transitionOperation(operationId, { state, effect, traceId: trace.id }); } catch {}
+      recordEvent(code === 'TASK_CANCELLED' ? 'operation_cancelled' : 'operation_failed', {
+        operationId,
+        bindingId,
+        targetId: binding.targetId,
+        actionType: action.type,
+        code,
+        effect,
+        ...(requiresRebind ? { requiresRebind: true } : {}),
+      });
+      await trace.record('operation_failed', { code, effect, requiresRebind }).catch(() => {});
+      await trace.finish({
+        ok: false,
+        status: state,
+        errorCode: code,
+        errorSummary: message,
+        extraIndex: { operationId, bindingId, targetId: binding.targetId, effect },
+      }).catch(() => {});
+      return {
+        ok: false,
+        operationId,
+        bindingId,
+        targetId: binding.targetId,
+        state,
+        effect,
+        completed: false,
+        unconfirmed,
+        error,
+        ...(requiresRebind ? { requiresRebind: true } : {}),
+        traceId: trace.id,
+        hubTraceId,
+        ledger: kernel.getOperation(operationId),
+      };
+    };
+
+    try {
+      const live = await inspectLiveTarget(binding);
+      if (!live) {
+        await markTargetLost(binding, 'target_unavailable', operationId, trace);
+        return await settleFailure({
+          code: 'TARGET_UNAVAILABLE',
+          message: 'Bound target no longer exists; rebind required before any further action.',
+          effect: 'not_dispatched',
+          requiresRebind: true,
+        });
+      }
+      if (controller.signal.aborted) {
+        return await settleFailure({ code: 'TASK_CANCELLED', message: 'Operation cancelled before dispatch.', effect: 'not_dispatched' });
+      }
+      try {
+        lease = await acquireCrossProcessLease({
+          dir: resolveAapLeasesDir(resolvedEnv),
+          scope: 'sdk-target',
+          key: `${binding.domain}:${binding.targetId}`,
+          purpose: operationId,
+          waitTimeoutMs: Number.isFinite(request.waitTimeoutMs) ? Math.max(0, request.waitTimeoutMs) : 5_000,
+          signal: controller.signal,
+          env: resolvedEnv,
+        });
+      } catch (leaseErr) {
+        const code = controller.signal.aborted ? 'TASK_CANCELLED' : (leaseErr?.code || 'RESOURCE_LEASE_BUSY');
+        return await settleFailure({
+          code,
+          message: leaseErr?.message || `Lease acquisition failed (${code}).`,
+          effect: 'not_dispatched',
+        });
+      }
+      const liveAfterLease = await inspectLiveTarget(binding);
+      if (!liveAfterLease) {
+        await markTargetLost(binding, 'target_unavailable', operationId, trace);
+        return await settleFailure({
+          code: 'TARGET_UNAVAILABLE',
+          message: 'Bound target disappeared before dispatch; rebind required.',
+          effect: 'not_dispatched',
+          requiresRebind: true,
+        });
+      }
+      if (controller.signal.aborted) {
+        return await settleFailure({ code: 'TASK_CANCELLED', message: 'Operation cancelled before dispatch.', effect: 'not_dispatched' });
+      }
+
+      recordEvent('operation_dispatched', {
+        operationId,
+        bindingId,
+        targetId: binding.targetId,
+        actionType: action.type,
+        selector: action.selector,
+      });
+      await trace.record('operation_dispatched', { targetId: binding.targetId, actionType: action.type }).catch(() => {});
+
+      let hubResult;
+      try {
+        if (binding.domain === 'browser') {
+          hubResult = await hub.callTool('browser_task', {
+            goal: `SDK ${action.type} ${action.selector}`,
+            attachTab: binding.dispatchTarget,
+            operationId,
+            advanced: { steps: [toBrowserStep(action, binding.instanceToken)] },
+          }, { signal: controller.signal });
+        } else {
+          hubResult = await hub.callTool('desktop_batch', {
+            steps: [toDesktopStep(action, binding.instanceToken, binding.domain)],
+            targetApp: binding.app,
+            targetWindowId: binding.dispatchTarget,
+            operationId,
+          }, { signal: controller.signal });
+        }
+      } catch (dispatchErr) {
+        const code = controller.signal.aborted ? 'TASK_CANCELLED' : (dispatchErr?.code || 'ACTION_FAILED');
+        return await settleFailure({
+          code,
+          message: dispatchErr?.message || String(dispatchErr),
+          effect: controller.signal.aborted ? 'not_dispatched' : 'unknown',
+        });
+      }
+
+      const sc = structuredPayload(hubResult) || {};
+      const hubTraceId = typeof sc.hubTraceId === 'string' ? sc.hubTraceId : '';
+      if (hubResult?.isError || sc.ok === false) {
+        const rawError = sc.error && typeof sc.error === 'object' ? sc.error : { code: 'ACTION_FAILED', message: 'Action failed.' };
+        const code = rawError.code || 'ACTION_FAILED';
+        const effect = sc.effect || rawError.effect || 'not_dispatched';
+        const requiresRebind = Boolean(sc.requiresRebind || rawError.requiresRebind)
+          || code === 'TARGET_UNAVAILABLE'
+          || code === 'TARGET_IDENTITY_CHANGED'
+          || code === 'REBIND_REQUIRED';
+        if (requiresRebind) await markTargetLost(binding, 'target_unavailable', operationId, trace);
+        return await settleFailure({
+          code,
+          message: rawError.message || `Action failed (${code}).`,
+          effect,
+          requiresRebind,
+          hubTraceId,
+        });
+      }
+
+      const writeAction = action.type !== 'read_text';
+      const effect = sc.effect || (writeAction ? 'applied' : 'not_dispatched');
+      const state = writeAction ? (effect === 'applied' ? 'applied' : effect === 'unknown' ? 'unknown' : 'completed') : 'completed';
+      const completed = state !== 'unknown';
+      const result = sc.result ?? null;
+      opRecord.state = state;
+      opRecord.effect = effect;
+      opRecord.result = result;
+      opRecord.error = null;
+      opRecord.hubTraceId = hubTraceId;
+      opRecord.updatedAt = Date.now();
+      kernel.transitionOperation(operationId, { state, effect, traceId: trace.id });
+      recordEvent('operation_completed', {
+        operationId,
+        bindingId,
+        targetId: binding.targetId,
+        actionType: action.type,
+        state,
+        effect,
+      });
+      await trace.record('operation_completed', {
+        state,
+        effect,
+        resultKeys: result && typeof result === 'object' ? Object.keys(result) : [],
+      }).catch(() => {});
+      await trace.finish({
+        ok: completed,
+        status: state,
+        ...(completed ? {} : { errorCode: 'EFFECT_UNKNOWN', errorSummary: 'Action effect could not be confirmed.' }),
+        extraIndex: { operationId, bindingId, targetId: binding.targetId, effect },
+      }).catch(() => {});
+      return {
+        ok: completed,
+        operationId,
+        bindingId,
+        targetId: binding.targetId,
+        state,
+        effect,
+        result,
+        completed,
+        unconfirmed: !completed,
+        ...(completed ? {} : { error: { code: 'EFFECT_UNKNOWN', message: 'Action effect could not be confirmed; verify target state before retrying.' } }),
+        traceId: trace.id,
+        hubTraceId,
+        ledger: kernel.getOperation(operationId),
+      };
+    } finally {
+      if (lease) await lease.release().catch(() => {});
+      activeOperations.delete(operationId);
+      settled.resolve();
+    }
+  }
+
+  async function readResult(ref) {
+    const operationId = typeof ref === 'string' ? ref : ref?.operationId;
+    if (!operationId) return { ok: false, error: { code: 'INVALID_ARGS', message: 'readResult requires an operationId.' } };
+    const op = operations.get(operationId);
+    const ledger = kernel.getOperation(operationId);
+    if (!op && !ledger) {
+      return { ok: false, error: { code: 'OPERATION_NOT_FOUND', message: `Operation not found: ${operationId}` } };
+    }
+    const events = sdkEvents.filter(event => event.operationId === operationId).map(event => ({ ...event }));
+    if (op) {
+      const completed = op.state === 'applied' || op.state === 'completed';
+      const unconfirmed = op.state === 'unknown' || op.effect === 'unknown';
+      return {
+        ok: true,
+        operation: {
+          operationId: op.operationId,
+          bindingId: op.bindingId,
+          targetId: op.targetId,
+          domain: op.domain,
+          action: { ...op.action },
+          state: op.state,
+          effect: op.effect,
+          completed,
+          unconfirmed,
+          result: clone(op.result),
+          error: op.error ? { ...op.error } : null,
+          traceId: op.traceId,
+          hubTraceId: op.hubTraceId,
+          createdAt: op.createdAt,
+          updatedAt: op.updatedAt,
+          ledger,
+          events,
+        },
+      };
+    }
+    const state = ledger.state;
+    const completed = state === 'applied' || state === 'completed';
+    const unconfirmed = state === 'unknown' || ledger.effect === 'unknown';
+    return {
+      ok: true,
+      operation: {
+        operationId,
+        bindingId: null,
+        targetId: ledger.target,
+        domain: ledger.domain,
+        action: null,
+        state,
+        effect: ledger.effect,
+        completed,
+        unconfirmed,
+        result: null,
+        error: null,
+        traceId: ledger.traceId,
+        hubTraceId: '',
+        createdAt: ledger.createdAt,
+        updatedAt: ledger.updatedAt,
+        ledger,
+        events,
+      },
+    };
+  }
+
+  async function cancel(ref = {}) {
+    const target = typeof ref === 'string'
+      ? (bindings.has(ref) ? { bindingId: ref } : { operationId: ref })
+      : (ref && typeof ref === 'object' ? ref : {});
+    let binding = null;
+    if (target.bindingId) {
+      binding = bindings.get(target.bindingId) || null;
+      if (!binding) return { ok: false, error: { code: 'BINDING_NOT_FOUND', message: `Binding not found: ${target.bindingId}` } };
+    } else if (target.operationId) {
+      const op = operations.get(target.operationId);
+      if (!op) return { ok: false, error: { code: 'OPERATION_NOT_FOUND', message: `Operation not found: ${target.operationId}` } };
+      binding = bindings.get(op.bindingId) || null;
+    } else {
+      return { ok: false, error: { code: 'INVALID_ARGS', message: 'cancel requires bindingId or operationId.' } };
+    }
+
+    const cancelEvent = recordEvent('cancel_requested', {
+      bindingId: binding?.bindingId ?? null,
+      operationId: target.operationId ?? null,
+    });
+    const driverSeqBefore = typeof driver.events === 'function' ? driver.events().length : 0;
+    const matching = [];
+    for (const [opId, active] of activeOperations.entries()) {
+      if (target.operationId && opId !== target.operationId) continue;
+      if (!target.operationId && active.bindingId !== binding.bindingId) continue;
+      matching.push([opId, active]);
+    }
+    const matchedIds = matching.map(([opId]) => opId);
+    if (target.operationId && !matchedIds.includes(target.operationId)) matchedIds.push(target.operationId);
+    if (binding && binding.state !== 'stopped') {
+      binding.state = 'stopped';
+      binding.updatedAt = Date.now();
+      recordEvent('binding_stopped', {
+        bindingId: binding.bindingId,
+        targetId: binding.targetId,
+        operationId: target.operationId ?? null,
+      });
+    }
+    for (const [, active] of matching) active.controller.abort();
+    await Promise.all(matching.map(([, active]) => active.settled));
+
+    const dispatchedAfterCancel = sdkEvents.filter(event => event.seq > cancelEvent.seq
+      && event.type === 'operation_dispatched'
+      && (target.operationId ? event.operationId === target.operationId : event.bindingId === binding.bindingId)).length;
+    const writesAfterCancel = typeof driver.events === 'function'
+      ? driver.events().slice(driverSeqBefore).filter(event => event.type === 'write_applied' && matchedIds.includes(event.operationId)).length
+      : 0;
+    const inFlight = [...activeOperations.entries()].filter(([opId, active]) => (
+      target.operationId ? opId === target.operationId : active.bindingId === binding.bindingId
+    )).length;
+    return {
+      ok: true,
+      stopped: true,
+      state: 'stopped',
+      bindingId: binding?.bindingId ?? null,
+      bindingState: binding?.state ?? null,
+      operationIds: matchedIds,
+      cancelledOperations: matching.map(([opId]) => opId),
+      alreadySettled: matchedIds.filter(opId => !matching.some(([mid]) => mid === opId)),
+      inFlight,
+      dispatchedAfterCancel,
+      writesAfterCancel,
+    };
+  }
+
+  function events(filter = {}) {
+    const { bindingId, operationId, type } = filter || {};
+    return sdkEvents
+      .filter(event => (!bindingId || event.bindingId === bindingId)
+        && (!operationId || event.operationId === operationId)
+        && (!type || event.type === type))
+      .map(event => ({ ...event }));
+  }
+
+  function listOperations({ bindingId } = {}) {
+    const list = [];
+    for (const op of operations.values()) {
+      if (bindingId && op.bindingId !== bindingId) continue;
+      list.push({
+        operationId: op.operationId,
+        bindingId: op.bindingId,
+        targetId: op.targetId,
+        domain: op.domain,
+        action: { ...op.action },
+        state: op.state,
+        effect: op.effect,
+        completed: op.state === 'applied' || op.state === 'completed',
+        unconfirmed: op.state === 'unknown' || op.effect === 'unknown',
+        result: clone(op.result),
+        error: op.error ? { ...op.error } : null,
+        traceId: op.traceId,
+        hubTraceId: op.hubTraceId,
+        createdAt: op.createdAt,
+        updatedAt: op.updatedAt,
+      });
+    }
+    return { ok: true, operations: list };
+  }
+
+  async function close() {
+    for (const active of activeOperations.values()) active.controller.abort();
+    await Promise.allSettled([...activeOperations.values()].map(active => active.settled));
+    for (const binding of bindings.values()) {
+      if (binding.state === 'bound') binding.state = 'stopped';
+    }
+    await hub.close().catch(() => {});
+  }
+
+  return {
+    version: SDK_VERSION,
+    contractVersion: SDK_CONTRACT_VERSION,
+    driver,
+    capabilities,
+    listTargets,
+    bindTarget,
+    getBinding,
+    execute,
+    readResult,
+    cancel,
+    events,
+    listOperations,
+    close,
+  };
+}
