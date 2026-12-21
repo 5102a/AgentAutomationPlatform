@@ -82,7 +82,7 @@ export const GAPS = Object.freeze([
   },
   {
     id: 'aap-live-repl-integration',
-    reason: 'scripts/aap-live.mjs 交互 REPL 仍走既有 abort 单一路径，尚未接入 pause/resume/amend 会话状态机与分段装配器。',
+    reason: 'scripts/aap-live.mjs 交互 REPL 与 --synthetic-stream 已接入 live-control 状态机与分段装配器，但仅覆盖离线合成输入流；真实麦克风/STT 与真实 hub 执行中改口、暂停/停止延迟仍未做真机验证。',
   },
 ]);
 

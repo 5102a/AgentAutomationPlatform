@@ -9,6 +9,7 @@
 - 基线工具纯函数测试：`tests/okr-live-control-baseline.test.mjs`（登记在 `package.json` 的 `test`）
 - 实时控制单测：`mcp/shared/live-control.test.mjs`（登记在 `package.json` 的 `test:mcp-unit`）
 - 输入路由既有单测：`mcp/shared/input-router.test.mjs`
+- REPL / 合成流接入测试：`tests/aap-live-repl.test.mjs`（登记在 `package.json` 的 `test`）
 - 证据产物：仓库外 OKR 证据目录的 `live-control-baseline.json`（16573 字节，sha256 `30f8e5dfa53fd38669dc5c8db10950901b8fda5758d4ed3e1ccde163f472d921`）
 
 ## 一、HOST-SAFE-01 边界
@@ -90,9 +91,22 @@ node scripts/check-harness.mjs
 | `real-speech-model` | 未调用任何真实语音识别模型；真实转写延迟、错词与重复转写分布未实测。 |
 | `real-browser-desktop-cursor-overlay` | 光标三态是进程内合成事件，未在真实浏览器页面或真实桌面叠加层渲染，也未验证不遮挡真实交互。 |
 | `real-device-stop-latency` | 停止延迟 0ms 为合成时钟同 tick 抢占结果，非真机端到端延迟；真实采集、STT 与真实动作取消延迟未测量。 |
-| `aap-live-repl-integration` | `scripts/aap-live.mjs` 交互 REPL 仍走既有 abort 单一路径，尚未接入 pause/resume/amend 会话状态机与分段装配器。 |
+| `aap-live-repl-integration` | `scripts/aap-live.mjs` 交互 REPL 与 `--synthetic-stream` 已接入 `mcp/shared/live-control.mjs` 的会话状态机与分段装配器，但只用合成输入流验证；真实麦克风/STT、真实 hub 执行中改口与暂停/停止延迟仍未实测。 |
 
-## 七、结论口径
+## 七、L10：`aap live` REPL 与合成输入流接入（2026-12-21）
+
+`scripts/aap-live.mjs` 现在把交互 REPL 接到真实 `mcp/shared/live-control.mjs` 状态机与分段装配器，
+并新增离线合成输入流入口 `--synthetic-stream <jsonl>`：
+
+- `createLiveReplRuntime`：交互输入（文字或语音）统一经 live-control 判定，支持忙碌补充、重复忽略、暂停/继续（继续后先 `/observe`）、取消终态、改口作废与澄清；取消后新目标会自动创建新任务。
+- `runLiveSyntheticStream` / `parseSyntheticStreamJsonl`：按 JSONL 合成事件（`utterance`/`point`/`step`/`dispatch`/`resolve`/`observe`/`clarify_resolve`/`voice_segment`/`tick`/`flush`）驱动真实状态机与装配器，输出包含 `events`、`session`、`assembler`、`redlines` 与 `environment` 的 JSON 报告；未声明 `expect` 的异常结果、时钟倒退、非法事件与异常红线均 fail-closed（退出码 1），参数错误退出码 2。
+- `runLiveSyntheticStream` 报告中的 `environment` 明确标注 `syntheticClock=true`、`realMicrophone=false`、`realSpeechModel=false`、`realHub=false`、`realBrowserOrDesktop=false`、`externalNetworkRequests=0`、`modelRequests=0`。
+- 新增回归 `tests/aap-live-repl.test.mjs`（9 项）：覆盖 CLI 参数错误 rc=2、文件/JSON/事件/时钟/outcome fail-closed、未声明 `expect` 的非法转换、LIVE-01/03/04/05 合成流全链路、`createLiveReplRuntime` 交互行为与导出契约。
+- 红测（实现前）真实 rc=1：`SyntaxError: The requested module '../scripts/aap-live.mjs' does not provide an export named 'SYNTHETIC_STREAM_SCHEMA'`；实现后同一命令真实 rc=0（9/9 通过）。
+- 既有 `mcp/shared/input-router.test.mjs`、`mcp/shared/live-control.test.mjs`、`tests/okr-live-control-baseline.test.mjs` 仍全部通过（17/17），基线工具 `node scripts/okr-live-control-baseline.mjs` 退出码 0。
+- 兼容性：既有 `--goal` / `--voice-transcript` / `--dry-run-route` 与 `/fast`、`/voice`、`/url` 等交互控制保持原行为；新增合成流选项不启动 hub、语音或外部网络。
+
+## 八、结论口径
 
 本基线可证明：在**离线确定性合成条件下**，KR1.7 LIVE-01..05 的输入方式连续性、浏览器/桌面光标三态反馈、
 停止优先与暂停/继续/取消状态机、执行中视口/泳道改口与歧义澄清、语音分段与重复提交幂等均已由真实仓库代码实现并由测试与红线钉住。
