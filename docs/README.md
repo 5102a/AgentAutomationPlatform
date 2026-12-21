@@ -16,6 +16,7 @@
 | 按作业类型加载仓库级 Skill | [MCP 开发与实机回归](../.agents/skills/mcp-and-benchmark/SKILL.md) | [发版与回滚](../.agents/skills/release-and-rollback/SKILL.md) |
 | 插件面板交互性能基线 | [面板交互性能基线](okr/panel-perf-baseline.md) | [设计系统 QA 证据](okr/design-system-qa.md) |
 | 60 分钟 Hub 空闲性能基线的运行模式、冻结口径与闸门 | [Hub 空闲性能基线](okr/hub-perf-baseline.md) | 监督器 `scripts/okr-perf-supervisor.py`、冻结闸门 `scripts/okr-perf-freeze-gate.mjs`、回归 `tests/okr-perf-baseline.test.ts` |
+| KR3.1 26 项验收逐项追踪台账与离线披露 | [26 项验收追踪基线](okr/acceptance-trace-baseline.md) | 固定快照 `docs/okr/acceptance-trace-snapshot.json`、状态输入 `docs/okr/acceptance-trace-state.json`、工具 `scripts/okr-acceptance-trace-baseline.mjs`、回归 `tests/okr-acceptance-trace-baseline.test.mjs` |
 
 ## 各类事实的维护位置
 

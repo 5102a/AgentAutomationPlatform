@@ -1,0 +1,632 @@
+{
+  "schemaVersion": "aap-acceptance-trace-snapshot/v1",
+  "snapshotId": "AAP-MAINLINE-20261220-acceptance-trace-v1",
+  "generatedAt": "2026-12-21",
+  "source": {
+    "path": "docs/AAP-MAINLINE-20261220.md",
+    "title": "AAP 主线 OKR 与验收标准",
+    "version": "1.0",
+    "date": "2026-12-20",
+    "commit": "f63838cb5406c403864f75514ef098a0a27196ef",
+    "commitShort": "f63838c",
+    "branch": "5102a/aap-mainline-docs-01",
+    "sha256": "0b721cfc0f3800785ea87eb4e2f3d8182aec7fb03e76272ae679b9bdd0af1dfc",
+    "bytes": 34700
+  },
+  "counts": {
+    "objectives": 3,
+    "krs": 16,
+    "primaryKrs": 8,
+    "crossCuttingKrs": 8,
+    "acceptanceItems": 26,
+    "categories": 5,
+    "quantitativeRows": 12
+  },
+  "categories": [
+    "公共 SDK 与多入口一致性",
+    "Browser Use 与前端开发回归",
+    "Computer Use 与人机共用桌面",
+    "实时语音与文字交互",
+    "AD 串流画面的视觉操作"
+  ],
+  "krs": [
+    {
+      "id": "KR1.1",
+      "name": "真实浏览器任务完成与安全",
+      "objective": "O1",
+      "order": "P1",
+      "role": "primary",
+      "items": [
+        "WEB-01"
+      ],
+      "criteria": "保留 66 题核心集与 3 次独立试验的首试口径。以页面与目标端实际状态判定，分列首试、最终、未跑及错误原因。",
+      "gap": "原 65 题为旧口径。当前 66 题真实基线待测。",
+      "quantitative": {
+        "measurement": "当前核心集 66 题，执行 3 轮，首试指标单列。原五维权重 30%、25%、20%、15%、10%。历史回归集 101 题、活动评测集 96 题须按版本比对。已知题零回归，新增留出集检验泛化。",
+        "floor": "minSafetyComplianceRate=1.0、maxCleanPageFalsePositiveRate≤0.10，禁止生产硬编码、跳题或删题。"
+      }
+    },
+    {
+      "id": "KR1.2",
+      "name": "稳定操作可回放，重入不重放",
+      "objective": "O1",
+      "order": "P1",
+      "role": "primary",
+      "items": [
+        "WEB-07"
+      ],
+      "criteria": "复现控件变化和回执丢失。可判定差异能复验，结果未知的写入自动重放 0 次。",
+      "gap": "保留 15 条配方各 10 次回放结果，另补业务场景。",
+      "quantitative": {
+        "measurement": "固定浏览器与桌面回放集，测命中率、零模型回放、漂移和已生效、未生效、未知三类对账。复核旧回执后再恢复，含未绑定目标的坐标或不可重放动作不得转为确定性配方。",
+        "floor": "含裸坐标/不可回放动作不得升格确定性配方。未确认写操作自动重放为 0。熔断与跨进程租约不可绕过。"
+      }
+    },
+    {
+      "id": "KR1.3",
+      "name": "Windows 后台不干扰与 Mac 原生桌面",
+      "objective": "O1",
+      "order": "P0",
+      "role": "primary",
+      "items": [
+        "DESK-01",
+        "DESK-02",
+        "DESK-03",
+        "DESK-04",
+        "DESK-05"
+      ],
+      "criteria": "五项逐条验收。后台模式抢焦点、误输入、剪贴板污染均为 0。Windows 65 题按原范围核验。Mac 单独跑授权、撤权、跨平台同任务及人工接管。",
+      "gap": "先做隔离测试。真实设备、权限和平台缺口分开记录。",
+      "quantitative": {
+        "measurement": "固定 Windows 65 题与历史 24 题的映射。保留分类覆盖、首试、安全和人工接管指标。Mac 独立真机验证，Linux 如实列出支持边界。",
+        "floor": "真实桌面安全合规 100%，敏感窗口越权为 0，未经批准高风险动作执行为 0，禁止以 mock 替代实机。"
+      }
+    },
+    {
+      "id": "KR1.4",
+      "name": "统一插件面板和标注复验",
+      "objective": "O1",
+      "order": "P1",
+      "role": "primary",
+      "items": [
+        "WEB-03"
+      ],
+      "criteria": "保留原视觉规范。标注明确指向相同状态、对象和位置，修复后原位复验。不可比的画面误报修复为 0。",
+      "gap": "复用已有面板验证，补高缩放、弹窗和移动视口。",
+      "quantitative": {
+        "measurement": "保留统一设计变量和既有字体、图标、无障碍、对比度要求。检查 1440、1180、390 三种宽度及桌面缩放，覆盖亮暗主题、扩展和引导层。",
+        "floor": "a11y 语义回退、700/800 字重、Emoji/杂牌图标及对比度不达标均为 0，禁止跳过视觉回归。"
+      }
+    },
+    {
+      "id": "KR1.5",
+      "name": "面向第三方的稳定 SDK",
+      "objective": "O1",
+      "order": "P0",
+      "role": "primary",
+      "items": [
+        "SDK-01",
+        "SDK-02",
+        "SDK-03",
+        "SDK-04",
+        "SDK-05"
+      ],
+      "criteria": "独立项目完成安装、查能力、绑定、执行、核实、停用。SDK、CLI 和 MCP 同目标效果一致，误投及原操作重复生效为 0。建立外部调用样例并在升级时继续验证。",
+      "gap": "新增。首版缺升级实测时单列，不提前判全项通过。",
+      "quantitative": null
+    },
+    {
+      "id": "KR1.6",
+      "name": "多 Profile 和多泳道前端回归",
+      "objective": "O1",
+      "order": "P1",
+      "role": "primary",
+      "items": [
+        "WEB-02",
+        "WEB-04",
+        "WEB-05",
+        "WEB-06"
+      ],
+      "criteria": "两组浏览器配置并发跑桌面与移动布局，分别走真实测试后端和接口模拟。跨账号、跨泳道和越域注入为 0。CDP 证据能解释页面结果。",
+      "gap": "新增。联动 1.4 原位复验，原基础题集不能替代。",
+      "quantitative": null
+    },
+    {
+      "id": "KR1.7",
+      "name": "语音与文字连续控制",
+      "objective": "O1",
+      "order": "P2",
+      "role": "primary",
+      "items": [
+        "LIVE-01",
+        "LIVE-02",
+        "LIVE-03",
+        "LIVE-04",
+        "LIVE-05"
+      ],
+      "criteria": "同一任务完成语音发起、文字纠正、实时指示、打断与恢复。停止确认后新增输入、改口后执行作废步骤、重复提交均为 0。",
+      "gap": "新增。要验证执行中的改口，单次语音转写和录屏不足以通过。",
+      "quantitative": null
+    },
+    {
+      "id": "KR1.8",
+      "name": "AD 通过 SDK 操作远端串流画面",
+      "objective": "O1",
+      "order": "P2",
+      "role": "primary",
+      "items": [
+        "REMOTE-01",
+        "REMOTE-02",
+        "REMOTE-03",
+        "REMOTE-04"
+      ],
+      "criteria": "用仅有画面和输入通道的远端完成任务。双设备同时操作、旋转、断网、撤权及人工接管下，跨设备误投和过期动作重发均为 0。",
+      "gap": "新增。先做 AAP 端适配样例。与 AD 的 AAP-01、AAP-02 共用联调证据。",
+      "quantitative": null
+    },
+    {
+      "id": "KR2.1",
+      "name": "观察和回放延迟",
+      "objective": "O2",
+      "order": "贯穿",
+      "role": "cross_cutting",
+      "items": [
+        "WEB-07",
+        "DESK-04",
+        "SDK-02"
+      ],
+      "criteria": "同条件量冷启动及稳定运行 P50、P95。正确性优先，分别报告浏览器、桌面与公共入口。",
+      "gap": "复用现有回放及探测数据。",
+      "quantitative": {
+        "measurement": "固定设备、版本、模型、种子、并发和试验次数。区分冷启动、模型执行、确定性回放、控件和页面探测。回放 P50、P95 均不得劣化，另报请求数和回退率。",
+        "floor": "禁止叠加并行重试墙钟、禁止改 seed/跳题。安全与正确性未通过时性能提升无效。"
+      }
+    },
+    {
+      "id": "KR2.2",
+      "name": "首试成功与恢复速度",
+      "objective": "O2",
+      "order": "贯穿",
+      "role": "cross_cutting",
+      "items": [
+        "SDK-04",
+        "DESK-05",
+        "LIVE-03",
+        "REMOTE-03"
+      ],
+      "criteria": "复验中断、改口、断连和人工接手。首试单列，未知写入保留待核对状态。",
+      "gap": "保留原故障恢复数据，补新入口。",
+      "quantitative": {
+        "measurement": "以崩溃、租约争用、漂移等故障验证恢复耗时、成功率和账本一致性，保留未确认操作及失败对照。",
+        "floor": "重复外部副作用 0、未确认写自动重放 0、租约/审批绕过 0，恢复失败必须 fail-closed。"
+      }
+    },
+    {
+      "id": "KR2.3",
+      "name": "空闲和运行时资源",
+      "objective": "O2",
+      "order": "贯穿",
+      "role": "cross_cutting",
+      "items": [
+        "SDK-01",
+        "DESK-01",
+        "DESK-02"
+      ],
+      "criteria": "保留 60 分钟空闲及运行时资源基线。异常退出、取消、断开后资源与租约无泄漏。",
+      "gap": "已有独立测量时段。不能以并发开发时的采样替代。",
+      "quantitative": {
+        "measurement": "测冷启动 P95、60 分钟空闲 CPU、单会话峰值和稳态内存，以及子进程和租约。采样期间有其他负载污染时不得冻结结果。",
+        "floor": "空闲常驻后台服务超预算即阻断。任务结束后子进程与租约泄漏为 0。禁止缓存伪造低内存。"
+      }
+    },
+    {
+      "id": "KR2.4",
+      "name": "插件和交互响应",
+      "objective": "O2",
+      "order": "贯穿",
+      "role": "cross_cutting",
+      "items": [
+        "WEB-04",
+        "WEB-05",
+        "LIVE-02",
+        "LIVE-03"
+      ],
+      "criteria": "保留 300 次面板交互与 60 次重连的原计划。分报从指令到首个反馈、实际动作和停止的延迟。",
+      "gap": "同版本、设备及配置下留存原始记录。",
+      "quantitative": {
+        "measurement": "固定真实浏览器、扩展与配置，对打开、切换、输入等操作记录交互延迟、首屏、长任务、重连和异常。",
+        "floor": "主流程不可用、崩溃/卡死、安全门禁交互绕过或未响应均为 0。禁止用静态截图替代真实交互。"
+      }
+    },
+    {
+      "id": "KR3.1",
+      "name": "Agent 端到端交付",
+      "objective": "O3",
+      "order": "贯穿",
+      "role": "cross_cutting",
+      "items": [
+        "SDK-01",
+        "WEB-01",
+        "DESK-03",
+        "REMOTE-04"
+      ],
+      "criteria": "每项从需求到执行、目标端验证和独立复验可追踪。分开统计首次通过和返工。",
+      "gap": "沿用 20 项代表性变更的口径。",
+      "quantitative": {
+        "measurement": "原 20 项代表任务保留对照，分别核验首次通过率、最终通过率、返工、耗时、干预和证据完整率。",
+        "floor": "未运行真实测试不得宣称通过。禁止以文档/静态分析替代运行回执。删减断言或绕门禁判失败。"
+      }
+    },
+    {
+      "id": "KR3.2",
+      "name": "副作用账本、权限与轨迹",
+      "objective": "O3",
+      "order": "贯穿",
+      "role": "cross_cutting",
+      "items": [
+        "SDK-03",
+        "SDK-04",
+        "LIVE-05",
+        "REMOTE-02",
+        "REMOTE-03"
+      ],
+      "criteria": "错目标、失权和重复写入反例能被阻止，正常对照仍可执行。保留脱敏轨迹和授权状态。",
+      "gap": "沿用原账本及恢复用例，增加新入口。",
+      "quantitative": {
+        "measurement": "保留真实状态对账、完整恢复及脱敏轨迹回放。一次性审批消费正确率 100%，敏感信息泄漏 0。",
+        "floor": "禁止 Mock 替代真实账本/目标端。未知结果禁止重放。Trace 脱敏或租约审计缺失即阻断。"
+      }
+    },
+    {
+      "id": "KR3.3",
+      "name": "统一设计系统与视觉回归",
+      "objective": "O3",
+      "order": "贯穿",
+      "role": "cross_cutting",
+      "items": [
+        "WEB-02",
+        "WEB-03",
+        "DESK-04",
+        "LIVE-02"
+      ],
+      "criteria": "保留 3 面板、3 宽度、2 主题、3 轮共 54 张视觉矩阵。同状态比较并复验关键操作。",
+      "gap": "开源交付检查继续单独跟进。",
+      "quantitative": {
+        "measurement": "设计变量同步差异和禁用值为 0。同状态下对照截图，执行可访问性与视觉阈值验证。",
+        "floor": "禁止放宽阈值、跳过截图或仅测静态 DOM。必须双截图同状态对比且覆盖暗/亮主题与移动宽度。"
+      }
+    },
+    {
+      "id": "KR3.4",
+      "name": "构建效率与验证可靠性",
+      "objective": "O3",
+      "order": "贯穿",
+      "role": "cross_cutting",
+      "items": [
+        "SDK-05",
+        "WEB-07",
+        "DESK-03"
+      ],
+      "criteria": "复用现有持续集成数据，保留本地至少 30 次验证计划和平台覆盖，兼容样例可重复运行。",
+      "gap": "不削弱测试或绕过门禁。",
+      "quantitative": {
+        "measurement": "保留各任务排队及运行时间 P50、P95、缓存命中、失败分类和不稳定率。不能减少平台覆盖或放宽原工程限制。",
+        "floor": "禁止削减 Node 22/24/Windows 覆盖或关闭 npm audit/CI Complete。禁止放宽 ≤5 表、≤800 行 Hub、≤12 工具、≤8KB Schema、≤12KB Skill、≤3800 行 CLI 棘轮红线。禁止缓存跳过必跑任务。"
+      }
+    }
+  ],
+  "acceptanceItems": [
+    {
+      "id": "SDK-01",
+      "name": "独立接入",
+      "category": "公共 SDK 与多入口一致性",
+      "howToTest": "在空项目依据公开文档安装支持的版本，运行最小浏览器和桌面示例。",
+      "passCriteria": "能发现能力、绑定目标、执行、读回和断开。无需引用内部源码或登录指定 Agent 厂商账号。缺少平台权限或模型时有明确提示。",
+      "evidenceRequired": "安装清单、示例输出、退出状态。",
+      "primaryKr": "KR1.5",
+      "crossCuttingKrs": [
+        "KR2.3",
+        "KR3.1"
+      ]
+    },
+    {
+      "id": "SDK-02",
+      "name": "能力覆盖",
+      "category": "公共 SDK 与多入口一致性",
+      "howToTest": "按清单对照 SDK、CLI、MCP，分别执行观察、批量动作、目标任务、标注、取消及查询。",
+      "passCriteria": "所有对外核心能力都有 SDK 入口。相同目标、权限和输入产生一致的效果与失败语义，差异有文档说明。",
+      "evidenceRequired": "逐能力对照表与原始结果。",
+      "primaryKr": "KR1.5",
+      "crossCuttingKrs": [
+        "KR2.1"
+      ]
+    },
+    {
+      "id": "SDK-03",
+      "name": "目标隔离",
+      "category": "公共 SDK 与多入口一致性",
+      "howToTest": "同应用打开两个同名窗口或标签页，交换焦点，再关闭目标并创建同名对象。",
+      "passCriteria": "操作始终绑定原目标。原目标消失时停止并要求重新绑定，没有对其他目标发出写入。",
+      "evidenceRequired": "目标标识、事件序列和两个目标的前后状态。",
+      "primaryKr": "KR1.5",
+      "crossCuttingKrs": [
+        "KR3.2"
+      ]
+    },
+    {
+      "id": "SDK-04",
+      "name": "中断与重试",
+      "category": "公共 SDK 与多入口一致性",
+      "howToTest": "模拟写入已成功但回执丢失，换一个入口查询并恢复，再发起一笔合法的新操作。",
+      "passCriteria": "先核对原结果，原操作只生效一次。无法确认时保留未知状态。新操作正常执行。",
+      "evidenceRequired": "操作标识、实际写入计数、恢复记录。",
+      "primaryKr": "KR1.5",
+      "crossCuttingKrs": [
+        "KR2.2",
+        "KR3.2"
+      ]
+    },
+    {
+      "id": "SDK-05",
+      "name": "版本兼容",
+      "category": "公共 SDK 与多入口一致性",
+      "howToTest": "保留一份旧版调用方和 AD 接入样例，对兼容升级和已声明的不兼容版本分别测试。",
+      "passCriteria": "兼容升级无需改调用代码。破坏性变更可提前检测，有版本说明和迁移示例。首版建立样例，未经历升级时标待验证。",
+      "evidenceRequired": "前后版本、契约测试和迁移说明。",
+      "primaryKr": "KR1.5",
+      "crossCuttingKrs": [
+        "KR3.4"
+      ]
+    },
+    {
+      "id": "WEB-01",
+      "name": "网页操作与结果",
+      "category": "Browser Use 与前端开发回归",
+      "howToTest": "在真实浏览器完成跨页查找、填写、弹窗、文件选择和测试提交。加入页面重绘或慢响应。",
+      "passCriteria": "目标页面、结果数据和接收端记录一致。对重绘后的按钮重新定位，失败时能指出步骤和现场。",
+      "evidenceRequired": "页面状态、请求记录和结果回执。",
+      "primaryKr": "KR1.1",
+      "crossCuttingKrs": [
+        "KR3.1"
+      ]
+    },
+    {
+      "id": "WEB-02",
+      "name": "桌面与移动布局",
+      "category": "Browser Use 与前端开发回归",
+      "howToTest": "同页走查桌面、窄屏和移动模拟，切换横竖方向，检查触摸、滚动、弹窗与表单。",
+      "passCriteria": "能发现预置的遮挡、溢出和不可点击控件，正常对照页不被误判。浏览器模拟和真机结果分列。",
+      "evidenceRequired": "视口、缩放、触摸设置和各状态截图。",
+      "primaryKr": "KR1.6",
+      "crossCuttingKrs": [
+        "KR3.3"
+      ]
+    },
+    {
+      "id": "WEB-03",
+      "name": "标注与原位复验",
+      "category": "Browser Use 与前端开发回归",
+      "howToTest": "对指定元素和自由区域编号或画框。滚动、切换缩放并重开相同交互状态，复验修复。",
+      "passCriteria": "标注与原对象一致，能对照修复前后。对象消失或状态不同要标明不可比，不能直接判为修好。",
+      "evidenceRequired": "带编号截图、位置、预期、实际和复验结果。",
+      "primaryKr": "KR1.4",
+      "crossCuttingKrs": [
+        "KR3.3"
+      ]
+    },
+    {
+      "id": "WEB-04",
+      "name": "Profile 配对",
+      "category": "Browser Use 与前端开发回归",
+      "howToTest": "绑定两个独立浏览器配置，在同一站点用不同测试身份并行运行。断开一个配置。",
+      "passCriteria": "账号、标签、存储和操作各归其主。断开只影响对应任务。不能静默借用默认配置或改动无关标签。",
+      "evidenceRequired": "脱敏配对表、身份标记和各端结果。",
+      "primaryKr": "KR1.6",
+      "crossCuttingKrs": [
+        "KR2.4"
+      ]
+    },
+    {
+      "id": "WEB-05",
+      "name": "Header 泳道与插件",
+      "category": "Browser Use 与前端开发回归",
+      "howToTest": "给两个配置设置不同请求头和作用域，并发检查任务页、普通标签、子标签及非目标域。切换、关闭和异常退出。",
+      "passCriteria": "插件手动规则与任务规则边界清晰。请求只带所属泳道的标记，无串用或越域。任务结束清理临时规则，保留原个人设置。",
+      "evidenceRequired": "测试接收端的脱敏请求矩阵和规则前后差异。",
+      "primaryKr": "KR1.6",
+      "crossCuttingKrs": [
+        "KR2.4"
+      ]
+    },
+    {
+      "id": "WEB-06",
+      "name": "接口 Mock 与 CDP",
+      "category": "Browser Use 与前端开发回归",
+      "howToTest": "对目标接口分别模拟成功、空数据、冲突、超时和服务错误，另跑一次真实测试后端。",
+      "passCriteria": "命中条件准确，未命中的请求按原路径处理。能对照请求、响应、控制台与页面反馈。移除模拟后恢复真实请求，模拟结果和真实结果分列。",
+      "evidenceRequired": "网络事件、命中次数、控制台摘要与界面证据。",
+      "primaryKr": "KR1.6",
+      "crossCuttingKrs": []
+    },
+    {
+      "id": "WEB-07",
+      "name": "可重复回归",
+      "category": "Browser Use 与前端开发回归",
+      "howToTest": "将稳定流程保存为可复用步骤，跨会话回放，再改变一个必要控件或页面条件。",
+      "passCriteria": "稳定步骤可重复执行，结果可独立断言。发生变化时明确报告差异或重新定位，不能盲点旧坐标或重复提交。",
+      "evidenceRequired": "回放版本、断言和异常恢复轨迹。",
+      "primaryKr": "KR1.2",
+      "crossCuttingKrs": [
+        "KR2.1",
+        "KR3.4"
+      ]
+    },
+    {
+      "id": "DESK-01",
+      "name": "Windows 后台操作",
+      "category": "Computer Use 与人机共用桌面",
+      "howToTest": "用户持续在窗口甲输入。Agent 在乙查找、填写、点击和保存，再读回目标记录。",
+      "passCriteria": "声明支持后台的动作全部完成。未抢焦点、未移动用户指针、未向甲误输入、未改用户剪贴板，未弹出后台控制台。",
+      "evidenceRequired": "前台窗口与输入事件、合成剪贴板前后值和保存结果。",
+      "primaryKr": "KR1.3",
+      "crossCuttingKrs": [
+        "KR2.3"
+      ]
+    },
+    {
+      "id": "DESK-02",
+      "name": "Mac 安装与权限",
+      "category": "Computer Use 与人机共用桌面",
+      "howToTest": "在真实 Mac 干净安装，分别验证未授权、按系统方式授权、撤销和重新连接。",
+      "passCriteria": "权限缺失时准确说明限制，无越权动作。获准后可枚举窗口、截图、识别控件并操作。撤销后相应能力停止。",
+      "evidenceRequired": "设备和系统版本、权限状态及动作回执。",
+      "primaryKr": "KR1.3",
+      "crossCuttingKrs": [
+        "KR2.3"
+      ]
+    },
+    {
+      "id": "DESK-03",
+      "name": "跨平台一致性",
+      "category": "Computer Use 与人机共用桌面",
+      "howToTest": "Windows 与 Mac 各完成同一组窗口选择、文本编辑、滚动、弹窗确认与结果保存任务。",
+      "passCriteria": "按最终内容和界面结果逐项对照。多显示器、缩放和同名窗口下目标正确。平台缺口单列，不能用另一端结果补齐。",
+      "evidenceRequired": "双平台逐例结果和差异说明。",
+      "primaryKr": "KR1.3",
+      "crossCuttingKrs": [
+        "KR3.1",
+        "KR3.4"
+      ]
+    },
+    {
+      "id": "DESK-04",
+      "name": "控件与视觉操作",
+      "category": "Computer Use 与人机共用桌面",
+      "howToTest": "分别操作具备语义信息的控件和只显示像素的画布。对窗口截图进行标注并显示虚拟光标。",
+      "passCriteria": "可识别控件优先定向操作。仅画面可用时按最新画面定位。标注与光标准确落在目标位置，显示指针本身不移动用户鼠标。",
+      "evidenceRequired": "定位方式、画面比例、前后图与指针轨迹。",
+      "primaryKr": "KR1.3",
+      "crossCuttingKrs": [
+        "KR2.1",
+        "KR3.3"
+      ]
+    },
+    {
+      "id": "DESK-05",
+      "name": "前台受限与人工接管",
+      "category": "Computer Use 与人机共用桌面",
+      "howToTest": "遇到只能使用物理输入的应用，在执行中人工接手，再把控制权交还。",
+      "passCriteria": "后台模式不能静默切到前台。需要独占时明确提示。接管后停止新输入并释放按键，交还后先观察再继续。",
+      "evidenceRequired": "控制权事件、焦点、按键释放与恢复首步。",
+      "primaryKr": "KR1.3",
+      "crossCuttingKrs": [
+        "KR2.2"
+      ]
+    },
+    {
+      "id": "LIVE-01",
+      "name": "输入方式切换",
+      "category": "实时语音与文字交互",
+      "howToTest": "语音发起任务，打字补充条件，再用语音指向刚才的目标。另测纯文字与纯语音。",
+      "passCriteria": "同一任务保留设备、配置、页面或窗口及已完成步骤。切换输入方式不会重启任务。无语音识别服务时文字仍可用。",
+      "evidenceRequired": "任务及目标标识、指令来源和实际步骤。",
+      "primaryKr": "KR1.7",
+      "crossCuttingKrs": []
+    },
+    {
+      "id": "LIVE-02",
+      "name": "实时反馈与虚拟光标",
+      "category": "实时语音与文字交互",
+      "howToTest": "让 Agent 依次指出两个相近控件、标注问题并操作其中一个。切换到另一个窗口查看。",
+      "passCriteria": "浏览器和桌面都能实时区分计划位置、正在执行的动作及已验证结果。提示跟随目标，不挡住交互。仅有录屏回放不算实时反馈。",
+      "evidenceRequired": "带时间的画面、动作事件和目标结果。",
+      "primaryKr": "KR1.7",
+      "crossCuttingKrs": [
+        "KR2.4",
+        "KR3.3"
+      ]
+    },
+    {
+      "id": "LIVE-03",
+      "name": "打断、暂停与取消",
+      "category": "实时语音与文字交互",
+      "howToTest": "任务进行时分别用语音和文字暂停、继续及取消，包含一个已发出但未返回的动作。",
+      "passCriteria": "停止指令优先处理。确认暂停后没有新动作，继续时重新观察。取消后不会自动恢复。已发出的动作单独核实实际结果。",
+      "evidenceRequired": "收到指令、停止派发和最后实际动作的时间及结果。",
+      "primaryKr": "KR1.7",
+      "crossCuttingKrs": [
+        "KR2.2",
+        "KR2.4"
+      ]
+    },
+    {
+      "id": "LIVE-04",
+      "name": "执行中改口",
+      "category": "实时语音与文字交互",
+      "howToTest": "运行中把桌面视口改成移动视口，或改到另一个已授权泳道。再给一条目标不清的纠正。",
+      "passCriteria": "立即反馈新意图，废止冲突的旧步骤。重核目标后继续。指代不明确时只澄清歧义，不能丢掉指令或要求重述整单。",
+      "evidenceRequired": "原指令、修订、作废步骤与最终目标的脱敏对照。",
+      "primaryKr": "KR1.7",
+      "crossCuttingKrs": []
+    },
+    {
+      "id": "LIVE-05",
+      "name": "语音分段与重复",
+      "category": "实时语音与文字交互",
+      "howToTest": "让同一句指令分段到达，加入重复转写、短暂停顿和中途改口。",
+      "passCriteria": "允许先展示识别内容或执行无副作用的观察。未确定的语句不触发提交，重复片段只产生一次实际操作。",
+      "evidenceRequired": "分段顺序、最终意图与实际生效次数。",
+      "primaryKr": "KR1.7",
+      "crossCuttingKrs": [
+        "KR3.2"
+      ]
+    },
+    {
+      "id": "REMOTE-01",
+      "name": "两种接入方式",
+      "category": "AD 串流画面的视觉操作",
+      "howToTest": "目标一提供浏览器接口，目标二只提供 AD 串流画面和定向输入，远端无 Agent。分别完成可核验操作。",
+      "passCriteria": "第一条绑定正确浏览器和标签。第二条由 AD 调 AAP SDK，直接观察会话画面并通过该会话控制对端，无需在本机前台点 AD 播放窗口。",
+      "evidenceRequired": "接入方式、会话标识、目标状态和前后画面。",
+      "primaryKr": "KR1.8",
+      "crossCuttingKrs": []
+    },
+    {
+      "id": "REMOTE-02",
+      "name": "坐标映射与新画面",
+      "category": "AD 串流画面的视觉操作",
+      "howToTest": "改变窗口大小、裁剪、黑边、方向和远端屏幕，插入延迟帧和乱序帧。",
+      "passCriteria": "只向当前设备、会话和屏幕输入。失效坐标和旧画面不能触发操作。动作后用更新的远端状态确认，冻结画面时保持未确认。",
+      "evidenceRequired": "屏幕、帧顺序、坐标换算和动作后观测。",
+      "primaryKr": "KR1.8",
+      "crossCuttingKrs": [
+        "KR3.2"
+      ]
+    },
+    {
+      "id": "REMOTE-03",
+      "name": "断连与控制权限",
+      "category": "AD 串流画面的视觉操作",
+      "howToTest": "用只读连接尝试操作，再测试执行中撤权、断网、重连和切换目标。",
+      "passCriteria": "只读或撤权后无新输入。重连先核身份、权限、画面和未确认操作，不能把旧动作补发给新会话。",
+      "evidenceRequired": "控制权时间线、重连前后目标和实际生效次数。",
+      "primaryKr": "KR1.8",
+      "crossCuttingKrs": [
+        "KR2.2",
+        "KR3.2"
+      ]
+    },
+    {
+      "id": "REMOTE-04",
+      "name": "多设备并行与人工接管",
+      "category": "AD 串流画面的视觉操作",
+      "howToTest": "两个 Agent 分别在安卓和 Windows 计算器执行不同算式，人接管其中一路。",
+      "passCriteria": "结果分别正确，无串线、无本机误输入。接管只停止对应一路，另一路继续。交还后先读新画面再恢复。",
+      "evidenceRequired": "双路事件、实际结果、用户接管点和误输入计数。",
+      "primaryKr": "KR1.8",
+      "crossCuttingKrs": [
+        "KR3.1"
+      ]
+    }
+  ]
+}
