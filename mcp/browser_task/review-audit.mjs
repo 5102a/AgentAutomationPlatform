@@ -201,12 +201,13 @@ export function reviewAudit({ op, viewport, marks = [], issues = [], audit, sele
     return cache.get(t.tag).get(t.fingerprint) || null;
   }
   function hitAt(x, y) {
+    const overlays = new Set(['aap-review-ink', '__aap_ui_annotations', '__aap_live_guide_root']);
     return document.elementsFromPoint
-      ? document.elementsFromPoint(x, y).find(el => el.id !== 'aap-review-ink') || null
+      ? document.elementsFromPoint(x, y).find(el => !overlays.has(el.id)) || null
       : document.elementFromPoint(x, y);
   }
   function bind(mark) {
-    if (mark.domBinding === false) return null;
+    if (mark.domBinding === false || mark.missing) return null;
     if (mark.target) return mark.context?.route === context.route ? locate(mark.target) : null;
     if (mark.selector) return unique(mark.selector);
     const r = mark.box;
@@ -355,6 +356,14 @@ export function reviewAudit({ op, viewport, marks = [], issues = [], audit, sele
   const subjective = new Set([...observations, 'table-headers', 'dialog-focus', 'interaction-hit']);
   function sameEnvironment(previous) {
     if (previous.dpr !== context.dpr || previous.dark !== context.dark || !!previous.mobile !== mobile) return false;
+    const beforeVisual = previous.visualViewport;
+    const afterVisual = context.visualViewport;
+    const close = (a, b) => Math.abs((a ?? 0) - (b ?? 0)) < 0.001;
+    if (!close(beforeVisual?.scale ?? 1, afterVisual?.scale ?? 1)
+      || !close(beforeVisual?.offsetLeft, afterVisual?.offsetLeft)
+      || !close(beforeVisual?.offsetTop, afterVisual?.offsetTop)
+      || (beforeVisual?.width != null && afterVisual?.width != null && !close(beforeVisual.width, afterVisual.width))
+      || (beforeVisual?.height != null && afterVisual?.height != null && !close(beforeVisual.height, afterVisual.height))) return false;
     if (!mobile) return previous.width === context.width && previous.height === context.height;
     // Adding a viewport meta tag can change layout dimensions on the same phone.
     return previous.mobileVerified && previous.mobilePlatform === mobilePlatform
@@ -366,8 +375,12 @@ export function reviewAudit({ op, viewport, marks = [], issues = [], audit, sele
       const el = locate(issue.target);
       const current = target(el);
       let actual = null, passed = null, reason = 'manual_confirmation';
+      const r = el && !pageRule(issue.rule) ? box(el) : null;
+      const hit = r && r.width > 0 && r.height > 0 ? hitAt(r.x + r.width / 2, r.y + r.height / 2) : null;
+      const occluded = Boolean(el && hit && hit !== el && !el.contains?.(hit) && !hit.contains?.(el));
       if (!el || (!pageRule(issue.rule) && !visible(el))) reason = 'target_missing_hidden_or_ambiguous';
       else if (issue.context?.route !== context.route) reason = 'route_changed';
+      else if (occluded) reason = 'target_occluded';
       else {
         const rule = Object.hasOwn(checks, issue.rule) && checks[issue.rule];
         if (issue.rule === 'annotation') {

@@ -21,7 +21,7 @@ const hooks = registerHooks({
 const { capturePairedScreenshot, createStagehandPairedBrowser } = await import('./stagehand-paired-browser.mjs');
 hooks.deregister();
 
-async function pairedTools(t, { screenshotDir, capture, navigation, allowBatch = false, evaluateBatch } = {}) {
+async function pairedTools(t, { screenshotDir, capture, navigation, allowBatch = false, evaluateBatch, calls = [], renderResult } = {}) {
   const origin = 'http://127.0.0.1:9753';
   const location = { href: origin + '/' };
   const dom = {
@@ -42,17 +42,15 @@ async function pairedTools(t, { screenshotDir, capture, navigation, allowBatch =
     },
     waitForLoadState: async state => { navigation?.loadStates.push(state); },
     url: () => location.href,
-    evaluate: async (expression, input) => typeof expression === 'string'
-      ? { currentUrl: location.href, readyState: 'complete', hasMainContent: true }
-      : navigation && input === '/html/body/a'
-        ? origin + '/next'
-      : evaluateBatch && (expression.name === 'inspectOrSet' || input?.op === 'click')
-        ? evaluateBatch(expression, input)
-      : expression.name === 'renderAnnotationsInPage'
-        ? [{ label: 'Fixture target' }]
-        : ['browserTargetIdentity', 'clearGuideInPage', 'clearAnnotationsInPage'].includes(expression.name)
-        ? {}
-        : runInNewContext('(' + expression + ')(input)', { ...dom, input }),
+    evaluate: async (expression, input) => {
+      if (typeof expression === 'string') return { currentUrl: location.href, readyState: 'complete', hasMainContent: true };
+      calls.push({ name: expression.name, input });
+      if (navigation && input === '/html/body/a') return origin + '/next';
+      if (evaluateBatch && (expression.name === 'inspectOrSet' || input?.op === 'click')) return evaluateBatch(expression, input);
+      if (expression.name === 'renderAnnotationsInPage') return renderResult ?? [{ label: 'Fixture target' }];
+      if (['browserTargetIdentity', 'clearGuideInPage', 'clearAnnotationsInPage'].includes(expression.name)) return {};
+      return runInNewContext('(' + expression + ')(input)', { ...dom, input });
+    },
     snapshot: async () => navigation && location.href === origin + '/'
       ? { xpathMap: { '0-1': '/html/body/a' }, urlMap: { '0-1': origin + '/next' }, formattedTree: '[0-1] link Next page' }
       : { xpathMap: {}, urlMap: {}, formattedTree: '[0-1] button Visible button' },
@@ -68,7 +66,9 @@ async function pairedTools(t, { screenshotDir, capture, navigation, allowBatch =
   t.after(async () => { await task.finish(true); await client.close(); await task.server.close(); });
   await task.server.connect(serverPort);
   await client.connect(clientPort);
-  return (name, args) => client.callTool({ name, arguments: args });
+  const call = (name, args) => client.callTool({ name, arguments: args });
+  call.task = task;
+  return call;
 }
 
 test('paired wait rejects empty or invalid conditions and waits for a visible element', async t => {
@@ -126,6 +126,43 @@ test('paired full-page screenshot reuses the small PNG for its preview', async t
   assert.equal(result.isError, undefined);
   assert.deepEqual(formats, ['png']);
   assert.equal(result.content[1].mimeType, 'image/png');
+});
+
+test('paired annotation reports missing targets explicitly and cleans up on failure', async t => {
+  const calls = [];
+  const call = await pairedTools(t, {
+    calls,
+    renderResult: { placed: [], missing: [{ index: 1, label: 'Fixture target', reason: 'target_not_found' }] },
+  });
+  const result = await call('annotate', { items: [{ selector: 'button', label: 'Fixture target' }] });
+  assert.equal(result.isError, true);
+  assert.match(result.content[0].text, /target_not_found/);
+  assert.ok(calls.some(entry => entry.name === 'clearAnnotationsInPage'));
+});
+
+test('paired annotation keeps partial results with missing reasons', async t => {
+  const call = await pairedTools(t, {
+    renderResult: {
+      placed: [{ index: 1, label: 'Fixture target', severity: 'bug', rect: { x: 1, y: 2, width: 3, height: 4 }, labelRect: { x: 1, y: 2, width: 3, height: 4 }, labelOverlapped: false }],
+      missing: [{ index: 2, label: 'Hidden', reason: 'target_hidden' }],
+    },
+  });
+  const result = await call('annotate', { items: [{ selector: 'button', label: 'Fixture target' }], capture: false });
+  assert.equal(result.isError, undefined);
+  const receipt = JSON.parse(result.content[0].text);
+  assert.equal(receipt.annotated.length, 1);
+  assert.deepEqual(receipt.missing, [{ index: 2, label: 'Hidden', reason: 'target_hidden' }]);
+});
+
+test('paired finish clears a kept annotation overlay so no layer outlives the task', async t => {
+  const calls = [];
+  const call = await pairedTools(t, { calls });
+  const result = await call('annotate', { items: [{ selector: 'button', label: 'Fixture target' }], keepOverlay: true, capture: false });
+  assert.equal(result.isError, undefined);
+  assert.ok(calls.some(entry => entry.name === 'renderAnnotationsInPage'));
+  assert.equal(calls.some(entry => entry.name === 'clearAnnotationsInPage'), false);
+  await call.task.finish(true);
+  assert.ok(calls.some(entry => entry.name === 'clearAnnotationsInPage'));
 });
 
 test('paired annotation returns its existing capture for visual verification', async t => {
