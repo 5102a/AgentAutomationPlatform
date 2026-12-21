@@ -386,6 +386,7 @@ function gitState() {
       let rest = header.slice(3).trim();
       if (rest.startsWith('No commits yet on ')) rest = rest.slice('No commits yet on '.length);
       else if (rest.startsWith('Initial commit on ')) rest = rest.slice('Initial commit on '.length);
+      else if (rest === 'HEAD (no branch)') rest = 'HEAD';
       const dots = rest.indexOf('...');
       if (dots >= 0) rest = rest.slice(0, dots);
       const space = rest.indexOf(' [');
