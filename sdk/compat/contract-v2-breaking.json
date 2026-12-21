@@ -2,6 +2,7 @@
   "schemaVersion": 1,
   "contractVersion": "2.0.0",
   "declaredIncompatible": true,
+  "surfaceCompleteness": "partial-breaking-deltas-only",
   "description": "Declared breaking caller contract fixture. The current SDK intentionally does not implement it; tests use it to prove that an incompatible contract version and missing surface are detected before upgrade. This is not a released API.",
   "breakingChanges": [
     "SDK entry export createAapSdkV2 is required",

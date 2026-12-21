@@ -60,13 +60,31 @@ const SURFACE_GROUPS = [
   'eventTypes',
 ];
 
+const REQUIRED_CONTRACT_FIELDS = ['schemaVersion', 'contractVersion'];
+const REQUIRED_PACKAGE_GROUPS = [
+  ['packageExports', 'requiredExports'],
+  ['entryExports', 'requiredEntryExports'],
+];
+
 export function checkContractSurface(contract, surface = {}) {
   const issues = [];
-  if (!contract || typeof contract !== 'object' || !contract.surface || typeof contract.surface !== 'object') {
-    return { ok: false, issues: ['contract.surface is missing'] };
+  if (!contract || typeof contract !== 'object' || Array.isArray(contract)) {
+    return { ok: false, issues: ['contract is missing'] };
   }
+  for (const field of REQUIRED_CONTRACT_FIELDS) {
+    if (contract[field] === undefined || contract[field] === null || contract[field] === '') {
+      issues.push(`contract.${field}`);
+    }
+  }
+  if (!contract.surface || typeof contract.surface !== 'object' || Array.isArray(contract.surface)) {
+    issues.push('contract.surface');
+    return { ok: false, issues };
+  }
+  // Only fixtures that explicitly declare themselves incompatible may list a
+  // partial surface (for example, only the breaking deltas). Compatible
+  // contract fixtures must be complete and fail closed when groups are missing.
+  const partialAllowed = contract.declaredIncompatible === true;
   const checkList = (group, required, actual) => {
-    if (!Array.isArray(required)) return;
     if (!Array.isArray(actual)) {
       issues.push(`${group}.*`);
       return;
@@ -75,11 +93,36 @@ export function checkContractSurface(contract, surface = {}) {
       if (!actual.includes(item)) issues.push(`${group}.${item}`);
     }
   };
-  const pkg = contract.package && typeof contract.package === 'object' ? contract.package : {};
-  checkList('packageExports', pkg.requiredExports, surface.packageExports);
-  checkList('entryExports', pkg.requiredEntryExports, surface.entryExports);
+  const pkg = contract.package && typeof contract.package === 'object' && !Array.isArray(contract.package)
+    ? contract.package
+    : null;
+  if (!pkg) {
+    issues.push('contract.package');
+  } else {
+    for (const [group, field] of REQUIRED_PACKAGE_GROUPS) {
+      const required = pkg[field];
+      if (required === undefined) {
+        if (!partialAllowed) issues.push(`contract.package.${field}`);
+        continue;
+      }
+      if (!Array.isArray(required)) {
+        issues.push(`contract.package.${field}`);
+        continue;
+      }
+      checkList(group, required, surface[group]);
+    }
+  }
   for (const group of SURFACE_GROUPS) {
-    checkList(group, contract.surface[group], surface[group]);
+    const required = contract.surface[group];
+    if (required === undefined) {
+      if (!partialAllowed) issues.push(`contract.surface.${group}`);
+      continue;
+    }
+    if (!Array.isArray(required)) {
+      issues.push(`contract.surface.${group}`);
+      continue;
+    }
+    checkList(group, required, surface[group]);
   }
   return { ok: issues.length === 0, issues };
 }

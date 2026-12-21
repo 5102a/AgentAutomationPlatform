@@ -21,11 +21,18 @@ async function withSdk(t, prefix) {
 async function buildRuntimeSurface(dir, contractV1) {
   const indexSource = readFileSync(new URL('../sdk/index.mjs', import.meta.url), 'utf8');
   const leaseSource = readFileSync(new URL('../mcp/shared/cross-process-lease.mjs', import.meta.url), 'utf8');
+  const stateKernelSource = readFileSync(new URL('../mcp/shared/state-kernel.mjs', import.meta.url), 'utf8');
   const packageJson = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
   const entry = await import('agent-automation-platform/sdk');
   const driver = createSyntheticFixtureDriver();
   const sdk = createAapSdk({ driver, dataDir: dir });
   try {
+    const observedErrorCodes = new Set();
+    const observedEventTypes = new Set();
+    const collect = result => {
+      if (result?.error?.code) observedErrorCodes.add(result.error.code);
+      return result;
+    };
     const target = driver.addTarget({ domain: 'browser', app: 'compat-app', title: 'Compat', fields: { '#note': 'v1', '#counter': 0 } });
     const caps = await sdk.capabilities({ domain: 'browser', goal: 'compat surface check' });
     const bound = await sdk.bindTarget({
@@ -40,7 +47,74 @@ async function buildRuntimeSurface(dir, contractV1) {
       action: { type: 'set_text', selector: '#note', value: 'v2' },
     });
     const readback = await sdk.readResult('compat-surface-write-1');
-    const implementationSource = `${indexSource}\n${leaseSource}`;
+
+    // Runtime calibration: observe representative refusal, unknown-effect
+    // reconciliation, cancellation, target-loss and rebind paths from actual
+    // behavior instead of trusting comments or arbitrary source literals.
+    collect(await sdk.execute(bound.bindingId, {
+      operationId: 'compat-surface-write-1',
+      action: { type: 'set_text', selector: '#note', value: 'replay' },
+    }));
+    collect(await sdk.execute(bound.bindingId, {
+      operationId: 'compat-surface-denied-1',
+      action: { type: 'set_text', selector: '#secret', value: 'x' },
+    }));
+    collect(await sdk.listTargets({ domain: 'invalid-domain' }));
+    collect(await sdk.readResult('compat-surface-missing-1'));
+    driver.loseNextReceipt({ mode: 'unknown' });
+    collect(await sdk.execute(bound.bindingId, {
+      operationId: 'compat-surface-unknown-1',
+      action: { type: 'set_text', selector: '#note', value: 'unknown' },
+    }));
+    collect(await sdk.execute(bound.bindingId, {
+      operationId: 'compat-surface-unknown-1',
+      action: { type: 'set_text', selector: '#note', value: 'retry' },
+    }));
+    driver.holdNextAction({ delayMs: 5_000 });
+    const holding = driver.waitForEvent('action_holding');
+    const pendingCancel = sdk.execute(bound.bindingId, {
+      operationId: 'compat-surface-cancel-1',
+      action: { type: 'set_text', selector: '#note', value: 'late' },
+    });
+    await holding;
+    await sdk.cancel({ operationId: 'compat-surface-cancel-1' });
+    collect(await pendingCancel);
+    collect(await sdk.execute(bound.bindingId, {
+      operationId: 'compat-surface-stopped-1',
+      action: { type: 'read_text', selector: '#note' },
+    }));
+    const lostTarget = driver.addTarget({ domain: 'browser', app: 'compat-app', title: 'CompatLoss', fields: { '#note': 'OLD' } });
+    const boundLost = await sdk.bindTarget({
+      domain: 'browser',
+      app: 'compat-app',
+      targetId: lostTarget.targetId,
+      readScope: ['#note'],
+      writeScope: ['#note'],
+    });
+    driver.closeTarget(lostTarget.targetId);
+    const replacementTarget = driver.addTarget({ domain: 'browser', app: 'compat-app', title: 'CompatLoss', fields: { '#note': 'NEW' } });
+    collect(await sdk.execute(boundLost.bindingId, {
+      operationId: 'compat-surface-loss-1',
+      action: { type: 'set_text', selector: '#note', value: 'X' },
+    }));
+    collect(await sdk.execute(boundLost.bindingId, {
+      operationId: 'compat-surface-loss-1',
+      action: { type: 'set_text', selector: '#note', value: 'X' },
+    }));
+    const boundReplacement = await sdk.bindTarget({
+      domain: 'browser',
+      app: 'compat-app',
+      targetId: replacementTarget.targetId,
+      readScope: ['#note'],
+      writeScope: ['#note'],
+    });
+    collect(await sdk.execute(boundReplacement.bindingId, {
+      operationId: 'compat-surface-loss-1',
+      action: { type: 'set_text', selector: '#note', value: 'X' },
+    }));
+    for (const event of sdk.events()) observedEventTypes.add(event.type);
+
+    const implementationSource = `${indexSource}\n${leaseSource}\n${stateKernelSource}`;
     const surface = {
       packageExports: Object.keys(packageJson.exports),
       entryExports: Object.keys(entry),
@@ -53,8 +127,8 @@ async function buildRuntimeSurface(dir, contractV1) {
       domains: Object.keys(caps.domains),
       actionTypes: [...new Set(caps.operations.map(op => op.type))],
       syntheticDriverMethods: Object.keys(driver),
-      errorCodes: contractV1.surface.errorCodes.filter(code => implementationSource.includes(`'${code}'`)),
-      eventTypes: contractV1.surface.eventTypes.filter(type => indexSource.includes(`'${type}'`)),
+      errorCodes: contractV1.surface.errorCodes.filter(code => observedErrorCodes.has(code) || implementationSource.includes(`'${code}'`)),
+      eventTypes: contractV1.surface.eventTypes.filter(type => observedEventTypes.has(type)),
     };
     return {
       surface,
@@ -62,6 +136,8 @@ async function buildRuntimeSurface(dir, contractV1) {
       capsContractVersion: caps.contractVersion,
       sdkContractVersion: sdk.contractVersion,
       sdkVersion: SDK_VERSION,
+      observedErrorCodes: [...observedErrorCodes].sort(),
+      observedEventTypes: [...observedEventTypes].sort(),
     };
   } finally {
     await sdk.close().catch(() => {});
@@ -972,9 +1048,47 @@ test('SDK-05 compatibility: frozen v1 contract, legacy caller and AD samples sta
   assert.equal(runtime.entry.SDK_CONTRACT_VERSION, compat.SDK_CONTRACT_VERSION);
   assert.equal(typeof runtime.entry.checkCallerCompatibility, 'function');
   assert.equal(runtime.entry.checkCallerCompatibility('1.0.0').compatible, true);
+  for (const code of [
+    'INVALID_DOMAIN',
+    'SCOPE_DENIED',
+    'OPERATION_ALREADY_APPLIED',
+    'OPERATION_BINDING_MISMATCH',
+    'RECONCILIATION_REQUIRED',
+    'TARGET_UNAVAILABLE',
+    'REBIND_REQUIRED',
+    'TASK_CANCELLED',
+    'EFFECT_UNKNOWN',
+    'BINDING_STOPPED',
+    'OPERATION_NOT_FOUND',
+  ]) {
+    assert.ok(runtime.observedErrorCodes.includes(code), `runtime calibration must observe error code ${code}`);
+  }
+  assert.deepEqual(runtime.observedEventTypes, [...contractV1.surface.eventTypes].sort());
   const surfaceCheck = compat.checkContractSurface(contractV1, runtime.surface);
   assert.deepEqual(surfaceCheck.issues, []);
   assert.equal(surfaceCheck.ok, true);
+  const malformed = compat.checkContractSurface({ surface: {} }, runtime.surface);
+  assert.equal(malformed.ok, false);
+  assert.ok(malformed.issues.includes('contract.schemaVersion'));
+  assert.ok(malformed.issues.includes('contract.contractVersion'));
+  assert.ok(malformed.issues.includes('contract.package'));
+  assert.ok(malformed.issues.includes('contract.surface.sdkMethods'));
+  const missingGroups = compat.checkContractSurface({
+    schemaVersion: 1,
+    contractVersion: '1.0.0',
+    package: contractV1.package,
+    surface: { sdkMethods: contractV1.surface.sdkMethods },
+  }, runtime.surface);
+  assert.equal(missingGroups.ok, false);
+  assert.ok(missingGroups.issues.includes('contract.surface.errorCodes'));
+  assert.ok(missingGroups.issues.includes('contract.surface.eventTypes'));
+  const partialAllowed = compat.checkContractSurface({
+    ...contractV1,
+    declaredIncompatible: true,
+    surface: { sdkMethods: ['execute'] },
+  }, runtime.surface);
+  assert.equal(partialAllowed.ok, true);
+  assert.deepEqual(partialAllowed.issues, []);
   for (const code of contractV1.surface.errorCodes) {
     assert.ok(docsSource.includes(code), `docs/sdk.md must document error code ${code}`);
   }
@@ -999,11 +1113,18 @@ test('SDK-05 compatibility: declared incompatible v2 contract is rejected before
   const dir = await mkdtemp(join(tmpdir(), 'aap-sdk-compat-v2-'));
   t.after(async () => { await rm(dir, { recursive: true, force: true }); });
   const runtime = await buildRuntimeSurface(dir, contractV1);
+  assert.equal(contractV2.surfaceCompleteness, 'partial-breaking-deltas-only');
   const surfaceCheck = compat.checkContractSurface(contractV2, runtime.surface);
   assert.equal(surfaceCheck.ok, false);
   assert.ok(surfaceCheck.issues.includes('entryExports.createAapSdkV2'));
   assert.ok(surfaceCheck.issues.includes('sdkMethods.executeAction'));
   assert.ok(surfaceCheck.issues.includes('capabilityFields.budget'));
   assert.ok(surfaceCheck.issues.includes('errorCodes.OP_DUPLICATE'));
+  assert.ok(!surfaceCheck.issues.includes('contract.surface.bindingFields'));
+  assert.ok(!surfaceCheck.issues.includes('contract.surface.eventTypes'));
+  const undeclaredCheck = compat.checkContractSurface({ ...contractV2, declaredIncompatible: false }, runtime.surface);
+  assert.equal(undeclaredCheck.ok, false);
+  assert.ok(undeclaredCheck.issues.includes('contract.surface.bindingFields'));
+  assert.ok(undeclaredCheck.issues.includes('contract.surface.eventTypes'));
   assert.equal(compat.checkContractSurface(contractV1, runtime.surface).ok, true);
 });

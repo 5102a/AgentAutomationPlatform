@@ -1,6 +1,6 @@
 # SDK 中断/重试与版本兼容离线基线（SDK-04 / SDK-05）
 
-本基线记录 AAP KR1.5 公共 SDK 第二增量切片（SDK-04 中断与重试、SDK-05 版本兼容）的离线合成验证（HOST-SAFE-01，不触碰真实浏览器/桌面/账号/外网）。权威契约与用法见 [公共 SDK](../sdk.md)；仓库外脱敏运行记录按约定保存在本机 Bot Home 的 `okr-evidence/sdk-0105-01-slice2/`（含 `red-run.txt`、`green-run-1.txt`、`legacy-sample.json`、`ad-sample.json`）。
+本基线记录 AAP KR1.5 公共 SDK 第二增量切片（SDK-04 中断与重试、SDK-05 版本兼容）的离线合成验证（HOST-SAFE-01，不触碰真实浏览器/桌面/账号/外网）。权威契约与用法见 [公共 SDK](../sdk.md)；仓库外脱敏运行记录按约定保存在本机 Bot Home 的 `okr-evidence/sdk-0105-01-slice2/`（含 `red-run.txt`、`green-run-1.txt`、`red-run-2.txt`、`green-run-2.txt`、`legacy-sample.json`、`ad-sample.json`）。
 
 ## 1. 范围与落点
 
@@ -27,6 +27,8 @@
 
 既有 5 个 SDK 用例未删除、未弱化，绿跑全部通过。
 
+说明：原始红跑中的 4 个失败项才是红→绿证据（2 个回执丢失/异常用例 + 2 个兼容用例）；其余 4 个新增 SDK-04 用例（已应用回执丢失重放、`cancel({ operationId })`、`close()` 在途、目标丢失后重试）在 `424d212` 基线即绿，属于既有行为回归覆盖，不计入红→绿证据。`sdk/index.mjs` 的 `RECONCILIATION_REQUIRED` 对账语义修复由 `tests/sdk.test.mjs` 的 `unconfirmed` 断言钉住（复核探针：旧 `sdk/index.mjs` + 新驱动时相应断言失败）。复核整改轮新增 fail-closed 校验用例后，`node --test tests/sdk.test.mjs` 红跑为 11 pass / 2 fail（`checkContractSurface` 对畸形契约返回 `ok: true`、未声明的部分契约未报缺失组），实现后绿跑 13 pass / 0 fail。
+
 ## 3. SDK-04 场景与实测结果
 
 | 场景 | 关键断言 | 实测 |
@@ -41,10 +43,10 @@
 ## 4. SDK-05 兼容场景与实测结果
 
 - 当前契约版本：`SDK_CONTRACT_VERSION = '1.1.0'`，`sdk.contractVersion` 与 `capabilities().contractVersion` 一致；包版本 `SDK_VERSION = '0.1.123'` 与 SemVer 模式匹配。
-- 冻结 v1.0.0 契约（`contract-v1.json`）表面检查：`checkContractSurface` 零缺口（包导出、入口导出、SDK 方法、能力/绑定/执行结果/读回/操作字段、域、动作、合成驱动方法、错误码、事件类型全部命中）。
-- 兼容升级：只依赖 v1.0.0 字段/方法的 `legacy-caller-v1.mjs` 与 `ad-adapter-sample-v1.mjs` 未改调用代码，在当前 SDK 上原样通过（写计数均为 1，停止后均 `BINDING_STOPPED`）。
+- 冻结 v1.0.0 契约（`contract-v1.json`）表面检查：`checkContractSurface` 零缺口（包导出、入口导出、SDK 方法、能力/绑定/执行结果/读回/操作字段、域、动作、合成驱动方法、错误码、事件类型全部命中）。契约校验为 fail-closed：缺少 `schemaVersion`/`contractVersion`/必需 `surface` 组或 `package` 声明即 `ok: false`，仅显式 `declaredIncompatible: true` 的负向夹具允许部分列出。错误码/事件表面由运行时校准（拒绝、unknown 对账、取消、目标丢失/重绑路径实际触发）与源码表面（`sdk/index.mjs` + `cross-process-lease.mjs` + `state-kernel.mjs`）共同核对。
+- 兼容升级：样例仅使用冻结 v1.0.0 表面的字段/方法（`legacy-caller-v1.mjs` 与 `ad-adapter-sample-v1.mjs`），在当前 1.1.0 SDK 上通过（写计数均为 1，停止后均 `BINDING_STOPPED`）。
 - 版本判定：`1.0.0 → 1.1.0` 与 `1.0.0 → 1.4.0` 为 `compatible: true`；`1.0.0 → 2.0.0` 为 `major_mismatch`；`2.0.0 → 1.1.0` 为 `major_mismatch`；`1.2.0 → 1.1.0` 为 `caller_requires_newer_minor`；非法版本串为 `invalid_contract_version`（`ok: false`）。
-- 不兼容检测：`contract-v2-breaking.json`（声明 `2.0.0`）在升级前被版本检查拒绝，并被表面检查列出缺失项 `entryExports.createAapSdkV2`、`sdkMethods.executeAction`、`capabilityFields.budget`、`errorCodes.OP_DUPLICATE`；v1 夹具作为对照仍 `ok: true`。
+- 不兼容检测：`contract-v2-breaking.json`（声明 `2.0.0`、`declaredIncompatible: true`、仅列破坏增量）在升级前被版本检查拒绝，并被表面检查列出缺失项 `entryExports.createAapSdkV2`、`sdkMethods.executeAction`、`capabilityFields.budget`、`errorCodes.OP_DUPLICATE`，且不会把未列出的组误报为缺组；同一夹具去掉 `declaredIncompatible` 后会额外报缺失 surface 组（如 `contract.surface.bindingFields`、`contract.surface.eventTypes`）；v1 夹具作为对照仍 `ok: true`。
 - 文档同步：`docs/sdk.md` 覆盖全部 25 个公共错误码与 9 个公共事件类型，并声明不支持矩阵与迁移示例。
 
 ## 5. 门禁命令与退出码
@@ -58,7 +60,7 @@
 | `node scripts/check-node.mjs` | 0 | 版本检查通过 |
 | `node scripts/check-docs.mjs` | 0 | 文档链接与路径检查通过 |
 | `node scripts/check-harness.mjs` | 0 | 测试归类、红线与反过拟合检查通过 |
-| `pnpm run build` | 0 | `tsc -p tsconfig.json` 通过 |
+| `pnpm run build` | 0 | `tsc --build tsconfig.build.json` 通过 |
 | `pnpm run check` | 0 | `tsc -p tsconfig.json` 通过 |
 | `pnpm run check:docs` | 0 | 文档检查通过 |
 | `pnpm run check:harness` | 0 | Harness 检查通过 |
