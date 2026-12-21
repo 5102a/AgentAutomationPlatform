@@ -27,6 +27,7 @@
 | KR1.1 / WEB-01 浏览器 66 题核心集冻结与离线判分/回执 | [66 题清单冻结](okr/browser-66-manifest.md)、[离线判分与回执校验](okr/browser-66-receipt.md) | 清单 `docs/okr/browser-66-manifest.json`、工具 `scripts/okr-browser-66-receipt.mjs`、回归 `tests/okr-browser-66-receipt.test.mjs` |
 | 双 Chrome Profile 并发隔离与 Header 泳道真实 headless E2E | [双 Profile 隔离 E2E 基线](okr/profile-isolation-e2e.md) | 基线脚本 `scripts/okr-profile-isolation-e2e.mjs`、纯函数回归 `tests/okr-profile-isolation-e2e.test.mjs` |
 | 桌面与公共入口延迟离线基线的口径、样本与诚实边界 | [入口延迟基线](okr/entry-latency-baseline.md) | 基线工具 `scripts/okr-entry-latency-baseline.mjs`、纯函数与端到端回归 `tests/okr-entry-latency-baseline.test.mjs` |
+| KR1.7 实时连续控制离线基线与 `aap live` 合成流/REPL 接入（LIVE-01..05） | [实时控制基线](okr/live-control-baseline.md) | 状态机 `mcp/shared/live-control.mjs`、REPL/合成流 `scripts/aap-live.mjs`、接入回归 `tests/aap-live-repl.test.mjs` |
 | KR3.1 26 项验收逐项追踪台账与离线披露 | [26 项验收追踪基线](okr/acceptance-trace-baseline.md) | 固定快照 `docs/okr/acceptance-trace-snapshot.json`、状态输入 `docs/okr/acceptance-trace-state.json`、工具 `scripts/okr-acceptance-trace-baseline.mjs`、回归 `tests/okr-acceptance-trace-baseline.test.mjs` |
 | KR3.4 本地 verify 逐次记录、断点续跑与 P50/P95 聚合工具 | [本地 verify 记录/聚合工具基线](okr/local-verify-baseline.md) | 记录器 `scripts/okr-local-verify-ledger.mjs`、回归 `tests/okr-local-verify-ledger.test.mjs` |
 | KR3.2 新入口账本、权限与脱敏轨迹/一次性审批离线基线 | [新入口账本/权限/轨迹基线](okr/ledger-new-entry-baseline.md) | 基线工具 `scripts/okr-ledger-new-entry-baseline.mjs`、回归 `tests/okr-ledger-new-entry-baseline.test.mjs` |
