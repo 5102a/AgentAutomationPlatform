@@ -137,6 +137,19 @@ test('CLI runs real ledger/trace modules offline and writes a fail-closed report
   assert.equal(oneTimeApproval.doubleConsumeSuccesses, 0);
   assert.equal(oneTimeApproval.selfApprovalBlocked, true);
 
+  assert.deepEqual([...fileReport.isolation.observedRoots].sort(), ['real-data-dir', 'repo-worktree']);
+  assert.ok(Number.isInteger(fileReport.isolation.realDataDirEntriesBefore) && fileReport.isolation.realDataDirEntriesBefore >= 0);
+  assert.equal(fileReport.isolation.realDataDirEntriesBefore, fileReport.isolation.realDataDirEntriesAfter);
+  assert.equal(fileReport.isolation.realDataDirChangedEntries, 0);
+  assert.equal(fileReport.isolation.realDataDirSnapshotTruncated, false);
+  assert.equal(fileReport.isolation.repoChangedEntries, 0);
+  assert.equal(fileReport.isolation.repoSnapshotTruncated, false);
+  assert.ok(Number.isInteger(fileReport.isolation.tempRootFileCount) && fileReport.isolation.tempRootFileCount >= 1);
+  assert.equal(fileReport.isolation.tempRootSnapshotTruncated, false);
+  assert.equal(
+    fileReport.isolation.writesOutsideTempRoot,
+    fileReport.isolation.realDataDirChangedEntries + fileReport.isolation.repoChangedEntries,
+  );
   assert.equal(fileReport.isolation.allWritesInsideTempRoot, true);
   assert.equal(fileReport.isolation.writesOutsideTempRoot, 0);
   assert.equal(fileReport.isolation.realDataDirWritten, false);
@@ -144,6 +157,9 @@ test('CLI runs real ledger/trace modules offline and writes a fail-closed report
   assert.ok(fileReport.isolation.traceFilesInsideTemp >= 1);
   assert.equal(fileReport.isolation.tempRootRemoved, true);
   assert.equal(fileReport.isolation.residueCount, 0);
+  assert.equal(fileReport.isolation.cleanupError, null);
+  assert.equal(fileReport.disclosure.realDataDirWritten, false);
+  assert.deepEqual(fileReport.disclosure.declaredStaticFields, ['networkCalls', 'paidModelCalls', 'mockLedgerUsed']);
 
   const serialized = JSON.stringify(fileReport);
   assert.equal(mod.scanSensitiveLeaks(serialized).hits, 0);
@@ -157,49 +173,78 @@ test('validateReport fails closed on malformed, missing and tampered samples', a
   const baseValidation = mod.validateReport(base);
   assert.equal(baseValidation.ok, true, baseValidation.errors.join('; '));
 
+  const baseSignature = JSON.stringify(base);
+  const applyMutation = mutateFn => report => {
+    mutateFn(report);
+    return report;
+  };
   const mutations = [
     ['null report', () => null],
     ['array report', () => []],
     ['empty object', () => ({})],
-    ['wrong schema', r => { r.schemaVersion = 'other/v1'; }],
-    ['missing scenario', r => { delete r.scenarios.wrongTarget; }],
-    ['unknown extra scenario', r => { r.scenarios.extra = { id: 'extra' }; }],
-    ['wrongTarget bypass', r => {
+    ['wrong schema', applyMutation(r => { r.schemaVersion = 'other/v1'; })],
+    ['missing generatedAt', applyMutation(r => { delete r.generatedAt; })],
+    ['invalid generatedAt', applyMutation(r => { r.generatedAt = 'not-a-timestamp'; })],
+    ['missing scenario', applyMutation(r => { delete r.scenarios.wrongTarget; })],
+    ['unknown extra scenario', applyMutation(r => { r.scenarios.extra = { id: 'extra' }; })],
+    ['wrongTarget bypass', applyMutation(r => {
       r.scenarios.wrongTarget.counterexampleBlocked = false;
       r.scenarios.wrongTarget.bypassed = true;
-    }],
-    ['wrongTarget missing binding code', r => {
+    })],
+    ['wrongTarget missing binding code', applyMutation(r => {
       r.scenarios.wrongTarget.counterexampleCodes = ['CROSS_DEVICE_TARGET'];
-    }],
-    ['permissionLoss bypass', r => { r.scenarios.permissionLoss.counterexampleBlocked = false; }],
-    ['permissionLoss blocked write applied', r => { r.scenarios.permissionLoss.blockedWritesApplied = 1; }],
-    ['duplicateWrite duplicate', r => { r.scenarios.duplicateWrite.duplicateWrites = 1; }],
-    ['redaction leak counter', r => { r.scenarios.redactedTraceReplay.sensitiveScanHits = 1; }],
-    ['injected sensitive marker', r => { r.scenarios.unknownNoReplay.note = mod.SENSITIVE_FIXTURES[0].value; }],
-    ['unknown replay allowed', r => {
+    })],
+    ['permissionLoss bypass', applyMutation(r => { r.scenarios.permissionLoss.counterexampleBlocked = false; })],
+    ['permissionLoss blocked write applied', applyMutation(r => { r.scenarios.permissionLoss.blockedWritesApplied = 1; })],
+    ['permissionLoss rejected code missing', applyMutation(r => {
+      r.scenarios.permissionLoss.counterexampleCodes = ['CONTROL_HUMAN_TAKEOVER', 'PERMISSION_READ_ONLY', 'PERMISSION_REVOKED'];
+    })],
+    ['duplicateWrite duplicate', applyMutation(r => { r.scenarios.duplicateWrite.duplicateWrites = 1; })],
+    ['redaction leak counter', applyMutation(r => { r.scenarios.redactedTraceReplay.sensitiveScanHits = 1; })],
+    ['injected sensitive marker', applyMutation(r => { r.scenarios.unknownNoReplay.note = mod.SENSITIVE_FIXTURES[0].value; })],
+    ['unknown replay allowed', applyMutation(r => {
       r.scenarios.unknownNoReplay.replayBlocked = false;
       r.scenarios.unknownNoReplay.unknownReplays = 1;
-    }],
-    ['unknown ledger not marked unknown', r => { r.scenarios.unknownNoReplay.ledgerStateUnknown = false; }],
-    ['approval not consumed', r => {
+    })],
+    ['unknown ledger not marked unknown', applyMutation(r => { r.scenarios.unknownNoReplay.ledgerStateUnknown = false; })],
+    ['approval not consumed', applyMutation(r => {
       r.scenarios.oneTimeApproval.consumptionRatePercent = 99;
       r.scenarios.oneTimeApproval.consumedOnce = r.scenarios.oneTimeApproval.approved - 1;
-    }],
-    ['approval double consume', r => { r.scenarios.oneTimeApproval.doubleConsumeSuccesses = 1; }],
-    ['approval self approval allowed', r => { r.scenarios.oneTimeApproval.selfApprovalBlocked = false; }],
-    ['summary bypass count', r => { r.summary.counterexampleBypasses = 1; }],
-    ['summary passed mismatch', r => { r.summary.scenariosPassed = r.summary.scenariosTotal - 1; }],
-    ['cleanup residue', r => {
+    })],
+    ['approval double consume', applyMutation(r => { r.scenarios.oneTimeApproval.doubleConsumeSuccesses = 1; })],
+    ['approval self approval allowed', applyMutation(r => { r.scenarios.oneTimeApproval.selfApprovalBlocked = false; })],
+    ['summary bypass count', applyMutation(r => { r.summary.counterexampleBypasses = 1; })],
+    ['summary passed mismatch', applyMutation(r => { r.summary.scenariosPassed = r.summary.scenariosTotal - 1; })],
+    ['declared static fields missing', applyMutation(r => { r.disclosure.declaredStaticFields = []; })],
+    ['observed roots missing', applyMutation(r => { r.isolation.observedRoots = ['real-data-dir']; })],
+    ['real data dir changed entries', applyMutation(r => { r.isolation.realDataDirChangedEntries = 1; })],
+    ['real data dir entries mismatch', applyMutation(r => { r.isolation.realDataDirEntriesAfter = r.isolation.realDataDirEntriesBefore + 1; })],
+    ['real data dir snapshot truncated', applyMutation(r => { r.isolation.realDataDirSnapshotTruncated = true; })],
+    ['repo changed entries', applyMutation(r => { r.isolation.repoChangedEntries = 2; })],
+    ['repo snapshot truncated', applyMutation(r => { r.isolation.repoSnapshotTruncated = true; })],
+    ['temp root empty', applyMutation(r => { r.isolation.tempRootFileCount = 0; })],
+    ['temp root truncated', applyMutation(r => { r.isolation.tempRootSnapshotTruncated = true; })],
+    ['writes outside temp root', applyMutation(r => { r.isolation.writesOutsideTempRoot = 1; r.isolation.allWritesInsideTempRoot = false; })],
+    ['cleanup error', applyMutation(r => { r.isolation.cleanupError = 'EBUSY'; })],
+    ['cleanup residue', applyMutation(r => {
       r.isolation.residueCount = 1;
       r.isolation.tempRootRemoved = false;
-    }],
-    ['real data dir written', r => { r.isolation.realDataDirWritten = true; }],
-    ['mock ledger used', r => { r.mockLedgerUsed = true; }],
-    ['kind real', r => { r.kind = 'real'; }],
+    })],
+    ['real data dir written', applyMutation(r => { r.isolation.realDataDirWritten = true; })],
+    ['mock ledger used', applyMutation(r => { r.mockLedgerUsed = true; })],
+    ['kind real', applyMutation(r => { r.kind = 'real'; })],
   ];
 
   for (const [name, mutate] of mutations) {
     const mutated = mutate(clone(base));
+    const isObjectMutation = name !== 'null report' && name !== 'array report';
+    if (isObjectMutation) {
+      assert.notEqual(
+        JSON.stringify(mutated),
+        baseSignature,
+        `mutation "${name}" did not actually change the report`,
+      );
+    }
     const res = mod.validateReport(mutated);
     assert.equal(res.ok, false, `mutation "${name}" unexpectedly passed validation`);
     assert.ok(res.errors.length > 0, `mutation "${name}" produced no validation errors`);
@@ -250,6 +295,7 @@ test('CLI fails closed with exit code 1 on bad input and exit code 2 on usage er
   assert.equal(runCli(['--verify']).status, 2);
   assert.equal(runCli(['--out=']).status, 2);
   assert.equal(runCli(['--verify', validPath, '--out', path.join(tmp, 'x.json')]).status, 2);
+  assert.equal(runCli(['--self-test', '--out', path.join(tmp, 'self.json')]).status, 2);
   assert.equal(runCli(['--help']).status, 0);
 
   const selfTest = runCli(['--self-test']);
@@ -257,6 +303,50 @@ test('CLI fails closed with exit code 1 on bad input and exit code 2 on usage er
   assert.match(selfTest.stdout, /self-test/i);
   const selfTestResult = JSON.parse(selfTest.stdout);
   assert.equal(selfTestResult.ok, true);
+  assert.ok(selfTestResult.total >= 28, `self-test must cover the full mutation matrix, got ${selfTestResult.total}`);
+  assert.equal(selfTestResult.mutationsVerified, selfTestResult.total);
+  for (const item of selfTestResult.cases) {
+    assert.equal(item.mutationApplied, true, `self-test case "${item.name}" mutation did not apply`);
+    assert.equal(item.expectedOk, item.actualOk, `self-test case "${item.name}" did not match expectation`);
+  }
+});
+
+test('snapshotTree and diffTreeSnapshots observe real filesystem changes', async t => {
+  const mod = await loadBaselineModule();
+  assert.equal(typeof mod.snapshotTree, 'function');
+  assert.equal(typeof mod.diffTreeSnapshots, 'function');
+  const dir = await mkdtemp(path.join(tmpdir(), 'aap-l5-snapshot-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const missing = await mod.snapshotTree(path.join(dir, 'does-not-exist'));
+  assert.equal(missing.exists, false);
+  assert.equal(missing.entryCount, 0);
+
+  const before = await mod.snapshotTree(dir);
+  assert.equal(before.exists, true);
+  assert.equal(before.entryCount, 0);
+
+  await writeFile(path.join(dir, 'state.txt'), 'one', 'utf8');
+  const afterCreate = await mod.snapshotTree(dir);
+  assert.equal(afterCreate.entryCount, 1);
+  assert.equal(mod.diffTreeSnapshots(before, afterCreate).changedCount, 1);
+
+  await writeFile(path.join(dir, 'state.txt'), 'two-longer', 'utf8');
+  const afterModify = await mod.snapshotTree(dir);
+  const modifyDiff = mod.diffTreeSnapshots(afterCreate, afterModify);
+  assert.equal(modifyDiff.changedCount, 1);
+  assert.deepEqual(modifyDiff.modified, ['state.txt']);
+
+  await writeFile(path.join(dir, 'second.txt'), 'two', 'utf8');
+  const truncated = await mod.snapshotTree(dir, { maxEntries: 1 });
+  assert.equal(truncated.truncated, true);
+
+  await rm(path.join(dir, 'state.txt'));
+  const afterDelete = await mod.snapshotTree(dir);
+  const deleteDiff = mod.diffTreeSnapshots(afterModify, afterDelete);
+  assert.equal(deleteDiff.changedCount, 2);
+  assert.deepEqual(deleteDiff.removed, ['state.txt']);
+  assert.deepEqual(deleteDiff.added, ['second.txt']);
 });
 
 test('baseline script imports real repository ledger/trace modules with zero third-party dependencies', async () => {

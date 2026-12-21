@@ -21,7 +21,7 @@
  * 退出码：0 通过；1 校验/执行失败（含 --verify 输入缺失、畸形、被篡改）；2 CLI 参数错误。
  */
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
@@ -43,6 +43,11 @@ export const SCENARIO_IDS = Object.freeze([
   'unknownNoReplay',
   'oneTimeApproval',
 ]);
+
+/** 报告中的声明值字段（无运行时探针，由零第三方依赖导入与回归静态检查间接约束）。 */
+export const DECLARED_STATIC_FIELDS = Object.freeze(['networkCalls', 'paidModelCalls', 'mockLedgerUsed']);
+/** 隔离快照单棵树的最大文件条目数；超限即标记 truncated 并按 fail-closed 判失败。 */
+export const SNAPSHOT_MAX_ENTRIES = 20000;
 
 export const REAL_LEDGER_MODULES = Object.freeze([
   'mcp/shared/state-kernel.mjs',
@@ -108,9 +113,83 @@ export function scanSensitiveLeaks(text, fixtures = SENSITIVE_FIXTURES) {
   return { hits, matchedLabels };
 }
 
-function isInsideOrEqual(parent, child) {
-  const rel = path.relative(path.resolve(parent), path.resolve(child));
-  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+/**
+ * 递归快照一棵目录树，返回 `相对路径 -> size:mtimeMs` 映射。
+ * 用于隔离观测：运行前后对比真实数据目录与仓库工作树的实际写入变化。
+ * 读取失败或超过 maxEntries 时标记 truncated（调用方必须按 fail-closed 处理）。
+ */
+export async function snapshotTree(root, options = {}) {
+  const skipDirs = new Set(Array.isArray(options.skipDirs) ? options.skipDirs : []);
+  const maxEntries = Number.isInteger(options.maxEntries) && options.maxEntries > 0 ? options.maxEntries : SNAPSHOT_MAX_ENTRIES;
+  const entries = new Map();
+  const result = { exists: false, truncated: false, entryCount: 0, entries };
+  if (!root || typeof root !== 'string' || !existsSync(root)) return result;
+  result.exists = true;
+  const stack = [''];
+  while (stack.length > 0) {
+    const rel = stack.pop();
+    const abs = rel ? path.join(root, rel) : root;
+    let dirEntries;
+    try {
+      dirEntries = await readdir(abs, { withFileTypes: true });
+    } catch {
+      result.truncated = true;
+      continue;
+    }
+    for (const entry of dirEntries) {
+      const childRel = rel ? `${rel}/${entry.name}` : entry.name;
+      if (entry.isDirectory()) {
+        if (skipDirs.has(entry.name)) continue;
+        stack.push(childRel);
+        continue;
+      }
+      if (entries.size >= maxEntries) {
+        result.truncated = true;
+        break;
+      }
+      let info;
+      try {
+        // lstat 不跟随符号链接，避免真实数据目录中的悬空链接被误判为截断。
+        info = await lstat(path.join(root, childRel));
+      } catch {
+        result.truncated = true;
+        continue;
+      }
+      entries.set(childRel, `${info.size}:${Math.trunc(info.mtimeMs)}`);
+    }
+    if (result.truncated) break;
+  }
+  result.entryCount = entries.size;
+  return result;
+}
+
+/** 对比两份快照，返回新增/修改/删除条目（仅相对路径，不含绝对路径）。 */
+export function diffTreeSnapshots(before, after) {
+  const beforeEntries = before?.entries instanceof Map ? before.entries : new Map();
+  const afterEntries = after?.entries instanceof Map ? after.entries : new Map();
+  const added = [];
+  const modified = [];
+  const removed = [];
+  for (const [rel, signature] of afterEntries) {
+    if (!beforeEntries.has(rel)) added.push(rel);
+    else if (beforeEntries.get(rel) !== signature) modified.push(rel);
+  }
+  for (const rel of beforeEntries.keys()) {
+    if (!afterEntries.has(rel)) removed.push(rel);
+  }
+  const changed = [...added, ...modified, ...removed].sort();
+  const rootExistenceChanged = Boolean(before?.exists) !== Boolean(after?.exists);
+  const changedCount = changed.length + (rootExistenceChanged ? 1 : 0);
+  return {
+    added,
+    modified,
+    removed,
+    changed,
+    changedCount,
+    rootExistenceChanged,
+    incomplete: Boolean(before?.truncated || after?.truncated),
+    sample: changed.slice(0, 5),
+  };
 }
 
 function makeIsolatedEnv(tempRoot, dataDir) {
@@ -343,8 +422,8 @@ async function runPermissionLossScenario(tempRoot) {
     });
     if (revoked?.error?.code) codes.add(revoked.error.code);
     checks.push(['revokedBlocked', revoked.ok === false && revoked.error?.code === 'PERMISSION_REVOKED' && revoked.effect === 'not_dispatched']);
-    inputLogAfterBlocked = adapter.getInputLog('l5-perm').length;
-    checks.push(['blockedWritesAppliedZero', inputLogAfterBlocked - inputLogBeforeBlocked === 0]);
+    const inputLogAfterRevoked = adapter.getInputLog('l5-perm').length;
+    checks.push(['revokedNoWrite', inputLogAfterRevoked === inputLogBeforeBlocked]);
 
     adapter.setPermission('l5-perm', 'control');
     const takeover = adapter.takeoverSession('l5-perm', { humanId: 'l5-human' });
@@ -355,7 +434,10 @@ async function runPermissionLossScenario(tempRoot) {
     });
     if (takenOver?.error?.code) codes.add(takenOver.error.code);
     checks.push(['humanTakeoverBlocked', takenOver.ok === false && takenOver.error?.code === 'CONTROL_HUMAN_TAKEOVER' && takenOver.effect === 'not_dispatched']);
-    checks.push(['takeoverNoWrite', adapter.getInputLog('l5-perm').length === inputLogAfterBlocked]);
+    // blockedWritesApplied 覆盖只读/撤销/人工接管整个失权窗口内的目标端写入增量。
+    inputLogAfterBlocked = adapter.getInputLog('l5-perm').length;
+    checks.push(['takeoverNoWrite', inputLogAfterBlocked === inputLogBeforeBlocked]);
+    checks.push(['blockedWritesAppliedZero', inputLogAfterBlocked - inputLogBeforeBlocked === 0]);
     const released = adapter.releaseTakeover('l5-perm', { humanId: 'l5-human' });
     checks.push(['takeoverReleased', released.ok === true]);
 
@@ -968,7 +1050,7 @@ function scenarioErrors(id, scenario) {
       if (scenario.normalControlApplied !== true) errors.push('normalControlApplied must be true');
       if (scenario.blockedWritesApplied !== 0) errors.push('blockedWritesApplied must be 0');
       if (scenario.approvalRejectionBlocked !== true) errors.push('approvalRejectionBlocked must be true');
-      requireCodes('PERMISSION_READ_ONLY', 'PERMISSION_REVOKED', 'CONTROL_HUMAN_TAKEOVER');
+      requireCodes('PERMISSION_READ_ONLY', 'PERMISSION_REVOKED', 'CONTROL_HUMAN_TAKEOVER', 'APPROVAL_NOT_APPROVED:rejected');
       break;
     case 'duplicateWrite':
       if (scenario.counterexampleBlocked !== true) errors.push('counterexampleBlocked must be true');
@@ -1023,6 +1105,11 @@ export function validateReport(report) {
     return { ok: false, errors: ['report must be a plain object'] };
   }
   if (report.schemaVersion !== REPORT_SCHEMA) errors.push(`schemaVersion must be ${REPORT_SCHEMA}`);
+  if (typeof report.generatedAt !== 'string'
+    || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/.test(report.generatedAt)
+    || !Number.isFinite(Date.parse(report.generatedAt))) {
+    errors.push('generatedAt must be an ISO-8601 UTC timestamp');
+  }
   if (report.kind !== 'offline-synthetic') errors.push('kind must be offline-synthetic');
   if (report.offline !== true) errors.push('offline must be true');
   if (report.networkCalls !== 0) errors.push('networkCalls must be 0');
@@ -1040,6 +1127,10 @@ export function validateReport(report) {
     if (disclosure.syntheticOnly !== true) errors.push('disclosure.syntheticOnly must be true');
     if (disclosure.realBrowserOrDesktop !== false) errors.push('disclosure.realBrowserOrDesktop must be false');
     if (disclosure.realDataDirWritten !== false) errors.push('disclosure.realDataDirWritten must be false');
+    if (!Array.isArray(disclosure.declaredStaticFields)
+      || DECLARED_STATIC_FIELDS.some(field => !disclosure.declaredStaticFields.includes(field))) {
+      errors.push('disclosure.declaredStaticFields must declare networkCalls/paidModelCalls/mockLedgerUsed');
+    }
   }
 
   const scenarios = report.scenarios;
@@ -1076,8 +1167,35 @@ export function validateReport(report) {
   if (!isolation || typeof isolation !== 'object' || Array.isArray(isolation)) {
     errors.push('isolation must be an object');
   } else {
-    if (isolation.allWritesInsideTempRoot !== true) errors.push('isolation.allWritesInsideTempRoot must be true');
+    if (!Array.isArray(isolation.observedRoots)
+      || !isolation.observedRoots.includes('real-data-dir')
+      || !isolation.observedRoots.includes('repo-worktree')) {
+      errors.push('isolation.observedRoots must cover real-data-dir and repo-worktree');
+    }
+    if (!Number.isInteger(isolation.realDataDirEntriesBefore) || isolation.realDataDirEntriesBefore < 0) {
+      errors.push('isolation.realDataDirEntriesBefore must be a non-negative integer');
+    }
+    if (!Number.isInteger(isolation.realDataDirEntriesAfter) || isolation.realDataDirEntriesAfter < 0) {
+      errors.push('isolation.realDataDirEntriesAfter must be a non-negative integer');
+    }
+    if (isolation.realDataDirEntriesBefore !== isolation.realDataDirEntriesAfter) {
+      errors.push('isolation.realDataDirEntriesBefore must equal realDataDirEntriesAfter');
+    }
+    if (isolation.realDataDirChangedEntries !== 0) errors.push('isolation.realDataDirChangedEntries must be 0');
+    if (!Array.isArray(isolation.realDataDirChangedSample)) errors.push('isolation.realDataDirChangedSample must be an array');
+    if (isolation.realDataDirSnapshotTruncated !== false) errors.push('isolation.realDataDirSnapshotTruncated must be false');
+    if (isolation.repoChangedEntries !== 0) errors.push('isolation.repoChangedEntries must be 0');
+    if (!Array.isArray(isolation.repoChangedSample)) errors.push('isolation.repoChangedSample must be an array');
+    if (isolation.repoSnapshotTruncated !== false) errors.push('isolation.repoSnapshotTruncated must be false');
+    if (!Number.isInteger(isolation.tempRootFileCount) || isolation.tempRootFileCount < 1) {
+      errors.push('isolation.tempRootFileCount must be an integer >= 1');
+    }
+    if (isolation.tempRootSnapshotTruncated !== false) errors.push('isolation.tempRootSnapshotTruncated must be false');
     if (isolation.writesOutsideTempRoot !== 0) errors.push('isolation.writesOutsideTempRoot must be 0');
+    if (isolation.writesOutsideTempRoot !== isolation.realDataDirChangedEntries + isolation.repoChangedEntries) {
+      errors.push('isolation.writesOutsideTempRoot must equal realDataDirChangedEntries + repoChangedEntries');
+    }
+    if (isolation.allWritesInsideTempRoot !== true) errors.push('isolation.allWritesInsideTempRoot must be true');
     if (isolation.realDataDirWritten !== false) errors.push('isolation.realDataDirWritten must be false');
     if (isolation.kernelDbInsideTemp !== true) errors.push('isolation.kernelDbInsideTemp must be true');
     if (!Number.isInteger(isolation.traceFilesInsideTemp) || isolation.traceFilesInsideTemp < 1) {
@@ -1086,6 +1204,7 @@ export function validateReport(report) {
     if (isolation.traceDirInsideTemp !== true) errors.push('isolation.traceDirInsideTemp must be true');
     if (isolation.tempRootRemoved !== true) errors.push('isolation.tempRootRemoved must be true');
     if (isolation.residueCount !== 0) errors.push('isolation.residueCount must be 0');
+    if (isolation.cleanupError !== null) errors.push('isolation.cleanupError must be null');
   }
 
   const scan = scanSensitiveLeaks(JSON.stringify(report));
@@ -1127,7 +1246,9 @@ function buildReport({ scenarios, isolation, generatedAt }) {
       hostSafe: 'HOST-SAFE-01',
       syntheticOnly: true,
       realBrowserOrDesktop: false,
-      realDataDirWritten: false,
+      realDataDirWritten: Boolean(isolation?.realDataDirWritten),
+      declaredStaticFields: [...DECLARED_STATIC_FIELDS],
+      declarationNote: 'networkCalls/paidModelCalls/mockLedgerUsed 为声明值：脚本仅导入 node:* 与仓库相对模块，不发起网络或模型调用；真实账本模块由回归静态检查钉住。',
       statement: '离线/合成基线：使用真实仓库 state-kernel（临时 SQLite）、SDK 合成驱动、远端合成适配器与实时控制合成时钟；不接触真实桌面、浏览器用户会话、账号、真机、外网或模型，不写真实数据目录。',
     },
     scenarios,
@@ -1153,7 +1274,17 @@ export async function runLedgerNewEntryBaseline() {
   const tempRoot = await mkdtemp(path.join(tmpdir(), 'aap-okr-ledger-new-entry-'));
   let scenarios = null;
   let observedIsolation = null;
+  let cleanupErrorCode = null;
   try {
+    // 隔离观测窗口：场景执行前后各快照一次真实数据目录与仓库工作树（排除 .git/node_modules）。
+    const realDataDir = resolveAapDataDir({});
+    const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+    // 真实数据目录排除不可变历史快照（updates/snapshots）与 node_modules；其余条目全部纳入前后比对。
+    const realSnapshotOptions = { skipDirs: ['snapshots', 'node_modules'], maxEntries: SNAPSHOT_MAX_ENTRIES };
+    const repoSnapshotOptions = { skipDirs: ['.git', 'node_modules'], maxEntries: SNAPSHOT_MAX_ENTRIES };
+    const realBefore = await snapshotTree(realDataDir, realSnapshotOptions);
+    const repoBefore = await snapshotTree(repoRoot, repoSnapshotOptions);
+
     const wrongTarget = await runWrongTargetScenario(tempRoot);
     const permissionLoss = await runPermissionLossScenario(tempRoot);
     const duplicateWrite = await runDuplicateWriteScenario(tempRoot);
@@ -1169,42 +1300,58 @@ export async function runLedgerNewEntryBaseline() {
       oneTimeApproval,
     };
 
-    const touchedPaths = [
-      tempRoot,
-      path.join(tempRoot, 'wrong-target'),
-      path.join(tempRoot, 'permission-loss'),
-      path.join(tempRoot, 'permission-loss-approval'),
-      path.join(tempRoot, 'duplicate-write'),
-      path.join(tempRoot, 'trace-replay'),
-      path.join(tempRoot, 'trace-replay-data'),
-      path.join(tempRoot, 'unknown-no-replay'),
-      path.join(tempRoot, 'one-time-approval'),
-    ];
-    const realDataDir = resolveAapDataDir({});
-    const allWritesInsideTempRoot = touchedPaths.every(item => isInsideOrEqual(tempRoot, item));
-    const writesOutsideTempRoot = touchedPaths.filter(item => !isInsideOrEqual(tempRoot, item)).length;
-    const realDataDirWritten = touchedPaths.some(item => isInsideOrEqual(realDataDir, item)) || !allWritesInsideTempRoot;
+    const realAfter = await snapshotTree(realDataDir, realSnapshotOptions);
+    const repoAfter = await snapshotTree(repoRoot, repoSnapshotOptions);
+    const realDiff = diffTreeSnapshots(realBefore, realAfter);
+    const repoDiff = diffTreeSnapshots(repoBefore, repoAfter);
+    const tempSnapshot = await snapshotTree(tempRoot, { maxEntries: SNAPSHOT_MAX_ENTRIES });
     const kernelDbInsideTemp = existsSync(path.join(tempRoot, 'one-time-approval', 'state', 'aap.db'))
       && existsSync(path.join(tempRoot, 'wrong-target', 'state', 'aap.db'));
     const traceEntries = await readdir(path.join(tempRoot, 'trace-replay')).catch(() => []);
     const traceFilesInsideTemp = traceEntries.filter(name => name.endsWith('.jsonl')).length;
+    const writesOutsideTempRoot = realDiff.changedCount + repoDiff.changedCount;
     observedIsolation = {
-      allWritesInsideTempRoot,
+      observedRoots: ['real-data-dir', 'repo-worktree'],
+      realDataDirEntriesBefore: realBefore.entryCount,
+      realDataDirEntriesAfter: realAfter.entryCount,
+      realDataDirChangedEntries: realDiff.changedCount,
+      realDataDirChangedSample: realDiff.sample,
+      realDataDirSnapshotTruncated: realBefore.truncated || realAfter.truncated,
+      repoChangedEntries: repoDiff.changedCount,
+      repoChangedSample: repoDiff.sample,
+      repoSnapshotTruncated: repoBefore.truncated || repoAfter.truncated,
+      tempRootFileCount: tempSnapshot.entryCount,
+      tempRootSnapshotTruncated: tempSnapshot.truncated,
       writesOutsideTempRoot,
-      realDataDirWritten,
+      realDataDirWritten: realDiff.changedCount > 0,
+      allWritesInsideTempRoot: writesOutsideTempRoot === 0 && tempSnapshot.entryCount > 0 && !tempSnapshot.truncated,
       kernelDbInsideTemp,
       traceFilesInsideTemp,
       traceDirInsideTemp: traceFilesInsideTemp > 0,
     };
   } finally {
-    await rm(tempRoot, { recursive: true, force: true }).catch(() => {});
+    try {
+      await rm(tempRoot, { recursive: true, force: true });
+    } catch (error) {
+      cleanupErrorCode = String(error?.code || error?.message || 'RM_FAILED');
+    }
   }
-  const residueEntries = await readdir(tempRoot).catch(() => null);
-  const residueCount = residueEntries === null ? 0 : Math.max(1, residueEntries.length);
+  let residueEntries = null;
+  try {
+    residueEntries = await readdir(tempRoot);
+  } catch (error) {
+    if (error?.code !== 'ENOENT') {
+      cleanupErrorCode = cleanupErrorCode ?? String(error?.code || error?.message || 'READDIR_FAILED');
+    }
+  }
+  const cleanupError = cleanupErrorCode ?? null;
+  const tempRootRemoved = residueEntries === null && cleanupError === null;
+  const residueCount = residueEntries === null ? (cleanupError === null ? 0 : 1) : Math.max(1, residueEntries.length);
   const isolation = {
     ...observedIsolation,
-    tempRootRemoved: residueCount === 0,
+    tempRootRemoved,
     residueCount,
+    cleanupError,
   };
   const report = buildReport({
     scenarios,
@@ -1315,6 +1462,7 @@ function buildSelfTestFixture() {
       syntheticOnly: true,
       realBrowserOrDesktop: false,
       realDataDirWritten: false,
+      declaredStaticFields: [...DECLARED_STATIC_FIELDS],
       statement: '离线/合成基线。',
     },
     scenarios,
@@ -1327,49 +1475,101 @@ function buildSelfTestFixture() {
       approvalConsumptionPercent: 100,
     },
     isolation: {
-      allWritesInsideTempRoot: true,
+      observedRoots: ['real-data-dir', 'repo-worktree'],
+      realDataDirEntriesBefore: 1000,
+      realDataDirEntriesAfter: 1000,
+      realDataDirChangedEntries: 0,
+      realDataDirChangedSample: [],
+      realDataDirSnapshotTruncated: false,
+      repoChangedEntries: 0,
+      repoChangedSample: [],
+      repoSnapshotTruncated: false,
+      tempRootFileCount: 12,
+      tempRootSnapshotTruncated: false,
       writesOutsideTempRoot: 0,
       realDataDirWritten: false,
+      allWritesInsideTempRoot: true,
       kernelDbInsideTemp: true,
       traceFilesInsideTemp: 2,
       traceDirInsideTemp: true,
       tempRootRemoved: true,
       residueCount: 0,
+      cleanupError: null,
     },
   };
 }
 
 export function runSelfTest() {
   const base = buildSelfTestFixture();
+  const baseSignature = JSON.stringify(base);
   const cases = [];
+  // 变异回调统一由 applyMutation 包装，保证返回值存在且变异真实生效（避免空转假绿）。
+  const applyMutation = mutateFn => report => {
+    mutateFn(report);
+    return report;
+  };
   const runCase = (name, expectedOk, mutate) => {
-    const target = mutate ? mutate(cloneFixture(base)) : cloneFixture(base);
+    let target = cloneFixture(base);
+    let mutationApplied = true;
+    if (mutate) {
+      const mutated = mutate(target);
+      if (mutated === undefined || mutated === null) {
+        mutationApplied = false;
+        target = undefined;
+      } else {
+        target = mutated;
+        mutationApplied = JSON.stringify(target) !== baseSignature;
+      }
+    }
     const result = validateReport(target);
-    cases.push({ name, expectedOk, actualOk: result.ok, errors: result.errors.slice(0, 3) });
+    cases.push({
+      name,
+      expectedOk,
+      actualOk: result.ok,
+      mutationApplied: mutate ? mutationApplied : true,
+      errors: result.errors.slice(0, 3),
+    });
   };
   runCase('valid fixture', true, null);
-  runCase('wrongTarget bypass', false, report => { report.scenarios.wrongTarget.counterexampleBlocked = false; report.scenarios.wrongTarget.bypassed = true; });
-  runCase('permissionLoss bypass', false, report => { report.scenarios.permissionLoss.counterexampleBlocked = false; });
-  runCase('permissionLoss blocked write', false, report => { report.scenarios.permissionLoss.blockedWritesApplied = 1; });
-  runCase('duplicateWrite replay', false, report => { report.scenarios.duplicateWrite.duplicateWrites = 1; });
-  runCase('trace leak counter', false, report => { report.scenarios.redactedTraceReplay.sensitiveScanHits = 1; });
-  runCase('trace injected marker', false, report => { report.scenarios.unknownNoReplay.note = SENSITIVE_FIXTURES[0].value; });
-  runCase('unknown replay allowed', false, report => { report.scenarios.unknownNoReplay.replayBlocked = false; report.scenarios.unknownNoReplay.unknownReplays = 1; });
-  runCase('approval not consumed', false, report => { report.scenarios.oneTimeApproval.consumedOnce = report.scenarios.oneTimeApproval.approved - 1; report.scenarios.oneTimeApproval.consumptionRatePercent = 99; });
-  runCase('approval double consume', false, report => { report.scenarios.oneTimeApproval.doubleConsumeSuccesses = 1; });
-  runCase('approval self approval', false, report => { report.scenarios.oneTimeApproval.selfApprovalBlocked = false; });
-  runCase('missing scenario', false, report => { delete report.scenarios.wrongTarget; });
+  runCase('wrongTarget bypass', false, applyMutation(report => { report.scenarios.wrongTarget.counterexampleBlocked = false; report.scenarios.wrongTarget.bypassed = true; }));
+  runCase('wrongTarget missing binding code', false, applyMutation(report => { report.scenarios.wrongTarget.counterexampleCodes = ['CROSS_DEVICE_TARGET']; }));
+  runCase('permissionLoss bypass', false, applyMutation(report => { report.scenarios.permissionLoss.counterexampleBlocked = false; }));
+  runCase('permissionLoss blocked write', false, applyMutation(report => { report.scenarios.permissionLoss.blockedWritesApplied = 1; }));
+  runCase('permissionLoss rejected code missing', false, applyMutation(report => { report.scenarios.permissionLoss.counterexampleCodes = ['CONTROL_HUMAN_TAKEOVER', 'PERMISSION_READ_ONLY', 'PERMISSION_REVOKED']; }));
+  runCase('duplicateWrite replay', false, applyMutation(report => { report.scenarios.duplicateWrite.duplicateWrites = 1; }));
+  runCase('trace leak counter', false, applyMutation(report => { report.scenarios.redactedTraceReplay.sensitiveScanHits = 1; }));
+  runCase('trace injected marker', false, applyMutation(report => { report.scenarios.unknownNoReplay.note = SENSITIVE_FIXTURES[0].value; }));
+  runCase('unknown replay allowed', false, applyMutation(report => { report.scenarios.unknownNoReplay.replayBlocked = false; report.scenarios.unknownNoReplay.unknownReplays = 1; }));
+  runCase('approval not consumed', false, applyMutation(report => { report.scenarios.oneTimeApproval.consumedOnce = report.scenarios.oneTimeApproval.approved - 1; report.scenarios.oneTimeApproval.consumptionRatePercent = 99; }));
+  runCase('approval double consume', false, applyMutation(report => { report.scenarios.oneTimeApproval.doubleConsumeSuccesses = 1; }));
+  runCase('approval self approval', false, applyMutation(report => { report.scenarios.oneTimeApproval.selfApprovalBlocked = false; }));
+  runCase('missing scenario', false, applyMutation(report => { delete report.scenarios.wrongTarget; }));
   runCase('malformed report', false, () => 'not-an-object');
-  runCase('summary bypass mismatch', false, report => { report.summary.counterexampleBypasses = 1; });
-  runCase('residue left', false, report => { report.isolation.residueCount = 1; report.isolation.tempRootRemoved = false; });
-  runCase('real data dir written', false, report => { report.isolation.realDataDirWritten = true; });
-  runCase('mock ledger used', false, report => { report.mockLedgerUsed = true; });
-  const failed = cases.filter(item => item.expectedOk !== item.actualOk);
+  runCase('summary bypass mismatch', false, applyMutation(report => { report.summary.counterexampleBypasses = 1; }));
+  runCase('generatedAt missing', false, applyMutation(report => { delete report.generatedAt; }));
+  runCase('generatedAt invalid', false, applyMutation(report => { report.generatedAt = 'not-a-timestamp'; }));
+  runCase('declared static fields missing', false, applyMutation(report => { report.disclosure.declaredStaticFields = []; }));
+  runCase('observed roots missing', false, applyMutation(report => { report.isolation.observedRoots = ['real-data-dir']; }));
+  runCase('real data dir changed', false, applyMutation(report => {
+    report.isolation.realDataDirChangedEntries = 1;
+    report.isolation.realDataDirWritten = true;
+    report.isolation.writesOutsideTempRoot = 1;
+    report.isolation.allWritesInsideTempRoot = false;
+  }));
+  runCase('repo changed', false, applyMutation(report => { report.isolation.repoChangedEntries = 2; }));
+  runCase('snapshot truncated', false, applyMutation(report => { report.isolation.realDataDirSnapshotTruncated = true; }));
+  runCase('temp root empty', false, applyMutation(report => { report.isolation.tempRootFileCount = 0; }));
+  runCase('cleanup error', false, applyMutation(report => { report.isolation.cleanupError = 'EBUSY'; }));
+  runCase('residue left', false, applyMutation(report => { report.isolation.residueCount = 1; report.isolation.tempRootRemoved = false; }));
+  runCase('real data dir written', false, applyMutation(report => { report.isolation.realDataDirWritten = true; }));
+  runCase('mock ledger used', false, applyMutation(report => { report.mockLedgerUsed = true; }));
+  const failed = cases.filter(item => item.expectedOk !== item.actualOk || item.mutationApplied !== true);
   return {
     ok: failed.length === 0,
     kind: 'self-test',
     passed: cases.length - failed.length,
     total: cases.length,
+    mutationsVerified: cases.filter(item => item.mutationApplied === true).length,
     cases,
   };
 }
@@ -1411,6 +1611,9 @@ export function parseArgs(argv = []) {
   }
   if (options.verify && (options.out || options.selfTest)) {
     throw new UsageError('--verify cannot be combined with --out or --self-test');
+  }
+  if (options.selfTest && options.out) {
+    throw new UsageError('--self-test cannot be combined with --out');
   }
   return options;
 }
