@@ -62,7 +62,7 @@ export const DOMAIN_HELP: Readonly<Record<string, string>> = {
   aap mcp serve <名称>
 
 说明：
-  - 支持统一精简外骨骼入口 aap（mcp/hub.mjs，9 核心工具 / <4.5KB Schema）以及 aap_browser_use / aap_computer_use。
+  - 支持统一精简外骨骼入口 aap（mcp/hub.mjs，10 核心工具 / <5KB Schema）以及 aap_browser_use / aap_computer_use。
   - 默认通过 supervisor.mjs 挂载，支持更新期间零断连热重载与坏版本自动回滚。
 `,
   doctor: `aap doctor — 本机全链路环境体检与零运维自愈

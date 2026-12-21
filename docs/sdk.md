@@ -1,0 +1,152 @@
+# 公共 SDK
+
+AAP 公共 SDK 为外部应用提供稳定、零第三方依赖的编程入口：查询能力、绑定浏览器 / 桌面 / 宿主目标、在范围内执行无害动作、读回账本与轨迹，以及停止绑定并拒绝停止后的新派发。入口为 [sdk/index.mjs](../sdk/index.mjs)，通过包导出 `agent-automation-platform/sdk`（或根入口 `agent-automation-platform`）加载；内置合成 fixture 驱动位于 [sdk/synthetic-driver.mjs](../sdk/synthetic-driver.mjs)，回归测试位于 [tests/sdk.test.mjs](../tests/sdk.test.mjs)。离线版本兼容契约与旧版调用方样例位于 [sdk/compat/compat.mjs](../sdk/compat/compat.mjs)、[sdk/compat/contract-v1.json](../sdk/compat/contract-v1.json)、[sdk/compat/legacy-caller-v1.mjs](../sdk/compat/legacy-caller-v1.mjs) 与 [sdk/compat/ad-adapter-sample-v1.mjs](../sdk/compat/ad-adapter-sample-v1.mjs)，验收基线见 [SDK 兼容基线](okr/sdk-compat-baseline.md)。
+
+## 快速开始
+
+```js
+import { createAapSdk, createSyntheticFixtureDriver } from 'agent-automation-platform/sdk';
+
+const driver = createSyntheticFixtureDriver();
+const target = driver.addTarget({
+  domain: 'browser',
+  app: 'demo-app',
+  title: 'Demo',
+  position: { x: 10, y: 20, width: 800, height: 600 },
+  fields: { '#note': 'initial' },
+});
+const sdk = createAapSdk({ driver, dataDir: './sdk-data' });
+try {
+  const caps = await sdk.capabilities({ domain: 'browser', goal: 'read a note' });
+  const bound = await sdk.bindTarget({
+    domain: 'browser',
+    app: 'demo-app',
+    targetId: target.targetId,
+    readScope: ['#note'],
+    writeScope: ['#note'],
+  });
+  const read = await sdk.execute(bound.bindingId, {
+    operationId: 'op-read-1',
+    action: { type: 'read_text', selector: '#note' },
+  });
+  const write = await sdk.execute(bound.bindingId, {
+    operationId: 'op-write-1',
+    action: { type: 'set_text', selector: '#note', value: 'hello' },
+  });
+  const readback = await sdk.readResult({ operationId: 'op-write-1' });
+  const stopped = await sdk.cancel({ bindingId: bound.bindingId });
+  console.log({ caps: caps.ok, read: read.result, write: write.result, readback: readback.operation.state, stopped });
+} finally {
+  await sdk.close();
+}
+```
+
+`dataDir` 会映射为 `AAP_DATA_DIR`，将 SQLite 账本、跨进程租约与统一轨迹隔离到指定目录，不触碰默认用户数据目录。未提供 `dataDir` 时沿用 `AAP_DATA_DIR` / 默认 AAP 数据目录。
+
+## 公共 API
+
+包入口导出 `SDK_VERSION`、`SDK_CONTRACT_VERSION`、`createAapSdk`、`createSyntheticFixtureDriver` 与 `checkCallerCompatibility`。`createAapSdk({ driver, dataDir, env, dbPath })` 返回对象含 `version`、`contractVersion`、`driver` 属性与以下方法：
+
+| 方法 | 说明 |
+| --- | --- |
+| `capabilities({ domain, goal })` | 返回驱动与平台能力、支持的操作列表、限制说明、Hub 工具清单、`contractVersion` 与 `classifyTaskRoute` 路由建议。 |
+| `listTargets({ domain, app })` | 列出驱动中的存活目标（不返回已关闭目标）。 |
+| `bindTarget({ domain, app, targetId?, selector?, readScope?, writeScope?, device? })` | 显式绑定目标身份。`readScope` 默认 `['*']`，`writeScope` 默认 `[]`（默认只读）。返回 `bindingId`、`state: 'bound'`、`identityHash`、`target`、`device`、`scope`。 |
+| `getBinding(bindingId)` | 读取绑定公开状态（`bound` / `rebind_required` / `stopped`）。 |
+| `execute(bindingId, { operationId, action, waitTimeoutMs? })` | 执行单个动作：`read_text`、`set_text`、`click`。返回结果、状态、效果、`traceId`、`hubTraceId` 与账本记录。 |
+| `readResult(operationId \| { operationId })` | 读回操作结果、完成/未确认标志、账本行与操作事件序列。未预留即被拒绝的操作返回 `OPERATION_NOT_FOUND`（拒绝记录见 `events` 的 `operation_refused`）。 |
+| `cancel(bindingId \| { bindingId } \| { operationId })` | 中止在途操作、等待结算并冻结绑定；返回 `stopped`、`inFlight`、`dispatchedAfterCancel` 等确认字段。 |
+| `events({ bindingId?, operationId?, type? })` | 读取 SDK 事件序列（单调递增 `seq`）。 |
+| `listOperations({ bindingId? })` | 列出本进程记录的操作摘要。 |
+| `close()` | 中止在途操作、等待结算，将 `bound` 绑定置为 `stopped`，并关闭 Hub 与 SQLite 账本。 |
+
+支持的域：`browser`、`desktop`、`host`。`host` 目标用于表示宿主/设备侧合成目标，设备身份通过绑定结果中的 `device: { id, screen }` 固定；`identityHash` 包含域、目标 ID、实例令牌、应用与设备，不包含焦点、标题或位置。
+
+### 返回与错误语义
+
+- 读操作成功：`state: 'completed'`、`completed: true`、`effect: 'not_dispatched'`（无副作用）。
+- 写操作成功：`state: 'applied'`、`effect: 'applied'`，结果含 `before` / `after`。
+- 越出 `readScope` / `writeScope`：`error.code === 'SCOPE_DENIED'`，`effect: 'not_dispatched'`，不派发动作。
+- 同一 `operationId` 已应用后重放：`error.code === 'OPERATION_ALREADY_APPLIED'`，`state: 'applied'`、`effect: 'not_dispatched'`、零新写，并记录 `operation_refused` 事件；已确认效果的操作不会再次派发。
+- 同一 `operationId` 处于 `unknown`（或 `dispatching` / `cleanup_unverified`）时重放：`error.code === 'RECONCILIATION_REQUIRED'`、`effect: 'not_dispatched'`、`unconfirmed: true`，保留原 `state`（未知写入为 `unknown`）与账本，不派发也不改写；必须先 `readResult` 并通过独立读取核对目标终态，再用新的 `operationId` 发起新操作。未知状态会保留在账本中，不会因后续新操作自动变为已确认。
+- 选择器匹配到多个同名同位置目标：`error.code === 'TARGET_AMBIGUOUS'`，返回候选列表，不按焦点自动挑选。
+- 原目标消失（执行前或执行中）：首次派发返回 `error.code === 'TARGET_UNAVAILABLE'`、`requiresRebind: true`、`effect: 'not_dispatched'`，绑定转为 `rebind_required`；此后再次派发返回 `REBIND_REQUIRED`、`requiresRebind: true`，不预留操作也不派发。必须重新 `bindTarget`。
+- 停止后新派发：`error.code === 'BINDING_STOPPED'`；在途动作被取消时返回 `error.code === 'TASK_CANCELLED'`、`effect: 'not_dispatched'`，读回为 `state: 'cancelled'`、`completed: false`、`unconfirmed: false`。`close()` 会把当前 `bound` 绑定置为 `stopped`（已是 `rebind_required` 或 `stopped` 的绑定保持不变），并等待在途操作结算。
+- 公共错误码：
+  - 参数与绑定：`INVALID_DOMAIN`、`INVALID_SCOPE`、`INVALID_ARGS`、`INVALID_ACTION`、`TARGET_NOT_FOUND`、`TARGET_AMBIGUOUS`、`TARGET_DOMAIN_MISMATCH`、`TARGET_APP_MISMATCH`、`BINDING_NOT_FOUND`、`BINDING_INVALID`、`BINDING_STOPPED`、`REBIND_REQUIRED`。
+  - 派发前范围与幂等拒绝：`SCOPE_DENIED`、`OPERATION_ALREADY_APPLIED`、`OPERATION_BINDING_MISMATCH`、`RECONCILIATION_REQUIRED`、`OPERATION_REJECTED`（兜底）。
+  - 执行期：`TARGET_UNAVAILABLE`、`TARGET_IDENTITY_CHANGED`（驱动/Hub 透传）、`TASK_CANCELLED`、`ACTION_FAILED`、`EFFECT_UNKNOWN`、`RESOURCE_LEASE_BUSY`、`RESOURCE_LEASE_INTERRUPTED`；自定义驱动或 Hub 返回的其他错误码保持原值透传。
+  - 读回与取消：`OPERATION_NOT_FOUND`。
+  - 能力限制说明（`capabilities().limitations`）可含 `DOMAIN_UNAVAILABLE`、`LIMITATION`，不属于派发错误。
+- 拒绝操作的读回边界：在操作预留之前被拒绝的 `execute`（如 `BINDING_NOT_FOUND`、`INVALID_ARGS`、`INVALID_ACTION`、`BINDING_STOPPED`、`REBIND_REQUIRED`、`SCOPE_DENIED`）不会写入账本；`readResult(operationId)` 对这类未预留操作返回 `OPERATION_NOT_FOUND`，但 `events({ operationId })` 中会记录一条 `operation_refused` 事件并带 `code`。已完成预留后发生的失败（如 `TARGET_UNAVAILABLE`）可用 `readResult` 读回。
+- 公共事件类型（`events()`）：`binding_created`、`operation_refused`、`operation_dispatched`、`operation_completed`、`operation_cancelled`、`operation_failed`、`cancel_requested`、`binding_stopped`、`target_lost`。
+
+## 目标隔离与零误写保证
+
+1. **身份绑定**：`bindTarget` 固定 `targetId` 与 `instanceToken`，计算 64 位十六进制 `identityHash`。焦点切换只改变驱动焦点事件，不影响绑定。
+2. **歧义拒绝**：只给 `selector`（标题/位置/应用）且匹配多个目标时返回 `TARGET_AMBIGUOUS`，必须显式传 `targetId`。
+3. **关闭重建不复用身份**：`closeTarget` 后重建的同名同位置目标获得新的 `targetId` / `instanceToken`，旧绑定永不指向新目标。
+4. **派发前双重检查**：执行前与取得跨进程租约后各检查一次目标存活与实例令牌；失效立即记 `target_lost` 并拒绝派发。
+5. **在途关闭立即止损**：驱动在写前挂起期间监听目标关闭与取消信号；目标关闭或取消后不产生任何 `write_applied`，替换目标与其它同名目标保持零写入。
+6. **账本与租约**：操作通过 [mcp/shared/state-kernel.mjs](../mcp/shared/state-kernel.mjs) 的 `operations` 表预留与终结，并用 [mcp/shared/cross-process-lease.mjs](../mcp/shared/cross-process-lease.mjs) 的 `sdk-target` 作用域租约串行化同一目标的派发；轨迹经 [mcp/shared/trace-engine.mjs](../mcp/shared/trace-engine.mjs) 落盘，Hub 调用复用 [mcp/hub.mjs](../mcp/hub.mjs) 的 `browser_task` / `desktop_batch` 快路径。
+
+## 合成 fixture 驱动与自定义驱动
+
+`createSyntheticFixtureDriver()` 是 HOST-SAFE-01 的内存驱动：不启动浏览器、不触碰真实桌面、不抢焦点、不注入键鼠、不读写剪贴板。它提供 `addTarget`、`listTargets`、`inspectTarget`、`focusTarget`、`closeTarget`、`getTargetState`、`holdNextAction`、`loseNextReceipt`、`waitForEvent`、`performAction`、`events`、`capabilities` 与 `getDevice`，用于确定性验收与外部样例。`holdNextAction({ delayMs, when: 'before_write' })` 在写前挂起并监听取消信号/目标关闭；`loseNextReceipt({ mode: 'unknown' | 'throw' })` 使下一次写操作在写入已经生效后丢弃回执（`mode: 'unknown'` 返回 `effect: 'unknown'` 错误结果，`mode: 'throw'` 抛出带 `EFFECT_UNKNOWN` 的异常），并发出 `receipt_lost` 事件，用于复现“已写但回执丢失”的不确定结果。
+
+自定义驱动需实现：`capabilities()`、`listTargets({ domain, app })`、`inspectTarget({ targetId })`、`performAction({ domain, targetId, action, operationId, signal, expectedInstanceToken })`，可选 `getDevice()`、`name`、`synthetic`、`events()`。`performAction` 必须在 `signal` 中止或目标关闭时、任何写入之前返回未派发错误，并返回 `{ ok, effect, result, error }`。
+
+驱动契约假设：驱动返回错误结果时必须以 `effect` 明确报告副作用是否可能已发生（无法确认时返回 `'unknown'`），否则 SDK 默认按 `'not_dispatched'` 记录；取消/中止导致异常时，SDK 假设驱动遵守上述契约并标记 `effect: 'not_dispatched'`。若自定义驱动忽略 `signal` 或在写入后才抛错，SDK 无法从异常本身判断写入已发生，调用方应先核验目标终态。非中止路径的驱动异常按 `effect: 'unknown'`、`unconfirmed: true` 记录。本版选择披露该假设而不把中止异常一律改为 `unknown`，以保留合规驱动取消时的确定性 `TASK_CANCELLED` / `not_dispatched` 语义。
+
+## 中断、回执丢失与重试语义（SDK-04）
+
+- **在途暂停/取消/关闭**：`holdNextAction` 挂起期间目标状态尚未变化；`cancel(bindingId)` / `cancel({ operationId })` 与 `close()` 会中止在途操作并等待结算。挂起在写前的操作返回 `error.code === 'TASK_CANCELLED'`、`effect: 'not_dispatched'`，读回 `state: 'cancelled'`、`completed: false`、`unconfirmed: false`，驱动不产生 `write_applied`，目标 `writeCount` 不变；`cancel` 同时把绑定冻结为 `stopped`，`close()` 把 `bound` 绑定置为 `stopped`。
+- **已应用但回执丢失**：写操作已生效后，同 `operationId` 重试被拒绝为 `OPERATION_ALREADY_APPLIED`，不产生新写；`readResult` 与共享同一 `dataDir` 账本的另一 SDK 入口读回原操作 `state: 'applied'`、`effect: 'applied'`、`completed: true`、`unconfirmed: false`。核对原结果后，用新 `operationId` 发起新操作正常执行，驱动中 `write_applied` 每个 `operationId` 恰好一次。
+- **未知写入与对账**：写已生效但回执丢失（`loseNextReceipt` 的 `unknown`/`throw` 路径）时，SDK 记录 `state: 'unknown'`、`effect: 'unknown'`、`completed: false`、`unconfirmed: true`、`error.code === 'EFFECT_UNKNOWN'`；同 `operationId` 重试返回 `RECONCILIATION_REQUIRED`、`effect: 'not_dispatched'`、`unconfirmed: true`，保留未知状态且零新写。调用方先 `readResult`（含跨 SDK 入口账本读回）并用新 `operationId` 的只读操作核对目标终态，再发起新的合法写操作；原未知操作仍保留 `unknown`/`unconfirmed: true`。
+- **重试确定性矩阵**：
+
+| 原操作状态 | 同 `operationId` 重试结果 | 是否派发/新写 |
+| --- | --- | --- |
+| `applied` / `effect: 'applied'` | `OPERATION_ALREADY_APPLIED`，`state: 'applied'`，`unconfirmed: false` | 否 / 零新写 |
+| `unknown` / `effect: 'unknown'` | `RECONCILIATION_REQUIRED`，`state: 'unknown'`，`unconfirmed: true` | 否 / 零新写 |
+| `dispatching` / `cleanup_unverified` | `RECONCILIATION_REQUIRED`，`unconfirmed: true` | 否 / 零新写 |
+| `cancelled` 且 `effect: 'not_dispatched'`，绑定已 `stopped` | `BINDING_STOPPED`（预留前拒绝） | 否 / 零新写 |
+| `cancelled` 且 `effect: 'not_dispatched'`，对同一目标身份重新绑定 | 允许预留并执行一次 | 是 / 仅一次 |
+| `failed`（如 `TARGET_UNAVAILABLE`），原绑定 `rebind_required` | `REBIND_REQUIRED`（预留前拒绝） | 否 / 零新写 |
+| `failed`，绑定到不同目标身份 | `OPERATION_BINDING_MISMATCH`（预留前拒绝） | 否 / 零新写 |
+
+## 版本与兼容策略（SDK-05）
+
+- **两类版本**：`SDK_VERSION` 来自 [package.json](../package.json)（包/发布版本，当前 `0.1.123`，仅用于展示与发布通道）；`SDK_CONTRACT_VERSION` 是调用方契约版本（当前 `1.1.0`），同时出现在包导出、`sdk.contractVersion` 与 `capabilities().contractVersion`。当前 `1.1.0` 是冻结 v1.0.0 契约的纯增量扩展（新增 `contractVersion` 字段、`SDK_CONTRACT_VERSION`/`checkCallerCompatibility` 导出与 `synthetic-driver` 的回执丢失注入能力）。
+- **兼容判定**：`checkCallerCompatibility(callerVersion, sdkVersion?)` 按 SemVer 主/次版本判定：同 major 且调用方 minor ≤ SDK minor 为 `compatible: true`（`reason: 'compatible'`）；major 不同为 `major_mismatch`；调用方 minor 更高为 `caller_requires_newer_minor`；非法版本串为 `invalid_contract_version`（`ok: false`）。同一 major 内只允许新增字段/方法/错误码/事件；删除、重命名或语义破坏必须提升 major 并更新契约夹具与迁移说明。
+- **冻结契约与样例**：[sdk/compat/contract-v1.json](../sdk/compat/contract-v1.json) 冻结自 `424d212` 的 v1.0.0 公共表面（导出、方法、字段、域、动作、驱动方法、错误码与事件类型）；[sdk/compat/legacy-caller-v1.mjs](../sdk/compat/legacy-caller-v1.mjs) 与 [sdk/compat/ad-adapter-sample-v1.mjs](../sdk/compat/ad-adapter-sample-v1.mjs) 是仅使用冻结 v1.0.0 表面字段/方法的旧版调用方与 AD 风格适配样例，在当前 1.1.0 SDK 上通过；[sdk/compat/contract-v2-breaking.json](../sdk/compat/contract-v2-breaking.json) 声明了不兼容的 v2.0.0 契约，回归测试验证版本检查与表面检查能在升级前检出缺失入口/方法/字段/错误码。`checkContractSurface` 为 fail-closed：契约缺少 `schemaVersion`/`contractVersion`/必需 `surface` 组或 `package` 声明时返回 `ok: false`，仅 `declaredIncompatible: true` 的负向夹具允许部分列出（仍逐项报告缺失表面项）。
+- **迁移示例（假设未来 v2.0.0）**：若未来按 v2 夹具把 `sdk.execute` 改名为 `sdk.executeAction`、新增 `createAapSdkV2` 导出与 `capabilities().budget` 字段，调用方应先调用 `checkCallerCompatibility('2.0.0')` 确认 SDK 契约 major 为 2，再按迁移说明把 `sdk.execute(bindingId, req)` 替换为 `sdk.executeAction(bindingId, req)`、把入口改为 `createAapSdkV2` 并处理 `capabilities().budget`；`contract-v2-breaking.json` 仅为提前检测夹具，当前 SDK 未实现 v2 API。
+- **不支持矩阵**：
+
+| 项目 | 当前状态 | 说明 |
+| --- | --- | --- |
+| 同 major 内离线兼容升级 | 支持（已测） | 冻结 v1.0.0 夹具 + 旧版调用方/AD 样例在当前 `1.1.0` 上原样通过 |
+| 跨 major（1.x ↔ 2.x）兼容 | 不支持 | 版本检查返回 `major_mismatch`，表面检查列出缺失项；v2 未实现 |
+| 真实发布通道旧版→新版升级/回滚/热切 | 未实测（待验证） | 离线切片无已发布旧版安装包与发布通道；`scripts/aap-bundle.mjs` 暂未纳入 `sdk/` |
+| 非导出包子路径（如 `agent-automation-platform/sdk/compat/...`） | 不支持 | `exports` 仅暴露 `.`、`./sdk`、`./package.json`，其余子路径被 Node 以 `ERR_PACKAGE_PATH_NOT_EXPORTED` 拒绝；`sdk/compat/*` 仅为仓库内夹具/样例，不是公共导入入口 |
+| 非 Node 运行时或 Node < 22.18.0 | 不支持 | 依赖 `node:*` 与内置 SQLite 能力，见 `package.json` 的 `engines` |
+| 真实浏览器/桌面驱动适配 | 未实现 | 仅内置合成 fixture 驱动，遵守 HOST-SAFE-01 |
+| 跨设备/多机账本共享与租约 | 未验证 | 账本与租约按本机数据目录/跨进程文件租约工作 |
+
+## 首版边界
+
+- 真实驱动适配：首版仅内置合成 fixture 驱动；真实浏览器/桌面驱动适配器未实现，属于后续缺口（本切片遵守 HOST-SAFE-01，不触碰真实桌面、焦点、键鼠或剪贴板）。
+- SDK-05 升级/回滚/热切实测：离线契约夹具、旧版调用方样例与兼容/不兼容版本检测已建立（见“版本与兼容策略”）；但真实发布通道（npm/GitHub Release 安装包）旧版→新版升级、回滚与热切实测未进行，标为待验证。`scripts/aap-bundle.mjs` 暂未纳入 `sdk/` 打包，需先明确平台包与 MCP 组件的打包依赖关系再补齐实测。
+- 包导出边界：`package.json` 的 `exports` 仅暴露 `.`、`./sdk` 与 `./package.json`，包名导入只允许这两个入口与包清单；未列出的包子路径会被 Node 以 `ERR_PACKAGE_PATH_NOT_EXPORTED` 拒绝。仓库内的兼容样例（`sdk/compat/*.mjs`）通过包名自引用 `agent-automation-platform/sdk` 验证导出入口；外部消费者如需其他入口应显式扩展 `exports`。
+- 读操作账本状态为 `completed` / `not_dispatched`；写操作状态为 `applied` / `applied`。无法确认效果时状态为 `unknown`、`unconfirmed: true`，调用方应先核验目标终态再决定是否重试。
+- SDK 公开错误码与事件字段属于公共契约，变更需同步更新本文档、[skills/aap/SKILL.md](../skills/aap/SKILL.md) 与 [tests/sdk.test.mjs](../tests/sdk.test.mjs)。
+
+## 验证
+
+```sh
+node --test tests/sdk.test.mjs
+node scripts/run-node-test.mjs tests/sdk.test.mjs
+node sdk/compat/legacy-caller-v1.mjs
+node sdk/compat/ad-adapter-sample-v1.mjs
+pnpm run build && pnpm run check && pnpm run check:docs && pnpm run check:harness
+```

@@ -26,6 +26,18 @@ async function fileExists(target) {
   }
 }
 
+export function buildWindowsHelperCompilerOptions(env = process.env, windowsDir = env.SystemRoot || 'C:\\Windows') {
+  return {
+    windowsHide: true,
+    timeout: 60_000,
+    env: {
+      ...env,
+      PATHEXT: env.PATHEXT || '.COM;.EXE;.BAT;.CMD',
+      ComSpec: env.ComSpec || path.join(windowsDir, 'System32', 'cmd.exe'),
+    },
+  };
+}
+
 export async function buildWindowsHelper({
   force = false,
   env = process.env,
@@ -115,15 +127,7 @@ export async function buildWindowsHelper({
   ];
 
   try {
-    await execFileAsync(csc, args, {
-      windowsHide: true,
-      timeout: 60_000,
-      env: {
-        ...env,
-        PATHEXT: env.PATHEXT || '.COM;.EXE;.BAT;.CMD',
-        ComSpec: env.ComSpec || path.join(windowsDir, 'System32', 'cmd.exe'),
-      },
-    });
+    await execFileAsync(csc, args, buildWindowsHelperCompilerOptions(env, windowsDir));
   } catch (err) {
     await rm(tmpExe, { force: true }).catch(() => {});
     const detail = [err.stdout, err.stderr].filter(Boolean).join('\n').trim();
