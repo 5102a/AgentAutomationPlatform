@@ -67,8 +67,32 @@
 
 ## 6. 残余风险与未验证缺口
 
-- 真实发布通道升级未实测：没有已发布旧版 SDK 安装包/npm/GitHub Release 通道；本次仅以冻结契约夹具 + 旧版调用方样例在离线工作树验证同 major 兼容与跨 major 提前检测，真实升级、回滚与热切标为待验证。
+- 真实发布通道升级未实测：没有已发布旧版 SDK 安装包/npm/GitHub Release 通道；本切片第 7 节新增本地 `npm pack` tarball 离线模拟安装→升级→回滚样例，但仍无真实发布通道；真实发布通道升级、回滚与热切仍标为待验证/待授权。
 - v2 仅为“声明不兼容”的检测夹具，未实现 v2 API；迁移示例是假设性步骤说明。
 - 真实浏览器/桌面驱动适配仍未实现，全部动作仅运行在内存合成 fixture 上（HOST-SAFE-01）。
 - 跨设备/多机账本共享与跨进程租约冲突路径未纳入本切片。
 - `scripts/aap-bundle.mjs` 尚未纳入 `sdk/` 打包，热更新白名单未覆盖 SDK。
+
+## 7. L12 独立项目离线安装、兼容升级与回滚样例（SDK-01 / SDK-05）
+
+落点：
+- 样例调用方：[examples/sdk-install/app.mjs](../../examples/sdk-install/app.mjs)（独立项目通过包名 `agent-automation-platform/sdk` 完成能力/列表/绑定/读/写/点击/账本读回/事件/停止/停止后拒绝/关闭）与 [examples/sdk-install/contract-check.mjs](../../examples/sdk-install/contract-check.mjs)（读取已安装包内冻结契约夹具并校准运行时表面，检查 v1 兼容、v1 表面与 v2 破坏性契约提前阻断）。
+- 执行器：[scripts/okr-sdk-install-sample.mjs](../../scripts/okr-sdk-install-sample.mjs)（生成仓库外证据 JSON；`--out` 必须位于仓库外，否则 CLI 退出码 2）。
+- 回归：[tests/okr-sdk-install-sample.test.mjs](../../tests/okr-sdk-install-sample.test.mjs)（已登记到 `package.json` 的 `test` 脚本）。
+- 打包闭包：[package.json](../../package.json) 新增 `files` 最小清单（`sdk/` + `mcp/hub.mjs` + `mcp/shared/` 运行闭包，共 23 项）；脚本在临时暂存目录仅复制 `package.json` 与该白名单（排除 gitignored `dist/`、`node_modules/` 等）后执行 `npm pack --offline --ignore-scripts`，由 `tar -tzf` 校验 tarball 文件集精确等于 24 个必需文件（缺任一文件或出现额外文件均 fail-closed），因此 tarball 的 sha256/字节数与是否构建过 `dist/` 无关、可复现。
+- 消费方式：`examples/sdk-install/app.mjs` 仅通过包名 `agent-automation-platform/sdk` 消费公共入口；`examples/sdk-install/contract-check.mjs` 另通过 `require.resolve('agent-automation-platform/package.json')` 定位已安装包后，按已安装包内路径读取 `sdk/compat/contract-v1.json`、`sdk/compat/contract-v2-breaking.json` 并加载 `sdk/compat/compat.mjs` 做冻结表面校验（仅夹具读取，不是公共导入入口）。
+
+流程：在临时暂存白名单快照上 `npm pack --offline --ignore-scripts` 打当前 `v1.1.0` tarball（精确 24 文件）；离线模拟 `v1.0.0` 基线包（同一白名单快照，仅固定 `SDK_CONTRACT_VERSION='1.0.0'`、包版本加 `-sim-v1`）；在空临时项目 `npm install --offline --no-save`（临时 `npm_config_cache`，不触碰真实全局 npm 缓存）安装基线包并运行调用方与冻结 `legacy-caller-v1.mjs`；离线升级到当前 tarball，验证调用方 SHA-256 未变且旧/新样例原样通过；用 `contract-v2-breaking.json` 确认 `major_mismatch` 与四项表面缺口（`entryExports.createAapSdkV2`、`sdkMethods.executeAction`、`capabilityFields.budget`、`errorCodes.OP_DUPLICATE`）；离线回滚到基线包并重跑旧样例；最后清理临时项目、cache、pack 产物、暂存快照。
+
+红→绿证据（2026-12-21）：
+| 阶段 | 命令 | 退出码 | 结果 |
+| --- | --- | --- | --- |
+| 红（实现前） | `node --test tests/okr-sdk-install-sample.test.mjs` | 1 | 0 pass / 1 fail（`scripts/okr-sdk-install-sample.mjs` 尚不存在，模块加载 `ERR_MODULE_NOT_FOUND`） |
+| 绿（实现后，同步 main 并修复复核 Minor） | `node --test tests/okr-sdk-install-sample.test.mjs` | 0 | 9 pass / 0 fail（含 2 个纯函数 fail-closed、正向全流程、tarball 与 gitignored `dist/` 无关可复现、缺文件/额外文件校验、升级破坏旧调用方/v2 未提前检测/回滚安装失败 4 个集成负向、CLI 参数退出码 2 用例） |
+| 样例证据 | `node scripts/okr-sdk-install-sample.mjs --out <Bot Home>/okr-evidence/sdk-install-sample-20261221.json` | 0 | 18/18 步骤通过、7 项结论全真；当前 tarball `sha256=da3fadd4335b77e673344b68e9b5bdde065885ffef705ef7002a372f20e8c3df`（134763 字节，24 文件），基线模拟包 `sha256=940c090982326d0a863dd4ebf84047e4e121aa83a6a42a6531470ced10452121`（134766 字节，24 文件）；含 `dist/` 的已构建 worktree 与干净 HEAD 检出重跑结果一致 |
+| 既有回归 | `node --test tests/sdk.test.mjs` | 0 | 13 pass / 0 fail（见本次收尾实测） |
+
+诚实披露：
+- 这是离线模拟：不访问 registry、不联网、不发布任何包、不触碰真实全局 npm 缓存；v1.0.0 基线包由当前源码复制并仅改契约版本常量与 `-sim-v1` 包版本，并非真实已发布旧版包。
+- 真实发布通道（npm/GitHub Release）升级、回滚与热切实测仍待验证、待授权；本样例不代表真实发布通道通过。
+- v2.0.0 仅做安装前检测，未实现、未安装 v2 API；仅验证合成 fixture 驱动；跨平台/跨 npm 版本与真实浏览器/桌面驱动未验证。

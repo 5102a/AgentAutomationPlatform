@@ -14,6 +14,7 @@
 | 浏览器与桌面 MCP 能力规格与评测 | [Browser Use 能力规格](browser-use-spec.md)、[Browser Use 评测协议](browser-eval-protocol.md) | [Computer Use 能力规格](computer-use-spec.md)、[MCP 目录](../mcp/README.md) |
 | 外部应用通过公共 SDK 查询能力、绑定目标、执行并读回、停止派发 | [公共 SDK](sdk.md) | 入口 [sdk/index.mjs](../sdk/index.mjs)、合成驱动 [sdk/synthetic-driver.mjs](../sdk/synthetic-driver.mjs)、回归 [tests/sdk.test.mjs](../tests/sdk.test.mjs) |
 | SDK 中断/重试与版本兼容离线基线（SDK-04 / SDK-05） | [SDK 兼容基线](okr/sdk-compat-baseline.md) | 冻结契约 [sdk/compat/contract-v1.json](../sdk/compat/contract-v1.json)、旧版样例 [sdk/compat/legacy-caller-v1.mjs](../sdk/compat/legacy-caller-v1.mjs) |
+| 独立项目离线安装 SDK、兼容升级、v2 提前检测与回滚样例（L12 / SDK-01、SDK-05） | [公共 SDK](sdk.md) | 调用样例 `examples/sdk-install/app.mjs`、基线工具 `scripts/okr-sdk-install-sample.mjs`、回归 `tests/okr-sdk-install-sample.test.mjs` |
 | OKR 浏览器探查基线的冻结口径、fail-closed 清单与冻结数值 | [浏览器探查基线（AAP-OKR-PROBE-01 / KR4 Q1）](okr/probe-baseline.md) | 基线工具 `scripts/okr-probe-baseline.mjs`、纯函数回归 `tests/okr-probe-baseline.test.mjs` |
 | AAP 端远端串流适配样例、坐标/帧/权限/接管契约与离线确定性基线（KR1.8 / REMOTE-01..04） | [远端串流适配器样例与基线](okr/remote-adapter-baseline.md) | 适配样例 `examples/remote-adapter/index.mjs`、基线工具 `scripts/okr-remote-adapter-baseline.mjs`、回归 `tests/okr-remote-adapter-baseline.test.mjs` |
 | AAP 远端双独立 SDK 实例并行合成补充（KR1.8 / REMOTE-04，仍为离线合成） | [远端串流适配器样例与基线](okr/remote-adapter-baseline.md) | 双实例样例 `examples/remote-adapter/dual-instance.mjs`、回归 `tests/okr-remote-dual-instance.test.mjs` |
