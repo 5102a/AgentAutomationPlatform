@@ -163,6 +163,26 @@ test('vision-only mode refuses verification before observation or dispatch', asy
   assert.deepEqual(sideEffectCalls, []);
 });
 
+test('a11y grounding discloses screenOnly when the observed accessibility tree is empty', async t => {
+  const scenario = await runScenario(t, {
+    helperOptions: { elements: [] },
+    script: [
+      { name: 'finish', input: { completed: true, answer: 'empty a11y tree observed' } },
+    ],
+    taskOptions: { groundingMode: 'a11y', background: false },
+  });
+
+  assert.equal(scenario.thrown, null);
+  assert.equal(scenario.result.completed, true);
+  assert.ok(scenario.helper.state.a11yCalls >= 1);
+  assert.deepEqual(scenario.result.grounding, {
+    mode: 'a11y',
+    a11yEnabled: true,
+    a11yElementsObserved: 0,
+    screenOnly: true,
+  });
+});
+
 test('annotate writes only the saved PNG, resolves fresh element bounds, and fails closed for stale targets', async t => {
   const scenario = await runScenario(t, {
     helperOptions: {

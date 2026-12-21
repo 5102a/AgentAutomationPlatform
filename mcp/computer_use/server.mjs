@@ -34,6 +34,7 @@ import {
   computeDesktopActionFingerprint,
   desktopGoalNeedsVerification,
   evaluateDesktopPolicyGate,
+  HUMAN_TAKEOVER_RECOVERY,
   isAppRestrictionEnabled,
   markDesktopOperationDispatching,
   matchesAppName,
@@ -174,10 +175,7 @@ function defaultDesktopRecovery(code) {
     'BLOCKED_HUMAN_TAKEOVER',
   ]);
   if (code === 'HUMAN_TAKEOVER_DETECTED' || code === 'BLOCKED_HUMAN_TAKEOVER') {
-    return {
-      mode: 'human',
-      action: 'User took over the desktop. Do not replay the interrupted action plan; start a new desktop_task and re-observe before dispatching.',
-    };
+    return { ...HUMAN_TAKEOVER_RECOVERY };
   }
   if (humanCodes.has(code)) {
     return {
@@ -1761,6 +1759,9 @@ server.registerTool('desktop_task', {
             : (result.stopReason?.toUpperCase() || 'DESKTOP_TASK_FAILED'))))
       : undefined;
     const elapsedMs = result.timings?.totalMs ?? Math.round(performance.now() - taskStartedAt);
+    const takeoverRecovery = errorCode === 'HUMAN_TAKEOVER_DETECTED' || errorCode === 'BLOCKED_HUMAN_TAKEOVER'
+      ? defaultDesktopRecovery(errorCode)
+      : undefined;
     const receipt = {
       completionStatus, stopReason, effect: taskEffect,
       ...(result.verifiedBy && { verifiedBy: result.verifiedBy }),
@@ -1813,6 +1814,10 @@ server.registerTool('desktop_task', {
 
     const enrichedResult = {
       ...result,
+      ...(takeoverRecovery && result.error
+        ? { error: { ...result.error, recovery: takeoverRecovery } }
+        : {}),
+      ...(takeoverRecovery ? { recovery: takeoverRecovery } : {}),
       speedTier: modelProfile.effectiveTier,
       model: effectiveConfig.route,
       ...(normalizedInput.inputSource === 'voice'

@@ -1,4 +1,8 @@
 import assert from 'node:assert/strict';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { registerHooks } from 'node:module';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import { test } from 'node:test';
 import * as safetyGuard from '../safety-guard.mjs';
 import { runScenario } from './desktop-controls-harness.mjs';
@@ -18,7 +22,12 @@ test('human takeover state machine blocks dispatch until re-observation after ha
   assert.equal(machine.state, 'idle');
   assert.equal(machine.epoch, 0);
 
-  const beforeObservation = machine.authorizeDispatch('click');
+  const missingPlanEpoch = machine.authorizeDispatch('click');
+  assert.equal(missingPlanEpoch.ok, false);
+  assert.equal(missingPlanEpoch.code, 'PLAN_EPOCH_REQUIRED');
+  assert.equal(missingPlanEpoch.state, 'idle');
+
+  const beforeObservation = machine.authorizeDispatch('click', { planEpoch: machine.epoch });
   assert.equal(beforeObservation.ok, false);
   assert.equal(beforeObservation.code, 'OBSERVATION_REQUIRED');
   assert.equal(beforeObservation.state, 'idle');
@@ -76,6 +85,12 @@ test('human takeover state machine blocks dispatch until re-observation after ha
   const freshPlan = machine.authorizeDispatch('click', { planEpoch: 1 });
   assert.equal(freshPlan.ok, true);
   assert.equal(freshPlan.epoch, 1);
+
+  for (const invalid of [undefined, null, '1', -1, 1.5, Number.NaN]) {
+    const rejected = machine.authorizeDispatch('click', invalid === undefined ? {} : { planEpoch: invalid });
+    assert.equal(rejected.ok, false, `planEpoch=${String(invalid)} must fail closed`);
+    assert.equal(rejected.code, 'PLAN_EPOCH_REQUIRED', `planEpoch=${String(invalid)} must require an explicit epoch`);
+  }
 
   const snapshot = machine.snapshot();
   assert.equal(snapshot.state, 'automating');
@@ -178,6 +193,9 @@ test('strict cursor takeover stops before the next dispatch and records takeover
   assert.equal(scenario.result.humanTakeover?.source, 'cursor');
   assert.equal(scenario.result.humanTakeover?.requiresReobservationToResume, true);
   assert.match(scenario.result.humanTakeover?.resume || '', /new desktop_task/i);
+  assert.equal(scenario.result.error?.recovery?.mode, 'human');
+  assert.match(scenario.result.error?.recovery?.action || '', /new desktop_task/);
+  assert.match(scenario.result.error?.recovery?.action || '', /re-observe/);
 
   assert.equal(scenario.gateway.requests.length, 2, 'model must not receive another turn after takeover');
   const takeoverEvents = scenario.traceEvents.filter(event => event.event === 'human_takeover');
@@ -186,6 +204,13 @@ test('strict cursor takeover stops before the next dispatch and records takeover
   assert.equal(takeoverEvents[0].source, 'cursor');
   assert.equal(takeoverEvents[0].state, 'human_takeover');
   assert.equal(takeoverEvents[0].requiresReobservationToResume, true);
+  const userAbortedEvents = scenario.traceEvents.filter(event => event.event === 'user_aborted');
+  assert.equal(userAbortedEvents.length, 1);
+  assert.equal(userAbortedEvents[0].reason, 'cursor_movement');
+  assert.equal(userAbortedEvents[0].humanTakeover, true);
+  assert.equal(userAbortedEvents[0].state, 'human_takeover');
+  assert.equal(userAbortedEvents[0].epoch, 1);
+  assert.equal(userAbortedEvents[0].requiresReobservationToResume, true);
   assert.equal(scenario.traceEvents.some(event => event.event === 'action' && event.action === 'ax_press'), false);
 });
 
@@ -233,6 +258,8 @@ test('helper human safety_revoked event aborts in-flight task and records handba
   assert.equal(scenario.result.humanTakeover?.reason, 'human_cursor_takeover');
   assert.equal(scenario.result.humanTakeover?.source, 'helper_event');
   assert.equal(scenario.result.humanTakeover?.requiresReobservationToResume, true);
+  assert.match(scenario.result.humanTakeover?.resume || '', /new desktop_task/i);
+  assert.match(scenario.result.humanTakeover?.resume || '', /re-observe/);
 
   const userAborted = scenario.traceEvents.filter(event => event.event === 'user_aborted');
   assert.equal(userAborted.length, 1);
@@ -246,4 +273,170 @@ test('helper human safety_revoked event aborts in-flight task and records handba
   assert.equal(takeoverEvents[0].source, 'helper_event');
   assert.equal(takeoverEvents[0].reason, 'human_cursor_takeover');
   assert.equal(scenario.traceEvents.some(event => event.event === 'action' && event.action === 'ax_press'), false);
+});
+
+test('server desktop_task result path returns accurate human takeover recovery for cursor and helper aborts', async t => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'aap-cu-desk05-server-'));
+  const configPath = path.join(dir, 'local.json');
+  await writeFile(configPath, JSON.stringify({
+    gatewayUrl: 'http://127.0.0.1:1',
+    model: 'synthetic-model',
+    gatewayAuthToken: 'synthetic-token',
+    allowEmptyAuth: true,
+  }), 'utf8');
+  const helperPath = path.join(dir, 'fake-helper.mjs');
+  await writeFile(helperPath, '// synthetic helper placeholder; test never spawns it\n', 'utf8');
+
+  const prevConfig = process.env.AAP_COMPUTER_USE_CONFIG;
+  const prevDataDir = process.env.AAP_DATA_DIR;
+  const prevHelperBin = process.env.AAP_COMPUTER_HELPER_BIN;
+  process.env.AAP_COMPUTER_USE_CONFIG = configPath;
+  process.env.AAP_DATA_DIR = path.join(dir, 'data');
+  process.env.AAP_COMPUTER_HELPER_BIN = helperPath;
+
+  const tools = new Map();
+  const registryKey = '__aapDesk05ServerTestTools';
+  globalThis[registryKey] = tools;
+  const hooks = registerHooks({
+    resolve(specifier, context, nextResolve) {
+      if (specifier === '@modelcontextprotocol/sdk/server/mcp.js') return { url: 'aap-desk05-test:mcp-server', shortCircuit: true };
+      if (specifier === '@modelcontextprotocol/sdk/server/stdio.js') return { url: 'aap-desk05-test:mcp-stdio', shortCircuit: true };
+      if (specifier === 'zod') return { url: 'aap-desk05-test:zod', shortCircuit: true };
+      if (specifier === './agent-loop.mjs' && String(context.parentURL || '').includes('/computer_use/server.mjs')) {
+        return { url: 'aap-desk05-test:agent-loop', shortCircuit: true };
+      }
+      return nextResolve(specifier, context);
+    },
+    load(url, context, nextLoad) {
+      if (url === 'aap-desk05-test:mcp-server') {
+        return {
+          format: 'module',
+          shortCircuit: true,
+          source: `export class McpServer {
+  registerTool(name, schema, handler) { globalThis['${registryKey}'].set(name, { schema, handler }); }
+  async connect() {}
+}`,
+        };
+      }
+      if (url === 'aap-desk05-test:mcp-stdio') {
+        return { format: 'module', shortCircuit: true, source: 'export class StdioServerTransport {}' };
+      }
+      if (url === 'aap-desk05-test:zod') {
+        return {
+          format: 'module',
+          shortCircuit: true,
+          source: `const makeNode = () => new Proxy(function () {}, {
+  get(_target, prop) {
+    if (prop === 'then') return undefined;
+    if (prop === Symbol.toPrimitive) return () => '';
+    if (prop === 'toString') return () => '';
+    return makeNode();
+  },
+  apply() { return makeNode(); },
+});
+const z = new Proxy(function () {}, {
+  get(_target, prop) {
+    if (prop === 'then') return undefined;
+    return makeNode();
+  },
+  apply() { return makeNode(); },
+});
+export { z };`,
+        };
+      }
+      if (url === 'aap-desk05-test:agent-loop') {
+        return {
+          format: 'module',
+          shortCircuit: true,
+          source: `export async function runDesktopAgentTask(args) {
+  const humanTakeover = {
+    state: 'human_takeover',
+    epoch: 1,
+    requiresReobservationToResume: true,
+    resume: 'Start a new desktop_task; it must re-observe before dispatching any new action plan.',
+  };
+  if (String(args.goal).includes('helper')) {
+    return {
+      completed: false,
+      blocked: 'human_takeover',
+      answer: 'synthetic helper takeover',
+      steps: 1,
+      actions: [{ step: 1, tool: 'human_takeover', mode: 'blocked', targeting: 'none', effect: 'not_dispatched', state: 'human_takeover', epoch: 1, reason: 'human_cursor_takeover', source: 'helper_event', requiresReobservationToResume: true }],
+      modelRequests: 1,
+      usage: { inputTokens: 1, outputTokens: 1 },
+      screenshots: [],
+      traceId: args.trace.id,
+      effect: 'not_dispatched',
+      completionStatus: 'partial',
+      humanTakeover: { ...humanTakeover, reason: 'human_cursor_takeover', source: 'helper_event' },
+    };
+  }
+  return {
+    completed: false,
+    blocked: 'human_takeover',
+    answer: 'synthetic cursor takeover',
+    steps: 1,
+    actions: [],
+    modelRequests: 2,
+    usage: { inputTokens: 1, outputTokens: 1 },
+    screenshots: [],
+    traceId: args.trace.id,
+    effect: 'unknown',
+    completionStatus: 'partial',
+    error: {
+      code: 'HUMAN_TAKEOVER_DETECTED',
+      message: 'Human mouse movement detected',
+      distancePx: 300,
+      state: 'human_takeover',
+      epoch: 1,
+      requiresReobservationToResume: true,
+      recovery: { mode: 'human', action: 'stale cursor recovery text' },
+    },
+    humanTakeover: { ...humanTakeover, reason: 'cursor_movement', source: 'cursor' },
+  };
+}`,
+        };
+      }
+      return nextLoad(url, context);
+    },
+  });
+
+  t.after(async () => {
+    hooks.deregister();
+    delete globalThis[registryKey];
+    if (prevConfig === undefined) delete process.env.AAP_COMPUTER_USE_CONFIG;
+    else process.env.AAP_COMPUTER_USE_CONFIG = prevConfig;
+    if (prevDataDir === undefined) delete process.env.AAP_DATA_DIR;
+    else process.env.AAP_DATA_DIR = prevDataDir;
+    if (prevHelperBin === undefined) delete process.env.AAP_COMPUTER_HELPER_BIN;
+    else process.env.AAP_COMPUTER_HELPER_BIN = prevHelperBin;
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const serverUrl = new URL('../server.mjs', import.meta.url);
+  serverUrl.searchParams.set('desk05-server-test', '1');
+  await import(serverUrl.href);
+  const registered = tools.get('desktop_task');
+  assert.ok(registered?.handler, 'server must register desktop_task handler');
+
+  const cursorResult = await registered.handler({ goal: 'synthetic cursor takeover recovery', readOnly: true }, {});
+  assert.equal(cursorResult.isError, true);
+  const cursorPayload = cursorResult.structuredContent;
+  assert.equal(cursorPayload.blocked, 'human_takeover');
+  assert.equal(cursorPayload.recovery?.mode, 'human');
+  assert.match(cursorPayload.recovery?.action || '', /new desktop_task/);
+  assert.match(cursorPayload.recovery?.action || '', /re-observe/);
+  assert.equal(cursorPayload.error?.recovery?.mode, 'human');
+  assert.equal(cursorPayload.error?.recovery?.action, cursorPayload.recovery.action);
+  assert.equal(cursorPayload.error?.requiresReobservationToResume, true);
+  assert.equal(cursorPayload.humanTakeover?.state, 'human_takeover');
+
+  const helperResult = await registered.handler({ goal: 'synthetic helper takeover recovery', readOnly: true }, {});
+  const helperPayload = helperResult.structuredContent;
+  assert.equal(helperPayload.blocked, 'human_takeover');
+  assert.equal(helperPayload.recovery?.mode, 'human');
+  assert.equal(helperPayload.recovery?.action, cursorPayload.recovery.action);
+  assert.equal(helperPayload.humanTakeover?.source, 'helper_event');
+  assert.match(helperPayload.humanTakeover?.resume || '', /new desktop_task/);
+  assert.match(helperPayload.humanTakeover?.resume || '', /re-observe/);
 });

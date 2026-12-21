@@ -174,6 +174,11 @@ export const HUMAN_TAKEOVER_STATES = Object.freeze({
   AWAITING_REOBSERVATION: 'awaiting_reobservation',
 });
 
+export const HUMAN_TAKEOVER_RECOVERY = Object.freeze({
+  mode: 'human',
+  action: 'User took over the desktop. Do not replay the interrupted action plan; start a new desktop_task and re-observe before dispatching.',
+});
+
 /**
  * 人工接管与交还状态机（纯状态，不持有任何桌面句柄）：
  * - idle/automating 下任何观察成功后才允许按当前 epoch 派发动作；
@@ -219,7 +224,11 @@ export function createHumanTakeoverStateMachine() {
       pushEvent('observation', { tag: meta.tag });
       return { ok: true, state, epoch };
     },
-    authorizeDispatch(action, { planEpoch = epoch } = {}) {
+    authorizeDispatch(action, options = {}) {
+      const planEpoch = options?.planEpoch;
+      if (!Number.isInteger(planEpoch) || planEpoch < 0) {
+        return { ok: false, code: 'PLAN_EPOCH_REQUIRED', state, epoch };
+      }
       if (state === HUMAN_TAKEOVER_STATES.IDLE) {
         return { ok: false, code: 'OBSERVATION_REQUIRED', state };
       }
@@ -268,10 +277,7 @@ export function detectHumanTakeover(expectedCursor, actualCursor, thresholdPx = 
       distancePx: Math.round(distance),
       expectedCursor,
       actualCursor,
-      recovery: {
-        mode: 'human',
-        action: 'User moved the pointer during automation. Task paused to avoid fighting for control.',
-      },
+      recovery: { ...HUMAN_TAKEOVER_RECOVERY },
     };
   }
   return null;

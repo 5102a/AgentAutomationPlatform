@@ -381,7 +381,7 @@ export async function runDesktopAgentTask({
   const userNextWaiters = new Set();
   const currentGroundingSummary = () => {
     const a11yEnabled = groundingMode !== 'vision';
-    const screenOnly = !a11yEnabled || (lastObservationA11yCount === 0 && groundingMode !== 'a11y');
+    const screenOnly = !a11yEnabled || lastObservationA11yCount === 0;
     return { mode: groundingMode, a11yEnabled, a11yElementsObserved, screenOnly };
   };
   const takeoverSummary = extra => {
@@ -2120,6 +2120,14 @@ export async function runDesktopAgentTask({
                 ...summary,
                 expectedCursor,
                 actualCursor: preActionWinSnap.cursor,
+              });
+              await trace.record('user_aborted', {
+                reason: 'cursor_movement',
+                humanTakeover: true,
+                steps: stepCount,
+                state: summary.state,
+                epoch: summary.epoch,
+                requiresReobservationToResume: true,
               });
               actionLog.push({
                 step: stepCount,
