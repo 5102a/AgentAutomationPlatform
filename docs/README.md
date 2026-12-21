@@ -21,6 +21,7 @@
 | 面板布局（桌面/窄屏/移动模拟）与 Mock/CDP 错误矩阵 | [面板布局与 Mock 错误矩阵证据](okr/web-layout-mock-evidence.md) | 走查工具 `scripts/okr-panel-layout-baseline.mjs`、回归 `mcp/browser_task/stagehand-extension/panel-layout.test.mjs` |
 | 设计系统 54 张视觉证据矩阵（KR3.3） | [设计系统视觉证据矩阵](okr/design-system-visual-matrix.md) | 矩阵工具 `scripts/okr-design-system-visual-matrix.mjs`、纯函数回归 `tests/okr-design-system-visual-matrix.test.mjs` |
 | 60 分钟 Hub 空闲性能基线的运行模式、冻结口径与闸门 | [Hub 空闲性能基线](okr/hub-perf-baseline.md) | 监督器 `scripts/okr-perf-supervisor.py`、冻结闸门 `scripts/okr-perf-freeze-gate.mjs`、回归 `tests/okr-perf-baseline.test.ts` |
+| KR1.1 / WEB-01 浏览器 66 题核心集冻结与离线判分/回执 | [66 题清单冻结](okr/browser-66-manifest.md)、[离线判分与回执校验](okr/browser-66-receipt.md) | 清单 `docs/okr/browser-66-manifest.json`、工具 `scripts/okr-browser-66-receipt.mjs`、回归 `tests/okr-browser-66-receipt.test.mjs` |
 | 双 Chrome Profile 并发隔离与 Header 泳道真实 headless E2E | [双 Profile 隔离 E2E 基线](okr/profile-isolation-e2e.md) | 基线脚本 `scripts/okr-profile-isolation-e2e.mjs`、纯函数回归 `tests/okr-profile-isolation-e2e.test.mjs` |
 
 ## 各类事实的维护位置
