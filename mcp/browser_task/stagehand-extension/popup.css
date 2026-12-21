@@ -8,9 +8,10 @@
 
 @layer base {
   html, body {
-    margin: 0;
+    margin: 0 auto;
     padding: 0;
-    width: var(--popup-width);
+    width: 100%;
+    max-width: var(--popup-width);
     min-height: var(--popup-min-height);
     max-height: var(--popup-max-height);
     background: var(--bg);
@@ -37,7 +38,9 @@
   .app {
     display: flex;
     flex-direction: column;
-    width: var(--popup-width);
+    width: 100%;
+    max-width: var(--popup-width);
+    margin: 0 auto;
     max-height: var(--popup-max-height);
     position: relative;
   }
@@ -259,9 +262,11 @@
     gap: var(--gap-grid);
     overflow-y: auto;
     flex: 1 1 auto;
+    min-height: 0;
     scrollbar-width: thin;
     scrollbar-color: var(--scrollbar-thumb-idle) var(--scrollbar-track);
   }
+  .p-body > * { flex-shrink: 0; }
   .p-body:hover,
   .p-body:focus-within {
     scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
@@ -403,6 +408,8 @@
     left: anchor(left);
     width: max(anchor-size(width), 272px);
     max-width: min(392px, calc(100vw - 2 * var(--pad-card-sm)));
+    max-height: calc(100dvh - 180px);
+    overflow-y: auto;
     margin: 0;
     background: var(--surface-elevated);
     backdrop-filter: blur(12px);
@@ -1136,8 +1143,30 @@
     font-weight: var(--weight-medium);
     z-index: 30;
     pointer-events: none;
-    white-space: nowrap;
+    max-width: calc(100vw - 2 * var(--space-3));
+    white-space: normal;
+    text-align: center;
     box-shadow: var(--elev-toast);
+  }
+
+  @media (max-width: 400px) {
+    .p-head { flex-wrap: wrap; }
+    .conn-sub { max-width: 100%; }
+    .residual-strip, .mcp-strip-head { flex-wrap: wrap; }
+    .modal-foot { flex-wrap: wrap; }
+    #modal-io .modal-foot button { flex: 1 1 100%; }
+  }
+
+  @media (max-height: 600px) {
+    html, body, .app { max-height: 100vh; max-height: 100dvh; }
+    body { min-height: 0; }
+  }
+
+  @media (pointer: coarse) {
+    #conn-jump { min-height: 24px; }
+    .radio-label input { width: 24px; height: 24px; margin: 0; }
+    .switch { min-height: 24px; height: 24px; }
+    .switch.sm { min-height: 24px; height: 24px; }
   }
 }
 

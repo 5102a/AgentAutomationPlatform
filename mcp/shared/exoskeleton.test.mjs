@@ -1707,7 +1707,7 @@ test('hub & hub-stdio P0/P1: fast-path guards, query-aware goto remap, desktop_i
   const demoFastRes = await hub.callTool('browser_task', {
     goal: 'Search customer orders',
     startUrl: 'https://portal.test/orders?tab=active',
-    advanced: { recipe: 'search-orders', recipeParams: { q: '123' }, humanize: true, recordVideo: true, lanePreset: 'staging-order', laneHeaders: { 'x-lane': 'fast' } },
+    advanced: { recipe: 'search-orders', recipeParams: { q: '124' }, humanize: true, recordVideo: true, lanePreset: 'staging-order', laneHeaders: { 'x-lane': 'fast' } },
   });
   assert.equal(demoFastRes.isError, undefined);
   assert.equal(calls.length, 1);
@@ -1752,7 +1752,7 @@ test('hub & hub-stdio P0/P1: fast-path guards, query-aware goto remap, desktop_i
   const mutAssertFail = await hub.callTool('browser_task', {
     goal: 'Search customer orders',
     startUrl: 'https://portal.test/orders?tab=active',
-    advanced: { recipe: 'search-orders', recipeParams: { q: '123' } },
+    advanced: { recipe: 'search-orders', recipeParams: { q: '125' } },
   });
   assert.equal(mutAssertFail.isError, true);
   assert.equal(mutAssertFail.structuredContent.error.code, 'RECIPE_ASSERTION_FAILED');
