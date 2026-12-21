@@ -5,8 +5,8 @@
 ## 边界与诚实披露
 
 - 工具仅使用 Node 内置模块（`node:*`），零第三方依赖，不访问网络、真实桌面、真实 Helper、浏览器用户会话、真实账号或真机（HOST-SAFE-01）。
-- 当前仓库内验证均为**合成/短命令**：回归测试用 `node -e "process.exit(0)"` / `node -e "process.exit(3)"` 等短命令，仓库外自检证据 `local-verify-ledger-selftest-20261221.json` 使用合成记录与短命令；**没有任何真实 `pnpm run verify` 样本**。
-- 不存在“合成即真实”的替代：合成记录只证明记录器、聚合器与 fail-closed 校验逻辑可用；item 117 的真实 ≥30 次基线、失败分类与不稳定率仍待真实运行产出。
+- 工具交付切片阶段的仓库内验证均为**合成/短命令**：回归测试用 `node -e "process.exit(0)"` / `node -e "process.exit(3)"` 等短命令，仓库外自检证据 `local-verify-ledger-selftest-20261221.json` 使用合成记录与短命令；该阶段**没有任何真实 `pnpm run verify` 样本**。真实 30 次 `pnpm run verify` 基线已由 item 117 于 2026-12-21 补跑，结果见文末「真实 30 次基线实测（item 117，2026-12-21）」。
+- 不存在“合成即真实”的替代：合成记录只证明记录器、聚合器与 fail-closed 校验逻辑可用；工具交付切片当时未产出真实 ≥30 次基线，item 117 的真实 30 次样本、失败分类与不稳定率以文末实测章节为准。
 - `record` 只原样执行调用方显式传入的 `--command`，透传宿主环境变量，不注入任何跳过门禁、跳过缓存、降并发或禁用必跑任务的参数；本工具也不会自行发起 ≥30 次 verify。
 
 ## 命令
@@ -98,10 +98,12 @@ node scripts/okr-local-verify-ledger.mjs aggregate --in <记录目录|JSON> [--e
 - 时长（最近秩 nearest-rank）：全部样本 min 237.5s / P50 287.3s / P95 350.8s / max 353.5s / mean 290.8s；通过样本（n=6）P50 276.7s / P95 288.4s；失败样本（n=24）P50 288.7s / P95 350.8s。
 - 失败分类（`failureClasses` 均为 `exit_1`，按根因细分）：
   - 环境装配缺依赖 2 次（第 1、2 次）：`test:mcp-unit` 阶段导入失败（`Cannot find package 'zod'` / `'@modelcontextprotocol/sdk'`）；`test`（251 项）已通过。属新 worktree 未安装 MCP 子包依赖，保留在分母并在此披露。
-  - `test:mcp-unit` 单测 `mcp/shared/exoskeleton.test.mjs:868` `HelperClient poisons hung child on timeout: retries readonly once, fails mutating with effect=unknown` 失败 22 次（第 3、4、6、7、8、9、10、12、13、14、16、17、19、20、21、23、24、25、26、27、29、30 次）：`786` 项中 785 通过 / 1 失败，错误为 `Desktop helper call 'list_windows' timed out after 450ms.`（只读超时重启后重试的 fake helper 子进程在 450ms 预算内未完成启动或回包，属计时敏感用例）。
+  - `test:mcp-unit` 单测 `mcp/shared/exoskeleton.test.mjs:868` `HelperClient poisons hung child on timeout: retries readonly once, fails mutating with effect=unknown` 失败 22 次（第 3、4、6、7、8、9、10、12、13、14、16、17、19、20、21、23、24、25、26、27、29、30 次）：错误均为 `Desktop helper call 'list_windows' timed out after 450ms.`（只读超时重启后重试的 fake helper 子进程在 450ms 预算内未完成启动或回包，属计时敏感用例）。逐轮计数：其中 20 轮（上述名单除第 14、29 次）为 `786` 项中 785 通过 / 1 失败；第 14、29 次为 `786` 项中 784 通过 / 2 失败（该单测加下列叠加失败各 1 项）。
   - 叠加失败：第 14 次同时 `mcp/browser_task/browser-recipe-drift-reentry.test.mjs:1246` `form submit loopback fixture: lost receipts do not duplicate submits, drift fails closed, ledger matches readback` 失败（786 项中 784 通过 / 2 失败）；第 29 次同时 `mcp/browser_task/stagehand-native.test.mjs:106` `isolated lane relay forwards a paused Service Worker to Stagehand before Network replies` 失败（786 项中 784 通过 / 2 失败）。
   - `test`（251 项）在全部 30 次中均通过；24 次失败的根因均落在 `test:mcp-unit`。
+  - 证据字段限制披露：`run-*.json` 逐次记录仅保存 `exitCode`/`failureClass`（失败样本为 `exit_1`、`error=null`），**不含失败测试名称或断言输出**；上文按根因的失败细分来自对仓库外 `local-verify-30-20261221.ledger.log` 文本的逐轮解析，不是 `run-*.json` 的机器可读字段，复核根因需以该日志为准。
 - 资源守卫与安静窗口：每次之间采样宿主内存（监控记录 `C:/Users/lc5102a/.orca/bots/aap/okr-evidence/local-verify-30-20261221.monitor.jsonl`），PhysFree 采样范围 45.06–49.08 GiB（最低值高于 10 GiB 暂停线与 5 GiB 硬底线），未触发暂停或硬停；CommitFree 采样范围 12.41–20.59 GiB。30 次全部在 2026-12-22 01:00–02:45 CST 安静窗口之前完成，未跨窗口。
+- monitor.jsonl 行数披露：该文件共 61 行 = 30 条 `round_post` + 31 条 `round_pre`；多出的 1 条 `round_pre` 来自被中断的首次第 3 次尝试（round 3 有两条 pre：12:43:31Z 46.80GiB 与 12:48:28Z 45.11GiB，后者为环境修复后的续跑），30 条 `round_post` 与实际记录的 30 个轮次一一对应。
 - 工具校验退出码：`validate` rc=1（30/30 结构完整、仅 24 条 `nonzero_exit`，符合失败保留在分母的 fail-closed 口径）；`aggregate` rc=1、`ok=false`，聚合 JSON 已落盘。
 - 证据文件与 SHA-256：
   - `C:/Users/lc5102a/.orca/bots/aap/okr-evidence/local-verify-30-20261221.aggregate.json`：`5a8225217cfba7707cfd7c2a9375c550d6359fe46e9e73e65055202fbc697b6d`
