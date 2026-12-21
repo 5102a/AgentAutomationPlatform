@@ -26,3 +26,18 @@ export {
   createRemoteSdkDriver,
   createUnifiedRemoteSdk,
 } from './sdk-driver.mjs';
+
+export {
+  DUAL_ANDROID_SESSION_ID,
+  DUAL_BASE_REDLINE_KEYS,
+  DUAL_CALCULATOR_SELECTORS,
+  DUAL_EXTRA_REDLINE_KEYS,
+  DUAL_INSTANCE_GAPS,
+  DUAL_INSTANCE_VERSION,
+  DUAL_WINDOWS_SESSION_ID,
+  createDualAndroidSpec,
+  createDualInstanceAdapters,
+  createDualWindowsSpec,
+  createParallelDualRemoteInstances,
+  runDualInstanceSample,
+} from './dual-instance.mjs';
