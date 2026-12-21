@@ -20,6 +20,7 @@
 | 按作业类型加载仓库级 Skill | [MCP 开发与实机回归](../.agents/skills/mcp-and-benchmark/SKILL.md) | [发版与回滚](../.agents/skills/release-and-rollback/SKILL.md) |
 | 插件面板交互性能基线 | [面板交互性能基线](okr/panel-perf-baseline.md) | [设计系统 QA 证据](okr/design-system-qa.md) |
 | 60 分钟 Hub 空闲性能基线的运行模式、冻结口径与闸门 | [Hub 空闲性能基线](okr/hub-perf-baseline.md) | 监督器 `scripts/okr-perf-supervisor.py`、冻结闸门 `scripts/okr-perf-freeze-gate.mjs`、回归 `tests/okr-perf-baseline.test.ts` |
+| 双 Chrome Profile 并发隔离与 Header 泳道真实 headless E2E | [双 Profile 隔离 E2E 基线](okr/profile-isolation-e2e.md) | 基线脚本 `scripts/okr-profile-isolation-e2e.mjs`、纯函数回归 `tests/okr-profile-isolation-e2e.test.mjs` |
 
 ## 各类事实的维护位置
 
