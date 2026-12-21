@@ -93,11 +93,13 @@ export function nearestRankPercentile(sortedValues, p) {
   if (!Number.isFinite(p) || p <= 0 || p > 100) {
     throw new Error('percentile must be a finite number in (0, 100]');
   }
-  for (let index = 1; index < sortedValues.length; index += 1) {
+  for (let index = 0; index < sortedValues.length; index += 1) {
     const current = sortedValues[index];
-    const previous = sortedValues[index - 1];
-    if (!Number.isFinite(current) || !Number.isFinite(previous) || current < previous) {
-      throw new Error('nearestRankPercentile requires finite values sorted ascending');
+    if (!Number.isFinite(current) || current < 0) {
+      throw new Error('nearestRankPercentile requires finite non-negative values');
+    }
+    if (index > 0 && current < sortedValues[index - 1]) {
+      throw new Error('nearestRankPercentile requires values sorted ascending');
     }
   }
   const rank = Math.max(0, Math.ceil((p / 100) * sortedValues.length) - 1);
@@ -323,6 +325,12 @@ function validateDesktopSamples(samples, runs, failures) {
         failures.push(`desktop_task.samples[${index}].${field} must be a finite non-negative number`);
       }
     }
+    for (const field of ['gatewayRequests', 'modelRequests', 'helperCalls', 'axFallbacks', 'observeFusedAttempts']) {
+      const value = sample[field];
+      if (!Number.isInteger(value) || value < 0) {
+        failures.push(`desktop_task.samples[${index}].${field} must be a non-negative integer`);
+      }
+    }
   });
 }
 
@@ -422,6 +430,24 @@ function validateEnvironment(document, runs, failures) {
 
 function validateRequestsAndFallbacks(document, runs, failures) {
   const requests = document.requests;
+  const desktopSamples = document.scenarios?.desktop_task?.samples;
+  let desktopSums = null;
+  if (Array.isArray(desktopSamples)) {
+    desktopSums = {
+      gatewayRequests: 0,
+      modelRequests: 0,
+      helperCalls: 0,
+      axFallbacks: 0,
+      observeFusedAttempts: 0,
+    };
+    for (const sample of desktopSamples) {
+      if (!isPlainObject(sample)) continue;
+      for (const key of Object.keys(desktopSums)) {
+        const value = sample[key];
+        if (Number.isInteger(value) && value >= 0) desktopSums[key] += value;
+      }
+    }
+  }
   if (!isPlainObject(requests)) {
     failures.push('requests must be an object');
   } else {
@@ -433,6 +459,17 @@ function validateRequestsAndFallbacks(document, runs, failures) {
       if (desktop.gatewayRequests !== runs) failures.push(`requests.desktop_task.gatewayRequests must equal ${runs}`);
       if (!Number.isInteger(desktop.helperCalls) || desktop.helperCalls < 0) {
         failures.push('requests.desktop_task.helperCalls must be a non-negative integer');
+      }
+      if (desktopSums) {
+        if (desktop.modelRequests !== desktopSums.modelRequests) {
+          failures.push(`requests.desktop_task.modelRequests must equal sum of desktop samples (${desktopSums.modelRequests})`);
+        }
+        if (desktop.gatewayRequests !== desktopSums.gatewayRequests) {
+          failures.push(`requests.desktop_task.gatewayRequests must equal sum of desktop samples (${desktopSums.gatewayRequests})`);
+        }
+        if (desktop.helperCalls !== desktopSums.helperCalls) {
+          failures.push(`requests.desktop_task.helperCalls must equal sum of desktop samples (${desktopSums.helperCalls})`);
+        }
       }
     }
     const publicEntries = requests.public_entries;
@@ -456,6 +493,19 @@ function validateRequestsAndFallbacks(document, runs, failures) {
         }
         if (laneRequests.driverErrors !== 0) {
           failures.push(`requests.public_entries.${lane}.driverErrors must be 0`);
+        }
+        const laneScenario = document.scenarios?.public_entries?.entries?.[lane];
+        if (isPlainObject(laneScenario)) {
+          const scenarioRequests = laneScenario.requests;
+          if (!isPlainObject(scenarioRequests)) {
+            failures.push(`scenarios.public_entries.entries.${lane}.requests must be an object`);
+          } else {
+            for (const key of ['cold', 'steady', 'total', 'warmups', 'downstreamCalls', 'driverActionCalls', 'driverErrors']) {
+              if (scenarioRequests[key] !== laneRequests[key]) {
+                failures.push(`scenarios.public_entries.entries.${lane}.requests.${key} must equal requests.public_entries.${lane}.${key}`);
+              }
+            }
+          }
         }
       }
     }
@@ -484,6 +534,18 @@ function validateRequestsAndFallbacks(document, runs, failures) {
     if (desktopFallbacks.count !== expectedCount) {
       failures.push('fallbacks.desktop_task.count must equal the sum of fallback components');
     }
+    if (desktopSums) {
+      const expectedGatewayRetries = Math.max(0, desktopSums.gatewayRequests - runs);
+      if (desktopFallbacks.gatewayRetries !== expectedGatewayRetries) {
+        failures.push(`fallbacks.desktop_task.gatewayRetries must equal ${expectedGatewayRetries} from desktop samples`);
+      }
+      if (desktopFallbacks.axFallbacks !== desktopSums.axFallbacks) {
+        failures.push(`fallbacks.desktop_task.axFallbacks must equal sum of desktop samples (${desktopSums.axFallbacks})`);
+      }
+      if (desktopFallbacks.observeFusedAttempts !== desktopSums.observeFusedAttempts) {
+        failures.push(`fallbacks.desktop_task.observeFusedAttempts must equal sum of desktop samples (${desktopSums.observeFusedAttempts})`);
+      }
+    }
   }
   const publicFallbacks = fallbacks.public_entries;
   if (!isPlainObject(publicFallbacks)) {
@@ -500,10 +562,29 @@ function validateRequestsAndFallbacks(document, runs, failures) {
           failures.push(`fallbacks.public_entries.${lane}.${key} must be 0`);
         }
       }
+      const laneScenario = document.scenarios?.public_entries?.entries?.[lane];
+      if (isPlainObject(laneScenario)) {
+        const scenarioFallbacks = laneScenario.fallbacks;
+        if (!isPlainObject(scenarioFallbacks)) {
+          failures.push(`scenarios.public_entries.entries.${lane}.fallbacks must be an object`);
+        } else {
+          for (const key of ['count', 'downstreamCalls', 'retries']) {
+            if (scenarioFallbacks[key] !== laneFallbacks[key]) {
+              failures.push(`scenarios.public_entries.entries.${lane}.fallbacks.${key} must equal fallbacks.public_entries.${lane}.${key}`);
+            }
+          }
+        }
+      }
     }
   }
   if (!Number.isInteger(fallbacks.total) || fallbacks.total !== 0) {
     failures.push('fallbacks.total must be 0');
+  } else {
+    const expectedTotal = (Number.isInteger(desktopFallbacks?.count) ? desktopFallbacks.count : 0)
+      + ENTRY_LANES.reduce((sum, lane) => sum + (Number.isInteger(publicFallbacks?.[lane]?.count) ? publicFallbacks[lane].count : 0), 0);
+    if (fallbacks.total !== expectedTotal) {
+      failures.push('fallbacks.total must equal the sum of desktop and public entry fallbacks');
+    }
   }
 }
 
@@ -521,6 +602,9 @@ export function validateBaselineDocument(document) {
   }
   if (!isPlainObject(document.commitInfo) || document.commitInfo.sha !== document.commit) {
     failures.push('commitInfo.sha must match commit');
+  }
+  if (!isPlainObject(document.commitInfo) || document.commitInfo.dirty !== false) {
+    failures.push('commitInfo.dirty must be false');
   }
   if (typeof document.node !== 'string' || document.node.trim() === '') {
     failures.push('node must be a non-empty string');
@@ -549,6 +633,8 @@ export function validateBaselineDocument(document) {
 
   if (!isPlainObject(document.percentiles)) {
     failures.push('percentiles must be an object');
+  } else if (!isPlainObject(document.percentiles.desktop_task)) {
+    failures.push('percentiles.desktop_task must be an object');
   }
   const scenarios = document.scenarios;
   if (!isPlainObject(scenarios)) {
@@ -589,10 +675,17 @@ export function validateBaselineDocument(document) {
           }
           validateEntrySamples(series.samples, runs ?? -1, label, failures);
           if (Array.isArray(series.samples)) {
+            const recomputed = summarizeSampleField(series.samples, 'durationMs');
             compareStoredSummary(
               document.percentiles?.public_entries?.[lane]?.[mode],
-              summarizeSampleField(series.samples, 'durationMs'),
+              recomputed,
               `percentiles.${label}`,
+              failures,
+            );
+            compareStoredSummary(
+              series.summary,
+              recomputed,
+              `scenarios.${label}.summary`,
               failures,
             );
           }
@@ -613,7 +706,9 @@ export function validateBaselineDocument(document) {
   if (document.residualProcesses !== 0) {
     failures.push('residualProcesses must be 0');
   }
-  if (Array.isArray(document.setupErrors) && document.setupErrors.length > 0) {
+  if (!Array.isArray(document.setupErrors)) {
+    failures.push('setupErrors must be an array');
+  } else if (document.setupErrors.length > 0) {
     failures.push(`setup errors present: ${document.setupErrors.join('; ')}`);
   }
   if (!isPlainObject(document.gate)

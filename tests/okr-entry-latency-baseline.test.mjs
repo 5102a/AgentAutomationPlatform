@@ -150,7 +150,19 @@ function makeValidDocument(runs = MIN_RUNS) {
     scenarios: {
       desktop_task: {
         target: 'fake loopback gateway + in-process fake helper',
-        samples: makeSamples(runs, desktopFields),
+        samples: Array.from({ length: runs }, (_, index) => ({
+          index,
+          ok: true,
+          ...Object.fromEntries(desktopFields.map(field => [field, index + 1])),
+          gatewayRequests: 1,
+          modelRequests: 1,
+          helperCalls: 4,
+          actions: ['ax_press'],
+          axFallbacks: 0,
+          observeFusedAttempts: 0,
+          verifiedBy: 'batch',
+          error: null,
+        })),
       },
       public_entries: {
         target: { kind: 'state-kernel recipe show', recipeName: RECIPE_NAME },
@@ -159,6 +171,7 @@ function makeValidDocument(runs = MIN_RUNS) {
     },
     cleanup: { ok: true, absent: true, residue: [], errors: [] },
     residualProcesses: 0,
+    setupErrors: [],
     gate: { ok: true, exitCode: 0, failures: [] },
     limitations: ['synthetic only; not a real hardware SLA'],
   };
@@ -172,6 +185,10 @@ test('nearest-rank percentile uses ceil(p/100*n)-1 without interpolation', () =>
   assert.equal(nearestRankPercentile([7], 50), 7);
   assert.equal(nearestRankPercentile([7], 95), 7);
   assert.throws(() => nearestRankPercentile([], 50), /empty/i);
+  assert.throws(() => nearestRankPercentile([Number.NaN], 50), /finite/i);
+  assert.throws(() => nearestRankPercentile([Number.POSITIVE_INFINITY], 50), /finite/i);
+  assert.throws(() => nearestRankPercentile([-1], 50), /non-negative/i);
+  assert.throws(() => nearestRankPercentile([2, 1], 50), /sorted/i);
   assert.throws(() => nearestRankPercentile([1, 2], 0), /percentile/i);
   assert.throws(() => nearestRankPercentile([1, 2], 101), /percentile/i);
 });
@@ -267,6 +284,8 @@ test('validateBaselineDocument accepts a complete fixture and rejects malformed 
     ['missing steady definition', doc => { delete doc.definitions.steady; }],
     ['missing percentile method', doc => { delete doc.definitions.percentileMethod; }],
     ['missing percentiles', doc => { delete doc.percentiles; }],
+    ['missing desktop percentiles', doc => { delete doc.percentiles.desktop_task; }],
+    ['malformed desktop percentiles', doc => { doc.percentiles.desktop_task = null; }],
     ['missing sampleCounts', doc => { delete doc.sampleCounts; }],
     ['sampleCount mismatch', doc => { doc.sampleCounts.desktop_task = 1; }],
     ['tampered p95', doc => { doc.percentiles.desktop_task.totalMs.p95Ms = 999; }],
@@ -277,12 +296,26 @@ test('validateBaselineDocument accepts a complete fixture and rejects malformed 
     ['missing requests', doc => { delete doc.requests; }],
     ['missing fallbacks', doc => { delete doc.fallbacks; }],
     ['missing environment', doc => { delete doc.environment; }],
+    ['dirty commitInfo', doc => { doc.commitInfo.dirty = true; }],
+    ['missing commitInfo dirty', doc => { delete doc.commitInfo.dirty; }],
     ['sdk wrapper disabled', doc => { doc.environment.sdkWrapperUsed = false; }],
     ['sdk index absent', doc => { doc.environment.sdkIndexPresent = false; }],
     ['sdk driver wrong', doc => { doc.environment.sdkDriver = 'mcp/hub.mjs'; }],
     ['sdk driver calls mismatch', doc => { doc.requests.public_entries.sdk.driverActionCalls = 0; }],
     ['sdk driver errors', doc => { doc.requests.public_entries.sdk.driverErrors = 1; }],
     ['non-zero fallbacks', doc => { doc.fallbacks.total = 1; doc.fallbacks.desktop_task.count = 1; }],
+    ['desktop helperCalls mismatch', doc => { doc.requests.desktop_task.helperCalls = 0; }],
+    ['desktop sample helperCalls tampered', doc => { doc.scenarios.desktop_task.samples[0].helperCalls = 999; }],
+    ['desktop sample gatewayRequests tampered', doc => { doc.scenarios.desktop_task.samples[0].gatewayRequests = 99; }],
+    ['desktop sample modelRequests tampered', doc => { doc.scenarios.desktop_task.samples[0].modelRequests = 99; }],
+    ['desktop sample negative helperCalls', doc => { doc.scenarios.desktop_task.samples[0].helperCalls = -1; }],
+    ['desktop fallback mismatch', doc => {
+      doc.fallbacks.desktop_task.axFallbacks = 1;
+      doc.fallbacks.desktop_task.count = 1;
+    }],
+    ['scenario entry requests mismatch', doc => { doc.scenarios.public_entries.entries.sdk.requests.driverActionCalls = 0; }],
+    ['scenario entry fallbacks mismatch', doc => { doc.scenarios.public_entries.entries.sdk.fallbacks.count = 1; }],
+    ['scenario entry summary mismatch', doc => { doc.scenarios.public_entries.entries.sdk.cold.summary.p95Ms = 999; }],
     ['non-empty exclusions', doc => {
       doc.excludedSamples = [{ scenario: 'desktop_task', sampleIndex: 0, reason: 'sample_failed:boom' }];
       doc.excludedCount = 1;
@@ -290,6 +323,9 @@ test('validateBaselineDocument accepts a complete fixture and rejects malformed 
     ['excluded count mismatch', doc => { doc.excludedCount = 1; }],
     ['invalid cleanup', doc => { doc.cleanup.ok = false; doc.cleanup.absent = false; }],
     ['residual processes', doc => { doc.residualProcesses = 1; }],
+    ['missing setupErrors', doc => { delete doc.setupErrors; }],
+    ['non-array setupErrors', doc => { doc.setupErrors = 'boom'; }],
+    ['non-empty setupErrors', doc => { doc.setupErrors = ['boom']; }],
     ['gate failed', doc => { doc.gate.ok = false; doc.gate.exitCode = 1; doc.gate.failures = ['boom']; }],
   ];
   for (const [label, mutate] of mutations) {
@@ -341,6 +377,23 @@ test('CLI fails closed with non-zero exit on malformed args and malformed analyz
     const rejected = run(['--analyze', missingSamplesPath]);
     assert.notEqual(rejected.status, 0);
     assert.match(`${rejected.stdout}\n${rejected.stderr}`, /sample|desktop/i);
+
+    const rejectedCases = [
+      ['missing-desktop-percentiles.json', doc => { delete doc.percentiles.desktop_task; }, /percentiles\.desktop_task/i],
+      ['missing-setup-errors.json', doc => { delete doc.setupErrors; }, /setupErrors/i],
+      ['string-setup-errors.json', doc => { doc.setupErrors = 'boom'; }, /setupErrors/i],
+      ['dirty-worktree.json', doc => { doc.commitInfo.dirty = true; }, /commitInfo\.dirty/i],
+      ['helper-calls-mismatch.json', doc => { doc.requests.desktop_task.helperCalls = 0; }, /helperCalls/i],
+    ];
+    for (const [name, mutate, pattern] of rejectedCases) {
+      const doc = makeValidDocument();
+      mutate(doc);
+      const filePath = path.join(dir, name);
+      writeFileSync(filePath, JSON.stringify(doc), 'utf8');
+      const analyze = run(['--analyze', filePath]);
+      assert.notEqual(analyze.status, 0, `${name} unexpectedly accepted`);
+      assert.match(`${analyze.stdout}\n${analyze.stderr}`, pattern);
+    }
 
     const validPath = path.join(dir, 'valid.json');
     writeFileSync(validPath, JSON.stringify(makeValidDocument()), 'utf8');

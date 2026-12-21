@@ -60,15 +60,17 @@
 - 所有计划样本都进入分母。失败样本会以 `ok: false` 保留在 `scenarios.*.samples`，同时写入 `excludedSamples`（含 `scenario`、`sampleIndex`、`reason`）并计入 `excludedCount`；**任何排除样本都会让门禁失败**，不会静默丢弃。
 - P50/P95 使用 nearest-rank：`sorted[ceil(p/100 * n) - 1]`，不插值，保留 3 位小数；同时输出 `minMs`/`maxMs`。
 - 请求计数：
-  - `requests.desktop_task`：`modelRequests`（模型请求数，正常为 30）、`gatewayRequests`（回环假网关实际收到的 HTTP 请求数，正常为 30）、`helperCalls`（假 helper 调用总数）。
-  - `requests.public_entries.<lane>`：`cold`、`steady`、`total`（各 30/30/60）、`warmups`（1）、`downstreamCalls`（意外下游调用，0）、`driverActionCalls`（SDK 为 61，CLI/MCP 为 0）、`driverErrors`（0）。
+  - `requests.desktop_task`：`modelRequests`（模型请求数，正常为 30）、`gatewayRequests`（回环假网关实际收到的 HTTP 请求数，正常为 30）、`helperCalls`（假 helper 调用总数）；三者必须分别等于 `scenarios.desktop_task.samples` 逐样本同名字段之和。
+  - `requests.public_entries.<lane>`：`cold`、`steady`、`total`（各 30/30/60）、`warmups`（1）、`downstreamCalls`（意外下游调用，0）、`driverActionCalls`（SDK 为 61，CLI/MCP 为 0）、`driverErrors`（0）；并须与 `scenarios.public_entries.entries.<lane>.requests` 内嵌副本一致。
   - `requests.totalTargetCalls`：桌面样本 + 三条公共入口泳道的计时目标调用总数（正常为 30 + 3×60 = 210）。
 - 回退/异常计数 `fallbacks`：
-  - `desktop_task`：`gatewayRetries`（`gatewayRequests - runs` 的正值）、`axFallbacks`（`ax_fallback_physical` trace 事件数）、`observeFusedAttempts`（`observe_fused` 调用数）。
-  - `public_entries.<lane>`：`downstreamCalls` 与 `retries`。
-  - 任何非零 fallback 都会让门禁失败。
+  - `desktop_task`：`gatewayRetries`（`gatewayRequests - runs` 的正值）、`axFallbacks`（`ax_fallback_physical` trace 事件数）、`observeFusedAttempts`（`observe_fused` 调用数）；后两者须等于逐样本字段之和，`count` 须等于三者之和。
+  - `public_entries.<lane>`：`downstreamCalls` 与 `retries`，并须与 `scenarios.public_entries.entries.<lane>.fallbacks` 内嵌副本一致。
+  - 任何非零 fallback 都会让门禁失败；`fallbacks.total` 须等于桌面与三条入口泳道 fallback 计数之和。
+- 场景汇总核对：`scenarios.public_entries.entries.<lane>.cold/steady.summary` 须与对应样本复算出的 `sampleCount`/`p50Ms`/`p95Ms`/`minMs`/`maxMs` 一致，且与顶层 `percentiles.public_entries.<lane>.<mode>` 一致。
 - 环境字段核对：`environment.sdkWrapperUsed=true`、`sdkIndexPresent=true`、`sdkEntry='sdk/index.mjs'`、`sdkDriver='sdk/synthetic-driver.mjs'`、`sdkDriverName='synthetic'`、`sdkDriverSynthetic=true`，且 `sdkVersion`/`sdkContractVersion` 非空；`syntheticOnly=true`、`externalNetworkRequests=0`、`loopbackGatewayRequests=runs`、`loopbackGatewayClosed=true`、所有 `real*Used/Spawned=false`。
-- 门禁 fail-closed 条件（任一命中即非零退出且不写证据文件）：参数非法、`--out` 位于仓库内、缺失或畸形字段、样本数不等于 `runs`、样本失败/非有限/负值、P50/P95/min/max 与样本复算不一致、存在排除样本、请求或 fallback 计数不守恒、SDK 环境字段或驱动计数不守恒、commit 非 40 位十六进制、临时目录未删除或有残留、残留子进程资源非零、setup 错误、`--analyze` 文件不可读/非 JSON/校验失败。
+- 提交溯源核对：`commitInfo.sha === commit` 且 `commitInfo.dirty === false`；脏工作树运行会 fail-closed 且不落盘。
+- 门禁 fail-closed 条件（任一命中即非零退出且不写证据文件）：参数非法、`--out` 位于仓库内、缺失或畸形字段（含 `percentiles.desktop_task`、`setupErrors` 非数组、`commitInfo.dirty` 非 `false`）、样本数不等于 `runs`、样本失败/非有限/负值、P50/P95/min/max 与样本复算不一致、场景汇总/内嵌请求与回退副本不一致、存在排除样本、请求或 fallback 计数不守恒、SDK 环境字段或驱动计数不守恒、commit 非 40 位十六进制、临时目录未删除或有残留、残留子进程资源非零、setup 错误、`--analyze` 文件不可读/非 JSON/校验失败。
 
 ## 命令
 
@@ -104,29 +106,29 @@ node --test tests/okr-entry-latency-baseline.test.mjs
 
 ## 本次本机实测值（30 样本）
 
-以下数值来自 2026-12-21 在 Node v24.19.0、Windows x64、合并 `origin/main`（含真实 SDK 包装入口）后的工作树上的一次 30 样本运行（基线合并提交 `3d2b92c` 之上；`runs=30`、`excludedCount=0`、`fallbacks.total=0`、`cleanup.ok=true`、`cleanup.absent=true`、`residualProcesses=0`、`gate.ok=true`）。数值仅作同机回归参考，重新运行会随主机负载波动；仓库外最终证据 JSON 为权威记录。
+以下数值与 2026-12-21 生成的仓库外权威证据 `entry-latency-20261221.json` 一致（commit `2454817`，工作树干净，Node v24.19.0、Windows x64；`runs=30`、`excludedCount=0`、`fallbacks.total=0`、`cleanup.ok=true`、`cleanup.absent=true`、`residualProcesses=0`、`gate.ok=true`）。数值仅作同机回归参考，重新运行会随主机负载波动；新运行应以各自生成的仓库外证据 JSON 为准。
 
 | 指标 | P50 (ms) | P95 (ms) |
 | --- | ---: | ---: |
-| desktop_task coldStart | 0.814 | 1.287 |
-| desktop_task observe | 0.021 | 0.062 |
-| desktop_task act | 0.016 | 0.037 |
-| desktop_task verify | 0.978 | 1.388 |
+| desktop_task coldStart | 0.819 | 1.517 |
+| desktop_task observe | 0.031 | 0.078 |
+| desktop_task act | 0.015 | 0.035 |
+| desktop_task verify | 1.109 | 1.646 |
 | desktop_task model | 1 | 2 |
-| desktop_task total | 4.531 | 7.442 |
-| sdk cold | 22.768 | 26.559 |
-| sdk steady | 16.504 | 18.890 |
-| cli cold | 1.635 | 2.063 |
-| cli steady | 0.017 | 0.021 |
-| mcp cold | 4.254 | 5.126 |
-| mcp steady | 2.088 | 2.625 |
+| desktop_task total | 4.915 | 7.127 |
+| sdk cold | 22.508 | 28.615 |
+| sdk steady | 16.812 | 20.618 |
+| cli cold | 1.625 | 2.463 |
+| cli steady | 0.017 | 0.024 |
+| mcp cold | 4.021 | 5.141 |
+| mcp steady | 2.411 | 3.404 |
 
 计数核对：`desktop_task` 30 个样本、`modelRequests=30`、`gatewayRequests=30`、`helperCalls=300`；`sdk`/`cli`/`mcp` 各 30 cold + 30 steady（各 1 次不计时 warm-up），`downstreamCalls=0`；SDK `driverActionCalls=61`、`driverErrors=0`；`totalTargetCalls=210`；`fallbacks.total=0`。
 
 解释：
 
 - `observe`/`act` 是进程内假 helper 的确定性开销，数值很低；`verify` 包含动作后真实 `runDesktopAgentTask` 观察、精确校验与 trace 文件写入开销；`total` 还包含回环 HTTP 网关往返、模型包装层解析、Trace 记录与任务收尾。
-- SDK 泳道现在测量真实 `sdk/index.mjs` 包装入口：`execute` 会创建统一轨迹、预留/推进状态账本、获取跨进程租约并经 Hub `desktop_batch` 快路径调用合成驱动，因此 cold（约 23 ms）与 steady（约 16.5 ms）明显高于旧的 `hub.callTool('aap_recipe')` 近似值；驱动本身仍是内存合成 fixture，不代表真实浏览器/桌面驱动耗时。
+- SDK 泳道现在测量真实 `sdk/index.mjs` 包装入口：`execute` 会创建统一轨迹、预留/推进状态账本、获取跨进程租约并经 Hub `desktop_batch` 快路径调用合成驱动，因此 cold（约 22.5 ms）与 steady（约 16.8 ms）明显高于旧的 `hub.callTool('aap_recipe')` 近似值；驱动本身仍是内存合成 fixture，不代表真实浏览器/桌面驱动耗时。
 - 公共入口 cold 包含临时状态库打开与入口初始化；steady 是已预热状态库/入口上的重复调用。CLI steady 仅做内存中的 `getRecipe` + JSON 序列化，因此明显低于经过 Hub 统一 trace 的 SDK/MCP steady。
 - 这些数字不代表真实桌面 helper 的 IPC/AX 采集耗时、真实模型推理耗时、真实 CLI 进程启动耗时或真实浏览器/桌面驱动耗时。
 
@@ -144,7 +146,7 @@ node scripts/okr-entry-latency-baseline.mjs --runs 30 --out "$AAP_OKR_EVIDENCE/e
 node scripts/okr-entry-latency-baseline.mjs --analyze "$AAP_OKR_EVIDENCE/entry-latency-20261221.json"
 ```
 
-`--analyze` 会复算样本分位数与计数守恒，并要求 `gate.ok=true`、无排除样本、无 fallback、清理干净、残留进程为 0。证据中的 `commit` 与 `commitInfo.sha` 应指向包含本脚本的基线提交。
+`--analyze` 会复算样本分位数、场景内嵌 summary/requests/fallbacks 副本与计数守恒，并要求 `gate.ok=true`、无排除样本、无 fallback、清理干净、残留进程为 0、`setupErrors` 为空数组、`commitInfo.dirty=false`。证据中的 `commit` 与 `commitInfo.sha` 应指向包含本脚本的基线提交。
 
 ## 残余风险
 
