@@ -46,6 +46,7 @@ export function createSyntheticFixtureDriver({ app = 'demo-app' } = {}) {
   let targetSeq = 0;
   let eventSeq = 0;
   let pendingHold = null;
+  let pendingReceiptLoss = null;
 
   function emit(type, data = {}) {
     const event = { seq: ++eventSeq, type, at: new Date().toISOString(), ...data };
@@ -173,6 +174,10 @@ export function createSyntheticFixtureDriver({ app = 'demo-app' } = {}) {
     pendingHold = { delayMs: Math.max(0, Number(delayMs) || 0), when: String(when || 'before_write') };
   }
 
+  function loseNextReceipt({ mode = 'unknown' } = {}) {
+    pendingReceiptLoss = { mode: String(mode || 'unknown') === 'throw' ? 'throw' : 'unknown' };
+  }
+
   function waitForEvent(type, { predicate = null, timeoutMs = 2_000 } = {}) {
     return new Promise((resolve, reject) => {
       const waiter = { type: String(type), predicate, resolve, reject, timer: null };
@@ -281,6 +286,16 @@ export function createSyntheticFixtureDriver({ app = 'demo-app' } = {}) {
     };
     target.writes.push(write);
     emit('write_applied', { targetId, operationId, actionType: action.type, selector: action.selector, before, after });
+    if (pendingReceiptLoss) {
+      const loss = pendingReceiptLoss;
+      pendingReceiptLoss = null;
+      emit('receipt_lost', { targetId, operationId, actionType: action.type, selector: action.selector, mode: loss.mode });
+      const message = 'Write was applied but its receipt was lost before delivery; verify target state before retrying.';
+      if (loss.mode === 'throw') {
+        throw Object.assign(new Error(message), { code: 'EFFECT_UNKNOWN' });
+      }
+      return { ok: false, effect: 'unknown', error: { code: 'EFFECT_UNKNOWN', message } };
+    }
     emit('action_completed', { targetId, operationId, actionType: action.type, selector: action.selector });
     return { ok: true, effect: 'applied', result: { selector: action.selector, before, after }, targetId, operationId, actionType: action.type };
   }
@@ -326,6 +341,7 @@ export function createSyntheticFixtureDriver({ app = 'demo-app' } = {}) {
     closeTarget,
     getTargetState,
     holdNextAction,
+    loseNextReceipt,
     waitForEvent,
     performAction,
     events: () => clone(events),

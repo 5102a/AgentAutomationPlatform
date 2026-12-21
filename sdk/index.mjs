@@ -14,11 +14,12 @@ import { acquireCrossProcessLease } from '../mcp/shared/cross-process-lease.mjs'
 import { classifyTaskRoute } from '../mcp/shared/decision-router.mjs';
 import { openStateKernel } from '../mcp/shared/state-kernel.mjs';
 import { createUnifiedTrace } from '../mcp/shared/trace-engine.mjs';
+import { checkCallerCompatibility, SDK_CONTRACT_VERSION } from './compat/compat.mjs';
 import { createSyntheticFixtureDriver } from './synthetic-driver.mjs';
 
 const packageJson = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
 export const SDK_VERSION = packageJson.version || '0.1.0';
-export { createSyntheticFixtureDriver };
+export { SDK_CONTRACT_VERSION, checkCallerCompatibility, createSyntheticFixtureDriver };
 
 const DOMAINS = ['browser', 'desktop', 'host'];
 const ACTION_DESCRIPTIONS = {
@@ -395,6 +396,7 @@ export function createAapSdk({ driver = createSyntheticFixtureDriver(), dataDir,
     return {
       ok: true,
       sdkVersion: SDK_VERSION,
+      contractVersion: SDK_CONTRACT_VERSION,
       platform: { os: process.platform, arch: process.arch, node: process.versions.node },
       driver: { name: driverName, synthetic: driverSynthetic },
       hub: {
@@ -558,11 +560,17 @@ export function createAapSdk({ driver = createSyntheticFixtureDriver(), dataDir,
     });
     if (!reservation.ok) {
       const code = reservation.code || 'OPERATION_REJECTED';
+      const existingState = reservation.operation?.state;
+      const existingEffect = reservation.operation?.effect;
+      const existingUncertain = ['unknown', 'dispatching', 'cleanup_unverified'].includes(existingState)
+        || existingEffect === 'unknown';
       const message = code === 'OPERATION_ALREADY_APPLIED'
         ? `Operation ${operationId} was already applied; replay refused to avoid duplicate side effects.`
         : code === 'OPERATION_BINDING_MISMATCH'
           ? `Operation ${operationId} belongs to a different target binding.`
-          : `Operation ${operationId} cannot be reserved (${code}).`;
+          : code === 'RECONCILIATION_REQUIRED'
+            ? `Operation ${operationId} has an unconfirmed effect (${existingState || 'unknown'}); verify target state via readResult and issue a new operationId instead of replaying it.`
+            : `Operation ${operationId} cannot be reserved (${code}).`;
       recordEvent('operation_refused', { operationId, bindingId, targetId: binding.targetId, code });
       await trace.record('operation_rejected', { code }).catch(() => {});
       await trace.finish({ ok: false, status: 'failed', errorCode: code, errorSummary: message }).catch(() => {});
@@ -571,10 +579,10 @@ export function createAapSdk({ driver = createSyntheticFixtureDriver(), dataDir,
         operationId,
         bindingId,
         targetId: binding.targetId,
-        state: reservation.operation?.state || 'rejected',
+        state: existingState || 'rejected',
         effect: 'not_dispatched',
         completed: false,
-        unconfirmed: false,
+        unconfirmed: existingUncertain,
         error: { code, message },
         traceId: trace.id,
         hubTraceId: '',
@@ -975,6 +983,7 @@ export function createAapSdk({ driver = createSyntheticFixtureDriver(), dataDir,
 
   return {
     version: SDK_VERSION,
+    contractVersion: SDK_CONTRACT_VERSION,
     driver,
     capabilities,
     listTargets,
