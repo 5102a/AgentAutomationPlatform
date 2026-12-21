@@ -80,22 +80,22 @@
 
 ## 冻结实测快照
 
-以下为离线合成基线在干净工作树生成的一次冻结证据快照（官方证据 JSON 位于仓库外 `C:/Users/lc5102a/.orca/bots/aap/okr-evidence/recovery-new-entry-baseline.json`，其 `environment.gitCommit` 为 `a8fcf0d8c5c7c9097e8418fd6c56fc8f034b6800` 且 `gitDirty=false`；本文件随后的文档提交仅更新快照数值，不改变生成证据时的代码与测试）：
+以下为离线合成基线在干净工作树生成的一次冻结证据快照（官方证据 JSON 位于仓库外 `C:/Users/lc5102a/.orca/bots/aap/okr-evidence/recovery-new-entry-baseline.json`，其 `environment.gitCommit` 为 `c0ab02e7c2fb46fe1fc87977fb848fda84d69c45` 且 `gitDirty=false`；`--analyze` 真实退出码 0；证据文件 sha256 为 `05f0d1343ed24da386e78637278138657d9bd612809d8e3465c9a1ea404a197c`；本文件随后的文档提交仅更新快照数值，不改变生成证据时的代码与测试）：
 
 | 指标 | 值 |
 | --- | --- |
 | 分母 / 恢复成功 | 70 / 70（恢复率 1） |
 | 失败 / 超时 / 未恢复 | 0 / 0 / 0 |
-| 恢复耗时 P50（合成，ms） | 47.383 |
-| 恢复耗时 P95（合成，ms） | 85.225 |
-| 恢复耗时最小 / 最大 / 均值（合成，ms） | 0.08 / 91.573 / 44.585 |
+| 恢复耗时 P50（合成，ms） | 49.569 |
+| 恢复耗时 P95（合成，ms） | 67.339 |
+| 恢复耗时最小 / 最大 / 均值（合成，ms） | 0.08 / 90.256 / 41.028 |
 | 恢复耗时样本 / 排除 | 70 / 0 |
 | 重复副作用 | 0 |
 | 未确认重放 | 0 |
 | 审批/授权绕过 | 0 |
-| 环境 | syntheticOnly=true、外网 0、模型 0、真实桌面/浏览器/真机 false、临时目录已清理 |
+| 环境 | syntheticOnly=true、tempRootsCreated=50、tempRootsLeftover=0、tempRootRemoved=true、networkRequestsObserved=0、外网 0、模型 0、真实桌面/浏览器/真机 false |
 
-各类别 10/10 恢复；LIVE 改口与打断为本机合成毫秒级操作，SDK/REMOTE 含本地账本与配额文件租约读写。具体数值以仓库外证据 JSON 为准，属于本机合成测量，不可当作真实 SLA。
+各类别 10/10 恢复（P50：sdk-receipt-lost 48.774ms、sdk-cancel-inflight 46.085ms、live-amendment 0.108ms、live-interrupt 0.109ms、remote-disconnect 63.575ms、remote-revoke 59.236ms、remote-takeover 60.448ms）；LIVE 改口与打断为本机合成毫秒级操作，SDK/REMOTE 含本地账本与配额文件租约读写。具体数值以仓库外证据 JSON 为准，属于本机合成测量，不可当作真实 SLA。
 
 ## 红→绿证据
 
