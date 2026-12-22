@@ -1625,6 +1625,7 @@ export function registerDirectBrowserTools({
               getActiveSession: () => session,
             })
           : null;
+        const showCursor = () => recordingCtrl?.getState()?.showCursor ?? recordVideo?.showCursor ?? true;
         const humanizeCtrl = resolvedHumanize
           ? createHumanizeController(session.page, resolvedHumanize, {
               signal,
@@ -1632,7 +1633,7 @@ export function registerDirectBrowserTools({
               getVisualOptions: () => {
                 const rec = recordingCtrl?.getState?.();
                 return {
-                  showCursor: rec ? rec.showCursor : (resolvedRecordVideo?.showCursor !== false),
+                  showCursor: showCursor(),
                   showActionHud: rec ? rec.showActionHud : (resolvedRecordVideo?.showActionHud !== false),
                 };
               },
@@ -1649,6 +1650,7 @@ export function registerDirectBrowserTools({
             session,
             humanize: humanizeCtrl,
             recording: recordingCtrl,
+            showCursor: showCursor(),
             onStep: async ({ stepIndex, step, ok, durationMs, targeting, text: readText, itemsCount, url: stepUrl, matchedBy, resolvedSelector, error }) => {
               if (ok && isMutatingBrowserBatchSteps([step])) {
                 markBatchDispatched();

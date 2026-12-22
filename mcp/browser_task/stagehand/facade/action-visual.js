@@ -14,6 +14,27 @@ export async function updateActionHud(page, { op = 'scroll', showActionHud, show
     await showBrowserAction(page, null, op, null, { phase: 'hud', showActionHud, showCursor });
 }
 
+// Only static module functions enter the source. Steps and page data stay in the evaluate argument.
+export function withActionCursor(action) {
+    const dispatch = new Function('input', `"use strict";
+        const show = (${showBrowserAction.toString()});
+        return (${action.toString()})(input, (node, op) => {
+            try {
+                const rect = node.getBoundingClientRect();
+                if (!(rect.width > 0 && rect.height > 0)) return;
+                let x = rect.left + rect.width / 2, y = rect.top + rect.height / 2;
+                for (let win = node.ownerDocument.defaultView; win !== window; win = win.parent) {
+                    const frame = win.frameElement;
+                    const box = frame.getBoundingClientRect();
+                    x += box.left + frame.clientLeft;
+                    y += box.top + frame.clientTop;
+                }
+                void show(null, { x, y }, op, null, { phase: 'feedback' });
+            } catch { /* Detached targets must not interrupt dispatch. */ }
+        });`);
+    return Object.defineProperty(dispatch, 'name', { value: action.name });
+}
+
 // batch-sources.js serializes this function alone. Keep the page renderer and
 // the fixed vocabulary here so neither keys nor input previews enter the DOM.
 export async function showBrowserAction(page, target, op = 'click', xpath = null, options = {}) {
@@ -129,7 +150,16 @@ export async function showBrowserAction(page, target, op = 'click', xpath = null
                 if (next === 'wait') glyph.animate?.([{ transform: 'rotate(0deg)' }, { transform: 'rotate(360deg)' }], { duration: 1000, iterations: Infinity });
             };
             if (phase !== 'down' && !movingDrag) setState(state === 'press' ? 'idle' : state);
-            expire(cursor, state === 'wait' || state === 'type' ? 180000 : 5000);
+            const lifetime = phase === 'hud' && (state === 'wait' || state === 'type') ? 180000 : 5000;
+            expire(cursor, lifetime);
+            cursor.__fade?.cancel();
+            cursor.__fade = cursor.animate?.([{ opacity: 1 }, { opacity: 0 }], {
+                delay: lifetime - 250, duration: 250, fill: 'forwards',
+            });
+            if (phase === 'feedback' && state === 'press') {
+                cursor.querySelector('#__aap_wing').animate?.(
+                    [{ transform: 'scale(.8)' }, { transform: 'none' }], { duration: 180 });
+            }
         }
         if (phase === 'hud') showHint();
         if (phase !== 'down' || !atPoint) return;
@@ -168,6 +198,13 @@ export async function showBrowserAction(page, target, op = 'click', xpath = null
             });
         };
         window.addEventListener('pointerdown', start, listen);
+        if (state === 'drag') {
+            window.addEventListener('pointermove', event => {
+                if (cursor && event.isTrusted && event.pointerId === pointerId) {
+                    cursor.style.transform = 'translate(' + (event.clientX - 2) + 'px,' + (event.clientY - 2) + 'px)';
+                }
+            }, listen);
+        }
         for (const type of ['pointerup', 'pointercancel']) {
             window.addEventListener(type, e => {
                 if (e.isTrusted && e.pointerId === pointerId) finish();
@@ -189,6 +226,7 @@ export async function showBrowserAction(page, target, op = 'click', xpath = null
         button: options.button === 'right' || op === 'right_click' ? 2 : options.button === 'middle' ? 1 : 0,
     };
     try {
+        if (!page) return render({ ...args, phase: 'feedback', instant: state !== 'drag' });
         if (!options.phase) {
             // The caller may still reject this target. Do not imply dispatch.
             if (showCursor && hasPoint) {

@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { runBrowserBatch } from '../../browser-batch.mjs';
 import { runInNewContext } from 'node:vm';
 import { moveVirtualCursor, triggerVirtualCursorPress, updateActionHud, showBrowserAction } from './action-visual.js';
 
@@ -40,15 +41,16 @@ function visualPage() {
         body: { append: el => elements.push(el) },
     };
     const page = {
-        evaluate(fn, args) {
+        url: () => 'https://example.test/',
+        async evaluate(fn, args) {
             argsLog.push(args);
             return runInNewContext('(' + fn.toString() + ')(args)', {
-                document, window, AbortController, args, clearTimeout: id => timers.delete(id),
+                document, window, URL, location: { href: page.url() }, AbortController, args, clearTimeout: id => timers.delete(id),
                 setTimeout(fn, ms) { timers.set(fn, ms); return fn; },
             });
         },
     };
-    return { elements, page, argsLog, timers, fire };
+    return { elements, page, argsLog, timers, fire, document, window };
 }
 
 
@@ -174,4 +176,65 @@ test('only matching native press and release own the ring, including cancellatio
         assert.equal(hasRing(),false,'no listener after release');
         assert.equal(elements.length,1);
     }
+});
+
+test('batch renders at dispatch without an extra evaluation, exposing input text or changing reads', async () => {
+    const { page, window, document, elements, argsLog, timers } = visualPage();
+    const input = {
+        ownerDocument: document, isConnected: true, type: 'text', innerText: 'Ready',
+        matches: () => false, closest: () => null, getClientRects: () => [{}],
+        getBoundingClientRect: () => ({ left: 40, top: 80, width: 120, height: 80 }),
+        dispatchEvent() {},
+    };
+    document.defaultView = window;
+    document.querySelectorAll = () => [input];
+    Object.assign(window, {
+        getComputedStyle: () => ({ visibility: 'visible' }), Event: class {},
+        HTMLTextAreaElement: class {}, HTMLInputElement: class {
+            set value(value) { this.saved = value; }
+        },
+    });
+    Object.setPrototypeOf(input, window.HTMLInputElement.prototype);
+    const run = (step, options) => runBrowserBatch(page, [step], page.url(), AbortSignal.timeout(2000), options);
+    const fill = { op: 'fill', selector: '#field', value: 'private-value' };
+    await run({ op: 'read', selector: '#field' });
+    const afterRead = argsLog.length;
+    await run(fill, { showCursor: false });
+    assert.equal(elements.length, 0);
+    const afterOptOut = argsLog.length;
+    await run(fill);
+    assert.equal(argsLog.length - afterOptOut, afterOptOut - afterRead);
+    assert.equal(input.saved, fill.value);
+    assert.equal(elements.length, 1);
+    assert.equal(elements[0].attrs['data-state'], 'type');
+    assert.equal(elements[0].style.transform, 'translate(98px,118px)');
+    assert.equal(elements[0].style.pointerEvents, 'none');
+    assert.ok(!JSON.stringify(elements).includes(fill.value));
+    assert.deepEqual([...timers.values()], [5000]);
+    for (const expire of timers.keys()) expire();
+    assert.equal(elements.length, 0);
+    document.createElement = () => { throw Error('overlay unavailable'); };
+    await run({ ...fill, value: 'still delivered' });
+    assert.equal(input.saved, 'still delivered');
+});
+
+test('coordinate clicks and drags follow native events by default and honor recording opt-out', async () => {
+    const { page, elements, fire } = visualPage();
+    const samples = [];
+    page.sendCDP = async (method, { type, x, y }) => {
+        assert.equal(method, 'Input.dispatchMouseEvent');
+        fire({ mousePressed: 'pointerdown', mouseMoved: 'pointermove', mouseReleased: 'pointerup' }[type],
+            { clientX: x, clientY: y });
+        samples.push([elements[0]?.attrs['data-state'], elements[0]?.style.transform, elements.length]);
+    };
+    const click = { op: 'pointer_click', x: 100, y: 120 };
+    const run = (step, options) => runBrowserBatch(page, [step], page.url(), AbortSignal.timeout(2000), options);
+    await run(click, { recording: { getState: () => ({ showCursor: false }) } });
+    assert.ok(samples.every(([, , count]) => count === 0));
+    await run(click);
+    assert.deepEqual(samples.at(-2), ['press', 'translate(98px,118px)', 2]);
+    assert.deepEqual(samples.at(-1), ['idle', 'translate(98px,118px)', 1]);
+    await run({ op: 'pointer_drag', fromX: 100, fromY: 120, toX: 200, toY: 220, steps: 2 });
+    assert.deepEqual(samples.at(-3), ['drag', 'translate(148px,168px)', 1]);
+    assert.deepEqual(samples.at(-1), ['idle', 'translate(198px,218px)', 1]);
 });

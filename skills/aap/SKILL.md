@@ -5,7 +5,7 @@ description: AAP（Personal Agent 物理外骨骼与确定性执行外挂）路�
 
 # AAP 外骨骼使用指南（Personal Agent Exoskeleton）
 
-**核心分工**：主 Agent 是唯一大脑（负责对话、规划、代码、个人长期记忆与人类拍板）；AAP 是跨宿主的**物理外骨骼**（负责真实登录态网页、原生桌面软件、零模型确定性配方回放与高危写操作安全护栏，空闲态零常驻服务、零数据库守护）。
+主 Agent 负责对话、规划、代码、记忆与决策。AAP 执行登录态网页、桌面操作和配方回放，保留高危写操作护栏，空闲时无常驻服务。
 
 > **实时发现**：详细参数以 `aap <cmd> --help`、MCP 工具 Schema 或精简 Hub 的 `aap_discover` 为准。
 
@@ -29,6 +29,8 @@ description: AAP（Personal Agent 物理外骨骼与确定性执行外挂）路�
 **macOS 桌面权限**：先用 `aap_discover({ topic: "windows" })` 或独立 MCP 的 `desktop_windows({})` 分别回读 AX 和录屏授权。用户明确要引导时才加 `promptPermissions: true`，每次仅请求下一项缺失权限，两项都缺时先辅助功能。由用户为 macOS 识别的应用授权，再从同一客户端去掉该参数回验。系统提示重开应用时，重开后重连原 MCP 并回验。
 
 通过 `aap_discover(topic="profiles")` 查看本机浏览器的 Profile。Firefox 和可读取的 Safari Profile 仅展示，标记为 `pairingSupported: false`。`discoveredProfiles` 列出尚未关联的目录，`providers` 列出配对与在线状态。首次连接多 Profile Native Host 时扩展自动注册，使用返回的 `explicitOnly` Provider 名称调用。新连接不会替代默认账号，取消授权后不会自动重绑。HTTP(S) 访问、跳转和下载不再按域名过滤，旧 `origins` 配置不参与选账号或授权。
+
+配对浏览器默认显示页内虚拟光标。关闭且不录屏用 `advanced.recordVideo:{enabled:false,showCursor:false}`。
 
 手机模拟传 `advanced.viewport:{width:390,height:844,mobile:true}`，核实 review.context.mobileVerified。配对 steps 支持 tap/swipe。
 

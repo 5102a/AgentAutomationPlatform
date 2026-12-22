@@ -1,3 +1,4 @@
+import { withActionCursor } from './stagehand/facade/action-visual.js';
 import { dispatchTouchAction } from './touch-input.mjs';
 import { pageControl } from './control.mjs';
 import { addAbortListener } from 'node:events';
@@ -467,7 +468,7 @@ function buildUploadLocatorExpression({ selector: sel, target, frame }) {
  * 在页面内执行单个确定性声明式步骤：支持 Shadow DOM（`>>>`）与同源 Iframe（`frame`）穿透、
  * CSS + 语义双定位退避、contenteditable 写入、check / press / hover / scroll / extract / wait / click / drag。
  */
-function inspectOrSet({ step, probe }) {
+function inspectOrSet({ step, probe }, pointAt) {
   const originAllowed = rawUrl => {
     const parsed = URL.parse(rawUrl, location.href);
     return Boolean(parsed && /^https?:$/.test(parsed.protocol) && !parsed.username && !parsed.password);
@@ -1105,6 +1106,7 @@ function inspectOrSet({ step, probe }) {
     try { dt = new DataTransferCtor(); } catch {}
 
     // 先在源元素可见时派发按下与 dragstart，再仅当目标在视口外时滚动目标，避免二次 scrollIntoView 把源元素滚出视口
+    pointAt?.(srcEl, 'move');
     srcEl.dispatchEvent(new PointerEv('pointerdown', { bubbles: true, cancelable: true, clientX: sx, clientY: sy, buttons: 1 }));
     srcEl.dispatchEvent(new MouseEv('mousedown', { bubbles: true, cancelable: true, clientX: sx, clientY: sy, buttons: 1 }));
     try {
@@ -1118,6 +1120,7 @@ function inspectOrSet({ step, probe }) {
     }
     const tx = dBox.left + dBox.width / 2;
     const ty = dBox.top + dBox.height / 2;
+    pointAt?.(dstEl, 'drag');
     const mx = (sx + tx) / 2;
     const my = (sy + ty) / 2;
     targetDoc.dispatchEvent(new PointerEv('pointermove', { bubbles: true, cancelable: true, clientX: mx, clientY: my, buttons: 1 }));
@@ -1162,6 +1165,7 @@ function inspectOrSet({ step, probe }) {
     if (probe) return { status: 'ok', ...fallbackMeta };
     scrollIntoViewSafe(el);
     const box = el.getBoundingClientRect();
+    pointAt?.(el, 'hover');
     const opts = { bubbles: true, cancelable: true, clientX: box.left + box.width / 2, clientY: box.top + box.height / 2 };
     const PointerEv = targetWin.PointerEvent || PointerEvent;
     const MouseEv = targetWin.MouseEvent || MouseEvent;
@@ -1186,6 +1190,7 @@ function inspectOrSet({ step, probe }) {
     if (step.intoView !== false) {
       scrollIntoViewSafe(el);
     }
+    pointAt?.(el, 'scroll');
     if (step.deltaX || step.deltaY) {
       el.scrollBy({ left: step.deltaX ?? 0, top: step.deltaY ?? 0, behavior: 'instant' });
     }
@@ -1226,6 +1231,7 @@ function inspectOrSet({ step, probe }) {
       const box = typeof el.getBoundingClientRect === 'function' ? el.getBoundingClientRect() : { left: 0, top: 0, width: 0, height: 0 };
       const cx = box.left + box.width / 2;
       const cy = box.top + box.height / 2;
+      pointAt?.(el, 'click');
       const downOpts = { bubbles: true, cancelable: true, composed: true, view: targetWin, button: 0, buttons: 1, clientX: cx, clientY: cy };
       const upOpts = { bubbles: true, cancelable: true, composed: true, view: targetWin, button: 0, buttons: 0, clientX: cx, clientY: cy };
       if (typeof targetWin.PointerEvent === 'function') {
@@ -1255,6 +1261,7 @@ function inspectOrSet({ step, probe }) {
   if (step.op === 'check') {
     const desired = Boolean(step.checked);
     const triggerCheckClick = node => {
+      pointAt?.(node, 'check');
       if (typeof node.click === 'function') node.click();
       else if (typeof targetWin.MouseEvent === 'function') node.dispatchEvent(new targetWin.MouseEvent('click', { bubbles: true, cancelable: true, composed: true, view: targetWin }));
     };
@@ -1301,6 +1308,7 @@ function inspectOrSet({ step, probe }) {
   if (step.op === 'press') {
     if (probe) return { status: 'ok', ...fallbackMeta };
     focusSafe(el);
+    if (el !== targetDoc.body) pointAt?.(el, 'press');
     const rawKey = String(step.key || '');
     let ctrlKey = false;
     let metaKey = false;
@@ -1369,6 +1377,7 @@ function inspectOrSet({ step, probe }) {
   if (step.op === 'fill' && el.isContentEditable) {
     if (probe) return { status: 'ok', ...fallbackMeta };
     focusSafe(el);
+    pointAt?.(el, 'fill');
     const InputEv = targetWin.InputEvent || InputEvent;
     const Ev = targetWin.Event || Event;
     el.dispatchEvent(new InputEv('beforeinput', { bubbles: true, cancelable: true, data: step.value, inputType: 'insertReplacementText' }));
@@ -1387,6 +1396,7 @@ function inspectOrSet({ step, probe }) {
     if (!option) return { status: 'missing' };
     prototype = targetWin.HTMLSelectElement.prototype;
     if (probe) return { status: 'ok', ...fallbackMeta };
+    pointAt?.(el, 'select');
     Object.getOwnPropertyDescriptor(prototype, 'value').set.call(el, option.value);
     const Ev = targetWin.Event || Event;
     el.dispatchEvent(new Ev('input', { bubbles: true, composed: true }));
@@ -1401,11 +1411,14 @@ function inspectOrSet({ step, probe }) {
   }
   if (probe) return { status: 'ok', ...fallbackMeta };
   const Ev = targetWin.Event || Event;
+  pointAt?.(el, 'fill');
   Object.getOwnPropertyDescriptor(prototype, 'value').set.call(el, step.value);
   el.dispatchEvent(new Ev('input', { bubbles: true, composed: true }));
   el.dispatchEvent(new Ev('change', { bubbles: true }));
   return { status: 'ok', ...fallbackMeta };
 }
+
+const dispatchWithCursor = withActionCursor(inspectOrSet);
 
 // Only locally constructed locator failures can authorize fallback. Page text is untrusted.
 class BatchTargetError extends Error {
@@ -1472,7 +1485,7 @@ export async function runBrowserBatch(
   steps,
   startUrl,
   signal,
-  { onStep, session = null, humanize = null, recording = null } = {},
+  { onStep, session = null, humanize = null, recording = null, showCursor = recording?.getState?.()?.showCursor !== false } = {},
 ) {
   const control = pageControl(page);
   if (control) signal = AbortSignal.any([signal, control.stopSignal]);
@@ -1695,7 +1708,7 @@ export async function runBrowserBatch(
           return { x: result.geo.x, y: result.geo.y };
         } : undefined;
         const receipt = await withBatchDeadline(signal, () => dispatchTouchAction(page, step, {
-          signal, humanize: activeHumanize, locate,
+          signal, humanize: activeHumanize, locate, showCursor,
           onDispatch() { mutated = dispatchUncertain = true; },
         }));
         dispatchUncertain = false;
@@ -1712,7 +1725,7 @@ export async function runBrowserBatch(
         if (recording?.isActive?.()) {
           await recording.captureKeyframe(page, 'pre', { op: step.op }).catch(() => {});
         }
-        const receipt = await withBatchDeadline(signal, () => dispatchPointerAction(page, step, { signal, humanize: activeHumanize }));
+        const receipt = await withBatchDeadline(signal, () => dispatchPointerAction(page, step, { signal, humanize: activeHumanize, showCursor }));
         if (recording?.isActive?.()) {
           await delay(60, undefined, { signal }).catch(() => {});
           await recording.captureKeyframe(page, 'post', { op: step.op }).catch(() => {});
@@ -1992,7 +2005,8 @@ export async function runBrowserBatch(
         if (canDispatch) await control?.check();
         let result;
         try {
-          result = await withBatchDeadline(stepSignal, () => page.evaluate(inspectOrSet, { step, probe }));
+          const visualize = showCursor && !activeHumanize && !probe && (canDispatch || step.op === 'hover' || step.op === 'scroll');
+          result = await withBatchDeadline(stepSignal, () => page.evaluate(visualize ? dispatchWithCursor : inspectOrSet, { step, probe }));
         } catch (evalErr) {
           if (stepTimeout?.signal.aborted && !signal.aborted) {
             if (firstMissingAt > 0) {

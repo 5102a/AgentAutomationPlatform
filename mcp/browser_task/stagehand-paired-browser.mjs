@@ -49,9 +49,11 @@ import { collectSnapshotVisibleIds, fetchPairedDownload, formatPairedSnapshot, i
 import { assertAllowedPage } from './session-routing.mjs';
 import { connectStagehandNative } from './stagehand-native-client.mjs';
 import { isContextNotReadyError, navigateWithHealing, STANDARD_PROBE } from './stagehand-navigation-heal.mjs';
-import { showBrowserAction } from './stagehand/facade/action-visual.js';
+import { showBrowserAction, withActionCursor } from './stagehand/facade/action-visual.js';
 import { normalizeSnapshotId, RefActionSchema } from './stagehand/facade/contract.js';
 import { browserTargetIdentity, evaluateTargetIdentitiesChunked, guardedSnapshotAction, targetXPath } from './stagehand/facade/target-identity.js';
+
+const identityWithCursor = withActionCursor(browserTargetIdentity);
 
 function isSameDocumentUrl(before, after) {
   try {
@@ -312,6 +314,7 @@ export function createStagehandPairedBrowser(config, signal) {
   const snapshotDelta = createSnapshotDeltaTracker();
   let narrateStepSeq = 0;
   const recording = createPairedRecordingController({ config, getActiveSession: () => activeSession });
+  const showCursor = () => recording.getState()?.showCursor ?? config.recordVideo?.showCursor ?? config.showCursor ?? true;
   let humanizeCtrl = null;
   let humanizeBoundPage = null;
   function getHumanize(page) {
@@ -324,7 +327,7 @@ export function createStagehandPairedBrowser(config, signal) {
         getVisualOptions: () => {
           const recState = recording.getState();
           return {
-            showCursor: recState ? recState.showCursor : (config.recordVideo?.showCursor !== false),
+            showCursor: showCursor(),
             showActionHud: recState ? recState.showActionHud : (config.recordVideo?.showActionHud !== false),
           };
         },
@@ -683,6 +686,7 @@ export function createStagehandPairedBrowser(config, signal) {
         const result = await runBrowserBatch(page, steps, preUrl, batchSignal, {
           session: activeSession,
           humanize: getHumanize(page),
+          showCursor: showCursor(),
           recording,
           onStep: async ({ stepIndex, step, ok, durationMs, targeting, text: readText, error }) => {
             await config.trace?.record('batch_step', {
@@ -1711,7 +1715,7 @@ export function createStagehandPairedBrowser(config, signal) {
         const mutates = isMutatingAction(action);
         if (mutates) dispatch.beginWrite(action.op);
         try {
-          await dispatchPointerAction(page, action, { signal, humanize: getHumanize(page) });
+          await dispatchPointerAction(page, action, { signal, humanize: getHumanize(page), showCursor: showCursor() });
         } catch (pointerErr) {
           if (mutates) dispatch.markUncertain(pointerErr?.message || 'pointer_dispatch_failed', action.op);
           throw pointerErr;
@@ -1791,11 +1795,12 @@ export function createStagehandPairedBrowser(config, signal) {
       }
       const recState = recording.getState();
       const activeHumanize = getHumanize(page);
-      const visual = !activeHumanize && (recState || config.foreground || config.guideMode !== 'off') ? {
-        showCursor: recState ? recState.showCursor : (config.recordVideo?.showCursor !== false),
-        showActionHud: recState ? recState.showActionHud : (config.recordVideo?.showActionHud !== false),
+      const preview = recState || config.foreground || (config.guideMode && config.guideMode !== 'off');
+      const visual = !activeHumanize && (preview || showCursor()) ? {
+        showCursor: showCursor(),
+        showActionHud: Boolean(preview) && (recState?.showActionHud ?? config.recordVideo?.showActionHud ?? true),
       } : null;
-      if (visual) await showBrowserAction(page, target, action.op, xpath, visual);
+      if (visual && preview) await showBrowserAction(page, target, action.op, xpath, visual);
       if (recState) {
         await new Promise(r => setTimeout(r, 40));
         await recording.captureKeyframe(page, 'pre', { op: action.op });
@@ -1906,12 +1911,13 @@ export function createStagehandPairedBrowser(config, signal) {
       if (mutates) dispatch.beginWrite(action.op);
       let outcome;
       try {
-        outcome = await guardedSnapshotAction(page, browserTargetIdentity, { xpath, ...(targetXpath !== undefined ? { targetXpath } : {}), expected: identity }, action,
+        const identityFn = visual?.showCursor ? identityWithCursor : browserTargetIdentity;
+        outcome = await guardedSnapshotAction(page, identityFn, { xpath, ...(targetXpath !== undefined ? { targetXpath } : {}), expected: identity }, action,
           randomUUID(), selector => page.deepLocator(selector), {
             humanize: activeHumanize,
             pointerPhase: visual ? (point, phase) => showBrowserAction(page, point, action.op, null, { ...visual, phase }) : undefined,
             ...(currentViewport(page)?.mobile && action.op === 'click' && {
-              tap: (x, y) => dispatchTouchAction(page, {op: 'tap', x, y}, {signal, humanize: activeHumanize}),
+              tap: (x, y) => dispatchTouchAction(page, {op: 'tap', x, y}, {signal, humanize: activeHumanize, showCursor: showCursor()}),
             }),
           });
       } catch (actionErr) {
