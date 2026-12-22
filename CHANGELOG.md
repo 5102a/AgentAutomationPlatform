@@ -5,6 +5,11 @@ All notable changes to **Agent Automation Platform (AAP)** will be documented in
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.124] - 2026-12-22
+
+### Fixed
+- The Chrome toolbar popup now opens at 540px wide even when Chrome starts with a tiny viewport. Larger Header fields and switches make profiles easier to edit in both light and dark modes.
+
 ## [0.1.123] - 2026-12-18
 
 ### Fixed

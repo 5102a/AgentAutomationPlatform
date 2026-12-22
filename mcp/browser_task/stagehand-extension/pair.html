@@ -107,22 +107,21 @@
       </button>
     </div>
 
-    <div class="profile-meta-bar hidden" id="profile-meta-bar">
-      <div class="pm-left">
-        <span id="profile-meta-dot" class="dot online" aria-hidden="true"></span>
-        <span id="profile-meta-text" class="pm-text">已激活</span>
-      </div>
-      <div id="rename-view">
-        <button type="button" class="chip-btn" id="btn-rename-profile">重命名</button>
-      </div>
-      <div id="rename-edit" class="rename-edit hidden">
-        <input id="rename-input" class="h-input rename-input" placeholder="Profile 名称" aria-label="新 Profile 名称" maxlength="120">
-        <button type="button" class="icon-btn sm primary" id="btn-rename-save">保存</button>
-        <button type="button" class="icon-btn sm" id="btn-rename-cancel">取消</button>
-      </div>
-    </div>
-
     <div class="action-strip">
+      <div class="profile-meta-bar hidden" id="profile-meta-bar">
+        <div class="pm-left">
+          <span id="profile-meta-dot" class="dot online" aria-hidden="true"></span>
+          <span id="profile-meta-text" class="pm-text">已激活</span>
+        </div>
+        <div id="rename-view">
+          <button type="button" class="chip-btn" id="btn-rename-profile">重命名</button>
+        </div>
+        <div id="rename-edit" class="rename-edit hidden">
+          <input id="rename-input" class="h-input rename-input" placeholder="Profile 名称" aria-label="新 Profile 名称" maxlength="120">
+          <button type="button" class="icon-btn sm primary" id="btn-rename-save">保存</button>
+          <button type="button" class="icon-btn sm" id="btn-rename-cancel">取消</button>
+        </div>
+      </div>
       <button type="button" class="chip-btn" id="btn-header-io">
         <svg class="ph-ic" width="14" height="14" viewBox="0 0 256 256" fill="currentColor" aria-hidden="true" focusable="false">
           <path d="M213.66,181.66l-32,32a8,8,0,0,1-11.32-11.32L188.69,184H48a8,8,0,0,1,0-16H188.69l-18.35-18.34a8,8,0,0,1,11.32-11.32l32,32A8,8,0,0,1,213.66,181.66Zm-139.32-64a8,8,0,0,0,11.32-11.32L67.31,88H208a8,8,0,0,0,0-16H67.31L85.66,53.66A8,8,0,0,0,74.34,42.34l-32,32a8,8,0,0,0,0,11.32Z"/>
@@ -132,9 +131,9 @@
     </div>
 
     <div class="empty-card hidden" id="empty-card">
-      <div class="empty-title">当前已切换到「空配置」</div>
+      <div class="empty-title">未选择 Header Profile</div>
       <div class="empty-desc">
-        普通标签页不会注入任何手动 Header；MCP 任务通过 <code>lanePreset / laneHeaders</code> 执行时不受影响。
+        普通标签页不会注入手动 Header，MCP 任务不受影响。
       </div>
       <div class="empty-actions">
         <button type="button" class="icon-btn sm primary" id="btn-empty-new">新建 Profile</button>

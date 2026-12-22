@@ -7,12 +7,13 @@ import { test } from 'node:test';
  *
  * 这些断言锁定面板在桌面 / 窄屏 / 移动模拟下的最小响应式与触控目标约束：
  * - 声明 viewport，避免移动模拟按 980px 布局视口渲染
- * - 宽度受视口约束，而不是固定 420px 溢出
+ * - 宽度受视口约束，而不是固定 540px 溢出
  * - 窄屏头部、浮层、toast、弹窗操作区可换行或收窄
  * - 触屏（coarse pointer）下可见交互目标至少 24x24 CSS px
  */
 
 const html = await readFile(new URL('./pair.html', import.meta.url), 'utf8');
+const js = await readFile(new URL('./pair.js', import.meta.url), 'utf8');
 const css = await readFile(new URL('./popup.css', import.meta.url), 'utf8');
 const tokens = await readFile(new URL('./tokens.css', import.meta.url), 'utf8');
 
@@ -29,7 +30,7 @@ test('pair.html 声明移动视口 width=device-width 与 initial-scale=1', () =
   assert.match(meta[1], /(?:^|[,;\s])initial-scale\s*=\s*1(?:$|[,;\s])/i);
 });
 
-test('html/body 与 .app 宽度受视口约束，桌面保留 420px 上限', () => {
+test('html/body 与 .app 宽度受视口约束，桌面保留 540px 上限', () => {
   const base = block(css, /@layer\s+base\s*\{([\s\S]*?)\n\}/, '@layer base');
   const htmlBody = block(base, /html,\s*body\s*\{([^}]*)\}/, 'html, body 规则');
   const app = block(css, /\.app\s*\{([^}]*)\}/, '.app 规则');
@@ -39,7 +40,13 @@ test('html/body 与 .app 宽度受视口约束，桌面保留 420px 上限', () 
   assert.match(app, /max-width\s*:\s*var\(--popup-width\)/, '.app 应保留 --popup-width 上限');
   assert.doesNotMatch(app, /(?:^|[;\s])width\s*:\s*var\(--popup-width\)/, '.app 不得固定 width: var(--popup-width)');
   assert.match(app, /width\s*:\s*100%/, '.app 宽度应跟随视口');
-  assert.match(tokens, /--popup-width\s*:\s*420px/, '桌面面板宽度基线应保持 420px');
+  assert.match(tokens, /--popup-width\s*:\s*540px/, '桌面面板宽度基线应保持 540px');
+});
+
+test('工具栏弹窗在 Chrome 初始小视口下仍能撑开，短视口限制仅用于普通页面', () => {
+  assert.match(js, /chrome\.extension\?\.getViews\(\{ type: 'popup' \}\)\.includes\(window\)[\s\S]*?classList\.add\('is-popup'\)/);
+  assert.match(css, /html\.is-popup\s*\{\s*min-width:\s*var\(--popup-width\)/);
+  assert.match(css, /@media\s*\(max-height: 600px\)\s*\{\s*html:not\(\.is-popup\),\s*html:not\(\.is-popup\) :is\(body, \.app\)/);
 });
 
 test('窄屏与矮视口存在响应式约束，浮层与 toast 不溢出视口', () => {

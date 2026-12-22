@@ -15,6 +15,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  EXTENSION_VERSION,
   buildChromeArgs,
   buildFixtureScript,
   cleanupResources,
@@ -192,7 +193,7 @@ async function main() {
       await send('Page.navigate', { url });
       await waitFor(`document.readyState === 'complete' && location.href.startsWith(${JSON.stringify(url.split('?')[0])})`, 10000);
       if (fixture) {
-        await waitFor(`Boolean(window.__PERF_STATE__) && document.getElementById('ext-version')?.textContent === 'v1.3.11' && (document.getElementById('status')?.textContent || '') === window.__PERF_STATE__.pairState.message`);
+        await waitFor(`Boolean(window.__PERF_STATE__) && document.getElementById('ext-version')?.textContent === 'v${EXTENSION_VERSION}' && (document.getElementById('status')?.textContent || '') === window.__PERF_STATE__.pairState.message`);
       }
       await delay(60);
     };
@@ -246,7 +247,8 @@ async function main() {
     const checkLayout = (contextId, stateName, metrics, spec) => {
       check(metrics.horizontalOverflow <= 1, `${contextId}/${stateName}: 横向溢出 ${metrics.horizontalOverflow}px`);
       check(metrics.app && metrics.app.left >= -1 && metrics.app.right <= metrics.innerWidth + 1, `${contextId}/${stateName}: .app 越界 ${JSON.stringify(metrics.app)}`);
-      check(metrics.app && metrics.app.width <= 420.5, `${contextId}/${stateName}: .app 宽度 ${metrics.app?.width} 超过 420`);
+      const expectedWidth = Math.min(540, metrics.innerWidth);
+      check(metrics.app && Math.abs(metrics.app.width - expectedWidth) <= 0.5, `${contextId}/${stateName}: .app 宽度 ${metrics.app?.width}，预期 ${expectedWidth}`);
       for (const fixed of metrics.fixed) {
         const { rect, name } = fixed;
         check(rect.left >= -1 && rect.right <= metrics.innerWidth + 1, `${contextId}/${stateName}: 浮层 ${name} 横向越界 ${JSON.stringify(rect)}`);

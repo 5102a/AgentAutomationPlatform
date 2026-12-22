@@ -125,8 +125,8 @@
     --ease-standard: cubic-bezier(0.2, 0, 0, 1);
 
     /* ─── Extension Popup Dimensions ───────────────────────────────── */
-    --popup-width: 420px;
-    --popup-min-height: 240px;
+    --popup-width: 540px;
+    --popup-min-height: 400px;
     --popup-max-height: 590px;
     --popup-io-min-height: 500px;
   }

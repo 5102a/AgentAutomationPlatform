@@ -20,6 +20,7 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const REPO_ROOT = path.resolve(__dirname, '..');
 const EXT_DIR = path.join(REPO_ROOT, 'mcp', 'browser_task', 'stagehand-extension');
+export const EXTENSION_VERSION = JSON.parse(fs.readFileSync(path.join(EXT_DIR, 'manifest.json'), 'utf8')).version;
 const DEFAULT_SAMPLES = 20;
 const MIN_SAMPLES = 20;
 const DEFAULT_TIMEOUT_MS = 5000;
@@ -625,7 +626,7 @@ function buildFixtureScript() {
     '    }).observe({ type: "longtask", buffered: true });',
     '  } catch {}',
     '  const runtime = {',
-    '    getManifest: () => ({ version: "1.3.11", name: "AAP Stagehand Runtime" }),',
+    `    getManifest: () => ({ version: ${JSON.stringify(EXTENSION_VERSION)}, name: "AAP Stagehand Runtime" }),`,
     '    sendMessage: async (message) => {',
     '      const type = message && message.type;',
     '      if (type === "status") return structuredClone(state.pairState);',
@@ -922,7 +923,7 @@ function visibleExpression(selector) {
 }
 
 function firstPaintReadyExpression(scenarioName) {
-  const common = `document.readyState === 'complete' && document.getElementById('ext-version')?.textContent === 'v1.3.11' && window.__PERF_STATE__ && (document.getElementById('status')?.textContent || '') === window.__PERF_STATE__.pairState.message && getComputedStyle(document.body).backgroundColor !== 'rgba(0, 0, 0, 0)'`;
+  const common = `document.readyState === 'complete' && document.getElementById('ext-version')?.textContent === 'v${EXTENSION_VERSION}' && window.__PERF_STATE__ && (document.getElementById('status')?.textContent || '') === window.__PERF_STATE__.pairState.message && getComputedStyle(document.body).backgroundColor !== 'rgba(0, 0, 0, 0)'`;
   if (scenarioName === 'empty') {
     return `(() => {
       if (!(${common})) return false;
