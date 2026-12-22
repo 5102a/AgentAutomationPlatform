@@ -1,6 +1,11 @@
 import { HEADER_VALUE_RE, SENSITIVE_HEADER_RE, formatHeaderExport, isMaskedHeader, parseHeaderInput, shouldActivateNewProfile, validateHeaderName } from './header-io.mjs';
 import { createIconElement } from './icons.mjs';
 
+// Chrome 按内容决定工具栏弹窗尺寸，初始视口不足以推导面板的宽高。
+if (chrome.extension?.getViews({ type: 'popup' }).includes(window)) {
+  document.documentElement.classList.add('is-popup');
+}
+
 const $ = id => document.getElementById(id);
 
 const statusEl = $('status');
