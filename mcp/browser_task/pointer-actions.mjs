@@ -1,3 +1,4 @@
+import { showBrowserAction } from './stagehand/facade/action-visual.js';
 import { setTimeout as delay } from 'node:timers/promises';
 
 const BUTTON_MASK = {
@@ -14,11 +15,15 @@ export function isCoordinatePointerOp(op) {
  * 经 CDP Input.dispatchMouseEvent 派发真实坐标级鼠标点击、拖拽或滚轮事件，
  * 专为 Canvas / SVG / 流程图连线 / 表格列宽调整 / 富文本划词等弱 DOM 交互场景设计。
  */
-export async function dispatchPointerAction(page, action, { signal, humanize } = {}) {
+export async function dispatchPointerAction(page, action, { signal, humanize, showCursor = true } = {}) {
   if (typeof page?.sendCDP !== 'function') {
     throw new Error(`POINTER_ACTION_UNSUPPORTED: "${action?.op}" requires CDP sendCDP support.`);
   }
   const send = (type, params) => page.sendCDP('Input.dispatchMouseEvent', { type, ...params });
+
+  const feedback = async (x, y, op, phase, button) => {
+    if (showCursor) await showBrowserAction(page, { x, y }, op, null, { phase, button, showActionHud: false });
+  };
 
   if (action.op === 'pointer_click') {
     const x = Math.round(Number(action.x));
@@ -41,9 +46,15 @@ export async function dispatchPointerAction(page, action, { signal, humanize } =
     await send('mouseMoved', { x, y, button: 'none', buttons: 0 });
     for (let c = 1; c <= clickCount; c += 1) {
       signal?.throwIfAborted();
-      await send('mousePressed', { x, y, button, buttons, clickCount: c });
-      await delay(20, undefined, { signal }).catch(() => {});
-      await send('mouseReleased', { x, y, button, buttons: 0, clickCount: c });
+      await feedback(x, y, 'click', 'down', button);
+      try {
+        signal?.throwIfAborted();
+        await send('mousePressed', { x, y, button, buttons, clickCount: c });
+        await delay(20, undefined, { signal }).catch(() => {});
+        await send('mouseReleased', { x, y, button, buttons: 0, clickCount: c });
+      } finally {
+        await feedback(x, y, 'click', 'up', button);
+      }
       if (c < clickCount) await delay(35, undefined, { signal }).catch(() => {});
     }
     return { op: 'pointer_click', x, y, button, clickCount };
@@ -67,11 +78,14 @@ export async function dispatchPointerAction(page, action, { signal, humanize } =
     }
 
     await send('mouseMoved', { x: fromX, y: fromY, button: 'none', buttons: 0 });
-    await send('mousePressed', { x: fromX, y: fromY, button, buttons, clickCount: 1 });
+    await feedback(fromX, fromY, 'drag', 'down', button);
     let lastX = fromX;
     let lastY = fromY;
-    let released = false;
+    let pressed = false;
     try {
+      signal?.throwIfAborted();
+      await send('mousePressed', { x: fromX, y: fromY, button, buttons, clickCount: 1 });
+      pressed = true;
       await delay(20, undefined, { signal }).catch(() => {});
       for (let s = 1; s <= steps; s += 1) {
         signal?.throwIfAborted();
@@ -85,11 +99,12 @@ export async function dispatchPointerAction(page, action, { signal, humanize } =
       }
       await delay(20, undefined, { signal }).catch(() => {});
       await send('mouseReleased', { x: toX, y: toY, button, buttons: 0, clickCount: 1 });
-      released = true;
+      pressed = false;
     } finally {
-      if (!released) {
+      if (pressed) {
         await send('mouseReleased', { x: lastX, y: lastY, button, buttons: 0, clickCount: 1 }).catch(() => {});
       }
+      await feedback(lastX, lastY, 'drag', 'up', button);
     }
     return { op: 'pointer_drag', fromX, fromY, toX, toY, steps, button };
   }
@@ -105,6 +120,8 @@ export async function dispatchPointerAction(page, action, { signal, humanize } =
       return { op: 'pointer_wheel', x, y, deltaX, deltaY };
     }
     await send('mouseMoved', { x, y, button: 'none', buttons: 0 });
+    await feedback(x, y, 'scroll', 'move');
+    signal?.throwIfAborted();
     await send('mouseWheel', { x, y, deltaX, deltaY });
     return { op: 'pointer_wheel', x, y, deltaX, deltaY };
   }

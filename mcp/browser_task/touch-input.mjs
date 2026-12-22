@@ -1,3 +1,4 @@
+import { showBrowserAction } from './stagehand/facade/action-visual.js';
 import { setTimeout as delay } from 'node:timers/promises';
 import { currentViewport } from './mobile-device.mjs';
 import { isAllowedPageUrl } from './session-routing.mjs';
@@ -6,7 +7,7 @@ import { isAllowedPageUrl } from './session-routing.mjs';
 // Track the task tab, so a following call can wait before resolving its target.
 const swipeFinished = new WeakMap();
 
-export async function dispatchTouchAction(page, step, { signal, humanize, onDispatch, locate } = {}) {
+export async function dispatchTouchAction(page, step, { signal, humanize, onDispatch, locate, showCursor = true } = {}) {
   signal?.throwIfAborted();
   const viewport = currentViewport(page);
   if (!viewport?.mobile || typeof page.sendCDP !== 'function') {
@@ -33,6 +34,9 @@ export async function dispatchTouchAction(page, step, { signal, humanize, onDisp
   });
   const natural = humanize?.config?.enabled;
   const durationMs = step.durationMs ?? 300;
+  if (showCursor) {
+    await showBrowserAction(page, from, swipe ? 'drag' : 'click', null, { phase: 'feedback' });
+  }
   signal?.throwIfAborted();
   onDispatch?.();
   try {
@@ -59,7 +63,10 @@ export async function dispatchTouchAction(page, step, { signal, humanize, onDisp
     }
     signal?.throwIfAborted();
     await send('touchEnd');
-    if (swipe) swipeFinished.set(page, performance.now());
+    if (swipe) {
+      swipeFinished.set(page, performance.now());
+      if (showCursor) await showBrowserAction(page, step.to, 'move', null, { phase: 'move' });
+    }
   } catch (error) {
     try { await send('touchCancel'); } catch { /* The control guard also cancels held input on takeover. */ }
     throw error;

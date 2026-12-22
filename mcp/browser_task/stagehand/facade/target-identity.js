@@ -1,5 +1,5 @@
 // Serialized into the page by both Stagehand runtimes.
-export function browserTargetIdentity({ paths, xpath, targetXpath, expected, op, marker, selector, deltaX = 0, deltaY = 600, includeStates = false, nativePointer = false, fallbackClickIfUndelivered = false, pointerDispatched = false, chunkPhase = 'single' }) {
+export function browserTargetIdentity({ paths, xpath, targetXpath, expected, op, marker, selector, deltaX = 0, deltaY = 600, includeStates = false, nativePointer = false, fallbackClickIfUndelivered = false, pointerDispatched = false, chunkPhase = 'single' }, pointAt) {
   const normalize = text => (text ?? '').replace(/\s+/g, ' ').trim().slice(0, 360);
   const evalStep = (root, seg) => {
     if (!root || !seg) return null;
@@ -575,6 +575,7 @@ export function browserTargetIdentity({ paths, xpath, targetXpath, expected, op,
       }
       if (scroller) {
         scrollIntoViewSafe(scroller);
+        pointAt?.(scroller, 'scroll');
         const beforeTop = scroller.scrollTop;
         const beforeLeft = scroller.scrollLeft;
         scroller.scrollBy({ left: deltaX, top: deltaY, behavior: 'instant' });
@@ -583,6 +584,7 @@ export function browserTargetIdentity({ paths, xpath, targetXpath, expected, op,
         }
       } else {
         scrollIntoViewSafe(element);
+        pointAt?.(element, 'scroll');
         ownerWin.scrollBy({ left: deltaX, top: deltaY, behavior: 'instant' });
       }
     } else {
@@ -605,7 +607,9 @@ export function browserTargetIdentity({ paths, xpath, targetXpath, expected, op,
       const DragCtor = nodeWin.DragEvent || ownerWin.DragEvent || DragEvent;
       return node.dispatchEvent(new DragCtor(type, { bubbles: true, cancelable: true, dataTransfer: dt }));
     };
+    pointAt?.(element, 'move');
     fire(element, 'dragstart');
+    pointAt?.(dest, 'drag');
     fire(dest, 'dragenter');
     fire(dest, 'dragover');
     fire(dest, 'drop');
@@ -729,6 +733,7 @@ export function browserTargetIdentity({ paths, xpath, targetXpath, expected, op,
     };
     if (!nativePointer) {
       try {
+        pointAt?.(element, op);
         triggerSyntheticClick();
       } finally {
         restoreHiddenScrollGuards(clickHiddenGuards);
@@ -806,6 +811,7 @@ export function browserTargetIdentity({ paths, xpath, targetXpath, expected, op,
   globalThis[guardKey]?.finish();
   const actionHiddenGuards = captureHiddenScrollGuards(element);
   scrollIntoViewSafe(element);
+  pointAt?.(element, op);
   let invalidated = false;
   let blocked = false;
   let delivered = false;
