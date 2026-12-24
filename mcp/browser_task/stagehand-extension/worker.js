@@ -349,13 +349,13 @@ function updateHeaderActionBadge(count) {
 function syncManualHeaderRules({ forceClean = false } = {}) {
   const run = async () => {
     const requestHeaders = computeEffectiveManualHeaders(manualHeaderState.store);
-    updateHeaderActionBadge(requestHeaders.length);
     if (!dnr || typeof dnr.updateSessionRules !== 'function') return;
     if (requestHeaders.length === 0) {
       if (activeManualRuleInstalled || forceClean) {
-        await dnr.updateSessionRules({ removeRuleIds: [MANUAL_RULE_ID] }).catch(() => {});
+        await dnr.updateSessionRules({ removeRuleIds: [MANUAL_RULE_ID] });
         activeManualRuleInstalled = false;
       }
+      updateHeaderActionBadge(0);
       return;
     }
     const excludedTabIds = collectManualHeaderExcludedTabIds();
@@ -371,6 +371,7 @@ function syncManualHeaderRules({ forceClean = false } = {}) {
     };
     await dnr.updateSessionRules({ removeRuleIds: [MANUAL_RULE_ID], addRules: [rule] });
     activeManualRuleInstalled = true;
+    updateHeaderActionBadge(requestHeaders.length);
   };
   manualSyncChain = manualSyncChain.catch(() => {}).then(run);
   return manualSyncChain;
@@ -383,7 +384,7 @@ function syncManualHeaderRulesIfActive() {
 
 async function persistManualStoreLocal(store) {
   if (!chrome.storage?.local || typeof chrome.storage.local.set !== 'function') return;
-  await chrome.storage.local.set({ [MANUAL_STORAGE_KEY]: store }).catch(() => {});
+  await chrome.storage.local.set({ [MANUAL_STORAGE_KEY]: store });
 }
 
 function broadcastPopupMessage(payload) {
@@ -1610,18 +1611,18 @@ function connect() {
             const migrated = normalizeManualStoreLocal({ ...localStore, provider: remoteProvider }, remoteProvider);
             manualHeaderState.provider = remoteProvider;
             manualHeaderState.store = migrated;
-            await persistManualStoreLocal(migrated);
+            await persistManualStoreLocal(migrated).catch(() => {});
             await syncManualHeaderRules().catch(() => {});
             void requestNativeHeaderOp('header_profiles_save', { store: migrated }).then(reply => {
               if (reply?.store) {
                 manualHeaderState.store = normalizeManualStoreLocal(reply.store, remoteProvider);
-                void persistManualStoreLocal(manualHeaderState.store);
+                return persistManualStoreLocal(manualHeaderState.store);
               }
             }).catch(() => {});
           } else {
             manualHeaderState.provider = remoteProvider;
             manualHeaderState.store = remoteStore;
-            await persistManualStoreLocal(remoteStore);
+            await persistManualStoreLocal(remoteStore).catch(() => {});
             await syncManualHeaderRules().catch(() => {});
           }
           broadcastPopupMessage({
@@ -2883,7 +2884,7 @@ chrome.runtime.onMessage.addListener((request, sender, reply) => {
             manualHeaderState.provider = res.provider || manualHeaderState.provider;
             manualHeaderState.store = normalizeManualStoreLocal(res.store, manualHeaderState.provider);
             manualHeaderState.activeTasks = Array.isArray(res.activeTasks) ? res.activeTasks : manualHeaderState.activeTasks;
-            await persistManualStoreLocal(manualHeaderState.store);
+            await persistManualStoreLocal(manualHeaderState.store).catch(() => {});
             await syncManualHeaderRules().catch(() => {});
           }
         } catch {}
@@ -2899,9 +2900,9 @@ chrome.runtime.onMessage.addListener((request, sender, reply) => {
     if (request.type === 'headers_save') {
       await manualHeadersReady;
       const nextStore = normalizeManualStoreLocal(request.store, manualHeaderState.provider);
-      manualHeaderState.store = nextStore;
       await persistManualStoreLocal(nextStore);
-      await syncManualHeaderRules();
+      manualHeaderState.store = nextStore;
+      const rulesApplied = await syncManualHeaderRules().then(() => true, () => false);
       let synced = false;
       let syncError;
       if (native && state?.canUnpair) {
@@ -2911,7 +2912,7 @@ chrome.runtime.onMessage.addListener((request, sender, reply) => {
             manualHeaderState.provider = res.provider || manualHeaderState.provider;
             manualHeaderState.store = normalizeManualStoreLocal(res.store, manualHeaderState.provider);
             if (Array.isArray(res.activeTasks)) manualHeaderState.activeTasks = res.activeTasks;
-            await persistManualStoreLocal(manualHeaderState.store);
+            await persistManualStoreLocal(manualHeaderState.store).catch(() => {});
           }
           synced = true;
         } catch (err) {
@@ -2923,6 +2924,7 @@ chrome.runtime.onMessage.addListener((request, sender, reply) => {
         provider: manualHeaderState.provider,
         store: manualHeaderState.store,
         activeTasks: manualHeaderState.activeTasks,
+        rulesApplied,
         synced,
         ...(syncError ? { syncError } : {}),
       };
