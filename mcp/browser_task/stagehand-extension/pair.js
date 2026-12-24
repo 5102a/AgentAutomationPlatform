@@ -66,6 +66,7 @@ let headerStore = {
 let activeMcpTasks = [];
 let managedTabsStatus = { activeTaskCount: 0, liveTabCount: 0, aapGroupTabCount: 0, residualTabCount: 0 };
 let pendingImport = null;
+let importSaving = false;
 let saveDebounceTimer = null;
 let toastTimer = null;
 let dropdownOpen = false;
@@ -108,14 +109,14 @@ function getEffectiveManualHeaders() {
   return [...map.values()];
 }
 
-function sanitizeStoreForSave() {
+function sanitizeStoreForSave(store) {
   return {
     schema: 'aap.header-profiles',
     version: 1,
-    provider: currentProvider || headerStore.provider || '',
-    masterEnabled: headerStore.masterEnabled !== false,
-    activeProfileId: headerStore.activeProfileId || null,
-    profiles: (headerStore.profiles || []).map(p => ({
+    provider: currentProvider || store.provider || '',
+    masterEnabled: store.masterEnabled !== false,
+    activeProfileId: store.activeProfileId || null,
+    profiles: (store.profiles || []).map(p => ({
       id: p.id,
       name: String(p.name || '').trim(),
       headers: (p.headers || [])
@@ -136,16 +137,18 @@ function sanitizeStoreForSave() {
   };
 }
 
-async function persistHeadersNow() {
+async function persistHeadersNow(store = headerStore) {
   clearTimeout(saveDebounceTimer);
-  const payload = sanitizeStoreForSave();
+  const payload = sanitizeStoreForSave(store);
   try {
     const res = await chrome.runtime.sendMessage({ type: 'headers_save', store: payload });
     if (res?.ok) {
       if (res.provider) currentProvider = res.provider;
       if (Array.isArray(res.activeTasks)) activeMcpTasks = res.activeTasks;
       updateConnectionHeader();
-      return true;
+      if (res.rulesApplied === false) showToast('已保存配置，浏览器注入规则更新失败');
+      else if (res.syncError) showToast('已保存到浏览器，MCP 同步失败');
+      return res;
     }
   } catch {
     // The worker can disconnect during an extension reload.
@@ -865,7 +868,7 @@ function renderImport() {
   const updateCount = () => {
     const count = items.filter(item => item.checked).length;
     feedback.textContent = label + ' · 已选 ' + count + (grouped ? ' 个 Profile' : ' 条');
-    $('btn-import').disabled = $('btn-append').disabled = !count;
+    $('btn-import').disabled = $('btn-append').disabled = importSaving || !count;
   };
   if (grouped) {
     $('import-strategy').classList.remove('hidden');
@@ -911,8 +914,9 @@ function closeModal(id) {
 }
 
 async function applyImport(append) {
-  if (!pendingImport) return;
-  const { profiles, headers, activeProfile, grouped } = pendingImport;
+  if (!pendingImport || importSaving) return;
+  const draft = pendingImport;
+  const { profiles, headers, activeProfile, grouped } = draft;
   const next = structuredClone(headerStore);
   const makeHeader = h => ({ id: makeId('hdr'), name: h.name, value: h.value, enabled: h.enabled !== false });
   let count;
@@ -954,10 +958,21 @@ async function applyImport(append) {
     if (target.headers.length > 64) return showToast('每个 Profile 最多支持 64 条请求头');
   }
   if (next.profiles.length > 64) return showToast('最多支持 64 个 Profile');
-  headerStore = next;
-  closeModal('modal-io');
+  importSaving = true;
+  $('btn-import').disabled = $('btn-append').disabled = true;
+  const result = await persistHeadersNow(next);
+  importSaving = false;
+  if (pendingImport === draft) {
+    if (result) closeModal('modal-io');
+    else $('btn-import').disabled = $('btn-append').disabled = false;
+  } else if (pendingImport) {
+    const items = pendingImport.grouped ? pendingImport.profiles : pendingImport.headers || pendingImport.profiles[0].headers;
+    $('btn-import').disabled = $('btn-append').disabled = !items.some(item => item.checked);
+  }
+  if (!result) return;
+  headerStore = result.store ?? next;
   renderHeadersView();
-  if (await persistHeadersNow()) showToast('已导入 ' + count + (grouped ? ' 个 Profile' : ' 条请求头'));
+  if (result.rulesApplied !== false && !result.syncError) showToast('已导入 ' + count + (grouped ? ' 个 Profile' : ' 条请求头'));
 }
 
 // 事件绑定

@@ -546,15 +546,25 @@ test('manual Header Profiles install DNR rules excluding MCP task tabs and switc
   const rules = new Map();
   const storage = {};
   const badgeUpdates = [];
+  const nativeSaves = [];
+  let failStorage = false;
+  let failRules = false;
   let onMessage;
   let onTabCreated;
   let nextTabId = 200;
   const event = { addListener() {} };
-  const port = { postMessage() {} };
+  const port = {
+    postMessage(message) {
+      if (message.type !== 'header_profiles_save') return;
+      nativeSaves.push(message.store);
+      ctx.resolveHeaderReqReply({ reqId: message.reqId, provider: 'work', store: message.store });
+    },
+  };
   const chrome = {
     declarativeNetRequest: {
       getSessionRules: async () => [...rules.values()],
       updateSessionRules: async ({ addRules = [], removeRuleIds = [] }) => {
+        if (failRules) throw new Error('DNR rejected the rule update');
         for (const id of removeRuleIds) rules.delete(id);
         for (const rule of addRules) rules.set(rule.id, rule);
       },
@@ -563,7 +573,10 @@ test('manual Header Profiles install DNR rules excluding MCP task tabs and switc
     storage: {
       local: {
         get: async key => (typeof key === 'string' ? { [key]: storage[key] } : { ...storage }),
-        set: async patch => Object.assign(storage, patch),
+        set: async patch => {
+          if (failStorage) throw new Error('Browser storage unavailable');
+          Object.assign(storage, patch);
+        },
       },
     },
     action: {
@@ -597,7 +610,9 @@ test('manual Header Profiles install DNR rules excluding MCP task tabs and switc
     alarms: { onAlarm: event, create() {} },
   };
   const source = await readFile(new URL('./worker.js', import.meta.url), 'utf8');
-  const ctx = runInNewContext(source + '\nnative = port; ({ respond, manualHeadersReady });', { chrome, port, setTimeout, clearTimeout });
+  const ctx = runInNewContext(source + '\nnative = port; state = { canUnpair: true }; ({ respond, manualHeadersReady, resolveHeaderReqReply });', {
+    chrome, port, setTimeout, clearTimeout,
+  });
   await ctx.manualHeadersReady;
 
   const sendPopup = req => new Promise(resolve => {
@@ -630,6 +645,32 @@ test('manual Header Profiles install DNR rules excluding MCP task tabs and switc
   assert.deepEqual(JSON.parse(JSON.stringify(manualRule1.action.requestHeaders)), [{ header: 'x-canary-env', value: 'staging_v1', operation: 'set' }]);
   assert.equal(manualRule1.condition.excludedTabIds, undefined);
   assert.equal(badgeUpdates.at(-1), '1');
+  assert.equal(saveRes.synced, true);
+
+  const nextStore = structuredClone(saveRes.store);
+  nextStore.profiles[0].headers[1].enabled = true;
+  failStorage = true;
+  const storageFailure = await sendPopup({ type: 'headers_save', store: nextStore });
+  assert.equal(storageFailure.message, 'Browser storage unavailable');
+  assert.equal(storage.aapHeaderProfilesV1.profiles[0].headers[1].enabled, false);
+  assert.equal(nativeSaves.length, 1);
+  assert.equal(rules.get(200_000_000), manualRule1);
+  failStorage = false;
+
+  failRules = true;
+  const rulesFailure = await sendPopup({ type: 'headers_save', store: nextStore });
+  assert.equal(rulesFailure.ok, true);
+  assert.equal(rulesFailure.rulesApplied, false);
+  assert.equal(rulesFailure.synced, true);
+  assert.equal(storage.aapHeaderProfilesV1.profiles[0].headers[1].enabled, true);
+  assert.equal(nativeSaves.at(-1).profiles[0].headers[1].enabled, true);
+  assert.equal(rules.get(200_000_000), manualRule1);
+  assert.equal(badgeUpdates.at(-1), '1');
+  failRules = false;
+  const retry = await sendPopup({ type: 'headers_save', store: nextStore });
+  assert.equal(retry.rulesApplied, true);
+  assert.equal(rules.get(200_000_000).action.requestHeaders.length, 2);
+  assert.equal(badgeUpdates.at(-1), '2');
 
   // 2. MCP 打开带 scoped laneHeaders 的任务 Tab -> 自动把该 Tab 加入 excludedTabIds，物理隔离手动 Header
   await ctx.respond(port, {
