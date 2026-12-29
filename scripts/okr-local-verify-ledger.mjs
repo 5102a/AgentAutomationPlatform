@@ -31,6 +31,17 @@ const RUN_FILE = /^run-(\d+)\.json$/;
 const REQUIRED_STRING_FIELDS = ['command', 'commit', 'nodeVersion', 'platform'];
 const REQUIRED_TIME_FIELDS = ['startedAt', 'finishedAt'];
 const RUN_OUTCOMES = new Set(['passed', 'failed', 'signaled', 'spawn_error']);
+export const CACHE_STATUSES = Object.freeze(['hit', 'miss', 'unknown']);
+const OPTIONAL_DURATION_FIELDS = Object.freeze(['queueMs', 'runMs']);
+
+function resolveCacheStatus(run) {
+  return CACHE_STATUSES.includes(run?.cacheStatus) ? run.cacheStatus : 'unknown';
+}
+
+function optionalDurationMs(run, field) {
+  const value = run?.[field];
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;
+}
 
 export class UsageError extends Error {
   constructor(message) {
@@ -167,6 +178,17 @@ export function validateLedger({ runs, expectedRuns, plan = null, loadErrors = [
     if (typeof run.durationMs !== 'number' || !Number.isFinite(run.durationMs) || run.durationMs < 0) {
       errors.push({ code: 'invalid_duration', index, message: `durationMs 非法：${String(run.durationMs)}` });
     }
+    for (const field of OPTIONAL_DURATION_FIELDS) {
+      const value = run[field];
+      if (value === undefined || value === null) continue;
+      if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
+        errors.push({ code: 'invalid_duration', index, field, message: `${field} 非法：${String(value)}` });
+      }
+    }
+    if (run.cacheStatus !== undefined && run.cacheStatus !== null
+      && (typeof run.cacheStatus !== 'string' || !CACHE_STATUSES.includes(run.cacheStatus))) {
+      errors.push({ code: 'invalid_field_type', index, field: 'cacheStatus', message: `cacheStatus 非法：${String(run.cacheStatus)}` });
+    }
     if (!Number.isInteger(run.exitCode)) {
       errors.push({ code: 'invalid_exit_code', index, message: `exitCode 必须是整数：${String(run.exitCode)}` });
     } else if (run.exitCode !== 0) {
@@ -223,6 +245,11 @@ export function aggregateLedger({ runs, expectedRuns, plan = null, loadErrors = 
   const durationsAll = [];
   const durationsPassed = [];
   const durationsFailed = [];
+  const durationsQueue = [];
+  const durationsRun = [];
+  const queueUnknownIndexes = [];
+  const runUnknownIndexes = [];
+  const cache = { hit: 0, miss: 0, unknown: 0, unknownIndexes: [] };
   const exitCodeHistogram = {};
   const failureClasses = {};
   let nonzeroExitCount = 0;
@@ -233,6 +260,15 @@ export function aggregateLedger({ runs, expectedRuns, plan = null, loadErrors = 
       if (run.exitCode === 0) durationsPassed.push(run.durationMs);
       else durationsFailed.push(run.durationMs);
     }
+    const queueMs = optionalDurationMs(run, 'queueMs');
+    if (queueMs === null) queueUnknownIndexes.push(run.index ?? null);
+    else durationsQueue.push(queueMs);
+    const runMs = optionalDurationMs(run, 'runMs');
+    if (runMs === null) runUnknownIndexes.push(run.index ?? null);
+    else durationsRun.push(runMs);
+    const cacheStatus = resolveCacheStatus(run);
+    cache[cacheStatus] += 1;
+    if (cacheStatus === 'unknown') cache.unknownIndexes.push(run.index ?? null);
     if (Number.isInteger(run.exitCode)) {
       const key = String(run.exitCode);
       exitCodeHistogram[key] = (exitCodeHistogram[key] ?? 0) + 1;
@@ -278,11 +314,18 @@ export function aggregateLedger({ runs, expectedRuns, plan = null, loadErrors = 
       instabilityRate: sampleCount > 0 ? round(failedCount / sampleCount, 6) : null,
       exitCodeHistogram,
       failureClasses,
+      queueUnknownCount: queueUnknownIndexes.length,
+      queueUnknownIndexes,
+      runUnknownCount: runUnknownIndexes.length,
+      runUnknownIndexes,
+      cache,
     },
     durations: {
       all: summarizeDurations(durationsAll),
       passed: summarizeDurations(durationsPassed),
       failed: summarizeDurations(durationsFailed),
+      queue: summarizeDurations(durationsQueue),
+      run: summarizeDurations(durationsRun),
     },
     runs: sorted.map(run => ({
       index: run.index,
@@ -290,6 +333,9 @@ export function aggregateLedger({ runs, expectedRuns, plan = null, loadErrors = 
       outcome: run.outcome ?? classifyFailure(run),
       failureClass: classifyFailure(run),
       durationMs: run.durationMs,
+      queueMs: optionalDurationMs(run, 'queueMs'),
+      runMs: optionalDurationMs(run, 'runMs'),
+      cacheStatus: resolveCacheStatus(run),
       startedAt: run.startedAt,
       finishedAt: run.finishedAt,
       commit: run.commit,
@@ -698,11 +744,18 @@ function unreadableAggregate(loadErrors) {
       instabilityRate: null,
       exitCodeHistogram: {},
       failureClasses: {},
+      queueUnknownCount: 0,
+      queueUnknownIndexes: [],
+      runUnknownCount: 0,
+      runUnknownIndexes: [],
+      cache: { hit: 0, miss: 0, unknown: 0, unknownIndexes: [] },
     },
     durations: {
       all: summarizeDurations([]),
       passed: summarizeDurations([]),
       failed: summarizeDurations([]),
+      queue: summarizeDurations([]),
+      run: summarizeDurations([]),
     },
     runs: [],
   };

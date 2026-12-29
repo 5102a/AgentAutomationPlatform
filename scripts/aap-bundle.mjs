@@ -17,14 +17,14 @@ const DIGEST = /^[a-f0-9]{64}$/;
 const SEMVER = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
 const NATIVE_HOST_PROTOCOL_VERSION = 1;
 
-const PLATFORM_SOURCES = [
+export const PLATFORM_SOURCES = [
   'dist',
   'mcp/shared',
   'scripts/windows.pyw',
   'package.json',
 ];
 
-const MCP_SHARED_FILES = [
+export const MCP_SHARED_FILES = [
   'mcp/catalog.mjs',
   'mcp/clients.mjs',
   'mcp/hub.mjs',
@@ -32,6 +32,43 @@ const MCP_SHARED_FILES = [
   'mcp/supervisor.mjs',
   'mcp/shared',
 ];
+
+/** release-manifest.json 声明的组件键（当前无独立 sdk 组件）。 */
+export const BUNDLE_COMPONENT_KEYS = Object.freeze(['cli', 'mcp', 'extension', 'skill', 'nativeHost']);
+
+/**
+ * 离线核对 SDK 独立分发缺口：sdk/ 是否进入打包白名单、清单是否声明 sdk 组件、依赖闭包覆盖情况。
+ * 纯函数，不读写文件系统、不执行打包或热切。
+ */
+export function auditSdkDistribution({
+  sdkFiles = [],
+  sdkDependencies = [],
+  platformSources = PLATFORM_SOURCES,
+  mcpSharedFiles = MCP_SHARED_FILES,
+  componentKeys = BUNDLE_COMPONENT_KEYS,
+} = {}) {
+  const normalize = value => String(value).replaceAll('\\', '/').replace(/^\.\//, '');
+  const sources = [...platformSources, ...mcpSharedFiles].map(normalize);
+  const covered = source => sources.some(entry => source === entry || source.startsWith(`${entry}/`));
+  const files = sdkFiles.map(normalize);
+  const dependencies = [...new Set(sdkDependencies.map(normalize))];
+  const unbundledSdkFiles = files.filter(file => !covered(file));
+  const bundledSdkDependencies = dependencies.filter(covered);
+  const unbundledSdkDependencies = dependencies.filter(dependency => !covered(dependency));
+  const sdkComponentDeclared = componentKeys.includes('sdk');
+  const gaps = [];
+  if (!sdkComponentDeclared) gaps.push('release-manifest components 未声明 sdk 组件');
+  for (const file of unbundledSdkFiles) gaps.push(`SDK 文件未纳入打包白名单：${file}`);
+  for (const dependency of unbundledSdkDependencies) gaps.push(`SDK 依赖闭包未纳入打包白名单：${dependency}`);
+  return {
+    ok: gaps.length === 0,
+    sdkComponentDeclared,
+    unbundledSdkFiles,
+    bundledSdkDependencies,
+    unbundledSdkDependencies,
+    gaps,
+  };
+}
 
 async function pathExists(target) {
   return lstat(target).then(() => true, () => false);
@@ -99,7 +136,7 @@ async function discoverMcpPackages(root) {
   return results.sort((a, b) => a.name.localeCompare(b.name));
 }
 
-function shouldIncludeMcpPath(src, rootDir = DEFAULT_ROOT) {
+export function shouldIncludeMcpPath(src, rootDir = DEFAULT_ROOT) {
   const rel = relative(rootDir, src).replaceAll('\\', '/');
   if (!rel || rel === '.') return true;
   if (/(?:^|\/)node_modules(?:\/|$)/.test(rel)) return false;
@@ -111,7 +148,7 @@ function shouldIncludeMcpPath(src, rootDir = DEFAULT_ROOT) {
   return true;
 }
 
-function shouldIncludeExtensionPath(src, rootDir = DEFAULT_ROOT) {
+export function shouldIncludeExtensionPath(src, rootDir = DEFAULT_ROOT) {
   const rel = relative(rootDir, src).replaceAll('\\', '/');
   if (!rel || rel === '.') return true;
   if (/\.test\.[cm]?js$/.test(rel)) return false;

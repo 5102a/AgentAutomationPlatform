@@ -429,3 +429,44 @@ test('CLI --help exits 0 and invalid arguments exit 2', () => {
   assert.equal(bad.status, 2);
   assert.match(bad.stderr, /参数错误/);
 });
+
+test('固定计划结构与禁用值/回退拒绝：非法维度值与空参数值不得静默回退', () => {
+  const plan = buildMatrixPlan();
+  assert.equal(plan.length, EXPECTED_CAPTURE_COUNT);
+  const allowedPanels = new Set(PANELS.map(panel => panel.id));
+  const allowedWidths = new Set(WIDTHS.map(viewport => viewport.width));
+  const allowedThemes = new Set(THEMES);
+  const allowedRounds = new Set(ROUNDS);
+  for (const item of plan) {
+    assert.ok(allowedPanels.has(item.panel), item.id);
+    assert.ok(allowedWidths.has(item.width), item.id);
+    assert.ok(allowedThemes.has(item.theme), item.id);
+    assert.ok(allowedRounds.has(item.round), item.id);
+  }
+
+  const mutations = [
+    ['panel', capture => { capture.panel = 'onboarding'; }, 'CAPTURE_PLAN_MISMATCH'],
+    ['width', capture => { capture.width = 1280; }, 'CAPTURE_PLAN_MISMATCH'],
+    ['theme', capture => { capture.theme = 'sepia'; }, 'CAPTURE_PLAN_MISMATCH'],
+    ['round', capture => { capture.round = 4; }, 'CAPTURE_PLAN_MISMATCH'],
+    ['id', capture => { capture.id = 'onboarding-1440-dark-r1'; }, 'CAPTURE_UNEXPECTED'],
+  ];
+  for (const [label, mutate, code] of mutations) {
+    const report = syntheticPassingReport();
+    mutate(report.captures[0]);
+    report.summary = summarizeCaptures(report.captures, 420).summary;
+    assertFailure(report, code);
+    // 非法值不得被静默回退计入任何合法维度桶
+    assert.equal(report.summary.captured, EXPECTED_CAPTURE_COUNT, label);
+    assert.equal(report.summary.byWidth['1280'], undefined, label);
+    assert.equal(report.summary.byTheme.sepia, undefined, label);
+    assert.equal(report.summary.byRound['4'], undefined, label);
+    assert.equal(report.summary.byPanel.onboarding, undefined, label);
+  }
+
+  // 空参数值必须拒绝，不得回退到当前工作目录
+  for (const argv of [['--screenshots', ''], ['--screenshots='], ['--out', ''], ['--out=']]) {
+    assert.throws(() => parseArgs(argv), /不能为空/, JSON.stringify(argv));
+  }
+  assert.throws(() => parseArgs(['--screenshots', '   ']), /不能为空/);
+});

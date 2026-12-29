@@ -193,6 +193,10 @@ export function computeExpectedOverflow(viewportWidth, popupWidthPx) {
 export function parseArgs(argv = []) {
   const options = { out: null, screenshots: null, browser: null, timeoutMs: 20000, help: false };
   const args = Array.from(argv);
+  const requireNonEmpty = (value, flag) => {
+    if (typeof value !== 'string' || value.trim() === '') throw new MatrixArgError(`${flag} 不能为空`);
+    return value;
+  };
   for (let i = 0; i < args.length; i += 1) {
     const arg = args[i];
     if (arg === '--help' || arg === '-h') {
@@ -205,16 +209,16 @@ export function parseArgs(argv = []) {
       i += 1;
       return value;
     };
-    if (arg === '--out') options.out = path.resolve(takeValue());
-    else if (arg === '--screenshots') options.screenshots = path.resolve(takeValue());
-    else if (arg === '--browser') options.browser = takeValue();
+    if (arg === '--out') options.out = path.resolve(requireNonEmpty(takeValue(), '--out'));
+    else if (arg === '--screenshots') options.screenshots = path.resolve(requireNonEmpty(takeValue(), '--screenshots'));
+    else if (arg === '--browser') options.browser = requireNonEmpty(takeValue(), '--browser');
     else if (arg === '--timeout-ms') {
       const value = Number(takeValue());
       if (!Number.isFinite(value) || value < 1000 || value > 120000) throw new MatrixArgError('--timeout-ms 必须在 1000..120000 之间');
       options.timeoutMs = Math.round(value);
-    } else if (arg.startsWith('--out=')) options.out = path.resolve(arg.slice('--out='.length));
-    else if (arg.startsWith('--screenshots=')) options.screenshots = path.resolve(arg.slice('--screenshots='.length));
-    else if (arg.startsWith('--browser=')) options.browser = arg.slice('--browser='.length);
+    } else if (arg.startsWith('--out=')) options.out = path.resolve(requireNonEmpty(arg.slice('--out='.length), '--out'));
+    else if (arg.startsWith('--screenshots=')) options.screenshots = path.resolve(requireNonEmpty(arg.slice('--screenshots='.length), '--screenshots'));
+    else if (arg.startsWith('--browser=')) options.browser = requireNonEmpty(arg.slice('--browser='.length), '--browser');
     else if (arg.startsWith('--timeout-ms=')) {
       const value = Number(arg.slice('--timeout-ms='.length));
       if (!Number.isFinite(value) || value < 1000 || value > 120000) throw new MatrixArgError('--timeout-ms 必须在 1000..120000 之间');

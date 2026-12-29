@@ -54,6 +54,20 @@ export const STATUS_VALUES = Object.freeze(['passed', 'not_passed']);
 export const RUN_MODE_VALUES = Object.freeze(['not_run', 'offline', 'synthetic', 'real']);
 export const AUTHORIZATION_VALUES = Object.freeze(['not_required', 'granted', 'pending']);
 
+/**
+ * 真实通过自述矛盾标记：条目声明 runMode=real 且 status=passed 时，
+ * 其 statusDetail/nextStep/evidence 不得自述为离线、合成或未运行执行（防伪标 real）。
+ */
+export const REAL_PASS_CONTRADICTION_PATTERNS = Object.freeze([
+  /runMode\s*[=:]\s*(?:offline|synthetic|not_run)/i,
+  /pending_user/i,
+  /未运行/,
+  /待(?:用户)?授权/,
+  /离线(?:合成|模拟|验证|执行|运行|基线|样例|安装|驱动)/,
+  /合成(?:夹具|基线|驱动|验证|执行|运行|样例|脚本)/,
+  /\b(?:offline|synthetic)\s+(?:run|baseline|fixture|evidence|execution)\b/i,
+]);
+
 export const ITEM_REQUIRED_KEYS = Object.freeze([
   'id',
   'status',
@@ -672,6 +686,19 @@ export function validateState(state, snapshot) {
       if (checklistValid) {
         const missing = REQUIRED_EVIDENCE_FIELDS.filter(field => item.evidenceChecklist[field] !== true);
         if (missing.length) report(`伪通过：证据清单未完整 ${id}（缺 ${missing.join(', ')}）不得标为通过`);
+      }
+      if (runMode === 'real') {
+        const declared = [
+          ['statusDetail', item.statusDetail],
+          ['nextStep', item.nextStep],
+          ...(evidenceOk ? item.evidence.map((entry, position) => [`evidence[${position}]`, entry]) : []),
+        ];
+        for (const [field, text] of declared) {
+          if (!isNonEmptyString(text)) continue;
+          if (!REAL_PASS_CONTRADICTION_PATTERNS.some(pattern => pattern.test(text))) continue;
+          report(`伪通过：${id} 声明 runMode=real 但自述为离线/合成/未运行执行（${field}：${text}）不得计为真实通过`);
+          break;
+        }
       }
     }
 

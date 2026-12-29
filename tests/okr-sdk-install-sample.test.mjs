@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { cpSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
-import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
@@ -19,6 +19,14 @@ import {
   runSdkInstallSample,
   validateTarballEntries,
 } from '../scripts/okr-sdk-install-sample.mjs';
+import {
+  BUNDLE_COMPONENT_KEYS,
+  MCP_SHARED_FILES,
+  PLATFORM_SOURCES,
+  auditSdkDistribution,
+  shouldIncludeExtensionPath,
+  shouldIncludeMcpPath,
+} from '../scripts/aap-bundle.mjs';
 
 const REPO_ROOT = fileURLToPath(new URL('../', import.meta.url));
 const SCRIPT_PATH = fileURLToPath(new URL('../scripts/okr-sdk-install-sample.mjs', import.meta.url));
@@ -312,4 +320,76 @@ test('CLI 参数 fail-closed：未知参数/缺少 --out 值/仓库内输出路�
     const res = spawnSync(process.execPath, [SCRIPT_PATH, ...args], { encoding: 'utf8', windowsHide: true });
     assert.equal(res.status, 2, `${JSON.stringify(args)} stderr=${res.stderr}`);
   }
+});
+
+test('aap-bundle 白名单分类纯函数：排除 node_modules/bin/target/test/benchmarks 与测试文件', () => {
+  const include = rel => shouldIncludeMcpPath(path.join(REPO_ROOT, rel), REPO_ROOT);
+  assert.equal(include('mcp/shared/state-kernel.mjs'), true);
+  assert.equal(include('mcp/hub.mjs'), true);
+  assert.equal(shouldIncludeMcpPath(REPO_ROOT, REPO_ROOT), true);
+  for (const rel of [
+    'mcp/browser_task/node_modules/zod/index.js',
+    'mcp/browser_task/bin/run.js',
+    'mcp/browser_task/target/out.js',
+    'mcp/browser_task/test/e2e.js',
+    'mcp/browser_task/benchmarks/run.mjs',
+    'mcp/shared/foo.test.mjs',
+    'mcp/shared/foo.test.js',
+    'mcp/shared/foo.test.cjs',
+  ]) {
+    assert.equal(include(rel), false, rel);
+  }
+  // Windows 反斜杠路径同样拒绝
+  assert.equal(
+    shouldIncludeMcpPath(`${REPO_ROOT}\\mcp\\browser_task\\node_modules\\x.js`, REPO_ROOT),
+    false,
+  );
+
+  const extensionPath = rel => shouldIncludeExtensionPath(path.join(REPO_ROOT, rel), REPO_ROOT);
+  assert.equal(extensionPath('mcp/browser_task/stagehand-extension/pair.html'), true);
+  assert.equal(extensionPath('mcp/browser_task/stagehand-extension/design-system.test.mjs'), false);
+  assert.equal(shouldIncludeExtensionPath(REPO_ROOT, REPO_ROOT), true);
+});
+
+test('SDK 独立分发缺口离线核对：sdk/ 未纳入打包白名单且清单无 sdk 组件', async () => {
+  const sdkRoot = path.join(REPO_ROOT, 'sdk');
+  const absoluteFiles = [];
+  const walk = async dir => {
+    for (const entry of await readdir(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) await walk(full);
+      else if (entry.isFile() && /\.(?:mjs|js|json)$/.test(entry.name)) absoluteFiles.push(full);
+    }
+  };
+  await walk(sdkRoot);
+
+  const toRepoRelative = file => path.relative(REPO_ROOT, file).split(path.sep).join('/');
+  const sdkFiles = absoluteFiles.map(toRepoRelative).sort();
+  const dependencies = new Set();
+  for (const file of absoluteFiles) {
+    const source = await readFile(file, 'utf8');
+    for (const match of source.matchAll(/from\s+'(\.{1,2}\/[^']+)'/g)) {
+      dependencies.add(toRepoRelative(path.resolve(path.dirname(file), match[1])));
+    }
+  }
+  const sdkDependencies = [...dependencies].sort();
+
+  assert.ok(sdkFiles.includes('sdk/index.mjs'));
+  assert.ok(sdkDependencies.includes('mcp/hub.mjs'));
+  assert.ok(sdkDependencies.includes('sdk/compat/compat.mjs'));
+  assert.ok(sdkDependencies.includes('sdk/synthetic-driver.mjs'));
+
+  const sources = [...PLATFORM_SOURCES, ...MCP_SHARED_FILES];
+  assert.equal(sources.some(source => source === 'sdk' || source.startsWith('sdk/')), false);
+  assert.equal(BUNDLE_COMPONENT_KEYS.includes('sdk'), false);
+
+  const audit = auditSdkDistribution({ sdkFiles, sdkDependencies });
+  assert.equal(audit.sdkComponentDeclared, false);
+  assert.equal(audit.ok, false);
+  assert.deepEqual(audit.unbundledSdkFiles, sdkFiles);
+  assert.ok(audit.bundledSdkDependencies.includes('mcp/hub.mjs'));
+  assert.ok(audit.bundledSdkDependencies.includes('mcp/shared/state-kernel.mjs'));
+  assert.ok(audit.unbundledSdkDependencies.includes('sdk/compat/compat.mjs'));
+  assert.ok(audit.unbundledSdkDependencies.includes('sdk/synthetic-driver.mjs'));
+  assert.ok(audit.gaps.some(gap => /sdk/.test(gap)));
 });
