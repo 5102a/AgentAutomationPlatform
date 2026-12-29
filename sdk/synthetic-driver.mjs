@@ -32,6 +32,7 @@ const ACTION_KEYS_BY_TYPE = {
 function normalizeAction(action) {
   if (!action || typeof action !== 'object' || Array.isArray(action)) return null;
   const type = String(action.type || '');
+  if (!Object.hasOwn(ACTION_KEYS_BY_TYPE, type)) return null;
   const allowedKeys = ACTION_KEYS_BY_TYPE[type];
   if (!allowedKeys) return null;
   for (const key of Object.keys(action)) {

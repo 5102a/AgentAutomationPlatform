@@ -71,10 +71,11 @@ try {
 - 同一 `operationId` 处于 `unknown`（或 `dispatching` / `cleanup_unverified`）时重放：`error.code === 'RECONCILIATION_REQUIRED'`、`effect: 'not_dispatched'`、`unconfirmed: true`，保留原 `state`（未知写入为 `unknown`）与账本，不派发也不改写；必须先 `readResult` 并通过独立读取核对目标终态，再用新的 `operationId` 发起新操作。未知状态会保留在账本中，不会因后续新操作自动变为已确认。
 - 选择器匹配到多个同名同位置目标：`error.code === 'TARGET_AMBIGUOUS'`，返回候选列表，不按焦点自动挑选。
 - 原目标消失（执行前或执行中）：首次派发返回 `error.code === 'TARGET_UNAVAILABLE'`、`requiresRebind: true`、`effect: 'not_dispatched'`，绑定转为 `rebind_required`；此后再次派发返回 `REBIND_REQUIRED`、`requiresRebind: true`，不预留操作也不派发。必须重新 `bindTarget`。
-- 停止后新派发：`error.code === 'BINDING_STOPPED'`；在途动作被取消时返回 `error.code === 'TASK_CANCELLED'`、`effect: 'not_dispatched'`，读回为 `state: 'cancelled'`、`completed: false`、`unconfirmed: false`。`close()` 会把当前 `bound` 绑定置为 `stopped`（已是 `rebind_required` 或 `stopped` 的绑定保持不变），并等待在途操作结算。
+- 停止后新派发：`error.code === 'BINDING_STOPPED'`；在途动作被取消时返回 `error.code === 'TASK_CANCELLED'`、`effect: 'not_dispatched'`，读回为 `state: 'cancelled'`、`completed: false`、`unconfirmed: false`。`close()` 会把当前 `bound` 绑定置为 `stopped`（已是 `rebind_required` 或 `stopped` 的绑定保持不变），并等待在途操作结算。若驱动在写后抛 `EFFECT_UNKNOWN`（或 `effect: 'unknown'`）且取消信号已置真，结果仍保留 `state: 'unknown'`、`effect: 'unknown'`、`unconfirmed: true` 与磁盘 `unresolved` 写锁，绝不降级为 `TASK_CANCELLED` / `not_dispatched`。
+- 写意图锁拒绝：同一 `(identityHash, actionFingerprint)` 的写意图（`intentKey = sha256(JSON.stringify({ identityHash, actionFingerprint })).slice(0, 32)`，32 位小写十六进制）若已有 `unresolved` 或 `reconciled_applied` 锁，新的 `operationId` 或新绑定会被拒绝为 `RECONCILIATION_REQUIRED`（`effect: 'not_dispatched'`、`unconfirmed: true`；已确认应用为 `OPERATION_ALREADY_APPLIED`、`state: 'applied'`、`unconfirmed: false`）；读回确认未写入（`needs_reauthorization`）后，旧绑定仍执行拒绝为 `REAUTHORIZATION_REQUIRED`（`effect: 'not_dispatched'`、`error.requiresReauthorization: true`），必须新建绑定再授权。锁文件损坏、JSON 语法错误、`intentKey` 被篡改、`status` 非法或字段缺失一律 fail-closed 返回 `RECONCILIATION_REQUIRED`（`unconfirmed: true`、`error.corruptLock: true`），绝不覆写也不放行写；`readResult` 的 `operation.invalidWriteLocks` 如实列出损坏/无效锁条目。拒绝结果统一带 `executorId`、`traceId`、`hubTraceId`、`intentKey` 与 `actionFingerprint`。
 - 公共错误码：
   - 参数与绑定：`INVALID_DOMAIN`、`INVALID_SCOPE`、`INVALID_ARGS`、`INVALID_ACTION`、`TARGET_NOT_FOUND`、`TARGET_AMBIGUOUS`、`TARGET_DOMAIN_MISMATCH`、`TARGET_APP_MISMATCH`、`BINDING_NOT_FOUND`、`BINDING_INVALID`、`BINDING_STOPPED`、`REBIND_REQUIRED`。
-  - 派发前范围与幂等拒绝：`SCOPE_DENIED`、`OPERATION_ALREADY_APPLIED`、`OPERATION_BINDING_MISMATCH`、`RECONCILIATION_REQUIRED`、`OPERATION_REJECTED`（兜底）。
+  - 派发前范围与幂等拒绝：`SCOPE_DENIED`、`OPERATION_ALREADY_APPLIED`、`OPERATION_BINDING_MISMATCH`、`RECONCILIATION_REQUIRED`、`REAUTHORIZATION_REQUIRED`、`OPERATION_REJECTED`（兜底）。
   - 执行期：`TARGET_UNAVAILABLE`、`TARGET_IDENTITY_CHANGED`（驱动/Hub 透传）、`TASK_CANCELLED`、`ACTION_FAILED`、`EFFECT_UNKNOWN`、`RESOURCE_LEASE_BUSY`、`RESOURCE_LEASE_INTERRUPTED`；自定义驱动或 Hub 返回的其他错误码保持原值透传。
   - 读回与取消：`OPERATION_NOT_FOUND`。
   - 能力限制说明（`capabilities().limitations`）可含 `DOMAIN_UNAVAILABLE`、`LIMITATION`，不属于派发错误。
@@ -92,7 +93,7 @@ try {
 
 ## 合成 fixture 驱动与自定义驱动
 
-`createSyntheticFixtureDriver()` 是 HOST-SAFE-01 的内存驱动：不启动浏览器、不触碰真实桌面、不抢焦点、不注入键鼠、不读写剪贴板。它提供 `addTarget`、`listTargets`、`inspectTarget`、`focusTarget`、`closeTarget`、`getTargetState`、`holdNextAction`、`loseNextReceipt`、`waitForEvent`、`performAction`、`events`、`capabilities` 与 `getDevice`，用于确定性验收与外部样例。`holdNextAction({ delayMs, when: 'before_write' })` 在写前挂起并监听取消信号/目标关闭；`loseNextReceipt({ mode: 'unknown' | 'throw' })` 使下一次写操作在写入已经生效后丢弃回执（`mode: 'unknown'` 返回 `effect: 'unknown'` 错误结果，`mode: 'throw'` 抛出带 `EFFECT_UNKNOWN` 的异常），并发出 `receipt_lost` 事件，用于复现“已写但回执丢失”的不确定结果。
+`createSyntheticFixtureDriver()` 是 HOST-SAFE-01 的内存驱动：不启动浏览器、不触碰真实桌面、不抢焦点、不注入键鼠、不读写剪贴板。它提供 `addTarget`、`listTargets`、`inspectTarget`、`focusTarget`、`closeTarget`、`getTargetState`、`holdNextAction`、`loseNextReceipt`、`waitForEvent`、`performAction`、`events`、`capabilities` 与 `getDevice`，用于确定性验收与外部样例。`holdNextAction({ delayMs, when: 'before_write' | 'after_write' })` 在写前或写后挂起并监听取消信号/目标关闭（`after_write` 在写入已生效后扣留回执，期间取消或关闭返回 `effect: 'unknown'` / `EFFECT_UNKNOWN` 并发出 `receipt_lost`）；`loseNextReceipt({ mode: 'unknown' | 'throw' })` 使下一次写操作在写入已经生效后丢弃回执（`mode: 'unknown'` 返回 `effect: 'unknown'` 错误结果，`mode: 'throw'` 抛出带 `EFFECT_UNKNOWN` 的异常），并发出 `receipt_lost` 事件，用于复现“已写但回执丢失”的不确定结果。
 
 自定义驱动需实现：`capabilities()`、`listTargets({ domain, app })`、`inspectTarget({ targetId })`、`performAction({ domain, targetId, action, operationId, signal, expectedInstanceToken })`，可选 `getDevice()`、`name`、`synthetic`、`events()`。`performAction` 必须在 `signal` 中止或目标关闭时、任何写入之前返回未派发错误，并返回 `{ ok, effect, result, error }`。
 
@@ -114,6 +115,35 @@ try {
 | `cancelled` 且 `effect: 'not_dispatched'`，对同一目标身份重新绑定 | 允许预留并执行一次 | 是 / 仅一次 |
 | `failed`（如 `TARGET_UNAVAILABLE`），原绑定 `rebind_required` | `REBIND_REQUIRED`（预留前拒绝） | 否 / 零新写 |
 | `failed`，绑定到不同目标身份 | `OPERATION_BINDING_MISMATCH`（预留前拒绝） | 否 / 零新写 |
+
+## 写意图锁状态机与并发边界
+
+写操作在取得跨进程 `sdk-target` 租约后、真正派发前从磁盘严格校验写意图锁，再 `armWriteLock` 并以原子写入落盘；锁文件位于 `<dataDir>/sdk/write-locks/<intentKey>.json`。锁文件必填字段：`intentKey`（匹配 `/^[a-f0-9]{32}$/` 且等于本次计算值）、`status`、`operationId`、`bindingId`、`identityHash`（64 位十六进制）、`targetId`、`instanceToken`、`domain`、`action`、`selector`、`actionFingerprint`（`/^fp_[a-f0-9]{32}$/`）、`approvalScope`、`executorId`、`createdAt`、`updatedAt`；重授权后追加 `reauthorizedFrom`、`reauthorizedBindingId`、`reauthorizedOperationId` 与 `reauthorizedBy: { bindingId, operationId, executorId, bindingSeq, at }`。
+
+| `status` | 含义 | 允许的后续动作 |
+| --- | --- | --- |
+| `unresolved` | 写操作已武装/结果未知，锁保留 | 新 `operationId` 或新绑定一律 `RECONCILIATION_REQUIRED`（`unconfirmed: true`）；只能只读读回对账 |
+| `reconciled_applied` | 只读读回确认写入已生效 | 同写意图再次派发为 `OPERATION_ALREADY_APPLIED`（`state: 'applied'`、`unconfirmed: false`）；不同写意图不受影响 |
+| `needs_reauthorization` | 只读读回确认写入未生效 | 旧绑定 `REAUTHORIZATION_REQUIRED`；仅新建绑定（`bindingSeq > reauthorizationSeq`，不再依赖同毫秒 `createdAt` 比较）可在租约内消费 |
+| `reauthorized` | 新绑定在租约内且 `reserveOperation` 成功后原子消费一次 | 仅绑定到 `(reauthorizedBindingId, reauthorizedOperationId)`：同绑定并发提交另一个 `operationId` 被拦截（`writeCount` 保持 1）；原操作已应用后锁被删除，后续新绑定可再次授权 |
+
+- 状态迁移只发生在跨进程租约内：`evaluateWriteLock` 早/晚期只读判定绝不提前把 `needs_reauthorization` 落盘改成 `reauthorized`；消费时机在 `reserveOperation` 成功之后、`armWriteLock` 之前。
+- `armWriteLock` 为 fail-closed：磁盘上已有非本次操作、非本次授权的锁（`unresolved`、`reconciled_applied`、`needs_reauthorization`、`reauthorized` 或损坏/篡改）时严禁覆写，立即返回 `RECONCILIATION_REQUIRED`（`effect: 'not_dispatched'`、`unconfirmed: true`）。
+- 锁文件读取仅在 `ENOENT` 时视为无锁；其余读取错误、JSON 语法错误与 Schema/枚举校验失败均为 `invalid`，按损坏锁阻断且不静默吞掉。`request` 级拒绝返回统一包含 `executorId`、`traceId`、`hubTraceId`。
+- `normalizeAction`（SDK 与合成驱动）用 `Object.hasOwn` 校验动作类型，`toString` / `constructor` / `__proto__` 等原型链键按契约返回结构化 `INVALID_ACTION`，不抛出未捕获 `TypeError`。
+
+## 入口能力矩阵（SDK-02，3×6=18 格）
+
+`sdk/index.mjs` 导出只读常量 `ENTRY_CAPABILITY_MATRIX`，声明 SDK / CLI / MCP × observe / batch / goal / annotate / cancel / query 18 格的离线覆盖状态与缺口，`contractVersion` 保持 `1.1.0`，由 `tests/sdk.test.mjs` 离线断言：
+
+| 能力 | SDK | CLI | MCP |
+| --- | --- | --- | --- |
+| observe | covered（`execute(read_text)`、`listTargets`、`capabilities`） | missing（CLI 仅运维域） | partial（`browser_task`/`desktop_inspect` 工具存在，真实驱动未离线验证） |
+| batch | partial（单次 execute 单动作） | missing | partial（`browser_task`/`desktop_batch`，真实驱动未验证） |
+| goal | partial（`capabilities({ goal })` 仅路由建议） | missing | partial（`browser_task`/`desktop_task`，真实模型未验证） |
+| annotate | missing | missing | partial（`aap_guide`，真实叠层未验证） |
+| cancel | covered（`cancel()` 中止并冻结） | missing | covered（`notifications/cancelled` 中止传播） |
+| query | covered（`readResult`/`events`/`listOperations`） | partial（`aap trace`/`aap recipe`，无操作账本查询） | partial（`aap_discover`/`aap_resume`/`aap_trace`，真实下游待验证） |
 
 ## 版本与兼容策略（SDK-05）
 
