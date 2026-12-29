@@ -32,12 +32,16 @@ export function reviewAudit({ op, viewport, marks = [], issues = [], audit, sele
     metaViewport: { present: !!meta, deviceWidth: /(?:^|[,;\s])width\s*=\s*device-width(?=$|[,;\s])/i.test(directives),
       initialScale: initial ? Number(initial[1]) : null },
   };
+  const viewportMatches = Boolean(viewport) && display?.width === viewport.width && display?.height === viewport.height
+    && (viewport.deviceScaleFactor == null || Math.abs(viewport.deviceScaleFactor - context.dpr) < 0.001);
   context.mobileVerified = mobile && context.mobileUA && !!mobilePlatform
-    && (!viewport.mobilePlatform || viewport.mobilePlatform === mobilePlatform)
-    && display?.width === viewport.width && display?.height === viewport.height
-    && (viewport.deviceScaleFactor == null || Math.abs(viewport.deviceScaleFactor - context.dpr) < 0.001)
+    && (!viewport?.mobilePlatform || viewport.mobilePlatform === mobilePlatform)
+    && viewportMatches
     && context.maxTouchPoints > 0 && context.coarse && !context.hover;
   if (mobile && !context.mobileVerified) throw Error('Mobile review requires matching screen, DPR, phone UA and touch emulation');
+  const width = Number(innerWidth);
+  context.viewportClass = mobile ? 'mobile-emulated'
+    : (!Number.isFinite(width) || width <= 0 ? 'unknown' : (width < 1024 ? 'narrow' : 'desktop'));
   const result = { context, issues: [], marks: [] };
   const unique = css => {
     if (!css) return null;
@@ -366,9 +370,13 @@ export function reviewAudit({ op, viewport, marks = [], issues = [], audit, sele
     'table-actions', 'dialog-actions', 'interaction-feedback', 'interaction-keyboard', 'form-error']);
   const subjective = new Set([...observations, 'table-headers', 'dialog-focus', 'interaction-hit']);
   function sameEnvironment(previous) {
+    if (!previous || typeof previous !== 'object') return false;
     if (previous.dpr !== context.dpr || previous.dark !== context.dark || !!previous.mobile !== mobile) return false;
+    if (previous.viewportClass !== context.viewportClass) return false;
+    if (context.viewportClass === 'unknown' || previous.viewportClass === 'unknown') return false;
     const beforeVisual = previous.visualViewport;
     const afterVisual = context.visualViewport;
+    if (Boolean(beforeVisual) !== Boolean(afterVisual)) return false;
     const close = (a, b) => Math.abs((a ?? 0) - (b ?? 0)) < 0.001;
     if (!close(beforeVisual?.scale ?? 1, afterVisual?.scale ?? 1)
       || !close(beforeVisual?.offsetLeft, afterVisual?.offsetLeft)
