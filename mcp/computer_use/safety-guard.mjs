@@ -326,7 +326,6 @@ export function createHumanTakeoverStateMachine() {
       if (round !== releaseManifest.round) {
         return { ok: false, code: 'STALE_RELEASE_ROUND', state, round, expectedRound: releaseManifest.round };
       }
-      // 严格逐项类型校验：只接受非空字符串或 { instanceId: <非空字符串> }，拒绝数组形态与非字符串。
       const items = Array.isArray(receipts) ? receipts : [receipts];
       const list = [];
       for (const item of items) {
@@ -381,8 +380,8 @@ export function createHumanTakeoverStateMachine() {
         ok: true,
         state,
         round,
-        released,
-        pendingKeys,
+        released: [...released],
+        pendingKeys: [...pendingKeys],
         pending: pendingKeys.length > 0,
       };
     },
@@ -397,6 +396,10 @@ export function createHumanTakeoverStateMachine() {
       if (meta === null || meta === undefined || typeof meta !== 'object' || Array.isArray(meta)) {
         return { ok: false, code: 'OBSERVATION_INVALID', state };
       }
+      // 在读取任何 input 属性前记录快照，防止 getter 内重入 claimTakeover() 篡改状态后仍提交观察。
+      const beforeEpoch = epoch;
+      const beforeState = state;
+      const beforeTakeover = takeover;
       // 一次性提取全部输入字段（含可能抛错的 getter）：任何抛错都必须保持全快照不变且观察 ID 未被污染。
       let raw;
       try {
@@ -408,7 +411,18 @@ export function createHumanTakeoverStateMachine() {
           tag: meta.tag,
         };
       } catch (err) {
-        return { ok: false, code: 'OBSERVATION_FIELD_UNREADABLE', state, reason: String(err?.message || err) };
+        let reason = 'unreadable_field';
+        try {
+          reason = String(err?.message || err);
+        } catch {
+          reason = 'unreadable_field';
+        }
+        return { ok: false, code: 'OBSERVATION_FIELD_UNREADABLE', state, reason };
+      }
+      // 若读取期间发生重入接管（epoch/state/takeover 任一变化或已处于人工接管），立即中止提交。
+      if (epoch !== beforeEpoch || state !== beforeState || takeover !== beforeTakeover
+        || state === HUMAN_TAKEOVER_STATES.HUMAN_TAKEOVER) {
+        return { ok: false, code: 'OBSERVATION_INTERRUPTED_BY_TAKEOVER', state, epoch };
       }
 
       const reobserving = state === HUMAN_TAKEOVER_STATES.AWAITING_REOBSERVATION;
@@ -441,6 +455,11 @@ export function createHumanTakeoverStateMachine() {
         return { ok: false, code: 'OBSERVATION_NOT_AFTER_HANDBACK', state, handBackRound };
       }
 
+      // 提交前再次核对重入接管：任何状态/epoch 变化都必须放弃提交并保持接管态零破坏。
+      if (epoch !== beforeEpoch || state !== beforeState || takeover !== beforeTakeover
+        || state === HUMAN_TAKEOVER_STATES.HUMAN_TAKEOVER) {
+        return { ok: false, code: 'OBSERVATION_INTERRUPTED_BY_TAKEOVER', state, epoch };
+      }
       // 校验与提取全部成功后，先在内存中构造待追加事件与新状态，再原子提交。
       const nextState = HUMAN_TAKEOVER_STATES.AUTOMATING;
       const pendingEvent = {
@@ -846,19 +865,22 @@ export function evaluateBackgroundHelperCall(method, params = {}) {
 export function createBackgroundForegroundRequiredError(action, detail = '', { reason, category = 'foreground_only', effect, dispatched } = {}) {
   const act = String(action ?? 'desktop_action');
   const why = detail || BACKGROUND_FOREGROUND_ONLY_ACTIONS[act]?.reason || 'foreground-only desktop capability';
-  const err = new Error(backgroundMessage(act, why));
+  // 入参已显式携带 unknown 或已派发时保留 unknown，绝不硬编码降级为 not_dispatched。
+  let resolvedEffect = 'not_dispatched';
+  if (typeof effect === 'string' && effect.trim().toLowerCase() === 'unknown') {
+    resolvedEffect = 'unknown';
+  } else if (dispatched === true) {
+    resolvedEffect = 'unknown';
+  }
+  const message = resolvedEffect === 'unknown'
+    ? `${BACKGROUND_FOREGROUND_REQUIRED_CODE}: ${act} cannot run in strict background mode (${why}). Side effects are unknown; read back the target to verify its state before deciding whether to retry.`
+    : backgroundMessage(act, why);
+  const err = new Error(message);
   err.code = BACKGROUND_FOREGROUND_REQUIRED_CODE;
   err.reason = reason || act;
   err.category = category || BACKGROUND_FOREGROUND_ONLY_ACTIONS[act]?.category || 'foreground_only';
   err.foregroundOnly = true;
-  // 入参已显式携带 unknown 或已派发时保留 unknown，绝不硬编码降级为 not_dispatched。
-  if (typeof effect === 'string' && effect.trim().toLowerCase() === 'unknown') {
-    err.effect = 'unknown';
-  } else if (dispatched === true) {
-    err.effect = 'unknown';
-  } else {
-    err.effect = 'not_dispatched';
-  }
+  err.effect = resolvedEffect;
   err.requiresReadback = err.effect === 'unknown';
   return err;
 }
@@ -878,16 +900,39 @@ export const WINDOWS_BACKGROUND_STATUS_CODES = Object.freeze({
 });
 
 /**
- * 明确在派发前失败（Helper 未执行任何副作用）的错误码；其余一律按未知副作用处理。
+ * 纯派发前失败码白名单：仅包含 Helper 在任何副作用发生前就能确定的错误码。
+ * 注意：`A11Y_ACTION_UNSUPPORTED` 不在白名单内——Windows Toggle 兜底可能已执行派发后仍报此码，
+ * 因此无法证明零副作用，一律按 unknown 保守处理。
  */
 export const BACKGROUND_NOT_DISPATCHED_CODES = Object.freeze([
-  'A11Y_ACTION_UNSUPPORTED',
   'A11Y_ELEMENT_NOT_FOUND',
   'UIA_PATTERN_UNAVAILABLE',
   'UIA_ELEMENT_STALE',
   'UIPI_BLOCKED',
   'UIPI_ELEVATED_WINDOW',
 ]);
+
+const pureNotDispatchedEffect = value => value === 'not_dispatched';
+
+/**
+ * 统一后台失败 effect 保守判定（auditBackgroundInterference / classifyBackgroundHelperFailure /
+ * helper-client 共用同一口径）：
+ * 唯有外层与内层均明确精确 effect === 'not_dispatched'（不放行大小写/空白伪装变体）、
+ * 且双方均明确 dispatched === false（缺失 dispatched 一律不得放行）、
+ * 且 code 属于纯派发前白名单时，才判 not_dispatched；其余一律 unknown + requiresReadback=true。
+ */
+export function resolveConservativeFailureEffect(outer = {}, inner = outer?.error ?? outer) {
+  const code = String(inner?.code ?? outer?.code ?? '').trim().toUpperCase();
+  const proven = pureNotDispatchedEffect(outer?.effect)
+    && pureNotDispatchedEffect(inner?.effect)
+    && outer?.dispatched === false
+    && inner?.dispatched === false
+    && BACKGROUND_NOT_DISPATCHED_CODES.includes(code);
+  return {
+    effect: proven ? 'not_dispatched' : 'unknown',
+    requiresReadback: !proven,
+  };
+}
 
 /**
  * 后台模式下 helper 调用失败的归类：fail-closed，绝不静默物理回退。
@@ -897,11 +942,7 @@ export const BACKGROUND_NOT_DISPATCHED_CODES = Object.freeze([
 export function classifyBackgroundHelperFailure(error, { platform = process.platform } = {}) {
   const helperCode = String(error?.code ?? '').trim().toUpperCase();
   const reason = WINDOWS_BACKGROUND_STATUS_CODES[helperCode] ?? 'background_helper_error';
-  const explicitEffect = typeof error?.effect === 'string' ? error.effect.trim().toLowerCase() : null;
-  const dispatched = explicitEffect === 'unknown'
-    || error?.dispatched === true
-    || !BACKGROUND_NOT_DISPATCHED_CODES.includes(helperCode);
-  const effect = dispatched ? 'unknown' : 'not_dispatched';
+  const { effect, requiresReadback } = resolveConservativeFailureEffect(error, error);
   const category = reason.startsWith('background_ax')
     ? 'background_ax'
     : (reason === 'uipi_elevated_window' ? 'uipi_guard' : 'background_helper');
@@ -915,7 +956,7 @@ export function classifyBackgroundHelperFailure(error, { platform = process.plat
     category,
     physicalFallback: false,
     effect,
-    requiresReadback: effect === 'unknown',
+    requiresReadback,
     message: `${BACKGROUND_FOREGROUND_REQUIRED_CODE}: helper reported ${helperCode || 'an unknown failure'} in strict background mode (${reason}). No physical fallback was attempted.`
       + (effect === 'unknown' ? ' Side effects are unknown; read back the target before retrying.' : ''),
   };
@@ -935,6 +976,7 @@ export const DESKTOP_GROUNDING_GUARD_CODES = Object.freeze({
   TARGET_WINDOW_NOT_FOUND: 'TARGET_WINDOW_NOT_FOUND',
   TARGET_WINDOW_CONSTRAINT_MISMATCH: 'TARGET_WINDOW_CONSTRAINT_MISMATCH',
   DUPLICATE_WINDOW_ID: 'DUPLICATE_WINDOW_ID',
+  DUPLICATE_DISPLAY_ID: 'DUPLICATE_DISPLAY_ID',
   WINDOW_BOUNDS_INVALID: 'WINDOW_BOUNDS_INVALID',
   TARGET_POINT_OUT_OF_DISPLAY: 'TARGET_POINT_OUT_OF_DISPLAY',
 });
@@ -998,27 +1040,48 @@ function findDuplicateWindowIds(windows) {
 }
 
 /**
- * displays 拓扑中出现重复 id 时显式拒绝，严禁 displays.find 静默命中首项。
+ * display.id 合法性判定：仅接受非空字符串或有限整数（拒绝 null/undefined/""/NaN/非整数/布尔等）。
+ */
+function normalizeDisplayIdRaw(id) {
+  if (typeof id === 'string') return id.trim();
+  if (typeof id === 'number' && Number.isFinite(id) && Number.isInteger(id)) return String(id);
+  return null;
+}
+
+/**
+ * displays 拓扑中出现无效或重复 id（含跨类型规范化同值 [1, "1"]、重复空 ID [1, null, null]）
+ * 时显式拒绝，严禁 displays.find 静默命中首项。
  */
 function findDuplicateDisplayIds(displays) {
   const seen = new Set();
-  const duplicates = new Set();
+  const duplicates = new Map();
+  const invalid = [];
   for (const display of displays) {
-    const id = display?.id;
-    if (id === undefined || id === null) continue;
-    if (seen.has(id)) duplicates.add(id);
-    seen.add(id);
+    const raw = display?.id;
+    const key = normalizeDisplayIdRaw(raw);
+    if (key === null || key === '') {
+      invalid.push(raw ?? null);
+      continue;
+    }
+    if (seen.has(key)) {
+      if (!duplicates.has(key)) duplicates.set(key, raw);
+      continue;
+    }
+    seen.add(key);
   }
-  return [...duplicates];
+  return { duplicateDisplayIds: [...duplicates.values()], invalidDisplayIds: invalid };
 }
 
 function duplicateDisplayFailure(displays) {
-  const duplicateDisplayIds = findDuplicateDisplayIds(displays);
-  if (duplicateDisplayIds.length === 0) return null;
+  const { duplicateDisplayIds, invalidDisplayIds } = findDuplicateDisplayIds(displays);
+  if (duplicateDisplayIds.length === 0 && invalidDisplayIds.length === 0) return null;
+  const parts = [];
+  if (invalidDisplayIds.length > 0) parts.push(`invalid display ids (${invalidDisplayIds.map(String).join(', ')})`);
+  if (duplicateDisplayIds.length > 0) parts.push(`duplicate display ids (${duplicateDisplayIds.map(String).join(', ')})`);
   return groundingFailure(
     'DUPLICATE_DISPLAY_ID',
-    `Snapshot contains duplicate display ids (${duplicateDisplayIds.join(', ')}); refusing to silently take the first match.`,
-    { duplicateDisplayIds },
+    `Snapshot contains ${parts.join(' and ')}; refusing to silently take the first match.`,
+    { duplicateDisplayIds, invalidDisplayIds },
   );
 }
 
@@ -1040,6 +1103,17 @@ export function checkDisplayScope(snapshot, { displayId, targetWindowId, window:
   }
   const duplicateDisplays = duplicateDisplayFailure(displays);
   if (duplicateDisplays) return duplicateDisplays;
+  for (const display of displays) {
+    const bounds = display?.bounds;
+    if (!bounds || !isFiniteNumber(bounds.x) || !isFiniteNumber(bounds.y)
+      || !isPositiveFinite(bounds.width) || !isPositiveFinite(bounds.height)) {
+      return groundingFailure(
+        'DISPLAY_METRICS_INVALID',
+        `Display ${String(display?.id)} must report finite numeric bounds (x/y number, positive width/height).`,
+        { displayId: display?.id ?? null, bounds: bounds ?? null },
+      );
+    }
+  }
   const windows = Array.isArray(snapshot?.windows) ? snapshot.windows : [];
 
   const duplicateIds = findDuplicateWindowIds(windows);
@@ -1103,16 +1177,18 @@ export function checkDisplayScope(snapshot, { displayId, targetWindowId, window:
     if (targetDisplayId !== null && !targetDisplay) {
       return groundingFailure('DISPLAY_NOT_FOUND', `Display ${targetDisplayId} is not present in the latest topology.`, { displayId: targetDisplayId });
     }
-    const probe = { x: point.x, y: point.y, width: 1, height: 1 };
+    // 半开区间点入屏判定：[x, x + width) × [y, y + height)，避免 1×1 探针把屏边界像素误拒。
+    const pointInBounds = (bounds, px, py) => px >= bounds.x && px < bounds.x + bounds.width
+      && py >= bounds.y && py < bounds.y + bounds.height;
     if (targetDisplay) {
-      if (!rectsContain(targetDisplay.bounds, probe)) {
+      if (!pointInBounds(targetDisplay.bounds, point.x, point.y)) {
         return groundingFailure(
           'TARGET_POINT_OUT_OF_DISPLAY',
           `Target point (${point.x}, ${point.y}) is outside the target display ${targetDisplay.id}.`,
           { point, displayId: targetDisplay.id, displayIds: displays.map(item => item.id) },
         );
       }
-    } else if (!displays.some(display => rectsContain(display.bounds, probe))) {
+    } else if (!displays.some(display => pointInBounds(display.bounds, point.x, point.y))) {
       return groundingFailure(
         'TARGET_POINT_OUT_OF_DISPLAY',
         `Target point (${point.x}, ${point.y}) is outside every reported display.`,
@@ -1348,7 +1424,13 @@ export function checkCoordinateGrounding(snapshot, options = {}) {
   }
   const ambiguity = checkAmbiguousTargetWindow(snapshot, options);
   if (!ambiguity.ok) return ambiguity;
-  const display = checkDisplayScope(snapshot, { ...options, window: ambiguity.window });
+  // 先校验全拓扑显示指标/DPI 合法性，再判屏作用域匹配，确保非法指标优先报 DISPLAY_METRICS_INVALID。
+  const preScale = checkScaleConsistency(snapshot, { coordinateUnit: options.coordinateUnit });
+  if (!preScale.ok) return preScale;
+  // 显式透传非枚举 point，避免对象展开 { ...options } 丢失 Object.defineProperty 定义的 point。
+  const scopeOptions = { ...options, window: ambiguity.window };
+  if (Object.prototype.hasOwnProperty.call(options, 'point') || 'point' in options) scopeOptions.point = options.point;
+  const display = checkDisplayScope(snapshot, scopeOptions);
   if (!display.ok) return display;
   const scale = checkScaleConsistency(snapshot, { displayId: display.displayId, coordinateUnit: options.coordinateUnit });
   if (!scale.ok) return scale;
@@ -1428,19 +1510,22 @@ export function auditBackgroundInterference(helperCalls = [], { spawnOptions = n
     const params = call?.params ?? {};
     const errorCode = String(call?.error?.code ?? call?.code ?? '').trim().toUpperCase();
     const errorEffect = typeof (call?.error?.effect ?? call?.effect) === 'string'
-      ? String(call?.error?.effect ?? call?.effect).trim().toLowerCase()
+      ? String(call?.error?.effect ?? call?.effect)
       : null;
     const dispatched = call?.dispatched === true || call?.error?.dispatched === true;
     const hasResponse = call?.response !== undefined && call?.response !== null;
-    const hasError = call?.kind === 'helper_error' || Boolean(errorCode);
+    const hasError = call?.kind === 'helper_error' || Boolean(errorCode)
+      || (call?.error !== undefined && call?.error !== null)
+      || errorEffect === 'unknown' || errorEffect === 'not_dispatched';
 
-    // unknown 优先：与 classifyBackgroundHelperFailure / resolveDispatchEffect 同口径。
-    // 只有能明确证明未派发（effect === not_dispatched 且 dispatched !== true 且错误码属明确派发前失败码）
-    // 的失败记录才放行；缺失 effect/dispatched 的失败记录一律保守计入 unknown_effect。
+    // unknown 优先：与 classifyBackgroundHelperFailure / helper-client 共用同一保守判定。
+    // 只有外层与内层均明确 not_dispatched、双方 dispatched === false 且 code 属纯派发前白名单才放行；
+    // 其余一律保守计入 unknown_effect 且 ok=false。
     const provenNotDispatched = hasError
-      && errorEffect === 'not_dispatched'
-      && !dispatched
-      && BACKGROUND_NOT_DISPATCHED_CODES.includes(errorCode);
+      && resolveConservativeFailureEffect(
+        { effect: call?.effect, dispatched: call?.dispatched },
+        { effect: call?.error?.effect, dispatched: call?.error?.dispatched, code: call?.error?.code ?? call?.code },
+      ).effect === 'not_dispatched';
     if (hasError && !provenNotDispatched) {
       record('unknown_effect', { method: method ?? null, code: errorCode || null, effect: errorEffect, dispatched });
     } else if (!hasError && dispatched && !hasResponse) {

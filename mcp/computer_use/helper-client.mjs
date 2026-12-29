@@ -4,6 +4,7 @@ import { statSync } from 'node:fs';
 import { isAbsolute } from 'node:path';
 import readline from 'node:readline';
 import { appendRuntimeEvent } from '../shared/trace-engine.mjs';
+import { resolveConservativeFailureEffect } from './safety-guard.mjs';
 
 function readBinaryStamp(command) {
   if (typeof command !== 'string' || !isAbsolute(command)) return null;
@@ -58,6 +59,14 @@ export function applyDispatchEffect(err, method, params = {}) {
     } else {
       err.effect = resolveDispatchEffect(method, params);
     }
+  } else {
+    // 显式 effect 必须经统一保守判定：空白/大小写变体、空串、未知值、未证明派发前（缺 dispatched
+    // 或 code 不在纯派发前白名单）一律收敛为 unknown，requiresReadback=true。
+    const verdict = resolveConservativeFailureEffect(
+      { effect: err.effect, dispatched: err.dispatched, code: err.code },
+      { effect: err.effect, dispatched: err.dispatched, code: err.code },
+    );
+    err.effect = verdict.effect;
   }
   err.requiresReadback = err.effect === 'unknown';
   return err;
@@ -96,11 +105,13 @@ export function createHelperProtocolError(msg, dispatchMeta = null) {
   const err = new Error(msg?.error?.message || 'Desktop helper returned an error.');
   err.code = msg?.error?.code || 'HELPER_ERROR';
   const rawEffect = msg?.error?.effect;
-  const normalizedEffect = typeof rawEffect === 'string' ? rawEffect.trim().toLowerCase() : null;
   if (msg?.error?.dispatched !== undefined) err.dispatched = msg.error.dispatched === true;
-  if (normalizedEffect !== null) err.effect = normalizedEffect;
-  // 矛盾组合（effect=not_dispatched 但 dispatched=true）按 unknown 保守优先。
-  if (err.dispatched === true && err.effect !== 'unknown') err.effect = 'unknown';
+  if (rawEffect !== undefined && rawEffect !== null) {
+    // 协议层显式 effect：由 applyDispatchEffect 统一保守判定，仅 code 属纯派发前白名单、
+    // effect 精确为 not_dispatched 且 dispatched===false 才保留，其余一律 unknown。
+    err.effect = rawEffect;
+  }
+  if (err.dispatched === true) err.effect = 'unknown';
   return applyDispatchEffect(err, dispatchMeta ?? msg?.method ?? 'unknown', {});
 }
 
@@ -325,11 +336,11 @@ export class HelperClient {
     void this._terminateChild(child);
   }
 
-  async call(method, params = {}, { timeoutMs = this.requestTimeoutMs, signal, _retried = false } = {}) {
+  async call(method, params = {}, { timeoutMs = this.requestTimeoutMs, signal, _retried = false, _frozen = null } = {}) {
     if (signal?.aborted) {
       const err = new Error('Desktop helper call aborted.');
       err.code = 'ABORTED';
-      applyDispatchEffect(err, method, params);
+      applyDispatchEffect(err, _frozen?.dispatchMeta ?? method, _frozen?.dispatchMeta ? undefined : params);
       throw err;
     }
     await this.ensureStarted();
@@ -337,21 +348,35 @@ export class HelperClient {
     if (signal?.aborted) {
       const err = new Error('Desktop helper call aborted before dispatch.');
       err.code = 'ABORTED';
-      applyDispatchEffect(err, method, params);
+      applyDispatchEffect(err, _frozen?.dispatchMeta ?? method, _frozen?.dispatchMeta ? undefined : params);
       throw err;
     }
     const id = randomUUID();
-    const payloadLine = JSON.stringify({ id, method, params });
-    const payload = payloadLine + '\n';
-    // 派发元数据必须取自序列化后的纯数据对象：杜绝双读 getter / { toJSON, toString }
-    // 导致「线缆写 click、元数据标 wait/not_dispatched」的错配。
-    let wireParams = {};
-    try {
-      wireParams = JSON.parse(payloadLine)?.params ?? {};
-    } catch {
-      wireParams = {};
+    // 首帧序列化后立即冻结纯数据负载与派发元数据；超时重试必须复用该冻结快照，
+    // 严禁重新读取调用方原可变 params 对象（防止首帧 wait 在重试时被篡改为 click 绕过守卫）。
+    let payloadLine;
+    let frozenParams;
+    let dispatchMeta;
+    if (_frozen && typeof _frozen.payloadLine === 'string' && _frozen.dispatchMeta) {
+      const frozenLine = _frozen.payloadLine;
+      const frozenMsg = JSON.parse(frozenLine);
+      frozenParams = _frozen.frozenParams ?? frozenMsg?.params ?? {};
+      payloadLine = JSON.stringify({ id, method: frozenMsg?.method ?? method, params: frozenParams });
+      dispatchMeta = _frozen.dispatchMeta;
+    } else {
+      payloadLine = JSON.stringify({ id, method, params });
+      // 派发元数据必须取自序列化后的纯数据对象：杜绝双读 getter / { toJSON, toString }
+      // 导致「线缆写 click、元数据标 wait/not_dispatched」的错配。
+      try {
+        frozenParams = JSON.parse(payloadLine)?.params ?? {};
+      } catch {
+        frozenParams = {};
+      }
+      dispatchMeta = createDispatchMeta(method, frozenParams);
     }
-    const dispatchMeta = createDispatchMeta(method, wireParams);
+    const payload = payloadLine + '\n';
+    const effectiveMethod = dispatchMeta.method;
+    const wireParams = frozenParams;
     const isReadOnlyMethod = READ_ONLY_METHODS.has(method)
       || (method === 'perform_action' && READ_ONLY_PERFORM_ACTIONS.has(dispatchMeta.action));
     const isBlockingRpc = method === 'wait_for_visual'
@@ -393,8 +418,8 @@ export class HelperClient {
         signal?.addEventListener('abort', onAbort, { once: true });
         this.pending.set(id, {
           timer,
-          method,
-          params,
+          method: effectiveMethod,
+          params: frozenParams,
           dispatchMeta,
           resolve: value => {
             cleanup();
@@ -450,7 +475,12 @@ export class HelperClient {
       if (err?.code === 'HELPER_TIMEOUT' || err?.code === 'HELPER_TIMEOUT_AFTER_DISPATCH') {
         this.poisonAndRestart(err.code);
         if (isReadOnlyMethod && !_retried && !signal?.aborted) {
-          return await this.call(method, params, { timeoutMs, signal, _retried: true });
+          return await this.call(effectiveMethod, wireParams, {
+            timeoutMs,
+            signal,
+            _retried: true,
+            _frozen: { payloadLine, frozenParams, dispatchMeta },
+          });
         }
       }
       throw err;

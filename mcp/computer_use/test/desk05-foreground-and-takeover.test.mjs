@@ -735,3 +735,50 @@ test('W1-06 R4 P2 B6-A：回执项 instanceId getter 抛错必须结构化拒绝
   assert.equal(released.pending, false);
   assert.equal(machine.handBack({ source: 'user' }).ok, true);
 });
+
+test('W1-06 R5 P1 B7：observe 读取 tag getter 期间重入 claimTakeover 必须中止提交并保持接管态零破坏', () => {
+  const machine = safetyGuard.createHumanTakeoverStateMachine();
+  assert.equal(machine.observe({ observationId: 'obs-b7r-1', epoch: 0, taskId: 'task-b7r', tag: 'initial' }).ok, true);
+  const key = machine.noteKeyDown('shift');
+  assert.equal(key.ok, true);
+
+  let reentered = false;
+  const hostile = {
+    observationId: 'obs-b7r-2',
+    epoch: machine.epoch,
+    taskId: 'task-b7r',
+    handBackRound: 0,
+  };
+  Object.defineProperty(hostile, 'tag', {
+    enumerable: true,
+    get() {
+      if (!reentered) {
+        reentered = true;
+        machine.claimTakeover({ reason: 'cursor_movement', source: 'cursor' });
+      }
+      return 'after_reentrant_takeover';
+    },
+  });
+  const verdict = machine.observe(hostile);
+  assert.equal(verdict.ok, false, '重入接管期间不得提交观察');
+  assert.equal(verdict.code, 'OBSERVATION_INTERRUPTED_BY_TAKEOVER');
+  assert.equal(machine.state, 'human_takeover');
+  assert.equal(machine.epoch, 1);
+  assert.equal(machine.snapshot().releaseRequired.pending, true, '按键待释放态必须保持');
+  assert.equal(machine.authorizeDispatch('click', { planEpoch: 1 }).code, 'HUMAN_TAKEOVER_ACTIVE');
+
+  // 该观察 ID 未被污染：交还并释放按键后仍可用合法对象重试
+  const round = machine.snapshot().releaseRequired.round;
+  assert.equal(machine.confirmKeyRelease([{ instanceId: key.instanceId }], { round }).ok, true);
+  const handback = machine.handBack({ source: 'user' });
+  assert.equal(handback.ok, true);
+  const retry = machine.observe({
+    observationId: 'obs-b7r-2',
+    epoch: machine.epoch,
+    taskId: 'task-b7r',
+    handBackRound: handback.handBackRound,
+    tag: 'clean_retry',
+  });
+  assert.equal(retry.ok, true);
+  assert.equal(machine.state, 'automating');
+});

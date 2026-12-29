@@ -390,7 +390,23 @@ export function createMacPermissionStateMachine() {
       const tokenMatches = probeMatches(probeToken, probeSequenceHint);
 
       if (everGranted) {
+        // 已处于 granted 状态收到连续双真 health 探针：正常保持 granted，不报 STALE_PERMISSION_PROBE。
+        if (state === MACOS_PERMISSION_STATES.GRANTED && allGranted) {
+          health = observed;
+          pushEvent('health_update', { previousState: previous, ...observed, accepted: true });
+          return { ...snapshot(), ok: true };
+        }
         if (!allGranted) {
+          // reconnecting 状态下旧轮次/不匹配令牌的失败包必须直接忽略并报错，绝不作废当前新轮次探针。
+          if (state === MACOS_PERMISSION_STATES.RECONNECTING && !tokenMatches) {
+            pushEvent('health_update', {
+              previousState: previous,
+              ...observed,
+              accepted: false,
+              reason: 'STALE_PERMISSION_PROBE',
+            });
+            return { ...snapshot(), ok: false, code: 'STALE_PERMISSION_PROBE' };
+          }
           health = observed;
           if (state === MACOS_PERMISSION_STATES.RECONNECTING) {
             state = MACOS_PERMISSION_STATES.DENIED;

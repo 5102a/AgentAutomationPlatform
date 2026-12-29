@@ -789,8 +789,19 @@ test('W1-06 macOS 权限状态机：撤权只能由本次重连令牌匹配的�
   assert.equal(missing.ok, false);
   assert.equal(missing.canAutomate, false);
 
-  // 重连失败后旧轮次令牌必须失效。
-  const failed = machine.update({ accessibilityTrusted: false, screenRecordingGranted: false });
+  // R5：reconnecting 状态下旧轮次/缺失令牌的失败包直接忽略报错，不作废当前探针。
+  const ignoredStaleFailure = machine.update({ accessibilityTrusted: false, screenRecordingGranted: false }, { probeToken: 'mac-probe-stale' });
+  assert.equal(ignoredStaleFailure.ok, false);
+  assert.equal(ignoredStaleFailure.code, 'STALE_PERMISSION_PROBE');
+  assert.equal(ignoredStaleFailure.state, 'reconnecting');
+  assert.equal(ignoredStaleFailure.activeProbe?.token, reconnect.probeToken);
+  const ignoredMissingTokenFailure = machine.update({ accessibilityTrusted: false, screenRecordingGranted: false });
+  assert.equal(ignoredMissingTokenFailure.ok, false);
+  assert.equal(ignoredMissingTokenFailure.state, 'reconnecting');
+
+  // 携带本轮有效令牌的失败包才使重连失败，旧轮次令牌必须失效。
+  const failed = machine.update({ accessibilityTrusted: false, screenRecordingGranted: false }, { probeToken: reconnect.probeToken, probeSequence: reconnect.probeSequence });
+  assert.equal(failed.ok, true);
   assert.equal(failed.state, 'denied');
   assert.equal(failed.canAutomate, false);
 
@@ -814,23 +825,40 @@ test('W1-06 macOS 权限状态机：撤权只能由本次重连令牌匹配的�
 test('W1-06 后台受限：helper 失败一律 BACKGROUND_FOREGROUND_REQUIRED，派发后失败保留 effect=unknown（B5）', () => {
   assert.ok(safetyGuard.WINDOWS_BACKGROUND_STATUS_CODES);
 
+  // R5 严格保守口径：唯有 code 属纯派发前白名单、effect 精确为 not_dispatched 且 dispatched === false
+  // 才判 not_dispatched；缺 dispatched / 裸 code 一律 unknown + requiresReadback。
   const notDispatched = [
-    ['A11Y_ACTION_UNSUPPORTED', 'background_ax_unsupported'],
     ['A11Y_ELEMENT_NOT_FOUND', 'background_ax_element_missing'],
     ['UIA_PATTERN_UNAVAILABLE', 'background_ax_unsupported'],
     ['UIA_ELEMENT_STALE', 'background_ax_element_missing'],
     ['UIPI_BLOCKED', 'uipi_elevated_window'],
   ];
   for (const [code, reason] of notDispatched) {
-    const verdict = safetyGuard.classifyBackgroundHelperFailure({ code }, { platform: 'win32' });
-    assert.equal(verdict.ok, false, `${code} 必须 fail-closed`);
-    assert.equal(verdict.code, safetyGuard.BACKGROUND_FOREGROUND_REQUIRED_CODE);
-    assert.equal(verdict.reason, reason, `${code} reason`);
-    assert.equal(verdict.physicalFallback, false, `${code} 不得静默物理回退`);
-    assert.equal(verdict.foregroundOnly, true);
-    assert.equal(verdict.effect, 'not_dispatched', `${code} 未派发失败保持 not_dispatched`);
+    const bare = safetyGuard.classifyBackgroundHelperFailure({ code }, { platform: 'win32' });
+    assert.equal(bare.ok, false, `${code} 必须 fail-closed`);
+    assert.equal(bare.code, safetyGuard.BACKGROUND_FOREGROUND_REQUIRED_CODE);
+    assert.equal(bare.reason, reason, `${code} reason`);
+    assert.equal(bare.physicalFallback, false, `${code} 不得静默物理回退`);
+    assert.equal(bare.foregroundOnly, true);
+    assert.equal(bare.effect, 'unknown', `${code} 缺 dispatched 不得放行`);
+    assert.equal(bare.requiresReadback, true);
+
+    const verdict = safetyGuard.classifyBackgroundHelperFailure(
+      { code, effect: 'not_dispatched', dispatched: false },
+      { platform: 'win32' },
+    );
+    assert.equal(verdict.effect, 'not_dispatched', `${code} 严格证明未派发时保持 not_dispatched`);
     assert.equal(verdict.requiresReadback, false);
   }
+
+  // A11Y_ACTION_UNSUPPORTED 不属纯派发前白名单（Windows Toggle 兜底派发后仍可能报此码），一律 unknown。
+  const axUnsupported = safetyGuard.classifyBackgroundHelperFailure(
+    { code: 'A11Y_ACTION_UNSUPPORTED', effect: 'not_dispatched', dispatched: false },
+    { platform: 'win32' },
+  );
+  assert.equal(axUnsupported.effect, 'unknown');
+  assert.equal(axUnsupported.requiresReadback, true);
+  assert.equal(axUnsupported.reason, 'background_ax_unsupported');
 
   // B5：已进入派发阶段的失败 / 断连 / 中止必须保留 unknown，并要求先读回核对。
   for (const code of ['HELPER_TIMEOUT_AFTER_DISPATCH', 'HELPER_EXITED', 'ABORTED', 'HELPER_CLOSED', 'SOMETHING_NEW_FROM_HELPER']) {
@@ -1368,14 +1396,15 @@ test('W1-06 R4 P1 B4-A：缺失 effect/dispatched 的失败记录必须保守计
   assert.equal(contradictory.ok, false);
   assert.equal(contradictory.counts.unknown_effect, 1);
 
-  // 只有能明确证明未派发的记录才不计入 unknown
+  // 只有外层与内层均明确 not_dispatched、双方 dispatched === false 且 code 属纯派发前白名单才不计入 unknown
   const proven = safetyGuard.auditBackgroundInterference([
     {
       method: 'perform_action',
       params: { action: 'ax_press', elementId: 'e1' },
+      effect: 'not_dispatched',
       dispatched: false,
       response: null,
-      error: { code: 'A11Y_ACTION_UNSUPPORTED', effect: 'not_dispatched', dispatched: false },
+      error: { code: 'A11Y_ELEMENT_NOT_FOUND', effect: 'not_dispatched', dispatched: false },
     },
   ], { spawnOptions });
   assert.equal(proven.counts.unknown_effect, 0);
@@ -1387,10 +1416,15 @@ test('W1-06 R4 P2 B5-A/B：协议错误 effect 归一化与矛盾组合保守优
   assert.equal(upper.requiresReadback, true);
 
   const contradictory = helperClientModule.createHelperProtocolError({
-    error: { code: 'A11Y_ACTION_UNSUPPORTED', effect: 'not_dispatched', dispatched: true },
+    error: { code: 'A11Y_ELEMENT_NOT_FOUND', effect: 'not_dispatched', dispatched: true },
   });
   assert.equal(contradictory.effect, 'unknown', '矛盾组合必须按 unknown 保守优先');
   assert.equal(contradictory.requiresReadback, true);
+  const displayedUnsupported = helperClientModule.createHelperProtocolError({
+    error: { code: 'A11Y_ACTION_UNSUPPORTED', effect: 'not_dispatched', dispatched: false },
+  });
+  assert.equal(displayedUnsupported.effect, 'unknown', 'A11Y_ACTION_UNSUPPORTED 不属纯派发前白名单');
+  assert.equal(displayedUnsupported.requiresReadback, true);
 
   // 元数据必须取自序列化后的纯数据对象：双读 getter 不得让线缆写 click、元数据标 wait
   let reads = 0;
@@ -1430,4 +1464,208 @@ test('W1-06 R4 附带：createBackgroundForegroundRequiredError 保留 unknown �
   assert.equal(dispatched.requiresReadback, true);
 
   assert.equal(safetyGuard.createBackgroundForegroundRequiredError('click').effect, 'not_dispatched');
+});
+
+test('W1-06 R5 P1 B4-A：三处后台失败口径统一收敛到同一严格保守判定', () => {
+  const spawnOptions = { windowsHide: true };
+  assert.equal(typeof safetyGuard.resolveConservativeFailureEffect, 'function');
+
+  // 只有外层+内层均精确 not_dispatched、dispatched === false 且 code 属纯派发前白名单才放行
+  const proven = { effect: 'not_dispatched', dispatched: false, code: 'A11Y_ELEMENT_NOT_FOUND' };
+  assert.equal(safetyGuard.resolveConservativeFailureEffect(proven, proven).effect, 'not_dispatched');
+  assert.equal(safetyGuard.classifyBackgroundHelperFailure(proven, { platform: 'win32' }).effect, 'not_dispatched');
+
+  // 所有伪装/缺失/矛盾组合一律 unknown + requiresReadback=true，且审计计入 unknown_effect
+  const hostile = [
+    { label: '大小写变体', record: { method: 'perform_action', params: { action: 'ax_press', elementId: 'e1' }, effect: 'NOT_DISPATCHED', dispatched: false, error: { code: 'A11Y_ELEMENT_NOT_FOUND', effect: 'NOT_DISPATCHED', dispatched: false } } },
+    { label: '空白包裹', record: { method: 'perform_action', params: { action: 'ax_press', elementId: 'e1' }, effect: ' not_dispatched ', dispatched: false, error: { code: 'A11Y_ELEMENT_NOT_FOUND', effect: ' not_dispatched ', dispatched: false } } },
+    { label: '缺 dispatched', record: { method: 'perform_action', params: { action: 'ax_press', elementId: 'e1' }, effect: 'not_dispatched', error: { code: 'A11Y_ELEMENT_NOT_FOUND', effect: 'not_dispatched' } } },
+    { label: '无 code 仅 error.effect=unknown', record: { method: 'perform_action', params: { action: 'ax_press', elementId: 'e1' }, effect: 'not_dispatched', dispatched: false, error: { effect: 'unknown', dispatched: false } } },
+    { label: '外层 unknown 配内层 not_dispatched', record: { method: 'perform_action', params: { action: 'ax_press', elementId: 'e1' }, effect: 'unknown', dispatched: false, error: { code: 'A11Y_ELEMENT_NOT_FOUND', effect: 'not_dispatched', dispatched: false } } },
+    { label: 'A11Y_ACTION_UNSUPPORTED 非白名单', record: { method: 'perform_action', params: { action: 'ax_press', elementId: 'e1' }, effect: 'not_dispatched', dispatched: false, error: { code: 'A11Y_ACTION_UNSUPPORTED', effect: 'not_dispatched', dispatched: false } } },
+    { label: '空串 effect', record: { method: 'perform_action', params: { action: 'ax_press', elementId: 'e1' }, effect: '', dispatched: false, error: { code: 'A11Y_ELEMENT_NOT_FOUND', effect: '', dispatched: false } } },
+  ];
+  for (const { label, record } of hostile) {
+    const audit = safetyGuard.auditBackgroundInterference([record], { spawnOptions });
+    assert.equal(audit.ok, false, `${label}: 审计必须 ok=false`);
+    assert.equal(audit.counts.unknown_effect, 1, `${label}: 必须计入 unknown_effect`);
+    // 外层优先合并进协议错误层（helper-client 只有单层 error 对象），确保矛盾组合仍收敛 unknown
+    const flatEffect = record.effect === 'unknown' ? 'unknown' : record.error.effect;
+    const protocol = helperClientModule.createHelperProtocolError({
+      error: { ...record.error, effect: flatEffect, dispatched: record.dispatched === true ? true : record.error.dispatched },
+    });
+    assert.equal(protocol.effect, 'unknown', `${label}: helper-client 协议错误必须收敛 unknown`);
+    assert.equal(protocol.requiresReadback, true, `${label}: helper-client 必须要求读回`);
+    const verdict = safetyGuard.classifyBackgroundHelperFailure(
+      { effect: flatEffect, dispatched: record.dispatched === true ? true : record.error.dispatched, code: record.error.code },
+      { platform: 'win32' },
+    );
+    assert.equal(verdict.effect, 'unknown', `${label}: classify 必须一致收敛 unknown`);
+    assert.equal(verdict.requiresReadback, true, `${label}: classify 必须要求读回`);
+  }
+});
+
+test('W1-06 R4 P2 B5-A 加固：dispatched=false 矛盾与空串 effect 一律 unknown + requiresReadback', () => {
+  const contradictory = helperClientModule.createHelperProtocolError({ error: { code: 'A11Y_ELEMENT_NOT_FOUND', effect: 'dispatched', dispatched: false } });
+  assert.equal(contradictory.effect, 'unknown');
+  assert.equal(contradictory.requiresReadback, true);
+
+  const empty = helperClientModule.createHelperProtocolError({ error: { code: 'A11Y_ELEMENT_NOT_FOUND', effect: '', dispatched: false } });
+  assert.equal(empty.effect, 'unknown');
+  assert.equal(empty.requiresReadback, true);
+
+  const applied = helperClientModule.applyDispatchEffect(
+    Object.assign(new Error('x'), { code: 'A11Y_ELEMENT_NOT_FOUND', effect: '' }),
+    'perform_action',
+    {},
+  );
+  assert.equal(applied.effect, 'unknown');
+  assert.equal(applied.requiresReadback, true);
+});
+
+test('W1-06 R5 P1 B5-B：超时重试复用冻结的 payloadLine 与 dispatchMeta，绝不重读可变 params', async () => {
+  const timerCallbacks = [];
+  const writes = [];
+  let actionReads = 0;
+  let actionAfterFirstRead = 'wait';
+  const params = { durationMs: 5 };
+  Object.defineProperty(params, 'action', {
+    enumerable: true,
+    get() { actionReads += 1; return actionAfterFirstRead; },
+  });
+
+  const client = new helperClientModule.HelperClient(
+    { command: 'synthetic-noop', args: [] },
+    {
+      timers: {
+        setTimeout(fn) { timerCallbacks.push(fn); return { unref() {} }; },
+        clearTimeout() {},
+      },
+    },
+  );
+  client.ensureStarted = async () => {
+    client.child = {
+      exitCode: null,
+      signalCode: null,
+      stdin: { write(payload) { writes.push(payload); return true; }, on() {}, end() {} },
+      on() {}, once() {}, off() {}, kill() {},
+    };
+  };
+
+  const pending = client.call('perform_action', params, { timeoutMs: 10, _retried: false }).catch(err => err);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(writes.length, 1);
+  assert.equal(JSON.parse(writes[0]).params.action, 'wait');
+  assert.equal(actionReads, 1, '首帧只读取一次 action');
+
+  // 首帧写完后再篡改调用方 params：重试绝不能读取篡改后的 click
+  actionAfterFirstRead = 'click';
+  assert.equal(timerCallbacks.length, 1);
+  timerCallbacks[0]();
+  const rpcWrites = () => writes.map(line => JSON.parse(line)).filter(msg => msg.id !== '__cancel__');
+  for (let i = 0; i < 5 && rpcWrites().length < 2; i += 1) {
+    await new Promise(resolve => setTimeout(resolve, 5));
+  }
+  const retryPayload = rpcWrites()[1];
+  assert.equal(rpcWrites().length, 2, '只读方法超时应重试一次');
+  assert.equal(retryPayload.method, 'perform_action');
+  assert.equal(retryPayload.params.action, 'wait', '重试必须复用冻结的 wait 负载，不得变成 click');
+  assert.notEqual(retryPayload.id, JSON.parse(writes[0]).id, '重试帧使用新 id');
+  assert.equal(actionReads, 1, '重试严禁重新读取原 params');
+  assert.equal(client.pending.size, 1);
+  timerCallbacks[timerCallbacks.length - 1]();
+  const err = await pending;
+  assert.equal(err.code, 'HELPER_TIMEOUT');
+  assert.equal(client.pending.size, 0);
+});
+
+test('W1-06 R5 P2 B6-A 加固：confirmKeyRelease 拒绝 released:false/抛错 getter 且返回值浅拷贝', () => {
+  const machine = safetyGuard.createHumanTakeoverStateMachine();
+  assert.equal(machine.observe({ observationId: 'obs-r5-b6a', epoch: 0, taskId: 'task-r5-b6a', tag: 'initial' }).ok, true);
+  const key = machine.noteKeyDown('shift');
+  machine.claimTakeover({ reason: 'cursor_movement', source: 'cursor' });
+  const round = machine.snapshot().releaseRequired.round;
+
+  for (const bad of [
+    { instanceId: key.instanceId, released: false },
+    { instanceId: key.instanceId, released: 'yes' },
+  ]) {
+    const verdict = machine.confirmKeyRelease([bad], { round });
+    assert.equal(verdict.ok, false);
+    assert.equal(verdict.code, 'KEY_RELEASE_RECEIPT_INVALID');
+    assert.equal(machine.snapshot().releaseRequired.pending, true, '拒绝必须零污染');
+  }
+
+  const throwingReleased = {};
+  Object.defineProperty(throwingReleased, 'instanceId', { enumerable: true, get() { return key.instanceId; } });
+  Object.defineProperty(throwingReleased, 'released', { enumerable: true, get() { throw new Error('released getter exploded'); } });
+  const throwingVerdict = machine.confirmKeyRelease([throwingReleased], { round });
+  assert.equal(throwingVerdict.ok, false);
+  assert.equal(throwingVerdict.code, 'KEY_RELEASE_RECEIPT_INVALID');
+  assert.equal(machine.snapshot().releaseRequired.pending, true);
+
+  const throwingArray = [];
+  Object.defineProperty(throwingArray, 0, { enumerable: true, get() { throw new Error('index getter exploded'); } });
+  throwingArray.length = 1;
+  const indexVerdict = machine.confirmKeyRelease(throwingArray, { round });
+  assert.equal(indexVerdict.ok, false);
+  assert.equal(indexVerdict.code, 'KEY_RELEASE_RECEIPT_INVALID');
+  assert.equal(machine.snapshot().releaseRequired.pending, true);
+
+  // 抛错异常 message 的 toString 也抛错时不得外泄异常
+  const hostileError = { get message() { throw new Error('message getter exploded'); } };
+  const hostileItem = {};
+  Object.defineProperty(hostileItem, 'instanceId', { enumerable: true, get() { return key.instanceId; } });
+  Object.defineProperty(hostileItem, 'released', { enumerable: true, get() { throw hostileError; } });
+  const hostileVerdict = machine.confirmKeyRelease([hostileItem], { round });
+  assert.equal(hostileVerdict.ok, false);
+  assert.equal(hostileVerdict.code, 'KEY_RELEASE_RECEIPT_INVALID');
+
+  const released = machine.confirmKeyRelease([{ instanceId: key.instanceId, released: true }], { round });
+  assert.equal(released.ok, true);
+  released.released.push('tamper');
+  released.pendingKeys.push({ instanceId: 'tamper', key: 'x' });
+  const snapshot = machine.snapshot();
+  assert.deepEqual(snapshot.releaseRequired.keys.map(item => item.released), [true], '调用方改写返回值不得污染内部快照');
+});
+
+test('W1-06 R5 P2 文案：createBackgroundForegroundRequiredError 在 effect=unknown 时提示先读回核对', () => {
+  const err = safetyGuard.createBackgroundForegroundRequiredError('click', '', { effect: 'unknown' });
+  assert.equal(err.effect, 'unknown');
+  assert.equal(err.requiresReadback, true);
+  assert.match(err.message, /Side effects are unknown/);
+  assert.match(err.message, /read back/i);
+  assert.doesNotMatch(err.message, /No action was dispatched/);
+  assert.doesNotMatch(err.message, /Rerun desktop_task/);
+});
+
+test('W1-06 R5 P2 platform：granted 连续双真探针保持 granted；reconnecting 旧令牌失败包直接忽略', () => {
+  const machine = platformModule.createMacPermissionStateMachine();
+  machine.update({ accessibilityTrusted: true, screenRecordingGranted: true });
+  for (let i = 0; i < 3; i += 1) {
+    const stable = machine.update({ accessibilityTrusted: true, screenRecordingGranted: true });
+    assert.equal(stable.ok, true, '已授权连续双真探针不得报 STALE_PERMISSION_PROBE');
+    assert.equal(stable.state, 'granted');
+    assert.equal(stable.canAutomate, true);
+  }
+
+  machine.update({ accessibilityTrusted: true, screenRecordingGranted: false });
+  const round1 = machine.beginReconnect();
+  const round2 = machine.beginReconnect();
+  assert.equal(machine.state, 'reconnecting');
+
+  // 旧轮次令牌的失败包必须忽略并报错，且不得作废当前轮次探针
+  const staleFail = machine.update({ accessibilityTrusted: false, screenRecordingGranted: false }, { probeToken: round1.probeToken, probeSequence: round1.probeSequence });
+  assert.equal(staleFail.ok, false);
+  assert.equal(staleFail.code, 'STALE_PERMISSION_PROBE');
+  assert.equal(staleFail.state, 'reconnecting');
+  assert.equal(staleFail.activeProbe?.token, round2.probeToken);
+  const missingTokenFail = machine.update({ accessibilityTrusted: false, screenRecordingGranted: false });
+  assert.equal(missingTokenFail.ok, false);
+  assert.equal(missingTokenFail.state, 'reconnecting');
+  assert.equal(missingTokenFail.activeProbe?.token, round2.probeToken);
+
+  const accepted = machine.update({ accessibilityTrusted: true, screenRecordingGranted: true }, { probeToken: round2.probeToken, probeSequence: round2.probeSequence });
+  assert.equal(accepted.ok, true);
+  assert.equal(accepted.state, 'granted');
 });

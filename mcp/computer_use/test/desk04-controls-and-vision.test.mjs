@@ -732,3 +732,106 @@ test('W1-06 R4 P2 B3-A：display.bounds.x / bounds.y 必须为有限 number', ()
   }
   assert.equal(safetyGuard.checkScaleConsistency(w106WindowsPhysicalSnapshot()).ok, true);
 });
+
+test('W1-06 R5 P1 B2-A：display.id 严格类型与规范化去重（null/undefined/跨类型同值）', () => {
+  assert.equal(safetyGuard.DESKTOP_GROUNDING_GUARD_CODES.DUPLICATE_DISPLAY_ID, 'DUPLICATE_DISPLAY_ID');
+
+  const makeSnapshot = displays => w106Snapshot({ displays });
+  const base = (id) => ({ id, isMain: true, bounds: { x: 0, y: 0, width: 1280, height: 800 }, pixelWidth: 2560, pixelHeight: 1600, scaleFactor: 2 });
+
+  for (const displays of [
+    [base(1), base(null), base(null)],
+    [base(1), base(undefined), base(undefined)],
+    [base(1), base(1)],
+    [base(1), base('1')],
+    [base('1'), base(' 1 ')],
+    [base(''), base(1)],
+    [base(Number.NaN), base(1)],
+    [base(1.5), base(2)],
+  ]) {
+    const snapshot = makeSnapshot(displays);
+    for (const [label, verdict] of [
+      ['checkDisplayScope', safetyGuard.checkDisplayScope(snapshot, {})],
+      ['checkScaleConsistency', safetyGuard.checkScaleConsistency(snapshot)],
+      ['checkCoordinateGrounding', safetyGuard.checkCoordinateGrounding(snapshot, { targetApp: 'Notes' })],
+    ]) {
+      assert.equal(verdict.ok, false, `${label} 必须拒绝 displays=${JSON.stringify(displays.map(d => d.id))}`);
+      assert.equal(verdict.code, 'DUPLICATE_DISPLAY_ID', `${label} 必须报 DUPLICATE_DISPLAY_ID`);
+    }
+  }
+});
+
+test('W1-06 R5 P1 B2-B + P2：非枚举 point 透传、半开区间点边界、严格 number bounds 与指标校验优先', () => {
+  // 1) 组合入口显式透传 Object.defineProperty 定义的非枚举 point
+  const snapshot = w106Snapshot({
+    displays: [
+      { id: 1, isMain: true, bounds: { x: 0, y: 0, width: 1280, height: 800 }, pixelWidth: 2560, pixelHeight: 1600, scaleFactor: 2 },
+      { id: 2, isMain: false, bounds: { x: 1280, y: 0, width: 1920, height: 1080 }, pixelWidth: 1920, pixelHeight: 1080, scaleFactor: 1 },
+    ],
+    windows: [
+      { windowId: 20, pid: 200, appName: 'Notes', title: 'Memo', displayId: 1, bounds: { x: 100, y: 100, width: 600, height: 500 }, sensitive: false },
+    ],
+    focusedWindowId: 20,
+  });
+  const options = { targetWindowId: 20, targetApp: 'Notes', displayId: 1 };
+  Object.defineProperty(options, 'point', { enumerable: false, value: { x: 400, y: 300 } });
+  // point 落在 display 2（显式 displayId=1）之外 → 不得因丢失 point 而放行
+  const crossPoint = safetyGuard.checkCoordinateGrounding(snapshot, {
+    targetWindowId: 20,
+    targetApp: 'Notes',
+    displayId: 2,
+    ...{},
+  });
+  // displayId=2 与窗口矛盾应拒绝；换用同屏窗口校验非枚举 point 在屏内通过 / 屏外拒绝
+  assert.equal(crossPoint.ok, false);
+
+  const dualNoWindow = w106Snapshot({
+    displays: snapshot.displays,
+    windows: [
+      { windowId: 20, pid: 200, appName: 'Notes', title: 'Memo', displayId: 1, bounds: { x: 100, y: 100, width: 600, height: 500 }, sensitive: false },
+    ],
+    focusedWindowId: 20,
+  });
+  const inboundsOptions = { displayId: 1, targetWindowId: 20, targetApp: 'Notes' };
+  Object.defineProperty(inboundsOptions, 'point', { enumerable: false, value: { x: 400, y: 300 } });
+  assert.equal(safetyGuard.checkCoordinateGrounding(dualNoWindow, inboundsOptions).ok, true);
+
+  const outOfBoundsOptions = { displayId: 1, targetWindowId: 20, targetApp: 'Notes' };
+  Object.defineProperty(outOfBoundsOptions, 'point', { enumerable: false, value: { x: 1500, y: 300 } });
+  const outVerdict = safetyGuard.checkCoordinateGrounding(dualNoWindow, outOfBoundsOptions);
+  assert.equal(outVerdict.ok, false, '非枚举 point 落在其他屏时必须被拒绝');
+  assert.equal(outVerdict.code, 'TARGET_POINT_OUT_OF_DISPLAY');
+
+  // 2) 半开区间点入屏判定：1×1 探针不得把屏边界小数像素误拒
+  const negativeDisplay = w106Snapshot({
+    displays: [{ id: 1, isMain: true, bounds: { x: -1920, y: 0, width: 1920, height: 1080 }, pixelWidth: 1920, pixelHeight: 1080, scaleFactor: 1 }],
+    windows: [],
+  });
+  assert.equal(safetyGuard.checkDisplayScope(negativeDisplay, { point: { x: -0.4, y: 540 } }).ok, true, '(-0.4, 540) 必须落入 [-1920, 0)');
+  assert.equal(safetyGuard.checkDisplayScope(negativeDisplay, { point: { x: -1920, y: 0 } }).ok, true, '左/上边界包含');
+  assert.equal(safetyGuard.checkDisplayScope(negativeDisplay, { point: { x: 0, y: 540 } }).code, 'TARGET_POINT_OUT_OF_DISPLAY', '右边界不包含');
+  assert.equal(safetyGuard.checkDisplayScope(negativeDisplay, { point: { x: -1920.5, y: 540 } }).code, 'TARGET_POINT_OUT_OF_DISPLAY');
+
+  // 3) 独立入口校验 bounds.x/bounds.y 必须严格 typeof number，拒绝字符串拼接
+  for (const bounds of [
+    { x: '100', y: 0, width: 1280, height: 800 },
+    { x: 0, y: '100', width: 1280, height: 800 },
+  ]) {
+    const bad = w106Snapshot({ displays: [{ id: 1, isMain: true, bounds, pixelWidth: 2560, pixelHeight: 1600, scaleFactor: 2 }] });
+    const verdict = safetyGuard.checkDisplayScope(bad, {});
+    assert.equal(verdict.ok, false, `bounds=${JSON.stringify(bounds)} 必须拒绝`);
+    assert.equal(verdict.code, 'DISPLAY_METRICS_INVALID');
+  }
+
+  // 4) 组合入口先校指标合法性再判屏匹配：非法 bounds + 冲突 displayId 报 DISPLAY_METRICS_INVALID
+  const badMetrics = w106Snapshot({
+    displays: [{ id: 1, isMain: true, bounds: { x: '0', y: 0, width: 1280, height: 800 }, pixelWidth: 2560, pixelHeight: 1600, scaleFactor: 2 }],
+    windows: [
+      { windowId: 20, pid: 200, appName: 'Notes', title: 'Memo', displayId: 2, bounds: { x: 100, y: 100, width: 600, height: 500 }, sensitive: false },
+    ],
+    focusedWindowId: 20,
+  });
+  const combinedBad = safetyGuard.checkCoordinateGrounding(badMetrics, { targetWindowId: 20, displayId: 1 });
+  assert.equal(combinedBad.ok, false);
+  assert.equal(combinedBad.code, 'DISPLAY_METRICS_INVALID');
+});
