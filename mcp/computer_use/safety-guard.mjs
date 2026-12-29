@@ -326,31 +326,41 @@ export function createHumanTakeoverStateMachine() {
       if (round !== releaseManifest.round) {
         return { ok: false, code: 'STALE_RELEASE_ROUND', state, round, expectedRound: releaseManifest.round };
       }
-      const items = Array.isArray(receipts) ? receipts : [receipts];
+      // 严格逐项类型校验：只接受非空字符串或 { instanceId: <非空字符串>, released?: true }，
+      // 拒绝数组形态、非字符串与 released === false；索引读取与 getter 抛错一律结构化拒绝且状态零污染。
       const list = [];
-      for (const item of items) {
-        let value = null;
-        try {
+      let rawCount = 0;
+      try {
+        rawCount = Array.isArray(receipts) ? receipts.length : 1;
+        for (let index = 0; index < rawCount; index += 1) {
+          const item = Array.isArray(receipts) ? receipts[index] : receipts;
+          let value = null;
           if (typeof item === 'string') {
             value = item.trim();
           } else if (item && typeof item === 'object' && !Array.isArray(item)) {
-            // 回执项 instanceId getter 可能抛错：必须结构化拒绝且状态零污染。
             const raw = item.instanceId;
+            const released = item.released;
+            if (released === false) {
+              return { ok: false, code: 'KEY_RELEASE_RECEIPT_INVALID', state, expectedRound: releaseManifest.round, instanceId: typeof raw === 'string' ? raw.trim() || null : null, reason: 'released_false' };
+            }
+            if (released !== undefined && released !== true) {
+              return { ok: false, code: 'KEY_RELEASE_RECEIPT_INVALID', state, expectedRound: releaseManifest.round, reason: 'released_invalid' };
+            }
             if (typeof raw === 'string') value = raw.trim();
           }
-        } catch (err) {
-          return {
-            ok: false,
-            code: 'KEY_RELEASE_RECEIPT_INVALID',
-            state,
-            expectedRound: releaseManifest.round,
-            reason: String(err?.message || err),
-          };
+          if (!value) {
+            return { ok: false, code: 'KEY_RELEASE_RECEIPT_INVALID', state, expectedRound: releaseManifest.round };
+          }
+          list.push(value);
         }
-        if (!value) {
-          return { ok: false, code: 'KEY_RELEASE_RECEIPT_INVALID', state, expectedRound: releaseManifest.round };
+      } catch (err) {
+        let reason = 'unreadable_receipt';
+        try {
+          reason = String(err?.message || err);
+        } catch {
+          reason = 'unreadable_receipt';
         }
-        list.push(value);
+        return { ok: false, code: 'KEY_RELEASE_RECEIPT_INVALID', state, expectedRound: releaseManifest.round, reason };
       }
       if (list.length === 0) {
         return { ok: false, code: 'KEY_RELEASE_RECEIPT_REQUIRED', state, expectedRound: releaseManifest.round };
