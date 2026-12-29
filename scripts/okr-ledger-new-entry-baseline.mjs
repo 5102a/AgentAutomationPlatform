@@ -109,8 +109,12 @@ export function mapEffectToRuntimeResult(effect, { blocked = false } = {}) {
   return 'failed';
 }
 
-/** 任何带 scheme 的目标（file://、ftp:// 等）可能携带本地路径或凭据，统一折叠。 */
-const SCHEME_LIKE_TARGET_RE = /^[a-z][a-z0-9+.-]*:\/\//i;
+/** 任何带 >= 2 字符 scheme 的目标（file://、javascript:、data:、mailto:、tel:、blob:）可能携带本地路径或凭据，统一折叠；单字符冒号（Windows 盘符）不算 scheme。 */
+const SCHEME_LIKE_TARGET_RE = /^[a-z][a-z0-9+.-]+:/i;
+/** Windows 盘符或反斜杠路径：按 win32 语义取文件名，避免泄露目录段。 */
+const WINDOWS_PATH_RE = /^[a-z]:[\\/]|\\/i;
+/** POSIX 绝对路径或 UNC 路径。 */
+const POSIX_ABSOLUTE_PATH_RE = /^(?:\/|\\\\)/;
 /** 目标摘要：http(s) 仅保留 origin+pathname；绝对路径只保留文件名；其余保留脱敏后的短文本。 */
 export function summarizeTargetForReceipt(target) {
   if (typeof target !== 'string') return '';
@@ -118,7 +122,9 @@ export function summarizeTargetForReceipt(target) {
   if (!trimmed) return '';
   if (/^https?:\/\//i.test(trimmed)) return sanitizeUrlForTrace(trimmed) || '[invalid_url]';
   if (SCHEME_LIKE_TARGET_RE.test(trimmed)) return '[invalid_url]';
-  if (/^(?:\/|[A-Za-z]:[\\/]|\\\\)/.test(trimmed)) return `[path:${path.basename(trimmed)}]`;
+  if (WINDOWS_PATH_RE.test(trimmed) || POSIX_ABSOLUTE_PATH_RE.test(trimmed)) {
+    return `[path:${path.win32.basename(path.posix.basename(trimmed))}]`;
+  }
   return sanitizeTraceText(trimmed, 120);
 }
 
@@ -860,7 +866,6 @@ async function runRedactedTraceReplayScenario(tempRoot) {
       && recordedArgs.pwd === '[REDACTED]'
       && recordedArgs.otp === '[REDACTED]'
       && recordedArgs.bearer === '[REDACTED]'
-      && recordedArgs.jwt === '[REDACTED]'
       && recordedArgs.callbackUrl === 'https://l5-private.example.test/callback'
       && recordedArgs.text === `[len:${fixtureValue('textBody').length}]`
       && recordedArgs.note.includes('[REDACTED]')

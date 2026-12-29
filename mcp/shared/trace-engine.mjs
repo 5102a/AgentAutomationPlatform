@@ -24,14 +24,18 @@ export const VALID_TRACE_ID = /^[a-zA-Z0-9_-]{8,80}$/;
 
 /** otp/totp 按词边界锚定：匹配 otp、x-otp、otpCode、totp、myOtp，不误伤 screenshotPath/snapshotPath/rootPath 等诊断键。 */
 const SECRET_KEY_RE = /(?:pass(?:word)?|pwd|secret|token|cookie|auth(?:orization)?|api[_-]?key|cvv|card|credential|private[_-]?key|bearer|jwt|(?:^|[^a-zA-Z])(?:totp|otp)|(?:totp|otp)(?=$|[^a-zA-Z])|(?:^|[_-])pin(?:$|[_-])|Pin(?:$|[^a-z])|^pin$|pin[_-]?code)/i;
+/** camelCase 中缀的 otp/totp（myOtpCode、userOtpValue、myTotpCode）：大小写敏感匹配"小写字母 + otp + 大写字母"边界。 */
+const CAMEL_OTP_KEY_RE = /(?<=[a-z])(?:[Tt]otp|[Oo]tp)(?=[A-Z])/;
 const TEXT_VALUE_KEY_RE = /^(?:text|value|content|input|body)$/i;
 /** 固定 URL 键：任何字符串值都按 URL 处理，非 http(s) 一律折叠为 [invalid_url]（不泄露 file:// 本地路径）。 */
 const LEGACY_URL_KEY_RE = /^(?:startUrl|url|statusUrl)$/i;
 /** 其余形似 URL 的键（url/uri/href 结尾）：仅当值是 http(s) URL 时只保留 origin+pathname，查询串与片段一律丢弃。 */
 const URL_LIKE_KEY_RE = /(?:url|uri|href)$/i;
 const HTTP_URL_PREFIX_RE = /^https?:\/\//i;
-/** 任何带 scheme 的值（如 file://、ftp://）：路径可能含本地路径或凭据，统一折叠。 */
-const SCHEME_LIKE_RE = /^[a-z][a-z0-9+.-]*:\/\//i;
+/** 任何带 >= 2 字符 scheme 的值（file://、javascript:、data:、mailto:、tel:、blob:）：载荷可能含本地路径或凭据，统一折叠；单字符冒号（Windows 盘符 C:）不算 scheme。 */
+const SCHEME_LIKE_RE = /^[a-z][a-z0-9+.-]+:/i;
+/** POSIX / UNC / Windows 盘符绝对路径。 */
+const ABSOLUTE_PATH_RE = /^(?:\/|\\\\|[a-z]:[\\/])/i;
 const DEFAULT_INDEX_SCAN_MAX_BYTES = 4 * 1024 * 1024;
 const DEFAULT_INDEX_SCAN_MAX_ENTRIES = 5000;
 
@@ -93,6 +97,17 @@ export function sanitizeTraceText(value, maxLen = 160) {
 }
 
 /**
+ * URL-like 键的值折叠：http(s) 只保留 origin+pathname；其他 scheme 或绝对路径折叠为 [invalid_url]；非 URL 语义返回 undefined。
+ */
+function foldUrlLikeValue(value) {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  if (HTTP_URL_PREFIX_RE.test(trimmed)) return sanitizeUrlForTrace(trimmed) || '[invalid_url]';
+  if (SCHEME_LIKE_RE.test(trimmed) || ABSOLUTE_PATH_RE.test(trimmed)) return '[invalid_url]';
+  return undefined;
+}
+
+/**
  * 统一脱敏工具调用入参（不落真实密码/token/输入明文，保留排障所需的目标、动作类型、步数与开关）。
  */
 export function sanitizeTraceArgs(value, depth = 0) {
@@ -110,12 +125,16 @@ export function sanitizeTraceArgs(value, depth = 0) {
     for (const key of keys) {
       const val = value[key];
       if (val === undefined) continue;
-      if (SECRET_KEY_RE.test(key)) {
+      if (SECRET_KEY_RE.test(key) || CAMEL_OTP_KEY_RE.test(key)) {
         out[key] = '[REDACTED]';
-      } else if (typeof val === 'string' && (LEGACY_URL_KEY_RE.test(key) || (URL_LIKE_KEY_RE.test(key) && HTTP_URL_PREFIX_RE.test(val.trim())))) {
+      } else if (typeof val === 'string' && LEGACY_URL_KEY_RE.test(key)) {
         out[key] = sanitizeUrlForTrace(val) || '[invalid_url]';
-      } else if (typeof val === 'string' && URL_LIKE_KEY_RE.test(key) && SCHEME_LIKE_RE.test(val.trim())) {
-        out[key] = '[invalid_url]';
+      } else if (URL_LIKE_KEY_RE.test(key) && typeof val === 'string' && foldUrlLikeValue(val) !== undefined) {
+        out[key] = foldUrlLikeValue(val);
+      } else if (URL_LIKE_KEY_RE.test(key) && Array.isArray(val)) {
+        // URL-like 键下的数组：每个字符串元素按同一规则折叠，其余元素递归（沿用 8 元素采样与 count 摘要）。
+        const sample = val.slice(0, 8).map(item => foldUrlLikeValue(item) ?? sanitizeTraceArgs(item, depth + 1));
+        out[key] = val.length > 8 ? { count: val.length, sample } : sample;
       } else if (TEXT_VALUE_KEY_RE.test(key) && typeof val === 'string') {
         out[key] = `[len:${val.length}]`;
       } else if (key === 'steps' && Array.isArray(val)) {

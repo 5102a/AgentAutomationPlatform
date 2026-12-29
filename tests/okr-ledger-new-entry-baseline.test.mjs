@@ -136,6 +136,57 @@ test('W1-02 R2: url-like keys strip query/fragment despite leading whitespace an
   assert.equal(mod.summarizeTargetForReceipt(` file:///Users/alice/secret.txt?x=${marker}`), '[invalid_url]');
 });
 
+test('W1-02 R3: scheme-less-colon schemes (javascript/data/mailto/tel/blob) fold with zero payload', async () => {
+  const marker = 'w1-02-r3-marker-9c2a';
+  const payloads = {
+    callbackUrl: `javascript:alert('${marker}')`,
+    redirectUri: `data:text/plain,${marker}`,
+    href: `mailto:${marker}@example.test`,
+    targetUrl: `tel:+1${marker}`,
+    sourceUrl: `blob:https://l5-private.example.test/${marker}`,
+  };
+  const safe = sanitizeTraceArgs(payloads);
+  for (const key of Object.keys(payloads)) {
+    assert.equal(safe[key], '[invalid_url]', `${key} must fold`);
+  }
+  assert.equal(JSON.stringify(safe).includes(marker), false);
+  // URL-like 键下的数组元素与嵌套对象同样折叠。
+  const nested = sanitizeTraceArgs({
+    callbackUrl: [`javascript:${marker}`, ` https://l5-private.example.test/a?token=${marker}`],
+    redirectUris: [{ href: `data:${marker}` }, { label: 'ok', uri: `tel:${marker}` }],
+  });
+  assert.deepEqual(nested.callbackUrl, ['[invalid_url]', 'https://l5-private.example.test/a']);
+  assert.deepEqual(nested.redirectUris, [{ href: '[invalid_url]' }, { label: 'ok', uri: '[invalid_url]' }]);
+  assert.equal(JSON.stringify(nested).includes(marker), false);
+  // Windows 盘符不是 scheme，但 URL-like 键下的绝对路径同样不得泄露目录段。
+  assert.equal(sanitizeTraceArgs({ callbackUrl: 'C:\\Users\\alice\\secret.txt' }).callbackUrl, '[invalid_url]');
+
+  const mod = await loadBaselineModule();
+  for (const value of [`javascript:alert('${marker}')`, `data:text/plain,${marker}`, `mailto:${marker}@example.test`, `tel:+1${marker}`, `blob:https://x.test/${marker}`]) {
+    assert.equal(mod.summarizeTargetForReceipt(value), '[invalid_url]');
+  }
+  assert.equal(mod.summarizeTargetForReceipt('C:\\Users\\alice\\secret.txt'), '[path:secret.txt]');
+  assert.equal(mod.summarizeTargetForReceipt('\\\\server\\share\\alice\\secret.txt'), '[path:secret.txt]');
+  assert.equal(mod.summarizeTargetForReceipt('/home/alice/secret.txt'), '[path:secret.txt]');
+});
+
+test('W1-02 R3: camelCase infix otp/totp keys are redacted without touching diagnostic keys', () => {
+  const marker = 'w1-02-r3-marker-9c2a';
+  for (const key of ['myOtpCode', 'userOtpValue', 'myTotpCode', 'otp', 'OTP_CODE', 'x-otp']) {
+    assert.equal(sanitizeTraceArgs({ [key]: marker })[key], '[REDACTED]', `secret key ${key} must be redacted`);
+  }
+  const diagnostic = {
+    screenshotPath: 'shots/step-0.jpg',
+    snapshotPath: 'state/aap.db',
+    rootPath: '/worktree',
+    hotPage: 'x',
+    pilotProject: 'p',
+    notPaid: true,
+    screenshotUrl: 'https://l5-private.example.test/s.jpg',
+  };
+  assert.deepEqual(sanitizeTraceArgs(diagnostic), diagnostic);
+});
+
 test('W1-02 R2: otp/totp secret keys are word-anchored and never redact diagnostic path keys', () => {
   const marker = 'w1-02-r2-marker-5d1e';
   for (const key of ['otp', 'x-otp', 'otpCode', 'totp', 'myOtp', 'OTP_CODE', 'user_totp_secret']) {

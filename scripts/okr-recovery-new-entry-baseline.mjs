@@ -210,15 +210,21 @@ export async function collectLedgerResidue(root) {
 /**
  * 每次尝试的 SDK 隔离环境：账本与轨迹固定落在该次尝试的临时 dataDir 内。
  * createAapSdk 会把传入 env 覆盖到 process.env 之上，但 dataDir 只改写 AAP_DATA_DIR；
- * 若宿主导出了 AAP_STATE_DB，继承后 50/70 次尝试会共用外部账本，因此这里显式钉死并剥离宿主策略/发版覆盖。
+ * 若宿主导出了 AAP_STATE_DB，继承后 50/70 次尝试会共用外部账本，因此这里显式钉死。
+ * 宿主的审批策略/发版覆盖必须用空串显式覆写：SDK 内部做 {...process.env, ...env} 合并，删除键挡不住宿主值穿透；
+ * 读取端对空串均回退默认值（审批策略 standard、运行时版本回退 state.json/package.json）。
  * 不修改 process.env，返回新对象。
  */
 export function buildIsolatedSdkEnv(dataDir, baseEnv = process.env) {
-  const env = { ...baseEnv, AAP_DATA_DIR: dataDir, AAP_STATE_DB: path.join(dataDir, 'state', 'aap.db') };
-  for (const key of ['AAP_APPROVAL_POLICY_MODE', 'AAP_APPROVAL_MODE', 'AAP_RELEASE', 'AAP_RELEASE_SHA']) {
-    if (key in env) delete env[key];
-  }
-  return env;
+  return {
+    ...baseEnv,
+    AAP_DATA_DIR: dataDir,
+    AAP_STATE_DB: path.join(dataDir, 'state', 'aap.db'),
+    AAP_APPROVAL_POLICY_MODE: '',
+    AAP_APPROVAL_MODE: '',
+    AAP_RELEASE: '',
+    AAP_RELEASE_SHA: '',
+  };
 }
 
 async function createTrackedTempDir(prefix) {

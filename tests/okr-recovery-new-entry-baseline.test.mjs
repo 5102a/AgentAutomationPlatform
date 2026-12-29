@@ -7,6 +7,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import { createAapSdk, createSyntheticFixtureDriver } from '../sdk/index.mjs';
+import { openStateKernel } from '../mcp/shared/state-kernel.mjs';
 
 import {
   ATTEMPTS_PER_CLASS,
@@ -1145,16 +1146,36 @@ test('W1-02 R2: 恢复基线的隔离环境不继承外部 AAP_STATE_DB 与审�
   const isolated = buildIsolatedSdkEnv(path.join(dir, 'attempt-1'), inherited);
   assert.equal(isolated.AAP_DATA_DIR, path.join(dir, 'attempt-1'));
   assert.equal(isolated.AAP_STATE_DB, path.join(dir, 'attempt-1', 'state', 'aap.db'));
-  assert.equal('AAP_APPROVAL_POLICY_MODE' in isolated, false);
-  assert.equal('AAP_APPROVAL_MODE' in isolated, false);
-  assert.equal('AAP_RELEASE' in isolated, false);
+  // 宿主覆盖必须被显式空串覆写（createAapSdk 做 {...process.env, ...env}，删除键挡不住穿透）。
+  for (const key of ['AAP_APPROVAL_POLICY_MODE', 'AAP_APPROVAL_MODE', 'AAP_RELEASE', 'AAP_RELEASE_SHA']) {
+    assert.equal(isolated[key], '', `${key} must be overridden with an empty string`);
+  }
   assert.equal(isolated.HOME, '/home/synthetic', 'unrelated variables are preserved');
-  // 基线不修改进程环境：入参对象与 process.env 均保持原样。
-  assert.equal('AAP_RELEASE' in inherited, true);
+  // 基线不修改入参对象。
+  assert.equal(inherited.AAP_RELEASE, 'v0.0.0-leak');
 
-  const previous = { AAP_STATE_DB: process.env.AAP_STATE_DB };
+  // 真实宿主 relaxed 穿透对照：未经 buildIsolatedSdkEnv 时读取端看到 relaxed，经隔离后回到默认 standard。
+  const previous = {
+    AAP_STATE_DB: process.env.AAP_STATE_DB,
+    AAP_APPROVAL_POLICY_MODE: process.env.AAP_APPROVAL_POLICY_MODE,
+    AAP_RELEASE: process.env.AAP_RELEASE,
+  };
   try {
-    process.env.AAP_STATE_DB = externalDb;
+    process.env.AAP_APPROVAL_POLICY_MODE = 'relaxed';
+    process.env.AAP_RELEASE = 'v0.0.0-leak';
+    const attemptDir = path.join(dir, 'attempt-policy');
+    mkdirSync(path.join(attemptDir, 'state'), { recursive: true });
+    const policyDb = path.join(attemptDir, 'state', 'aap.db');
+    const policyKernel = openStateKernel({ dbPath: policyDb });
+    try {
+      const sdkEnv = buildIsolatedSdkEnv(attemptDir);
+      // createAapSdk 内部即 {...process.env, ...env}，这里用同一合并语义复现其生效环境。
+      const sdkResolvedEnv = { ...process.env, ...sdkEnv, AAP_DATA_DIR: attemptDir };
+      assert.equal(policyKernel.getApprovalPolicyMode(process.env), 'relaxed', 'host relaxed must be visible without isolation (positive control)');
+      assert.equal(policyKernel.getApprovalPolicyMode(sdkResolvedEnv), 'standard', 'isolated sdk env must resolve the default standard policy');
+    } finally {
+      policyKernel.close();
+    }
     const dataDir = path.join(dir, 'attempt-2');
     const driver = createSyntheticFixtureDriver({ app: 'notes' });
     const sdk = createAapSdk({ driver, dataDir, env: buildIsolatedSdkEnv(dataDir) });
@@ -1166,8 +1187,10 @@ test('W1-02 R2: 恢复基线的隔离环境不继承外部 AAP_STATE_DB 与审�
     assert.equal(existsSync(path.join(dataDir, 'state', 'aap.db')), true, 'ledger must live inside the attempt dataDir');
     assert.equal(existsSync(externalDb), false, 'external AAP_STATE_DB must not be touched');
   } finally {
-    if (previous.AAP_STATE_DB === undefined) delete process.env.AAP_STATE_DB;
-    else process.env.AAP_STATE_DB = previous.AAP_STATE_DB;
+    for (const key of ['AAP_STATE_DB', 'AAP_APPROVAL_POLICY_MODE', 'AAP_RELEASE']) {
+      if (previous[key] === undefined) delete process.env[key];
+      else process.env[key] = previous[key];
+    }
     rmSync(dir, { recursive: true, force: true });
   }
 });
