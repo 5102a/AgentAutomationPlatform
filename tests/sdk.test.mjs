@@ -1128,3 +1128,330 @@ test('SDK-05 compatibility: declared incompatible v2 contract is rejected before
   assert.ok(undeclaredCheck.issues.includes('contract.surface.eventTypes'));
   assert.equal(compat.checkContractSurface(contractV1, runtime.surface).ok, true);
 });
+
+test('SDK-03 single write path: fingerprint, approval scope, executor and trace fields bind one executor/target/operation', async t => {
+  const { dir, driver, sdk } = await withSdk(t, 'aap-sdk-write-path-');
+  const position = { x: 10, y: 10, width: 300, height: 200 };
+  const left = driver.addTarget({ domain: 'browser', app: 'path-app', title: 'Same', position, fields: { '#note': 'L' } });
+  const right = driver.addTarget({ domain: 'browser', app: 'path-app', title: 'Same', position, fields: { '#note': 'R' } });
+  const boundLeft = await sdk.bindTarget({ domain: 'browser', app: 'path-app', targetId: left.targetId, readScope: ['#note'], writeScope: ['#note'] });
+  const boundRight = await sdk.bindTarget({ domain: 'browser', app: 'path-app', targetId: right.targetId, readScope: ['#note'], writeScope: ['#note'] });
+
+  const writeLeft = await sdk.execute(boundLeft.bindingId, {
+    operationId: 'path-write-left',
+    action: { type: 'set_text', selector: '#note', value: 'X' },
+  });
+  assert.equal(writeLeft.ok, true);
+  assert.match(writeLeft.actionFingerprint, /^fp_[a-f0-9]{32}$/);
+  assert.match(writeLeft.intentKey, /^[a-f0-9]{32}$/);
+  assert.match(writeLeft.executorId, /^sdk_[0-9a-f-]{36}$/);
+  assert.equal(writeLeft.approvalScope.bindingId, boundLeft.bindingId);
+  assert.equal(writeLeft.approvalScope.targetId, left.targetId);
+  assert.equal(writeLeft.approvalScope.instanceToken, left.instanceToken);
+  assert.deepEqual(writeLeft.approvalScope.writeScope, ['#note']);
+  assert.equal(driver.getTargetState(left.targetId).fields['#note'], 'X');
+  assert.equal(driver.getTargetState(right.targetId).fields['#note'], 'R');
+  assert.equal(driver.getTargetState(right.targetId).writeCount, 0);
+
+  // Same action on the same-name twin produces a different fingerprint (target + instance bound).
+  const writeRight = await sdk.execute(boundRight.bindingId, {
+    operationId: 'path-write-right',
+    action: { type: 'set_text', selector: '#note', value: 'X' },
+  });
+  assert.equal(writeRight.ok, true);
+  assert.notEqual(writeRight.actionFingerprint, writeLeft.actionFingerprint);
+  assert.notEqual(writeRight.intentKey, writeLeft.intentKey);
+  assert.equal(driver.getTargetState(right.targetId).fields['#note'], 'X');
+  assert.equal(driver.getTargetState(left.targetId).writeCount, 1);
+  assert.equal(driver.getTargetState(right.targetId).writeCount, 1);
+
+  // Recreated same-name target gets a new instance token and fingerprint.
+  driver.closeTarget(left.targetId);
+  const recreated = driver.addTarget({ domain: 'browser', app: 'path-app', title: 'Same', position, fields: { '#note': 'L2' } });
+  const boundRecreated = await sdk.bindTarget({ domain: 'browser', app: 'path-app', targetId: recreated.targetId, readScope: ['#note'], writeScope: ['#note'] });
+  const writeRecreated = await sdk.execute(boundRecreated.bindingId, {
+    operationId: 'path-write-recreated',
+    action: { type: 'set_text', selector: '#note', value: 'X' },
+  });
+  assert.equal(writeRecreated.ok, true);
+  assert.notEqual(writeRecreated.actionFingerprint, writeLeft.actionFingerprint);
+  assert.equal(writeRecreated.approvalScope.instanceToken, recreated.instanceToken);
+  assert.equal(driver.getTargetState(recreated.targetId).fields['#note'], 'X');
+
+  // Trace and event carry the same binding/operation/fingerprint/executor fields.
+  const events = sdk.events({ operationId: 'path-write-left' });
+  const dispatched = events.find(event => event.type === 'operation_dispatched');
+  assert.equal(dispatched.actionFingerprint, writeLeft.actionFingerprint);
+  assert.equal(dispatched.intentKey, writeLeft.intentKey);
+  assert.equal(dispatched.approvalScope.targetId, left.targetId);
+  const traceFile = join(dir, 'traces', 'hub', `${writeLeft.traceId}.jsonl`);
+  const traceLines = readFileSync(traceFile, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+  const requested = traceLines.find(entry => entry.event === 'sdk_operation_requested');
+  assert.equal(requested.executorId, writeLeft.executorId);
+  assert.equal(requested.actionFingerprint, writeLeft.actionFingerprint);
+  assert.equal(requested.targetInstanceToken, left.instanceToken);
+  const traceDispatched = traceLines.find(entry => entry.event === 'operation_dispatched');
+  assert.equal(traceDispatched.actionFingerprint, writeLeft.actionFingerprint);
+  assert.equal(traceDispatched.executorId, writeLeft.executorId);
+  assert.equal(traceDispatched.approvalScope.bindingId, boundLeft.bindingId);
+
+  // Readback exposes the same identity fields.
+  const readback = await sdk.readResult('path-write-left');
+  assert.equal(readback.operation.actionFingerprint, writeLeft.actionFingerprint);
+  assert.equal(readback.operation.intentKey, writeLeft.intentKey);
+  assert.equal(readback.operation.executorId, writeLeft.executorId);
+  assert.equal(readback.operation.approvalScope.targetId, left.targetId);
+});
+
+test('SDK-03 invalid or conflicting execute inputs are rejected without dispatch (top-level and nested)', async t => {
+  const { driver, sdk } = await withSdk(t, 'aap-sdk-invalid-input-');
+  const target = driver.addTarget({ domain: 'browser', app: 'invalid-app', title: 'Invalid', fields: { '#note': 'init' } });
+  const bound = await sdk.bindTarget({ domain: 'browser', app: 'invalid-app', targetId: target.targetId, readScope: ['#note'], writeScope: ['#note'] });
+  const before = driver.events().length;
+
+  const topExtra = await sdk.execute(bound.bindingId, {
+    operationId: 'invalid-top-extra',
+    action: { type: 'set_text', selector: '#note', value: 'X' },
+    retry: true,
+  });
+  assert.equal(topExtra.ok, false);
+  assert.equal(topExtra.error.code, 'INVALID_ARGS');
+  assert.equal(topExtra.effect, 'not_dispatched');
+  assert.ok(topExtra.error.message.includes('retry'));
+
+  const nestedExtra = await sdk.execute(bound.bindingId, {
+    operationId: 'invalid-nested-extra',
+    action: { type: 'set_text', selector: '#note', value: 'X', force: true },
+  });
+  assert.equal(nestedExtra.ok, false);
+  assert.equal(nestedExtra.error.code, 'INVALID_ACTION');
+
+  const clickWithValue = await sdk.execute(bound.bindingId, {
+    operationId: 'invalid-click-value',
+    action: { type: 'click', selector: '#note', value: 'X' },
+  });
+  assert.equal(clickWithValue.ok, false);
+  assert.equal(clickWithValue.error.code, 'INVALID_ACTION');
+
+  const numericSelector = await sdk.execute(bound.bindingId, {
+    operationId: 'invalid-numeric-selector',
+    action: { type: 'click', selector: 42 },
+  });
+  assert.equal(numericSelector.ok, false);
+  assert.equal(numericSelector.error.code, 'INVALID_ACTION');
+
+  const arrayAction = await sdk.execute(bound.bindingId, {
+    operationId: 'invalid-array-action',
+    action: [{ type: 'click', selector: '#note' }],
+  });
+  assert.equal(arrayAction.ok, false);
+  assert.equal(arrayAction.error.code, 'INVALID_ACTION');
+
+  const badTimeout = await sdk.execute(bound.bindingId, {
+    operationId: 'invalid-timeout',
+    action: { type: 'read_text', selector: '#note' },
+    waitTimeoutMs: 'soon',
+  });
+  assert.equal(badTimeout.ok, false);
+  assert.equal(badTimeout.error.code, 'INVALID_ARGS');
+
+  const nonObjectRequest = await sdk.execute(bound.bindingId, 'not-an-object');
+  assert.equal(nonObjectRequest.ok, false);
+  assert.equal(nonObjectRequest.error.code, 'INVALID_ARGS');
+
+  assert.equal(driver.events().length, before);
+  assert.equal(driver.getTargetState(target.targetId).fields['#note'], 'init');
+  assert.equal(driver.getTargetState(target.targetId).writeCount, 0);
+  assert.equal((await sdk.readResult('invalid-top-extra')).error.code, 'OPERATION_NOT_FOUND');
+});
+
+test('SDK-04 cancel after write with lost receipt enters read-only reconciliation: new operationId, fresh binding and second SDK entry are all blocked', async t => {
+  const { dir, driver, sdk } = await withSdk(t, 'aap-sdk-cancel-after-write-');
+  const target = driver.addTarget({ domain: 'browser', app: 'after-write', title: 'AfterWrite', fields: { '#note': 'initial' } });
+  const bound = await sdk.bindTarget({ domain: 'browser', app: 'after-write', targetId: target.targetId, readScope: ['#note'], writeScope: ['#note'] });
+  driver.holdNextAction({ delayMs: 5_000, when: 'after_write' });
+  const holding = driver.waitForEvent('action_holding');
+  const pending = sdk.execute(bound.bindingId, {
+    operationId: 'after-write-1',
+    action: { type: 'set_text', selector: '#note', value: 'applied-then-lost' },
+  });
+  await holding;
+  // Write already landed before cancel; receipt is withheld.
+  assert.equal(driver.getTargetState(target.targetId).fields['#note'], 'applied-then-lost');
+  assert.equal(driver.getTargetState(target.targetId).writeCount, 1);
+  const cancelled = await sdk.cancel({ operationId: 'after-write-1' });
+  assert.equal(cancelled.ok, true);
+  assert.equal(cancelled.stopped, true);
+  assert.equal(cancelled.writesAfterCancel, 0);
+  const lost = await pending;
+  assert.equal(lost.ok, false);
+  assert.equal(lost.state, 'unknown');
+  assert.equal(lost.effect, 'unknown');
+  assert.equal(lost.unconfirmed, true);
+  assert.equal(lost.error.code, 'EFFECT_UNKNOWN');
+  assert.equal(driver.getTargetState(target.targetId).writeCount, 1);
+  assert.ok(sdk.events({ operationId: 'after-write-1' }).some(event => event.type === 'operation_failed' && event.effect === 'unknown'));
+
+  // Same operationId replay on a fresh binding is still refused by the ledger.
+  const rebound = await sdk.bindTarget({ domain: 'browser', app: 'after-write', targetId: target.targetId, readScope: ['#note'], writeScope: ['#note'] });
+  const sameOpReplay = await sdk.execute(rebound.bindingId, {
+    operationId: 'after-write-1',
+    action: { type: 'set_text', selector: '#note', value: 'applied-then-lost' },
+  });
+  assert.equal(sameOpReplay.ok, false);
+  assert.equal(sameOpReplay.error.code, 'RECONCILIATION_REQUIRED');
+  assert.equal(sameOpReplay.effect, 'not_dispatched');
+  assert.equal(sameOpReplay.unconfirmed, true);
+
+  // New operationId for the same unresolved write intent is blocked too.
+  const newOpSameIntent = await sdk.execute(rebound.bindingId, {
+    operationId: 'after-write-2',
+    action: { type: 'set_text', selector: '#note', value: 'applied-then-lost' },
+  });
+  assert.equal(newOpSameIntent.ok, false);
+  assert.equal(newOpSameIntent.error.code, 'RECONCILIATION_REQUIRED');
+  assert.equal(newOpSameIntent.effect, 'not_dispatched');
+  assert.equal(newOpSameIntent.unconfirmed, true);
+  assert.equal(newOpSameIntent.writeLock.status, 'unresolved');
+  assert.equal(driver.getTargetState(target.targetId).writeCount, 1);
+
+  // Another SDK entry point sharing the data dir is blocked as well.
+  const sdk2 = createAapSdk({ driver, dataDir: dir });
+  t.after(async () => { await sdk2.close().catch(() => {}); });
+  const bound2 = await sdk2.bindTarget({ domain: 'browser', app: 'after-write', targetId: target.targetId, readScope: ['#note'], writeScope: ['#note'] });
+  const crossEntry = await sdk2.execute(bound2.bindingId, {
+    operationId: 'after-write-3',
+    action: { type: 'set_text', selector: '#note', value: 'applied-then-lost' },
+  });
+  assert.equal(crossEntry.ok, false);
+  assert.equal(crossEntry.error.code, 'RECONCILIATION_REQUIRED');
+  assert.equal(driver.getTargetState(target.targetId).writeCount, 1);
+
+  // Readback confirms the write applied: no resend, even under a new operationId or new binding.
+  const readback = await sdk2.execute(bound2.bindingId, {
+    operationId: 'after-write-read',
+    action: { type: 'read_text', selector: '#note' },
+  });
+  assert.equal(readback.ok, true);
+  assert.equal(readback.result.value, 'applied-then-lost');
+  assert.equal(readback.reconciled.length, 1);
+  assert.equal(readback.reconciled[0].operationId, 'after-write-1');
+  assert.equal(readback.reconciled[0].decision, 'applied');
+  const resendNewOp = await sdk2.execute(bound2.bindingId, {
+    operationId: 'after-write-4',
+    action: { type: 'set_text', selector: '#note', value: 'applied-then-lost' },
+  });
+  assert.equal(resendNewOp.ok, false);
+  assert.equal(resendNewOp.error.code, 'OPERATION_ALREADY_APPLIED');
+  assert.equal(resendNewOp.state, 'applied');
+  assert.equal(resendNewOp.unconfirmed, false);
+  const resendOldBinding = await sdk.execute(rebound.bindingId, {
+    operationId: 'after-write-5',
+    action: { type: 'set_text', selector: '#note', value: 'applied-then-lost' },
+  });
+  assert.equal(resendOldBinding.ok, false);
+  assert.equal(resendOldBinding.error.code, 'OPERATION_ALREADY_APPLIED');
+  assert.equal(driver.getTargetState(target.targetId).writeCount, 1);
+  assert.equal(driver.events().filter(event => event.type === 'write_applied' && event.operationId === 'after-write-1').length, 1);
+
+  const status = await sdk2.readResult('after-write-1');
+  assert.equal(status.operation.state, 'unknown');
+  assert.equal(status.operation.unconfirmed, true);
+  assert.equal(status.operation.reconciliation.status, 'reconciled_applied');
+  assert.equal(status.operation.reconciliation.requiresReadback, false);
+
+  // A genuinely different write intent on the same target still works after reconciliation.
+  const otherWrite = await sdk2.execute(bound2.bindingId, {
+    operationId: 'after-write-6',
+    action: { type: 'set_text', selector: '#note', value: 'next' },
+  });
+  assert.equal(otherWrite.ok, true);
+  assert.equal(otherWrite.result.before, 'applied-then-lost');
+  assert.equal(otherWrite.result.after, 'next');
+  assert.equal(driver.getTargetState(target.targetId).writeCount, 2);
+});
+
+test('SDK-04 unknown write confirmed not applied by readback requires re-authorization on a fresh binding', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'aap-sdk-not-applied-'));
+  const base = createSyntheticFixtureDriver();
+  let dropNextAsUnknown = true;
+  const driver = {
+    name: 'unknown-without-write',
+    synthetic: true,
+    capabilities: () => base.capabilities(),
+    getDevice: () => base.getDevice(),
+    listTargets: args => base.listTargets(args),
+    inspectTarget: args => base.inspectTarget(args),
+    events: () => base.events(),
+    performAction: async args => {
+      if (dropNextAsUnknown && args.action.type !== 'read_text') {
+        dropNextAsUnknown = false;
+        return { ok: false, effect: 'unknown', error: { code: 'EFFECT_UNKNOWN', message: 'Receipt lost before the write was applied.' } };
+      }
+      return await base.performAction(args);
+    },
+  };
+  const sdk = createAapSdk({ driver, dataDir: dir });
+  t.after(async () => {
+    await sdk.close().catch(() => {});
+    await rm(dir, { recursive: true, force: true });
+  });
+  const target = base.addTarget({ domain: 'browser', app: 'not-applied', title: 'NotApplied', fields: { '#note': 'original' } });
+  const bound = await sdk.bindTarget({ domain: 'browser', app: 'not-applied', targetId: target.targetId, readScope: ['#note'], writeScope: ['#note'] });
+  const unknown = await sdk.execute(bound.bindingId, {
+    operationId: 'not-applied-1',
+    action: { type: 'set_text', selector: '#note', value: 'target-value' },
+  });
+  assert.equal(unknown.ok, false);
+  assert.equal(unknown.state, 'unknown');
+  assert.equal(unknown.effect, 'unknown');
+  assert.equal(unknown.unconfirmed, true);
+  assert.equal(base.getTargetState(target.targetId).fields['#note'], 'original');
+  assert.equal(base.getTargetState(target.targetId).writeCount, 0);
+
+  // Still unresolved: a new operationId for the same intent is blocked before any readback.
+  const beforeRead = await sdk.execute(bound.bindingId, {
+    operationId: 'not-applied-2',
+    action: { type: 'set_text', selector: '#note', value: 'target-value' },
+  });
+  assert.equal(beforeRead.ok, false);
+  assert.equal(beforeRead.error.code, 'RECONCILIATION_REQUIRED');
+  assert.equal(base.getTargetState(target.targetId).writeCount, 0);
+
+  // Readback confirms the write never landed: lock moves to needs_reauthorization, not applied.
+  const readback = await sdk.execute(bound.bindingId, {
+    operationId: 'not-applied-read',
+    action: { type: 'read_text', selector: '#note' },
+  });
+  assert.equal(readback.ok, true);
+  assert.equal(readback.result.value, 'original');
+  assert.equal(readback.reconciled.length, 1);
+  assert.equal(readback.reconciled[0].decision, 'not_dispatched');
+  assert.equal(readback.reconciled[0].status, 'needs_reauthorization');
+  assert.equal(base.getTargetState(target.targetId).writeCount, 0);
+
+  // Old binding cannot reuse the intent; it must re-authorize via a fresh binding.
+  const blockedOld = await sdk.execute(bound.bindingId, {
+    operationId: 'not-applied-3',
+    action: { type: 'set_text', selector: '#note', value: 'target-value' },
+  });
+  assert.equal(blockedOld.ok, false);
+  assert.equal(blockedOld.error.code, 'REAUTHORIZATION_REQUIRED');
+  assert.equal(blockedOld.error.requiresReauthorization, true);
+  assert.equal(blockedOld.effect, 'not_dispatched');
+  assert.equal(base.getTargetState(target.targetId).writeCount, 0);
+
+  const fresh = await sdk.bindTarget({ domain: 'browser', app: 'not-applied', targetId: target.targetId, readScope: ['#note'], writeScope: ['#note'] });
+  const reauthorized = await sdk.execute(fresh.bindingId, {
+    operationId: 'not-applied-4',
+    action: { type: 'set_text', selector: '#note', value: 'target-value' },
+  });
+  assert.equal(reauthorized.ok, true);
+  assert.equal(reauthorized.state, 'applied');
+  assert.equal(reauthorized.approvalScope.reauthorizedFrom, bound.bindingId);
+  assert.equal(base.getTargetState(target.targetId).fields['#note'], 'target-value');
+  assert.equal(base.getTargetState(target.targetId).writeCount, 1);
+  const staleReadback = await sdk.readResult('not-applied-1');
+  assert.equal(staleReadback.operation.state, 'unknown');
+  assert.equal(staleReadback.operation.unconfirmed, true);
+});

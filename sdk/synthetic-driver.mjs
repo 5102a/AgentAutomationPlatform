@@ -23,15 +23,25 @@ function normalizePosition(raw) {
   };
 }
 
+const ACTION_KEYS_BY_TYPE = {
+  read_text: new Set(['type', 'selector']),
+  set_text: new Set(['type', 'selector', 'value']),
+  click: new Set(['type', 'selector']),
+};
+
 function normalizeAction(action) {
-  if (!action || typeof action !== 'object') return null;
+  if (!action || typeof action !== 'object' || Array.isArray(action)) return null;
   const type = String(action.type || '');
-  const selector = action.selector === undefined || action.selector === null ? '' : String(action.selector);
-  if (!ACTION_TYPES.includes(type) || !selector) return null;
+  const allowedKeys = ACTION_KEYS_BY_TYPE[type];
+  if (!allowedKeys) return null;
+  for (const key of Object.keys(action)) {
+    if (!allowedKeys.has(key)) return null;
+  }
+  if (typeof action.selector !== 'string' || !action.selector.trim()) return null;
   if (type === 'set_text' && typeof action.value !== 'string') return null;
   return {
     type,
-    selector,
+    selector: action.selector,
     ...(type === 'set_text' ? { value: action.value } : {}),
   };
 }
@@ -171,7 +181,11 @@ export function createSyntheticFixtureDriver({ app = 'demo-app' } = {}) {
   }
 
   function holdNextAction({ delayMs = 50, when = 'before_write' } = {}) {
-    pendingHold = { delayMs: Math.max(0, Number(delayMs) || 0), when: String(when || 'before_write') };
+    const phase = String(when || 'before_write');
+    if (!['before_write', 'after_write'].includes(phase)) {
+      throw Object.assign(new Error(`Unsupported hold phase: ${phase}`), { code: 'INVALID_ARGS' });
+    }
+    pendingHold = { delayMs: Math.max(0, Number(delayMs) || 0), when: phase };
   }
 
   function loseNextReceipt({ mode = 'unknown' } = {}) {
@@ -286,6 +300,23 @@ export function createSyntheticFixtureDriver({ app = 'demo-app' } = {}) {
     };
     target.writes.push(write);
     emit('write_applied', { targetId, operationId, actionType: action.type, selector: action.selector, before, after });
+    if (pendingHold && pendingHold.when === 'after_write') {
+      // Write is already applied; receipt is withheld until the hold resolves.
+      // Cancellation or target close during this window yields an unknown
+      // outcome (write happened, receipt never delivered).
+      const hold = pendingHold;
+      pendingHold = null;
+      emit('action_holding', { targetId, operationId, actionType: action.type, selector: action.selector, delayMs: hold.delayMs, when: 'after_write' });
+      const outcome = await waitForHoldOrAbort(target, signal, hold.delayMs);
+      if (outcome.aborted || outcome.targetClosed || !targets.has(targetId) || signal?.aborted) {
+        emit('receipt_lost', { targetId, operationId, actionType: action.type, selector: action.selector, mode: 'cancelled_after_write' });
+        return {
+          ok: false,
+          effect: 'unknown',
+          error: { code: 'EFFECT_UNKNOWN', message: 'Write was applied before cancellation but its receipt was not delivered; verify target state before retrying.' },
+        };
+      }
+    }
     if (pendingReceiptLoss) {
       const loss = pendingReceiptLoss;
       pendingReceiptLoss = null;

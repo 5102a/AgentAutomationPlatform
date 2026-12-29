@@ -6,10 +6,11 @@
  * 不依赖焦点、标题或位置；原目标消失时立即失效并要求重新绑定。
  */
 import { createHash, randomUUID } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 
 import { createAapHub, HUB_TOOLS, HUB_VERSION } from '../mcp/hub.mjs';
-import { resolveAapLeasesDir, resolveAapStateDbPath } from '../mcp/shared/aap-paths.mjs';
+import { resolveAapDataDir, resolveAapLeasesDir, resolveAapStateDbPath } from '../mcp/shared/aap-paths.mjs';
 import { acquireCrossProcessLease } from '../mcp/shared/cross-process-lease.mjs';
 import { classifyTaskRoute } from '../mcp/shared/decision-router.mjs';
 import { openStateKernel } from '../mcp/shared/state-kernel.mjs';
@@ -22,6 +23,12 @@ export const SDK_VERSION = packageJson.version || '0.1.0';
 export { SDK_CONTRACT_VERSION, checkCallerCompatibility, createSyntheticFixtureDriver };
 
 const DOMAINS = ['browser', 'desktop', 'host'];
+const EXECUTE_REQUEST_KEYS = new Set(['operationId', 'action', 'waitTimeoutMs']);
+const ACTION_KEYS_BY_TYPE = {
+  read_text: new Set(['type', 'selector']),
+  set_text: new Set(['type', 'selector', 'value']),
+  click: new Set(['type', 'selector']),
+};
 const ACTION_DESCRIPTIONS = {
   read_text: 'Read a field value inside the bound read scope without writing.',
   set_text: 'Set a text field inside the bound write scope.',
@@ -57,12 +64,64 @@ function toolResult(payload, isError = false) {
 }
 
 function normalizeAction(action) {
-  if (!action || typeof action !== 'object') return null;
+  if (!action || typeof action !== 'object' || Array.isArray(action)) return null;
+  const allowedKeys = ACTION_KEYS_BY_TYPE[String(action.type || '')];
+  if (!allowedKeys) return null;
+  for (const key of Object.keys(action)) {
+    if (!allowedKeys.has(key)) return null;
+  }
   const type = String(action.type || '');
-  const selector = action.selector === undefined || action.selector === null ? '' : String(action.selector);
-  if (!['read_text', 'set_text', 'click'].includes(type) || !selector) return null;
+  if (action.selector === undefined || action.selector === null) return null;
+  if (typeof action.selector !== 'string' || !action.selector.trim()) return null;
+  const selector = action.selector;
   if (type === 'set_text' && typeof action.value !== 'string') return null;
   return { type, selector, ...(type === 'set_text' ? { value: action.value } : {}) };
+}
+
+function computeActionFingerprint({ domain, targetId, instanceToken, action }) {
+  const canonical = JSON.stringify({
+    domain: String(domain || ''),
+    targetId: String(targetId || ''),
+    instanceToken: String(instanceToken || ''),
+    action: {
+      type: action.type,
+      selector: action.selector,
+      ...(action.type === 'set_text' ? { value: action.value } : {}),
+    },
+  });
+  return `fp_${createHash('sha256').update(canonical, 'utf8').digest('hex').slice(0, 32)}`;
+}
+
+function sameValue(a, b) {
+  return JSON.stringify(a) === JSON.stringify(b);
+}
+
+function shortHash(value) {
+  return createHash('sha256').update(String(value), 'utf8').digest('hex').slice(0, 32);
+}
+
+function readJsonFile(filePath) {
+  try {
+    const parsed = JSON.parse(readFileSync(filePath, 'utf8'));
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeJsonAtomic(filePath, data) {
+  const tmp = `${filePath}.tmp.${process.pid}.${randomUUID().slice(0, 8)}`;
+  writeFileSync(tmp, `${JSON.stringify(data, null, 2)}\n`, 'utf8');
+  renameSync(tmp, filePath);
+}
+
+function expectedAfterValue(action, beforeValue) {
+  if (action.type === 'set_text') return action.value;
+  if (action.type === 'click') {
+    const numeric = Number.isFinite(Number(beforeValue)) ? Number(beforeValue) : 0;
+    return numeric + 1;
+  }
+  return undefined;
 }
 
 function toBrowserStep(action, instanceToken) {
@@ -195,11 +254,155 @@ export function createAapSdk({ driver = createSyntheticFixtureDriver(), dataDir,
   const activeOperations = new Map();
   const sdkEvents = [];
   let eventSeq = 0;
+  const executorId = `sdk_${randomUUID()}`;
+  const lockBaseDir = dbPath && dbPath !== ':memory:' ? dirname(dbPath) : resolveAapDataDir(resolvedEnv);
+  const writeLocksDir = join(lockBaseDir, 'sdk', 'write-locks');
 
   function recordEvent(type, data = {}) {
     const event = { seq: ++eventSeq, type, at: new Date().toISOString(), ...data };
     sdkEvents.push(event);
     return event;
+  }
+
+  function buildApprovalScope(binding) {
+    return {
+      bindingId: binding.bindingId,
+      identityHash: binding.identityHash,
+      domain: binding.domain,
+      app: binding.app,
+      targetId: binding.targetId,
+      instanceToken: binding.instanceToken,
+      writeScope: [...binding.scope.write],
+      readScope: [...binding.scope.read],
+    };
+  }
+
+  function lockFilePath(intentKey) {
+    return join(writeLocksDir, `${intentKey}.json`);
+  }
+
+  function readWriteLock(intentKey) {
+    const lock = readJsonFile(lockFilePath(intentKey));
+    return lock && lock.intentKey === intentKey ? lock : null;
+  }
+
+  function saveWriteLock(lock) {
+    mkdirSync(writeLocksDir, { recursive: true });
+    writeJsonAtomic(lockFilePath(lock.intentKey), lock);
+  }
+
+  function listWriteLocks() {
+    let names = [];
+    try { names = readdirSync(writeLocksDir).filter(name => name.endsWith('.json')); } catch { return []; }
+    return names.map(name => readJsonFile(join(writeLocksDir, name))).filter(Boolean);
+  }
+
+  function findWriteLockByOperation(operationId) {
+    if (!operationId) return null;
+    return listWriteLocks().find(lock => lock.operationId === operationId) || null;
+  }
+
+  function removeWriteLock(intentKey) {
+    try { unlinkSync(lockFilePath(intentKey)); } catch {}
+  }
+
+  function resolveWriteLock(intentKey, operationId, status, extra = {}) {
+    const lock = readWriteLock(intentKey);
+    if (!lock || lock.operationId !== operationId) return null;
+    const updated = { ...lock, status, ...extra, updatedAt: Date.now() };
+    saveWriteLock(updated);
+    return updated;
+  }
+
+  function armWriteLock({ binding, action, actionFingerprint, intentKey, approvalScope, operationId, beforeKnown, beforeValue }) {
+    const existing = readWriteLock(intentKey);
+    const now = Date.now();
+    const lock = {
+      intentKey,
+      status: 'unresolved',
+      operationId,
+      bindingId: binding.bindingId,
+      identityHash: binding.identityHash,
+      targetId: binding.targetId,
+      instanceToken: binding.instanceToken,
+      domain: binding.domain,
+      action: { ...action },
+      actionFingerprint,
+      approvalScope,
+      selector: action.selector,
+      beforeKnown: Boolean(beforeKnown),
+      beforeValue: beforeKnown ? beforeValue : null,
+      expectedAfter: beforeKnown ? expectedAfterValue(action, beforeValue) : null,
+      executorId,
+      createdAt: existing?.createdAt ?? now,
+      updatedAt: now,
+    };
+    saveWriteLock(lock);
+    return lock;
+  }
+
+  function checkWriteLock({ binding, intentKey, operationId }) {
+    const lock = readWriteLock(intentKey);
+    if (!lock) return { blocked: false, lock: null };
+    if (lock.status === 'unresolved' || lock.status === 'reconciled_applied') return { blocked: true, lock };
+    if (lock.status === 'reauthorized') {
+      const sameReauthorizedBinding = binding.bindingId === lock.reauthorizedBy?.bindingId && binding.state === 'bound';
+      return sameReauthorizedBinding ? { blocked: false, lock } : { blocked: true, lock };
+    }
+    if (lock.status === 'needs_reauthorization') {
+      const freshBinding = binding.bindingId !== lock.bindingId
+        && binding.state === 'bound'
+        && binding.createdAt >= lock.updatedAt;
+      if (!freshBinding) return { blocked: true, lock };
+      const now = Date.now();
+      const updated = {
+        ...lock,
+        status: 'reauthorized',
+        reauthorizedBy: { bindingId: binding.bindingId, operationId, executorId, at: now },
+        updatedAt: now,
+      };
+      saveWriteLock(updated);
+      return { blocked: false, lock: updated, reauthorized: true, reauthorizedFrom: lock.bindingId };
+    }
+    return { blocked: false, lock };
+  }
+
+  function reconcileLocksAfterRead(binding, selector, observedValue) {
+    const reconciled = [];
+    for (const lock of listWriteLocks()) {
+      if (lock.identityHash !== binding.identityHash) continue;
+      if (lock.selector !== selector) continue;
+      if (lock.status !== 'unresolved' && lock.status !== 'needs_reauthorization') continue;
+      const now = Date.now();
+      if (lock.expectedAfter !== null && lock.expectedAfter !== undefined && sameValue(observedValue, lock.expectedAfter)) {
+        const updated = {
+          ...lock,
+          status: 'reconciled_applied',
+          resolution: { decision: 'applied', observedValue, operationId: lock.operationId, by: executorId, at: now },
+          updatedAt: now,
+        };
+        saveWriteLock(updated);
+        reconciled.push({ intentKey: lock.intentKey, operationId: lock.operationId, status: updated.status, decision: 'applied' });
+      } else if (lock.beforeKnown && sameValue(observedValue, lock.beforeValue)) {
+        const updated = {
+          ...lock,
+          status: 'needs_reauthorization',
+          resolution: { decision: 'not_dispatched', observedValue, operationId: lock.operationId, by: executorId, at: now },
+          updatedAt: now,
+        };
+        saveWriteLock(updated);
+        reconciled.push({ intentKey: lock.intentKey, operationId: lock.operationId, status: updated.status, decision: 'not_dispatched' });
+      } else {
+        const updated = {
+          ...lock,
+          lastObservation: { selector, observedValue, at: now },
+          updatedAt: now,
+        };
+        saveWriteLock(updated);
+        reconciled.push({ intentKey: lock.intentKey, operationId: lock.operationId, status: updated.status, decision: 'unverified' });
+      }
+    }
+    return reconciled;
   }
 
   async function callDownstream(kind, toolName, args = {}, ctx = {}) {
@@ -513,11 +716,21 @@ export function createAapSdk({ driver = createSyntheticFixtureDriver(), dataDir,
   async function execute(bindingRef, request = {}) {
     const bindingId = typeof bindingRef === 'string' ? bindingRef : bindingRef?.bindingId;
     const binding = bindingId ? bindings.get(bindingId) : null;
+    if (!request || typeof request !== 'object' || Array.isArray(request)) {
+      return rejectBeforeDispatch(binding || null, '', 'INVALID_ARGS', 'execute request must be an object with operationId and action.');
+    }
+    const unknownRequestKeys = Object.keys(request).filter(key => !EXECUTE_REQUEST_KEYS.has(key));
     const operationId = typeof request.operationId === 'string' ? request.operationId.trim() : '';
-    const action = normalizeAction(request.action);
     if (!binding) return rejectBeforeDispatch(null, operationId, 'BINDING_NOT_FOUND', `Binding not found: ${bindingId || '(missing)'}`);
+    if (unknownRequestKeys.length > 0) {
+      return rejectBeforeDispatch(binding, operationId, 'INVALID_ARGS', `Unsupported execute request field(s): ${unknownRequestKeys.join(', ')}.`);
+    }
     if (!operationId) return rejectBeforeDispatch(binding, '', 'INVALID_ARGS', 'operationId is required.');
-    if (!action) return rejectBeforeDispatch(binding, operationId, 'INVALID_ACTION', 'action must be read_text, set_text, or click with a selector (set_text requires a string value).');
+    if (request.waitTimeoutMs !== undefined && !Number.isFinite(request.waitTimeoutMs)) {
+      return rejectBeforeDispatch(binding, operationId, 'INVALID_ARGS', 'waitTimeoutMs must be a finite number.');
+    }
+    const action = normalizeAction(request.action);
+    if (!action) return rejectBeforeDispatch(binding, operationId, 'INVALID_ACTION', 'action must be read_text, set_text, or click with a selector (set_text requires a string value) and no unsupported fields.');
     if (binding.state === 'stopped') {
       return rejectBeforeDispatch(binding, operationId, 'BINDING_STOPPED', 'Binding was stopped; create a new binding before dispatching more actions.');
     }
@@ -535,22 +748,121 @@ export function createAapSdk({ driver = createSyntheticFixtureDriver(), dataDir,
     if (!selectorAllowed(action.selector, scope)) {
       return rejectBeforeDispatch(binding, operationId, 'SCOPE_DENIED', `Selector "${action.selector}" is outside the bound ${isWrite ? 'write' : 'read'} scope.`);
     }
+    const actionFingerprint = computeActionFingerprint({
+      domain: binding.domain,
+      targetId: binding.targetId,
+      instanceToken: binding.instanceToken,
+      action,
+    });
+    const intentKey = shortHash(JSON.stringify({
+      identityHash: binding.identityHash,
+      actionFingerprint,
+    }));
+    const approvalScope = buildApprovalScope(binding);
+
+    if (isWrite) {
+      const lockCheck = checkWriteLock({ binding, intentKey, operationId });
+      if (lockCheck.reauthorized) approvalScope.reauthorizedFrom = lockCheck.reauthorizedFrom ?? null;
+      if (lockCheck.blocked) {
+        const lock = lockCheck.lock;
+        const needsReauth = lock.status === 'needs_reauthorization';
+        const alreadyApplied = lock.status === 'reconciled_applied' && operationId !== lock.operationId;
+        const code = needsReauth
+          ? 'REAUTHORIZATION_REQUIRED'
+          : alreadyApplied
+            ? 'OPERATION_ALREADY_APPLIED'
+            : 'RECONCILIATION_REQUIRED';
+        const message = needsReauth
+          ? `Write intent ${lock.intentKey} was confirmed not applied (observed "${String(lock.resolution?.observedValue)}"); create a fresh binding to re-authorize this write intent before issuing a new operationId.`
+          : alreadyApplied
+            ? `Write intent ${lock.intentKey} (operation ${lock.operationId}) was confirmed applied by readback; refusing to resend the same write with a new operationId.`
+            : `Write intent ${lock.intentKey} (operation ${lock.operationId}) has an unresolved or already-applied outcome; verify target state via readResult and a read_text readback before issuing a new operationId.`;
+        recordEvent('operation_refused', {
+          operationId,
+          bindingId,
+          targetId: binding.targetId,
+          code,
+          intentKey,
+          actionFingerprint,
+        });
+        const confirmedState = alreadyApplied ? 'applied' : needsReauth ? 'rejected' : 'unknown';
+        const confirmed = alreadyApplied || needsReauth;
+        return {
+          ok: false,
+          operationId,
+          bindingId,
+          targetId: binding.targetId,
+          state: confirmedState,
+          effect: 'not_dispatched',
+          completed: false,
+          unconfirmed: !confirmed,
+          error: { code, message, ...(needsReauth ? { requiresReauthorization: true } : {}) },
+          actionFingerprint,
+          approvalScope,
+          intentKey,
+          writeLock: lock,
+          ledger: kernel.getOperation(lock.operationId),
+        };
+      }
+    }
 
     const trace = await createUnifiedTrace({
       domain: 'hub',
       tool: 'aap_sdk_execute',
       env: resolvedEnv,
-      meta: { bindingId, operationId, targetId: binding.targetId, domain: binding.domain, actionType: action.type },
+      meta: { bindingId, operationId, targetId: binding.targetId, domain: binding.domain, actionType: action.type, executorId, actionFingerprint },
     });
     await trace.record('sdk_operation_requested', {
       bindingId,
       operationId,
       targetId: binding.targetId,
+      targetInstanceToken: binding.instanceToken,
+      executorId,
       actionType: action.type,
       selector: action.selector,
+      actionFingerprint,
+      approvalScope,
       readOnly: !isWrite,
     }).catch(() => {});
 
+    // A write intent lock from another entry point may have armed between the
+    // pre-check above and this trace/reservation step; re-check before dispatch.
+    if (isWrite) {
+      const lateLock = checkWriteLock({ binding, intentKey, operationId });
+      if (lateLock.blocked) {
+        const lock = lateLock.lock;
+        const needsReauth = lock.status === 'needs_reauthorization';
+        const alreadyApplied = lock.status === 'reconciled_applied' && operationId !== lock.operationId;
+        const code = needsReauth ? 'REAUTHORIZATION_REQUIRED' : alreadyApplied ? 'OPERATION_ALREADY_APPLIED' : 'RECONCILIATION_REQUIRED';
+        const message = needsReauth
+          ? `Write intent ${lock.intentKey} was confirmed not applied; create a fresh binding to re-authorize this write intent.`
+          : alreadyApplied
+            ? `Write intent ${lock.intentKey} (operation ${lock.operationId}) was confirmed applied by readback; refusing to resend the same write.`
+            : `Write intent ${lock.intentKey} (operation ${lock.operationId}) has an unresolved or already-applied outcome; verify target state before retrying.`;
+        recordEvent('operation_refused', { operationId, bindingId, targetId: binding.targetId, code, intentKey, actionFingerprint });
+        await trace.record('operation_rejected', { code }).catch(() => {});
+        await trace.finish({ ok: false, status: 'failed', errorCode: code, errorSummary: message }).catch(() => {});
+        return {
+          ok: false,
+          operationId,
+          bindingId,
+          targetId: binding.targetId,
+          state: alreadyApplied ? 'applied' : needsReauth ? 'rejected' : 'unknown',
+          effect: 'not_dispatched',
+          completed: false,
+          unconfirmed: !(alreadyApplied || needsReauth),
+          error: { code, message, ...(needsReauth ? { requiresReauthorization: true } : {}) },
+          actionFingerprint,
+          approvalScope,
+          executorId,
+          intentKey,
+          writeLock: lock,
+          traceId: trace.id,
+          hubTraceId: '',
+          ledger: kernel.getOperation(lock.operationId),
+        };
+      }
+    }
     const reservation = kernel.reserveOperation({
       operationId,
       domain: binding.domain,
@@ -584,6 +896,10 @@ export function createAapSdk({ driver = createSyntheticFixtureDriver(), dataDir,
         completed: false,
         unconfirmed: existingUncertain,
         error: { code, message },
+        actionFingerprint,
+        approvalScope,
+        executorId,
+        intentKey,
         traceId: trace.id,
         hubTraceId: '',
         ledger: reservation.operation || null,
@@ -598,6 +914,10 @@ export function createAapSdk({ driver = createSyntheticFixtureDriver(), dataDir,
       targetId: binding.targetId,
       domain: binding.domain,
       action: { ...action },
+      actionFingerprint,
+      approvalScope: { ...approvalScope },
+      executorId,
+      intentKey,
       state: 'dispatching',
       effect: 'not_dispatched',
       result: null,
@@ -612,11 +932,16 @@ export function createAapSdk({ driver = createSyntheticFixtureDriver(), dataDir,
     const settled = createDeferred();
     activeOperations.set(operationId, { controller, settled: settled.promise, bindingId });
     let lease = null;
+    let writeLock = null;
 
     const settleFailure = async ({ code, message, effect = 'not_dispatched', requiresRebind = false, hubTraceId = '' }) => {
       const state = code === 'TASK_CANCELLED' ? 'cancelled' : effect === 'unknown' ? 'unknown' : 'failed';
       const unconfirmed = state === 'unknown' || effect === 'unknown';
       const error = { code, message, ...(requiresRebind ? { requiresRebind: true } : {}) };
+      if (isWrite && writeLock && !unconfirmed) {
+        removeWriteLock(intentKey);
+        writeLock = null;
+      }
       opRecord.state = state;
       opRecord.effect = effect;
       opRecord.error = error;
@@ -650,6 +975,10 @@ export function createAapSdk({ driver = createSyntheticFixtureDriver(), dataDir,
         completed: false,
         unconfirmed,
         error,
+        actionFingerprint,
+        approvalScope,
+        executorId,
+        intentKey,
         ...(requiresRebind ? { requiresRebind: true } : {}),
         traceId: trace.id,
         hubTraceId,
@@ -703,14 +1032,41 @@ export function createAapSdk({ driver = createSyntheticFixtureDriver(), dataDir,
         return await settleFailure({ code: 'TASK_CANCELLED', message: 'Operation cancelled before dispatch.', effect: 'not_dispatched' });
       }
 
+      if (isWrite) {
+        const fields = liveAfterLease && liveAfterLease.fields && typeof liveAfterLease.fields === 'object'
+          ? liveAfterLease.fields
+          : {};
+        const beforeKnown = Object.prototype.hasOwnProperty.call(fields, action.selector);
+        writeLock = armWriteLock({
+          binding,
+          action,
+          actionFingerprint,
+          intentKey,
+          approvalScope,
+          operationId,
+          beforeKnown,
+          beforeValue: beforeKnown ? fields[action.selector] : null,
+        });
+      }
+
       recordEvent('operation_dispatched', {
         operationId,
         bindingId,
         targetId: binding.targetId,
         actionType: action.type,
         selector: action.selector,
+        ...(writeLock ? { intentKey, actionFingerprint, approvalScope } : {}),
       });
-      await trace.record('operation_dispatched', { targetId: binding.targetId, actionType: action.type }).catch(() => {});
+      await trace.record('operation_dispatched', {
+        targetId: binding.targetId,
+        targetInstanceToken: binding.instanceToken,
+        actionType: action.type,
+        selector: action.selector,
+        executorId,
+        actionFingerprint,
+        intentKey,
+        approvalScope,
+      }).catch(() => {});
 
       let hubResult;
       try {
@@ -762,6 +1118,7 @@ export function createAapSdk({ driver = createSyntheticFixtureDriver(), dataDir,
       const effect = sc.effect || (writeAction ? 'applied' : 'not_dispatched');
       const state = writeAction ? (effect === 'applied' ? 'applied' : effect === 'unknown' ? 'unknown' : 'completed') : 'completed';
       const completed = state !== 'unknown';
+      const unconfirmed = state === 'unknown' || effect === 'unknown';
       const result = sc.result ?? null;
       opRecord.state = state;
       opRecord.effect = effect;
@@ -778,6 +1135,18 @@ export function createAapSdk({ driver = createSyntheticFixtureDriver(), dataDir,
         state,
         effect,
       });
+      if (isWrite && writeLock) {
+        if (unconfirmed) {
+          resolveWriteLock(intentKey, operationId, 'unresolved');
+        } else {
+          removeWriteLock(intentKey);
+        }
+        writeLock = null;
+      }
+      let reconciled = [];
+      if (!isWrite && result && typeof result === 'object' && Object.prototype.hasOwnProperty.call(result, 'value')) {
+        reconciled = reconcileLocksAfterRead(binding, action.selector, result.value);
+      }
       await trace.record('operation_completed', {
         state,
         effect,
@@ -800,6 +1169,11 @@ export function createAapSdk({ driver = createSyntheticFixtureDriver(), dataDir,
         completed,
         unconfirmed: !completed,
         ...(completed ? {} : { error: { code: 'EFFECT_UNKNOWN', message: 'Action effect could not be confirmed; verify target state before retrying.' } }),
+        ...(reconciled.length > 0 ? { reconciled } : {}),
+        actionFingerprint,
+        approvalScope,
+        executorId,
+        intentKey,
         traceId: trace.id,
         hubTraceId,
         ledger: kernel.getOperation(operationId),
@@ -820,6 +1194,17 @@ export function createAapSdk({ driver = createSyntheticFixtureDriver(), dataDir,
       return { ok: false, error: { code: 'OPERATION_NOT_FOUND', message: `Operation not found: ${operationId}` } };
     }
     const events = sdkEvents.filter(event => event.operationId === operationId).map(event => ({ ...event }));
+    const writeLock = findWriteLockByOperation(operationId);
+    const reconciliation = writeLock ? {
+      intentKey: writeLock.intentKey,
+      status: writeLock.status,
+      actionFingerprint: writeLock.actionFingerprint,
+      requiresReadback: writeLock.status === 'unresolved',
+      resolution: writeLock.resolution ? { ...writeLock.resolution } : null,
+      selector: writeLock.selector,
+      targetId: writeLock.targetId,
+      instanceToken: writeLock.instanceToken,
+    } : null;
     if (op) {
       const completed = op.state === 'applied' || op.state === 'completed';
       const unconfirmed = op.state === 'unknown' || op.effect === 'unknown';
@@ -833,6 +1218,10 @@ export function createAapSdk({ driver = createSyntheticFixtureDriver(), dataDir,
           action: { ...op.action },
           state: op.state,
           effect: op.effect,
+          actionFingerprint: op.actionFingerprint ?? null,
+          approvalScope: op.approvalScope ? { ...op.approvalScope } : null,
+          executorId: op.executorId ?? null,
+          intentKey: op.intentKey ?? null,
           completed,
           unconfirmed,
           result: clone(op.result),
@@ -843,6 +1232,7 @@ export function createAapSdk({ driver = createSyntheticFixtureDriver(), dataDir,
           updatedAt: op.updatedAt,
           ledger,
           events,
+          ...(reconciliation ? { reconciliation } : {}),
         },
       };
     }
@@ -869,6 +1259,7 @@ export function createAapSdk({ driver = createSyntheticFixtureDriver(), dataDir,
         updatedAt: ledger.updatedAt,
         ledger,
         events,
+        ...(reconciliation ? { reconciliation } : {}),
       },
     };
   }
@@ -959,6 +1350,10 @@ export function createAapSdk({ driver = createSyntheticFixtureDriver(), dataDir,
         action: { ...op.action },
         state: op.state,
         effect: op.effect,
+        actionFingerprint: op.actionFingerprint ?? null,
+        approvalScope: op.approvalScope ? { ...op.approvalScope } : null,
+        executorId: op.executorId ?? null,
+        intentKey: op.intentKey ?? null,
         completed: op.state === 'applied' || op.state === 'completed',
         unconfirmed: op.state === 'unknown' || op.effect === 'unknown',
         result: clone(op.result),
