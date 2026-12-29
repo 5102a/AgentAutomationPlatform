@@ -22,8 +22,13 @@ import { appendTraceEvent, appendTraceIndex, readTailJsonlEntries, readTraceEven
 
 export const VALID_TRACE_ID = /^[a-zA-Z0-9_-]{8,80}$/;
 
-const SECRET_KEY_RE = /(?:pass(?:word)?|secret|token|cookie|auth(?:orization)?|api[_-]?key|cvv|card|credential|private[_-]?key|(?:^|[_-])pin(?:$|[_-])|Pin(?:$|[^a-z])|^pin$|pin[_-]?code)/i;
+const SECRET_KEY_RE = /(?:pass(?:word)?|pwd|secret|token|cookie|auth(?:orization)?|api[_-]?key|cvv|card|credential|private[_-]?key|bearer|jwt|otp|(?:^|[_-])pin(?:$|[_-])|Pin(?:$|[^a-z])|^pin$|pin[_-]?code)/i;
 const TEXT_VALUE_KEY_RE = /^(?:text|value|content|input|body)$/i;
+/** 固定 URL 键：任何字符串值都按 URL 处理，非 http(s) 一律折叠为 [invalid_url]（不泄露 file:// 本地路径）。 */
+const LEGACY_URL_KEY_RE = /^(?:startUrl|url|statusUrl)$/;
+/** 其余形似 URL 的键（url/uri/href 结尾）：仅当值是 http(s) URL 时只保留 origin+pathname，查询串与片段一律丢弃。 */
+const URL_LIKE_KEY_RE = /(?:url|uri|href)$/i;
+const HTTP_URL_PREFIX_RE = /^https?:\/\//i;
 const DEFAULT_INDEX_SCAN_MAX_BYTES = 4 * 1024 * 1024;
 const DEFAULT_INDEX_SCAN_MAX_ENTRIES = 5000;
 
@@ -104,7 +109,7 @@ export function sanitizeTraceArgs(value, depth = 0) {
       if (val === undefined) continue;
       if (SECRET_KEY_RE.test(key)) {
         out[key] = '[REDACTED]';
-      } else if (key === 'startUrl' || key === 'url' || key === 'statusUrl') {
+      } else if (typeof val === 'string' && (LEGACY_URL_KEY_RE.test(key) || (URL_LIKE_KEY_RE.test(key) && HTTP_URL_PREFIX_RE.test(val)))) {
         out[key] = sanitizeUrlForTrace(val) || '[invalid_url]';
       } else if (TEXT_VALUE_KEY_RE.test(key) && typeof val === 'string') {
         out[key] = `[len:${val.length}]`;

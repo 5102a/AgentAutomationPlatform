@@ -662,6 +662,9 @@ export function openStateKernel({ dbPath = resolveStateDbPath(), env } = {}) {
   const stmtConsumeApr = db.prepare(`
     UPDATE approvals SET status = 'consumed', decided_at = COALESCE(decided_at, ?) WHERE approval_id = ? AND status = 'approved'
   `);
+  const stmtRevokeApr = db.prepare(`
+    UPDATE approvals SET status = 'revoked', decision = 'revoked', decided_at = ? WHERE approval_id = ? AND status = 'approved'
+  `);
 
   function getApprovalPolicyMode(overrideEnv = env) {
     const envMode = String(overrideEnv?.AAP_APPROVAL_POLICY_MODE || overrideEnv?.AAP_APPROVAL_MODE || '').trim().toLowerCase();
@@ -775,6 +778,25 @@ export function openStateKernel({ dbPath = resolveStateDbPath(), env } = {}) {
       const res = stmtConsumeApr.run(nowMs, approvalId);
       if (res.changes !== 1) return { ok: false, code: 'APPROVAL_ALREADY_CONSUMED' };
       return { ok: true, approval: formatApproval(stmtGetApr.get(approvalId)) };
+    });
+  }
+
+  /**
+   * 撤销一张已批准但尚未核销的票据（限时限次生命周期的逆向出口）：
+   * - 仅 `approved` 可撤销；`pending` 请用 decideApproval(reject)，终态（rejected/expired/revoked）不可再撤销；
+   * - `consumed` 票据副作用已发生，返回 APPROVAL_ALREADY_CONSUMED，绝不回滚为可消费状态；
+   * - 撤销只收窄权限，不放宽权限，因此不区分 actor（代理撤销不构成提权）；
+   * - 不增加列、不增加表，历史 aap.db 无需迁移。
+   */
+  function revokeApproval(approvalId, { nowMs = Date.now(), actor = 'agent' } = {}) {
+    return runInTransaction(() => {
+      const row = stmtGetApr.get(approvalId);
+      if (!row) return { ok: false, code: 'APPROVAL_NOT_FOUND' };
+      if (row.status === 'consumed') return { ok: false, code: 'APPROVAL_ALREADY_CONSUMED', approval: formatApproval(row) };
+      if (row.status !== 'approved') return { ok: false, code: `APPROVAL_NOT_REVOCABLE:${row.status}`, approval: formatApproval(row) };
+      const res = stmtRevokeApr.run(nowMs, approvalId);
+      if (res.changes !== 1) return { ok: false, code: 'APPROVAL_NOT_REVOCABLE:revoked', approval: formatApproval(stmtGetApr.get(approvalId)) };
+      return { ok: true, actor, approval: formatApproval(stmtGetApr.get(approvalId)) };
     });
   }
 
@@ -1312,6 +1334,7 @@ export function openStateKernel({ dbPath = resolveStateDbPath(), env } = {}) {
     getLatestApprovalForOperation,
     listApprovals,
     decideApproval,
+    revokeApproval,
     verifyAndConsumeApproval,
     saveRecipe,
     getRecipe,
@@ -1333,7 +1356,8 @@ export function openStateKernel({ dbPath = resolveStateDbPath(), env } = {}) {
  * 统一跨端高危策略门禁（Browser / Desktop 共享，单一裁决点）：
  * - 命中 policy_rules 时签发绑定 actionHash 的重入审批票据；
  * - 携带 approvalId 重入时校验 actionHash 防篡改并一次性核销；
- * - 严格模式或 critical 规则自动标记 requiresHumanChannel，配合 Elicitation 或本地 CLI 防自批。
+ * - 严格模式或 critical 规则自动标记 requiresHumanChannel，配合 Elicitation 或本地 CLI 防自批；
+ * - 票据绑定 (operationId, actionHash)：换 operationId、换入口载荷或撤销后重入均不得复用同一票据。
  */
 export function evaluatePolicyGate({
   domain,
@@ -1399,6 +1423,16 @@ export function evaluatePolicyGate({
         const priorBaseKind = String(priorTicket?.kind || '').split(':')[0];
         if (priorTicket && gatedKinds.includes(priorBaseKind) && priorTicket.status !== 'consumed') {
           const actionHash = priorTicket.snapshotHash || computeActionFingerprint({ domain, target, goal, steps, text: policyText });
+          if (priorTicket.status === 'revoked') {
+            return {
+              allowed: false,
+              code: 'APPROVAL_REVOKED',
+              operationId,
+              approvalId: priorTicket.approvalId,
+              actionHash,
+              message: `Approval ${priorTicket.approvalId} (${priorBaseKind}) for operation ${operationId} was revoked before consumption. Request a fresh approval.`,
+            };
+          }
           if (priorTicket.status === 'rejected') {
             return {
               allowed: false,

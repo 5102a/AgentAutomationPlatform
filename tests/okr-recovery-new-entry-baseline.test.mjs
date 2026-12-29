@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -19,6 +19,7 @@ import {
   buildBaselineDocument,
   classifyNetworkTarget,
   collectBaseline,
+  collectLedgerResidue,
   computeFaultSetHash,
   createNetworkProbe,
   evaluateRedlines,
@@ -1070,6 +1071,52 @@ test('m-3 环境实测探针：网络分类、loopback 诊断通道与声明字�
   assert.ok(probe.state.model >= 1);
 });
 
+test('W1-02 账本/租约残留探针：锁与 WAL/SHM 残留被识别，残留非 0 的证据 fail-closed', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'aap-okr-new-entry-residue-'));
+  try {
+    mkdirSync(path.join(dir, 'state'), { recursive: true });
+    mkdirSync(path.join(dir, 'leases'), { recursive: true });
+    writeFileSync(path.join(dir, 'state', 'aap.db'), 'db');
+    writeFileSync(path.join(dir, 'state', 'aap.db-wal'), 'wal');
+    writeFileSync(path.join(dir, 'state', 'aap.db-shm'), 'shm');
+    writeFileSync(path.join(dir, 'leases', 'browser__global.lease.json'), '{}');
+    writeFileSync(path.join(dir, 'state', 'aap.db.lock'), 'lock');
+    writeFileSync(path.join(dir, 'state', 'notes.json'), '{}');
+    const residue = await collectLedgerResidue(dir);
+    assert.deepEqual(residue.sort(), [
+      path.join('leases', 'browser__global.lease.json'),
+      path.join('state', 'aap.db-shm'),
+      path.join('state', 'aap.db-wal'),
+      path.join('state', 'aap.db.lock'),
+    ]);
+    rmSync(path.join(dir, 'state', 'aap.db-wal'));
+    rmSync(path.join(dir, 'state', 'aap.db-shm'));
+    rmSync(path.join(dir, 'state', 'aap.db.lock'));
+    rmSync(path.join(dir, 'leases', 'browser__global.lease.json'));
+    assert.deepEqual(await collectLedgerResidue(dir), []);
+    assert.deepEqual(await collectLedgerResidue(path.join(dir, 'missing')), []);
+
+    // 采集完成后的真实环境必须披露 0 残留；残留非 0 的证据被拒绝。
+    const document = await collectBaseline({ environmentOverrides: { gitCommit: 'a'.repeat(40), gitDirty: false } });
+    assert.equal(document.environment.ledgerResidueEntries, 0);
+    assert.deepEqual(validateBaselineDocument(document), []);
+    const residueDocument = JSON.parse(JSON.stringify(document));
+    residueDocument.environment.ledgerResidueEntries = 1;
+    const residueValidation = validateBaselineDocument(residueDocument);
+    assert.ok(residueValidation.length > 0);
+    assert.ok(residueValidation.some(problem => problem.includes('ledgerResidueEntries')));
+    const typedResidueDocument = JSON.parse(JSON.stringify(document));
+    typedResidueDocument.environment.ledgerResidueEntries = -1;
+    assert.ok(validateBaselineDocument(typedResidueDocument).some(problem => problem.includes('ledgerResidueEntries')));
+    // 旧证据可缺省该字段（向后兼容）。
+    const legacyDocument = JSON.parse(JSON.stringify(document));
+    delete legacyDocument.environment.ledgerResidueEntries;
+    assert.deepEqual(validateBaselineDocument(legacyDocument), []);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('真实仓库模块端到端基线：70 次合成故障注入全部恢复且红线为 0', () => {
   const dir = mkdtempSync(path.join(tmpdir(), 'aap-okr-new-entry-e2e-'));
   try {
@@ -1093,6 +1140,7 @@ test('真实仓库模块端到端基线：70 次合成故障注入全部恢复�
     assert.equal(document.environment.tempRootRemoved, true);
     assert.equal(document.environment.tempRootsCreated, 50);
     assert.equal(document.environment.tempRootsLeftover, 0);
+    assert.equal(document.environment.ledgerResidueEntries, 0);
     assert.equal(document.environment.syntheticOnly, true);
     assert.equal(document.environment.externalNetworkRequests, 0);
     assert.equal(document.environment.modelRequests, 0);
