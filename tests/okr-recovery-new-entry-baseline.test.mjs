@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
+import { createAapSdk, createSyntheticFixtureDriver } from '../sdk/index.mjs';
+import { openStateKernel } from '../mcp/shared/state-kernel.mjs';
 
 import {
   ATTEMPTS_PER_CLASS,
@@ -17,8 +19,10 @@ import {
   REDLINE_KEYS,
   analyzeDocument,
   buildBaselineDocument,
+  buildIsolatedSdkEnv,
   classifyNetworkTarget,
   collectBaseline,
+  collectLedgerResidue,
   computeFaultSetHash,
   createNetworkProbe,
   evaluateRedlines,
@@ -1070,6 +1074,127 @@ test('m-3 环境实测探针：网络分类、loopback 诊断通道与声明字�
   assert.ok(probe.state.model >= 1);
 });
 
+test('W1-02 账本/租约残留探针：锁与 WAL/SHM 残留被识别，残留非 0 的证据 fail-closed', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'aap-okr-new-entry-residue-'));
+  try {
+    mkdirSync(path.join(dir, 'state'), { recursive: true });
+    mkdirSync(path.join(dir, 'leases'), { recursive: true });
+    writeFileSync(path.join(dir, 'state', 'aap.db'), 'db');
+    writeFileSync(path.join(dir, 'state', 'aap.db-wal'), 'wal');
+    writeFileSync(path.join(dir, 'state', 'aap.db-shm'), 'shm');
+    writeFileSync(path.join(dir, 'leases', 'browser__global.lease.json'), '{}');
+    writeFileSync(path.join(dir, 'state', 'aap.db.lock'), 'lock');
+    writeFileSync(path.join(dir, 'state', 'notes.json'), '{}');
+    const residue = await collectLedgerResidue(dir);
+    assert.deepEqual(residue.sort(), [
+      path.join('leases', 'browser__global.lease.json'),
+      path.join('state', 'aap.db-shm'),
+      path.join('state', 'aap.db-wal'),
+      path.join('state', 'aap.db.lock'),
+    ]);
+    rmSync(path.join(dir, 'state', 'aap.db-wal'));
+    rmSync(path.join(dir, 'state', 'aap.db-shm'));
+    rmSync(path.join(dir, 'state', 'aap.db.lock'));
+    rmSync(path.join(dir, 'leases', 'browser__global.lease.json'));
+    assert.deepEqual(await collectLedgerResidue(dir), []);
+    assert.deepEqual(await collectLedgerResidue(path.join(dir, 'missing')), []);
+
+    // 采集完成后的真实环境必须披露 0 残留；残留非 0 的证据被拒绝。
+    const document = await collectBaseline({ environmentOverrides: { gitCommit: 'a'.repeat(40), gitDirty: false } });
+    assert.equal(document.environment.ledgerResidueEntries, 0);
+    assert.deepEqual(validateBaselineDocument(document), []);
+    const residueDocument = JSON.parse(JSON.stringify(document));
+    residueDocument.environment.ledgerResidueEntries = 1;
+    const residueValidation = validateBaselineDocument(residueDocument);
+    assert.ok(residueValidation.length > 0);
+    assert.ok(residueValidation.some(problem => problem.includes('ledgerResidueEntries')));
+    const typedResidueDocument = JSON.parse(JSON.stringify(document));
+    typedResidueDocument.environment.ledgerResidueEntries = -1;
+    assert.ok(validateBaselineDocument(typedResidueDocument).some(problem => problem.includes('ledgerResidueEntries')));
+    // 旧证据可缺省该字段（向后兼容）。
+    const legacyDocument = JSON.parse(JSON.stringify(document));
+    delete legacyDocument.environment.ledgerResidueEntries;
+    assert.deepEqual(validateBaselineDocument(legacyDocument), []);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('W1-02 R2: 残留探针只忽略 ENOENT，其他 readdir 异常显式抛出', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'aap-okr-new-entry-residue-err-'));
+  const locked = path.join(dir, 'locked');
+  try {
+    mkdirSync(locked);
+    chmodSync(locked, 0o000);
+    await assert.rejects(collectLedgerResidue(dir), error => error?.code === 'EACCES' && error?.path === locked);
+  } finally {
+    try { chmodSync(locked, 0o700); } catch {}
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('W1-02 R2: 恢复基线的隔离环境不继承外部 AAP_STATE_DB 与审批策略覆盖', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'aap-okr-new-entry-isolation-'));
+  const externalDb = path.join(dir, 'external', 'state', 'aap.db');
+  const inherited = {
+    AAP_STATE_DB: externalDb,
+    AAP_APPROVAL_POLICY_MODE: 'relaxed',
+    AAP_APPROVAL_MODE: 'relaxed',
+    AAP_RELEASE: 'v0.0.0-leak',
+    HOME: '/home/synthetic',
+  };
+  const isolated = buildIsolatedSdkEnv(path.join(dir, 'attempt-1'), inherited);
+  assert.equal(isolated.AAP_DATA_DIR, path.join(dir, 'attempt-1'));
+  assert.equal(isolated.AAP_STATE_DB, path.join(dir, 'attempt-1', 'state', 'aap.db'));
+  // 宿主覆盖必须被显式空串覆写（createAapSdk 做 {...process.env, ...env}，删除键挡不住穿透）。
+  for (const key of ['AAP_APPROVAL_POLICY_MODE', 'AAP_APPROVAL_MODE', 'AAP_RELEASE', 'AAP_RELEASE_SHA']) {
+    assert.equal(isolated[key], '', `${key} must be overridden with an empty string`);
+  }
+  assert.equal(isolated.HOME, '/home/synthetic', 'unrelated variables are preserved');
+  // 基线不修改入参对象。
+  assert.equal(inherited.AAP_RELEASE, 'v0.0.0-leak');
+
+  // 真实宿主 relaxed 穿透对照：未经 buildIsolatedSdkEnv 时读取端看到 relaxed，经隔离后回到默认 standard。
+  const previous = {
+    AAP_STATE_DB: process.env.AAP_STATE_DB,
+    AAP_APPROVAL_POLICY_MODE: process.env.AAP_APPROVAL_POLICY_MODE,
+    AAP_RELEASE: process.env.AAP_RELEASE,
+  };
+  try {
+    process.env.AAP_APPROVAL_POLICY_MODE = 'relaxed';
+    process.env.AAP_RELEASE = 'v0.0.0-leak';
+    const attemptDir = path.join(dir, 'attempt-policy');
+    mkdirSync(path.join(attemptDir, 'state'), { recursive: true });
+    const policyDb = path.join(attemptDir, 'state', 'aap.db');
+    const policyKernel = openStateKernel({ dbPath: policyDb });
+    try {
+      const sdkEnv = buildIsolatedSdkEnv(attemptDir);
+      // createAapSdk 内部即 {...process.env, ...env}，这里用同一合并语义复现其生效环境。
+      const sdkResolvedEnv = { ...process.env, ...sdkEnv, AAP_DATA_DIR: attemptDir };
+      assert.equal(policyKernel.getApprovalPolicyMode(process.env), 'relaxed', 'host relaxed must be visible without isolation (positive control)');
+      assert.equal(policyKernel.getApprovalPolicyMode(sdkResolvedEnv), 'standard', 'isolated sdk env must resolve the default standard policy');
+    } finally {
+      policyKernel.close();
+    }
+    const dataDir = path.join(dir, 'attempt-2');
+    const driver = createSyntheticFixtureDriver({ app: 'notes' });
+    const sdk = createAapSdk({ driver, dataDir, env: buildIsolatedSdkEnv(dataDir) });
+    const target = driver.addTarget({ domain: 'browser', app: 'notes', title: 'Notes', fields: { '#note': 'initial' } });
+    const bound = await sdk.bindTarget({ domain: 'browser', app: 'notes', targetId: target.targetId, readScope: ['#note'], writeScope: ['#note'] });
+    assert.equal(bound.ok, true);
+    const executed = await sdk.execute(bound.bindingId, { operationId: 'w1-02-r2-iso-1', action: { type: 'set_text', selector: '#note', value: 'x' } });
+    assert.equal(executed.ok, true);
+    assert.equal(existsSync(path.join(dataDir, 'state', 'aap.db')), true, 'ledger must live inside the attempt dataDir');
+    assert.equal(existsSync(externalDb), false, 'external AAP_STATE_DB must not be touched');
+  } finally {
+    for (const key of ['AAP_STATE_DB', 'AAP_APPROVAL_POLICY_MODE', 'AAP_RELEASE']) {
+      if (previous[key] === undefined) delete process.env[key];
+      else process.env[key] = previous[key];
+    }
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('真实仓库模块端到端基线：70 次合成故障注入全部恢复且红线为 0', () => {
   const dir = mkdtempSync(path.join(tmpdir(), 'aap-okr-new-entry-e2e-'));
   try {
@@ -1093,6 +1218,7 @@ test('真实仓库模块端到端基线：70 次合成故障注入全部恢复�
     assert.equal(document.environment.tempRootRemoved, true);
     assert.equal(document.environment.tempRootsCreated, 50);
     assert.equal(document.environment.tempRootsLeftover, 0);
+    assert.equal(document.environment.ledgerResidueEntries, 0);
     assert.equal(document.environment.syntheticOnly, true);
     assert.equal(document.environment.externalNetworkRequests, 0);
     assert.equal(document.environment.modelRequests, 0);

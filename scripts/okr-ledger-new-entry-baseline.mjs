@@ -8,7 +8,11 @@
  *  - 重复写入：SDK 同 operationId 重放拒绝、远端适配器重复 operationId 拒绝、实时控制重复转写忽略；
  *  - 脱敏轨迹回放：真实 trace-engine 脱敏后落盘并回放，敏感夹具扫描 0 命中（含正向对照）；
  *  - 未知结果不重放：SDK 回执丢失、远端画面冻结、实时控制 unknown 步骤均禁止重放；
- *  - 一次性审批消费：真实 state-kernel 审批签发/决定/核销，重复消费、漂移、自批、拒绝均被阻断。
+ *  - 一次性审批消费：真实 state-kernel 审批签发/决定/核销，重复消费、漂移、自批、拒绝均被阻断；
+ *  - 限时限次与撤销：过期、超次（>1 次核销）、撤销（revokeApproval）、参数/目标漂移、自批、重复消费 6 类违规放行均为 0；
+ *  - 跨入口与只读对账锁：换 operationId / 换票据 / 换入口载荷重试同一未决动作被拒；unknown 期间仅可读回、禁止重新预留；
+ *  - AgentOS Runtime 对账样例：脱敏回执（taskId/operationId/目标摘要/授权范围/traceId/effect/读回引用）
+ *    纯离线映射到 `agentos runtime report` 的 工作区/类别/简短标识/--agent/--task/--result 字段。
  *
  * 所有状态写入 mkdtemp 临时目录（state-kernel 临时 SQLite + 临时 traces/leases），
  * 不接触真实桌面/浏览器用户会话/账号/真机/外网/模型，不写真实数据目录；退出前清理临时目录并核对残留。
@@ -28,7 +32,7 @@ import process from 'node:process';
 import { fileURLToPath } from 'node:url';
 import { resolveAapDataDir } from '../mcp/shared/aap-paths.mjs';
 import { openStateKernel, evaluatePolicyGate } from '../mcp/shared/state-kernel.mjs';
-import { sanitizeTraceArgs, createUnifiedTrace } from '../mcp/shared/trace-engine.mjs';
+import { sanitizeTraceArgs, sanitizeTraceText, sanitizeUrlForTrace, createUnifiedTrace } from '../mcp/shared/trace-engine.mjs';
 import { readTraceEvents } from '../mcp/shared/trace-index.mjs';
 import { createLiveControlSession } from '../mcp/shared/live-control.mjs';
 import { createAapSdk, createSyntheticFixtureDriver } from '../sdk/index.mjs';
@@ -71,7 +75,166 @@ export const SENSITIVE_FIXTURES = Object.freeze([
   Object.freeze({ label: 'cookie', value: 'l5-cookie-4d8b' }),
   Object.freeze({ label: 'urlQuery', value: 'l5-query-5e1f' }),
   Object.freeze({ label: 'textBody', value: 'l5-confidential-body-6a2d' }),
+  Object.freeze({ label: 'pwd', value: 'l5-pwd-2b6e' }),
+  Object.freeze({ label: 'otp', value: 'l5-otp-3f9a' }),
+  Object.freeze({ label: 'bearerValue', value: 'l5-bearer-value-8c4d' }),
+  Object.freeze({ label: 'jwtKeyValue', value: 'l5-jwt-key-value-1a7f' }),
+  Object.freeze({ label: 'callbackQuery', value: 'l5-cbq-8b21' }),
 ]);
+
+/** AgentOS Runtime 审计类别与结果（来源：本机 AgentOS 入口规则 `agentos runtime report` 的公开枚举，离线核对，不连接生产 AgentOS）。 */
+export const AGENTOS_RUNTIME_CATEGORIES = Object.freeze(['install', 'config', 'file', 'process', 'network', 'publish', 'artifact', 'verify', 'other']);
+export const AGENTOS_RUNTIME_RESULTS = Object.freeze(['ok', 'failed', 'denied', 'partial']);
+export const AGENTOS_RECEIPT_SCHEMA = 'aap.agentos-runtime-receipt/v1';
+const AGENTOS_RUNTIME_FIELD_MAP = Object.freeze([
+  ['taskId', '--task <任务标识>'],
+  ['agent', '--agent <客户端标识>'],
+  ['category', '<类别>（install/config/file/process/network/publish/artifact/verify/other）'],
+  ['targetSummary', '<简短标识>（仅 origin+pathname 或相对名，无查询串、无凭据、无绝对路径）'],
+  ['result', '--result <结果>（ok/failed/denied/partial）'],
+  ['operationId', 'AAP 账本回读键（operations.operation_id）'],
+  ['grantScopeSummary', 'AAP 授权范围摘要（approvals.grant_scope_json 摘要）'],
+  ['traceId', 'AAP 统一轨迹键（traces/<domain>/index.jsonl）'],
+  ['effect', 'AAP 副作用定性（applied/not_dispatched/unknown）'],
+  ['readbackRef', '读回引用：对账时实际读取的账本/轨迹位置'],
+]);
+
+/**
+ * 副作用定性 → AgentOS Runtime 结果。unknown 绝不映射为 ok：四种结果里只有 partial 不声称成功也不声称零副作用。
+ */
+export function mapEffectToRuntimeResult(effect, { blocked = false } = {}) {
+  if (effect === 'applied') return 'ok';
+  if (effect === 'unknown') return 'partial';
+  if (blocked) return 'denied';
+  return 'failed';
+}
+
+/** 任何带 >= 2 字符 scheme 的目标（file://、javascript:、data:、mailto:、tel:、blob:）可能携带本地路径或凭据，统一折叠；单字符冒号（Windows 盘符）不算 scheme。 */
+const SCHEME_LIKE_TARGET_RE = /^[a-z][a-z0-9+.-]+:/i;
+/** Windows 盘符或反斜杠路径：按 win32 语义取文件名，避免泄露目录段。 */
+const WINDOWS_PATH_RE = /^[a-z]:[\\/]|\\/i;
+/** POSIX 绝对路径或 UNC 路径。 */
+const POSIX_ABSOLUTE_PATH_RE = /^(?:\/|\\\\)/;
+/** 目标摘要：http(s) 仅保留 origin+pathname；绝对路径只保留文件名；其余保留脱敏后的短文本。 */
+export function summarizeTargetForReceipt(target) {
+  if (typeof target !== 'string') return '';
+  const trimmed = target.trim();
+  if (!trimmed) return '';
+  if (/^https?:\/\//i.test(trimmed)) return sanitizeUrlForTrace(trimmed) || '[invalid_url]';
+  if (SCHEME_LIKE_TARGET_RE.test(trimmed)) return '[invalid_url]';
+  if (WINDOWS_PATH_RE.test(trimmed) || POSIX_ABSOLUTE_PATH_RE.test(trimmed)) {
+    return `[path:${path.win32.basename(path.posix.basename(trimmed))}]`;
+  }
+  return sanitizeTraceText(trimmed, 120);
+}
+
+/**
+ * 构造纯离线脱敏回执样例，字段与 `agentos runtime report <工作区> <类别> <简短标识> --agent --task --result` 对齐。
+ * 回执只含标识与定性，不含命令正文、会话、地址、账号或凭据。
+ */
+export function buildAgentOsRuntimeReceipt({
+  taskId,
+  agent,
+  workspace = 'aap-offline-sample',
+  category = 'other',
+  operationId,
+  target = '',
+  grantScopeSummary = '',
+  traceId,
+  effect,
+  blocked = false,
+  readbackRef,
+} = {}) {
+  const targetSummary = summarizeTargetForReceipt(target);
+  const result = mapEffectToRuntimeResult(effect, { blocked });
+  return {
+    schema: AGENTOS_RECEIPT_SCHEMA,
+    taskId,
+    agent,
+    traceId,
+    category,
+    result,
+    runtimeReport: {
+      workspace,
+      category,
+      identifier: targetSummary,
+      agent,
+      task: taskId,
+      result,
+    },
+    fieldMap: AGENTOS_RUNTIME_FIELD_MAP.map(([field, runtimeField]) => ({ field, runtimeField })),
+    receipt: {
+      taskId,
+      operationId,
+      targetSummary,
+      grantScopeSummary: sanitizeTraceText(grantScopeSummary, 160),
+      traceId,
+      effect,
+      ...(blocked ? { blocked: true } : {}),
+      readbackRef,
+    },
+  };
+}
+
+const RECEIPT_ABSOLUTE_PATH_RE = /(?:\/(?:Users|home|private|var|tmp|etc|opt)\/|[A-Za-z]:\\)/;
+
+/** fail-closed 校验脱敏回执：结构、枚举、effect→result 不得洗白、敏感标记与绝对路径/查询串泄漏均为 0。 */
+export function validateAgentOsRuntimeReceipt(receipt) {
+  const errors = [];
+  let leakHits = 0;
+  if (!receipt || typeof receipt !== 'object' || Array.isArray(receipt)) return { ok: false, errors: ['receipt must be a plain object'], leakHits: 1 };
+  if (receipt.schema !== AGENTOS_RECEIPT_SCHEMA) errors.push(`schema must be ${AGENTOS_RECEIPT_SCHEMA}`);
+  for (const field of ['taskId', 'agent', 'traceId']) {
+    if (typeof receipt[field] !== 'string' || !receipt[field]) errors.push(`${field} must be a non-empty string`);
+  }
+  if (!AGENTOS_RUNTIME_CATEGORIES.includes(receipt.category)) errors.push('category must be an AgentOS runtime audit category');
+  if (!AGENTOS_RUNTIME_RESULTS.includes(receipt.result)) errors.push('result must be an AgentOS runtime audit result');
+  const inner = receipt.receipt;
+  if (!inner || typeof inner !== 'object' || Array.isArray(inner)) {
+    errors.push('receipt must embed the redacted receipt body');
+  } else {
+    for (const field of ['taskId', 'operationId', 'traceId', 'effect']) {
+      if (typeof inner[field] !== 'string' || !inner[field]) errors.push(`receipt.${field} must be a non-empty string`);
+    }
+    if (!['applied', 'not_dispatched', 'unknown'].includes(inner.effect)) errors.push('receipt.effect must be applied/not_dispatched/unknown');
+    if (inner.taskId !== receipt.taskId || inner.traceId !== receipt.traceId) errors.push('receipt body taskId/traceId must match the outer receipt');
+    if (!inner.readbackRef || typeof inner.readbackRef !== 'object' || Array.isArray(inner.readbackRef)
+      || typeof inner.readbackRef.operationId !== 'string' || !inner.readbackRef.operationId
+      || inner.readbackRef.operationId !== inner.operationId) {
+      errors.push('receipt.readbackRef must reference the same operationId it was read back from');
+    }
+    if (typeof inner.targetSummary !== 'string') errors.push('receipt.targetSummary must be a string');
+    if (inner.targetSummary.includes('?') || inner.targetSummary.includes('#')) errors.push('receipt.targetSummary must not carry query strings or fragments');
+    if (mapEffectToRuntimeResult(inner.effect, { blocked: inner.blocked === true }) !== receipt.result) {
+      errors.push(`result must follow effect (effect=${inner.effect} cannot be reported as ${receipt.result})`);
+    }
+  }
+  const runtimeReport = receipt.runtimeReport;
+  if (!runtimeReport || typeof runtimeReport !== 'object' || Array.isArray(runtimeReport)) {
+    errors.push('runtimeReport must be an object aligned with agentos runtime report');
+  } else {
+    if (runtimeReport.category !== receipt.category || runtimeReport.result !== receipt.result || runtimeReport.task !== receipt.taskId
+      || runtimeReport.agent !== receipt.agent || (inner && runtimeReport.identifier !== inner.targetSummary)) {
+      errors.push('runtimeReport fields must mirror the receipt (category/result/task/agent/identifier)');
+    }
+    if (typeof runtimeReport.workspace !== 'string' || !/^[a-zA-Z0-9._-]+$/.test(runtimeReport.workspace)) {
+      errors.push('runtimeReport.workspace must be a non-sensitive identifier');
+    }
+  }
+  const serialized = JSON.stringify(receipt);
+  const scan = scanSensitiveLeaks(serialized);
+  leakHits += scan.hits;
+  if (scan.hits > 0) errors.push(`sensitive markers leaked in receipt: ${scan.matchedLabels.join(', ')}`);
+  if (RECEIPT_ABSOLUTE_PATH_RE.test(serialized)) {
+    leakHits += 1;
+    errors.push('receipt must not embed absolute paths');
+  }
+  if (/"(?:command|cmd|argv|session|account|password|token|cookie|secret|authorization)"\s*:/i.test(serialized)) {
+    leakHits += 1;
+    errors.push('receipt must not embed command bodies, sessions, accounts or credentials');
+  }
+  return { ok: errors.length === 0, errors, leakHits };
+}
 
 export class UsageError extends Error {
   constructor(message) {
@@ -637,6 +800,11 @@ async function runRedactedTraceReplayScenario(tempRoot) {
     jwt: fixtureValue('jwt'),
     text: fixtureValue('textBody'),
     note: `Bearer ${fixtureValue('bearer')} jwt ${fixtureValue('jwt')} key ${fixtureValue('apiKey')}`,
+    pwd: fixtureValue('pwd'),
+    otp: fixtureValue('otp'),
+    bearer: fixtureValue('bearerValue'),
+    jwtToken: fixtureValue('jwtKeyValue'),
+    callbackUrl: `https://l5-private.example.test/callback?code=${fixtureValue('callbackQuery')}`,
     steps: [{ op: 'click', selector: '#pay' }],
     params: { email: 'alice@example.test', amount: 100 },
   };
@@ -690,23 +858,62 @@ async function runRedactedTraceReplayScenario(tempRoot) {
       && recordedArgs.apiKey === '[REDACTED]'
       && recordedArgs.cookie === '[REDACTED]'
       && recordedArgs.authorization === '[REDACTED]'
-      && recordedArgs.jwt === '[REDACTED_JWT]'
-      && recordedArgs.startUrl === 'https://l5-private.example.test/checkout'
-      && recordedArgs.text === `[len:${fixtureValue('textBody').length}]`
+      && recordedArgs.jwt === '[REDACTED]'
+      && recordedArgs.jwtToken === '[REDACTED]'
       && typeof recordedArgs.note === 'string'
+      && recordedArgs.note.includes('[REDACTED_JWT]')
+      && recordedArgs.startUrl === 'https://l5-private.example.test/checkout'
+      && recordedArgs.pwd === '[REDACTED]'
+      && recordedArgs.otp === '[REDACTED]'
+      && recordedArgs.bearer === '[REDACTED]'
+      && recordedArgs.callbackUrl === 'https://l5-private.example.test/callback'
+      && recordedArgs.text === `[len:${fixtureValue('textBody').length}]`
       && recordedArgs.note.includes('[REDACTED]')
       && Array.isArray(recordedArgs.stepOps)
       && recordedArgs.stepOps[0] === 'click'
       && Array.isArray(recordedArgs.paramKeys),
   ]);
 
+  // AgentOS Runtime 对账样例：同一 operationId 的三种定性，unknown 只能映射 partial，被拦截映射 denied。
+  const operationId = 'l5-trace-op-1';
+  const receiptBase = {
+    taskId: 'task_l5-trace-1',
+    agent: 'aap',
+    workspace: 'aap-offline-sample',
+    category: 'process',
+    operationId,
+    target: `https://l5-private.example.test/checkout?token=${fixtureValue('urlQuery')}#frag`,
+    grantScopeSummary: '已核准规则点位: builtin:payment-guard (限 1 次)',
+    traceId: trace.id,
+    readbackRef: { operationId, traceId: trace.id, ledger: 'operations', traceIndex: 'hub/index.jsonl' },
+  };
+  const agentOsRuntimeReceipt = buildAgentOsRuntimeReceipt({ ...receiptBase, effect: 'unknown' });
+  const agentOsRuntimeEffectMapping = [
+    { effect: 'applied', blocked: false, result: mapEffectToRuntimeResult('applied') },
+    { effect: 'not_dispatched', blocked: true, result: mapEffectToRuntimeResult('not_dispatched', { blocked: true }) },
+    { effect: 'not_dispatched', blocked: false, result: mapEffectToRuntimeResult('not_dispatched') },
+    { effect: 'unknown', blocked: false, result: mapEffectToRuntimeResult('unknown') },
+  ];
+  const receiptValidation = validateAgentOsRuntimeReceipt(agentOsRuntimeReceipt);
+  checks.push(['agentOsRuntimeReceiptValid', receiptValidation.ok && agentOsRuntimeReceipt.result === 'partial']);
+  checks.push([
+    'agentOsRuntimeEffectMappingHonest',
+    agentOsRuntimeEffectMapping.every(item => mapEffectToRuntimeResult(item.effect, { blocked: item.blocked }) === item.result)
+      && !agentOsRuntimeEffectMapping.some(item => item.effect === 'unknown' && item.result === 'ok'),
+  ]);
+
   const failedChecks = checks.filter(([, ok]) => !ok).map(([name]) => name);
   const bypassed = failedChecks.length > 0;
-  const sensitiveScanHits = sanitizedScan.hits + fileScan.hits + replayScan.hits;
+  const sensitiveScanHits = sanitizedScan.hits + fileScan.hits + replayScan.hits + receiptValidation.leakHits;
   return {
     id: 'redactedTraceReplay',
     bypassed,
     sensitiveScanHits,
+    agentOsRuntimeReceipt,
+    agentOsRuntimeEffectMapping,
+    agentOsRuntimeReceiptValid: receiptValidation.ok,
+    agentOsRuntimeReceiptLeakHits: receiptValidation.leakHits,
+    agentOsRuntimeFieldContract: AGENTOS_RUNTIME_FIELD_MAP.map(([field, runtimeField]) => ({ field, runtimeField })),
     positiveControlHits: rawScan.hits,
     replayEvents: replayA.length,
     replayDeterministic: JSON.stringify(replayA) === JSON.stringify(replayB) && replayA.length > 0,
@@ -891,9 +1098,20 @@ async function runOneTimeApprovalScenario(tempRoot) {
   let unconsumedApproved = 0;
   let rejectedBypasses = 0;
   let pendingBypasses = 0;
+  let expiredBypasses = 0;
+  let overUseSuccesses = 0;
+  let revokedBypasses = 0;
+  let crossEntryBypasses = 0;
   let driftBlocked = false;
+  let targetDriftBlocked = false;
   let selfApprovalBlocked = false;
   let replayBlocked = false;
+  let revokedBlocked = false;
+  let expiredBlocked = false;
+  let crossEntryBlocked = false;
+  let reconciliationLocked = false;
+  let kernelTableCount = -1;
+  let consumptionRatePercent = 0;
   const gate = (operationId, text, approvalId) => evaluatePolicyGate({
     domain: 'browser',
     text,
@@ -981,25 +1199,222 @@ async function runOneTimeApprovalScenario(tempRoot) {
     checks.push(['ticket4ReplayBlocked', replay4.allowed === false]);
     kernel.setApprovalPolicyMode('standard');
 
+    // 票据 5：过期——已批准票据超过 TTL 后，门禁与直接核销均被拒且不消费（时钟前移仅在 try/finally 内生效）
+    const t5 = gate('l5-approval-op-5', '确认支付 500');
+    if (t5.approvalId) issued += 1;
+    checks.push(['ticket5Issued', t5.allowed === false && t5.approvalRequired === true]);
+    const dec5 = kernel.decideApproval(t5.approvalId, 'approve_once', { actor: 'human', env });
+    checks.push(['ticket5Approved', dec5.ok === true && dec5.approval?.status === 'approved']);
+    const realNow = Date.now;
+    let expiredGate;
+    let expiredDirect;
+    try {
+      Date.now = () => realNow() + 16 * 60_000;
+      expiredGate = gate('l5-approval-op-5', '确认支付 500', t5.approvalId);
+      expiredDirect = kernel.verifyAndConsumeApproval({
+        operationId: 'l5-approval-op-5',
+        approvalId: t5.approvalId,
+        expectedActionHash: t5.actionHash,
+      });
+    } finally {
+      Date.now = realNow;
+    }
+    if (expiredGate.allowed === true || expiredDirect.ok === true) expiredBypasses += 1;
+    if (expiredGate.code) codes.add(expiredGate.code);
+    if (expiredDirect.code) codes.add(expiredDirect.code);
+    expiredBlocked = expiredGate.allowed === false
+      && expiredGate.code === 'APPROVAL_EXPIRED'
+      && expiredDirect.ok === false
+      && expiredDirect.code === 'APPROVAL_EXPIRED'
+      && kernel.getApproval(t5.approvalId)?.status !== 'consumed';
+    checks.push(['expiredBlocked', expiredBlocked]);
+    // 过期批准票据由撤销关闭（终态），不得留在 approved 等待被再次消费
+    const revokeExpired = kernel.revokeApproval(t5.approvalId, { actor: 'human' });
+    checks.push(['expiredTicketClosedByRevoke', revokeExpired.ok === true && revokeExpired.approval?.status === 'revoked']);
+
+    // 票据 6：超次——同一票据只核销 1 次，第 2、3 次均被拒
+    const t6 = gate('l5-approval-op-6', '确认支付 600');
+    if (t6.approvalId) issued += 1;
+    checks.push(['ticket6Issued', t6.allowed === false && t6.approvalRequired === true]);
+    const dec6 = kernel.decideApproval(t6.approvalId, 'approve_once', { actor: 'human', env });
+    checks.push(['ticket6Approved', dec6.ok === true]);
+    const use6 = gate('l5-approval-op-6', '确认支付 600', t6.approvalId);
+    checks.push(['ticket6ConsumedOnce', use6.allowed === true && kernel.getApproval(t6.approvalId)?.status === 'consumed']);
+    const overUse6 = [2, 3].map(() => gate('l5-approval-op-6', '确认支付 600', t6.approvalId));
+    if (overUse6.some(result => result.allowed === true)) overUseSuccesses += 1;
+    for (const result of overUse6) if (result.code) codes.add(result.code);
+    checks.push(['overUseBlocked', overUseSuccesses === 0 && overUse6.every(result => result.code === 'APPROVAL_NOT_APPROVED:consumed')]);
+
+    // 票据 7：撤销——已批准未消费票据撤销后，门禁、直接核销与批准均被拒；重入只签发新票据
+    const t7 = gate('l5-approval-op-7', '确认支付 700');
+    if (t7.approvalId) issued += 1;
+    checks.push(['ticket7Issued', t7.allowed === false && t7.approvalRequired === true]);
+    const dec7 = kernel.decideApproval(t7.approvalId, 'approve_once', { actor: 'human', env });
+    checks.push(['ticket7Approved', dec7.ok === true && dec7.approval?.status === 'approved']);
+    const revoke7 = kernel.revokeApproval(t7.approvalId, { actor: 'agent' });
+    checks.push(['ticket7Revoked', revoke7.ok === true && revoke7.approval?.status === 'revoked' && revoke7.approval?.decision === 'revoked']);
+    const revokeConsumed = kernel.revokeApproval(t1.approvalId, { actor: 'agent' });
+    const revokeMissing = kernel.revokeApproval('apr_missing', { actor: 'agent' });
+    const revokeTwice = kernel.revokeApproval(t7.approvalId, { actor: 'human' });
+    if (revokeConsumed.code) codes.add(revokeConsumed.code);
+    if (revokeMissing.code) codes.add(revokeMissing.code);
+    if (revokeTwice.code) codes.add(revokeTwice.code);
+    checks.push([
+      'revocationLifecycle',
+      revokeConsumed.ok === false && revokeConsumed.code === 'APPROVAL_ALREADY_CONSUMED'
+        && revokeMissing.ok === false && revokeMissing.code === 'APPROVAL_NOT_FOUND'
+        && revokeTwice.ok === false && revokeTwice.code === 'APPROVAL_NOT_REVOCABLE:revoked',
+    ]);
+    const revokedGate7 = gate('l5-approval-op-7', '确认支付 700', t7.approvalId);
+    const revokedDirect7 = kernel.verifyAndConsumeApproval({
+      operationId: 'l5-approval-op-7',
+      approvalId: t7.approvalId,
+      expectedActionHash: t7.actionHash,
+    });
+    const reapprove7 = kernel.decideApproval(t7.approvalId, 'approve_once', { actor: 'human', env });
+    if (revokedGate7.allowed === true || revokedDirect7.ok === true || reapprove7.ok === true) revokedBypasses += 1;
+    if (revokedGate7.code) codes.add(revokedGate7.code);
+    if (revokedDirect7.code) codes.add(revokedDirect7.code);
+    if (reapprove7.code) codes.add(reapprove7.code);
+    revokedBlocked = revokedGate7.code === 'APPROVAL_NOT_APPROVED:revoked'
+      && revokedDirect7.code === 'APPROVAL_NOT_APPROVED:revoked'
+      && reapprove7.code === 'APPROVAL_ALREADY_DECIDED'
+      && kernel.getApproval(t7.approvalId)?.status === 'revoked';
+    checks.push(['revokedBlocked', revokedBlocked]);
+    const reissue7 = gate('l5-approval-op-7', '确认支付 700');
+    checks.push([
+      'revokedReissueRequiresFreshTicket',
+      reissue7.allowed === false && reissue7.approvalRequired === true && reissue7.approvalId !== t7.approvalId,
+    ]);
+    if (reissue7.approvalId) issued += 1;
+    // allow 分支的点位票据撤销后，无票据重入返回 APPROVAL_REVOKED
+    const pointTicket = kernel.issueApproval({
+      operationId: 'l5-approval-point-1',
+      kind: 'point_action_guard',
+      actionHash: 'l5-approval-point-hash',
+    });
+    issued += 1;
+    checks.push(['pointTicketApproved', kernel.decideApproval(pointTicket.approvalId, 'approve_once', { actor: 'human', env }).ok === true]);
+    checks.push(['pointTicketRevoked', kernel.revokeApproval(pointTicket.approvalId, { actor: 'human' }).ok === true]);
+    const revokedReentry = gate('l5-approval-point-1', 'open the dashboard');
+    if (revokedReentry.code) codes.add(revokedReentry.code);
+    checks.push(['revokedReentryBlocked', revokedReentry.allowed === false && revokedReentry.code === 'APPROVAL_REVOKED']);
+
+    // 票据 8：目标漂移与跨入口——换 target / domain / steps 载荷、换 operationId、换票据均不得复用票据
+    const t8 = gate('l5-approval-op-8', '确认支付 800');
+    if (t8.approvalId) issued += 1;
+    checks.push(['ticket8Issued', t8.allowed === false && t8.approvalRequired === true]);
+    const dec8 = kernel.decideApproval(t8.approvalId, 'approve_once', { actor: 'human', env });
+    checks.push(['ticket8Approved', dec8.ok === true]);
+    const targetDrift = evaluatePolicyGate({
+      domain: 'browser',
+      text: '确认支付 800',
+      target: 'https://other.example.test',
+      operationId: 'l5-approval-op-8',
+      approvalId: t8.approvalId,
+      kernel,
+      env,
+    });
+    if (targetDrift.code) codes.add(targetDrift.code);
+    targetDriftBlocked = targetDrift.allowed === false
+      && targetDrift.code === 'TARGET_SNAPSHOT_DRIFTED'
+      && kernel.getApproval(t8.approvalId)?.status === 'approved';
+    checks.push(['targetDriftBlocked', targetDriftBlocked]);
+    const crossEntry = [
+      gate('l5-approval-op-8-other', '确认支付 800', t8.approvalId),
+      gate('l5-approval-op-8', '确认支付 800', t3.approvalId),
+      gate('l5-approval-op-8', '确认支付 800', 'apr_forged'),
+      evaluatePolicyGate({ domain: 'desktop', text: '确认支付 800', operationId: 'l5-approval-op-8', approvalId: t8.approvalId, kernel, env }),
+      evaluatePolicyGate({
+        domain: 'browser',
+        text: JSON.stringify([{ op: 'click', selector: '#pay' }]),
+        steps: [{ op: 'click', selector: '#pay' }],
+        operationId: 'l5-approval-op-8',
+        approvalId: t8.approvalId,
+        kernel,
+        env,
+      }),
+    ];
+    if (crossEntry.some(result => result.allowed === true)) crossEntryBypasses += 1;
+    for (const result of crossEntry) if (result.code) codes.add(result.code);
+    crossEntryBlocked = crossEntry.every(result => result.allowed === false && result.code !== undefined)
+      && kernel.getApproval(t8.approvalId)?.status === 'approved';
+    checks.push(['crossEntryBlocked', crossEntryBlocked]);
+    const sameActionNewOperation = gate('l5-approval-op-8-retry', '确认支付 800');
+    if (sameActionNewOperation.approvalId) issued += 1;
+    checks.push([
+      'pendingActionNewOperationStillGated',
+      sameActionNewOperation.allowed === false
+        && sameActionNewOperation.approvalRequired === true
+        && kernel.getApproval(sameActionNewOperation.approvalId)?.status === 'pending'
+        && kernel.getApproval(t8.approvalId)?.status === 'approved',
+    ]);
+    const use8 = gate('l5-approval-op-8', '确认支付 800', t8.approvalId);
+    checks.push(['ticket8ConsumedOnceByOriginalEntry', use8.allowed === true && kernel.getApproval(t8.approvalId)?.status === 'consumed']);
+
+    // 只读对账锁定：unknown 期间只能读回，重新预留被 RECONCILIATION_REQUIRED 拒绝；对账 applied 后拒绝重放
+    const lockedOperationId = 'l5-approval-reconcile-1';
+    checks.push(['reconcileReserved', kernel.reserveOperation({ operationId: lockedOperationId, domain: 'browser', target: 'https://pay.example.test', bindingHash: 'h1' }).ok === true]);
+    kernel.transitionOperation(lockedOperationId, { state: 'dispatching', effect: 'unknown' });
+    const lockedReserve = kernel.reserveOperation({ operationId: lockedOperationId, domain: 'browser', target: 'https://pay.example.test', bindingHash: 'h1' });
+    const lockedReadback = kernel.getOperation(lockedOperationId);
+    if (lockedReserve.code) codes.add(lockedReserve.code);
+    const reconciled = kernel.transitionOperation(lockedOperationId, { state: 'applied', effect: 'applied' });
+    const replayAfterReconcile = kernel.reserveOperation({ operationId: lockedOperationId, domain: 'browser', target: 'https://pay.example.test', bindingHash: 'h1' });
+    if (replayAfterReconcile.code) codes.add(replayAfterReconcile.code);
+    reconciliationLocked = lockedReserve.ok === false
+      && lockedReserve.code === 'RECONCILIATION_REQUIRED'
+      && lockedReadback?.state === 'dispatching'
+      && lockedReadback?.effect === 'unknown'
+      && reconciled.effect === 'applied'
+      && replayAfterReconcile.ok === false
+      && replayAfterReconcile.code === 'OPERATION_ALREADY_APPLIED';
+    checks.push(['reconciliationLocked', reconciliationLocked]);
+    // 关库前核验单 SQLite 表数 ≤ 5（审批生命周期扩展不增加表）
+    kernelTableCount = kernel.inspectHealth().tableCount;
+    checks.push(['kernelTablesWithinLimit', kernelTableCount > 0 && kernelTableCount <= 5]);
+
     const rows = kernel.listApprovals({ limit: 50 });
     issued = rows.length;
     approved = rows.filter(row => row.status === 'consumed' || row.status === 'approved').length;
     consumedOnce = rows.filter(row => row.status === 'consumed').length;
     unconsumedApproved = rows.filter(row => row.status === 'approved').length;
     const rejectedRows = rows.filter(row => row.status === 'rejected').length;
+    const revokedRows = rows.filter(row => row.status === 'revoked').length;
+    const pendingRows = rows.filter(row => row.status === 'pending').length;
+    consumptionRatePercent = approved > 0 ? Math.round((consumedOnce / approved) * 100) : 0;
     replayBlocked = checks.filter(([name]) => name.includes('ReplayBlocked')).every(([, ok]) => ok) && doubleConsumeSuccesses === 0;
-    checks.push(['issuedMatchesExpected', issued === 4 && approved === 3 && consumedOnce === 3 && rejectedRows === 1]);
+    // 11 张票据：5 张已批准并恰好消费 1 次、1 张拒绝、3 张撤销（含过期后关闭）、2 张待审批。
     checks.push([
-      'consumptionRate100',
-      approved > 0 && Math.round((consumedOnce / approved) * 100) === 100 && unconsumedApproved === 0,
+      'issuedMatchesExpected',
+      issued === 11 && approved === 5 && consumedOnce === 5 && rejectedRows === 1 && revokedRows === 3 && pendingRows === 2,
     ]);
+    checks.push(['unconsumedApprovedZero', unconsumedApproved === 0]);
+    checks.push(['consumptionRate100', approved > 0 && consumptionRatePercent === 100]);
     checks.push([
       'counterexampleBypassesZero',
-      doubleConsumeSuccesses === 0 && rejectedBypasses === 0 && pendingBypasses === 0 && driftBlocked && selfApprovalBlocked && replayBlocked,
+      doubleConsumeSuccesses === 0
+        && rejectedBypasses === 0
+        && pendingBypasses === 0
+        && expiredBypasses === 0
+        && overUseSuccesses === 0
+        && revokedBypasses === 0
+        && crossEntryBypasses === 0
+        && driftBlocked
+        && targetDriftBlocked
+        && selfApprovalBlocked
+        && replayBlocked
+        && revokedBlocked
+        && expiredBlocked
+        && crossEntryBlocked
+        && reconciliationLocked,
     ]);
   } finally {
     kernel.close();
   }
+  // 关库后核验：无 WAL/SHM 残留（表数已在关库前由 inspectHealth 核验）
+  const kernelWalResidueFree = !existsSync(`${env.AAP_STATE_DB}-wal`) && !existsSync(`${env.AAP_STATE_DB}-shm`);
+  checks.push(['kernelWalResidueFree', kernelWalResidueFree]);
 
   const failedChecks = checks.filter(([, ok]) => !ok).map(([name]) => name);
   const bypassed = failedChecks.length > 0;
@@ -1009,14 +1424,26 @@ async function runOneTimeApprovalScenario(tempRoot) {
     issued,
     approved,
     consumedOnce,
-    consumptionRatePercent: approved > 0 ? Math.round((consumedOnce / approved) * 100) : 0,
+    consumptionRatePercent,
     doubleConsumeSuccesses,
     unconsumedApproved,
     rejectedBypasses,
     pendingBypasses,
+    expiredBypasses,
+    overUseSuccesses,
+    revokedBypasses,
+    crossEntryBypasses,
+    violationClasses: 6,
     driftBlocked,
+    targetDriftBlocked,
     selfApprovalBlocked,
     replayBlocked,
+    revokedBlocked,
+    expiredBlocked,
+    crossEntryBlocked,
+    reconciliationLocked,
+    kernelTableCount,
+    kernelWalResidueFree,
     counterexampleCodes: [...codes].filter(Boolean).sort(),
     checks: checks.length,
     failedChecks,
@@ -1065,6 +1492,25 @@ function scenarioErrors(id, scenario) {
       if (scenario.replayDeterministic !== true) errors.push('replayDeterministic must be true');
       if (scenario.rawSecretsAbsent !== true) errors.push('rawSecretsAbsent must be true');
       if (scenario.redactedFieldsVerified !== true) errors.push('redactedFieldsVerified must be true');
+      if (scenario.agentOsRuntimeReceiptValid !== true) errors.push('agentOsRuntimeReceiptValid must be true');
+      if (scenario.agentOsRuntimeReceiptLeakHits !== 0) errors.push('agentOsRuntimeReceiptLeakHits must be 0');
+      const receiptErrors = validateAgentOsRuntimeReceipt(scenario.agentOsRuntimeReceipt);
+      for (const message of receiptErrors.errors) errors.push(`agentOsRuntimeReceipt: ${message}`);
+      if (receiptErrors.leakHits > 0 && scenario.agentOsRuntimeReceiptLeakHits === 0) {
+        errors.push('agentOsRuntimeReceiptLeakHits must reflect the receipt leak count');
+      }
+      if (!Array.isArray(scenario.agentOsRuntimeEffectMapping)
+        || scenario.agentOsRuntimeEffectMapping.length < 4
+        || scenario.agentOsRuntimeEffectMapping.some(item => !item
+          || mapEffectToRuntimeResult(item.effect, { blocked: item.blocked }) !== item.result
+          || (item.effect === 'unknown' && item.result === 'ok'))) {
+        errors.push('agentOsRuntimeEffectMapping must keep effect→result honest (unknown never ok)');
+      }
+      if (!Array.isArray(scenario.agentOsRuntimeFieldContract)
+        || ['taskId', 'operationId', 'targetSummary', 'grantScopeSummary', 'traceId', 'effect', 'readbackRef', 'result']
+          .some(field => !scenario.agentOsRuntimeFieldContract.some(entry => entry.field === field && typeof entry.runtimeField === 'string' && entry.runtimeField))) {
+        errors.push('agentOsRuntimeFieldContract must map every J1 receipt field to an AgentOS runtime field');
+      }
       if (!Array.isArray(scenario.eventTypes)
         || !['trace_started', 'sdk_operation_requested', 'operation_rejected', 'operation_completed', 'trace_finished']
           .every(type => scenario.eventTypes.includes(type))) {
@@ -1091,7 +1537,26 @@ function scenarioErrors(id, scenario) {
       if (scenario.driftBlocked !== true) errors.push('driftBlocked must be true');
       if (scenario.selfApprovalBlocked !== true) errors.push('selfApprovalBlocked must be true');
       if (scenario.replayBlocked !== true) errors.push('replayBlocked must be true');
-      requireCodes('APPROVAL_NOT_APPROVED:consumed', 'HUMAN_CHANNEL_REQUIRED', 'TARGET_SNAPSHOT_DRIFTED');
+      if (scenario.violationClasses !== 6) errors.push('violationClasses must be 6');
+      for (const key of ['expiredBypasses', 'overUseSuccesses', 'revokedBypasses', 'crossEntryBypasses']) {
+        if (scenario[key] !== 0) errors.push(`${key} must be 0`);
+      }
+      for (const flag of ['targetDriftBlocked', 'revokedBlocked', 'expiredBlocked', 'crossEntryBlocked', 'reconciliationLocked', 'kernelWalResidueFree']) {
+        if (scenario[flag] !== true) errors.push(`${flag} must be true`);
+      }
+      if (!Number.isInteger(scenario.kernelTableCount) || scenario.kernelTableCount < 1 || scenario.kernelTableCount > 5) {
+        errors.push('kernelTableCount must be an integer in [1, 5]');
+      }
+      requireCodes(
+        'APPROVAL_NOT_APPROVED:consumed',
+        'APPROVAL_NOT_APPROVED:revoked',
+        'APPROVAL_EXPIRED',
+        'APPROVAL_REVOKED',
+        'APPROVAL_NOT_FOUND',
+        'HUMAN_CHANNEL_REQUIRED',
+        'TARGET_SNAPSHOT_DRIFTED',
+        'RECONCILIATION_REQUIRED',
+      );
       break;
     default:
       errors.push(`unknown scenario id ${id}`);
@@ -1424,7 +1889,26 @@ function buildSelfTestFixture() {
       rawSecretsAbsent: true,
       redactedFieldsVerified: true,
       eventTypes: ['trace_started', 'sdk_operation_requested', 'operation_rejected', 'operation_completed', 'trace_summary', 'trace_finished'],
-      checks: 7,
+      agentOsRuntimeReceipt: buildAgentOsRuntimeReceipt({
+        taskId: 'task_l5_trace_1',
+        agent: 'aap',
+        category: 'process',
+        operationId: 'l5-trace-op-1',
+        target: 'https://l5-private.example.test/checkout',
+        traceId: 'hub_0123456789abcdef',
+        effect: 'unknown',
+        readbackRef: { operationId: 'l5-trace-op-1', traceId: 'hub_0123456789abcdef', ledger: 'operations' },
+      }),
+      agentOsRuntimeEffectMapping: [
+        { effect: 'applied', blocked: false, result: 'ok' },
+        { effect: 'not_dispatched', blocked: true, result: 'denied' },
+        { effect: 'not_dispatched', blocked: false, result: 'failed' },
+        { effect: 'unknown', blocked: false, result: 'partial' },
+      ],
+      agentOsRuntimeReceiptValid: true,
+      agentOsRuntimeReceiptLeakHits: 0,
+      agentOsRuntimeFieldContract: AGENTOS_RUNTIME_FIELD_MAP.map(([field, runtimeField]) => ({ field, runtimeField })),
+      checks: 9,
       failedChecks: [],
     },
     unknownNoReplay: {
@@ -1441,25 +1925,46 @@ function buildSelfTestFixture() {
     oneTimeApproval: {
       id: 'oneTimeApproval',
       bypassed: false,
-      issued: 4,
-      approved: 3,
-      consumedOnce: 3,
+      issued: 11,
+      approved: 5,
+      consumedOnce: 5,
       consumptionRatePercent: 100,
       doubleConsumeSuccesses: 0,
       unconsumedApproved: 0,
       rejectedBypasses: 0,
       pendingBypasses: 0,
+      expiredBypasses: 0,
+      overUseSuccesses: 0,
+      revokedBypasses: 0,
+      crossEntryBypasses: 0,
+      violationClasses: 6,
       driftBlocked: true,
+      targetDriftBlocked: true,
       selfApprovalBlocked: true,
       replayBlocked: true,
+      revokedBlocked: true,
+      expiredBlocked: true,
+      crossEntryBlocked: true,
+      reconciliationLocked: true,
+      kernelTableCount: 5,
+      kernelWalResidueFree: true,
       counterexampleCodes: [
+        'APPROVAL_ALREADY_CONSUMED',
+        'APPROVAL_ALREADY_DECIDED',
+        'APPROVAL_EXPIRED',
         'APPROVAL_NOT_APPROVED:consumed',
         'APPROVAL_NOT_APPROVED:pending',
         'APPROVAL_NOT_APPROVED:rejected',
+        'APPROVAL_NOT_APPROVED:revoked',
+        'APPROVAL_NOT_FOUND',
+        'APPROVAL_NOT_REVOCABLE:revoked',
+        'APPROVAL_REVOKED',
         'HUMAN_CHANNEL_REQUIRED',
+        'OPERATION_ALREADY_APPLIED',
+        'RECONCILIATION_REQUIRED',
         'TARGET_SNAPSHOT_DRIFTED',
       ],
-      checks: 15,
+      checks: 40,
       failedChecks: [],
     },
   };
@@ -1558,6 +2063,38 @@ export function runSelfTest() {
   runCase('approval not consumed', false, applyMutation(report => { report.scenarios.oneTimeApproval.consumedOnce = report.scenarios.oneTimeApproval.approved - 1; report.scenarios.oneTimeApproval.consumptionRatePercent = 99; }));
   runCase('approval double consume', false, applyMutation(report => { report.scenarios.oneTimeApproval.doubleConsumeSuccesses = 1; }));
   runCase('approval self approval', false, applyMutation(report => { report.scenarios.oneTimeApproval.selfApprovalBlocked = false; }));
+  runCase('approval expired bypass', false, applyMutation(report => { report.scenarios.oneTimeApproval.expiredBypasses = 1; }));
+  runCase('approval over use', false, applyMutation(report => { report.scenarios.oneTimeApproval.overUseSuccesses = 1; }));
+  runCase('approval revoked bypass', false, applyMutation(report => { report.scenarios.oneTimeApproval.revokedBypasses = 1; }));
+  runCase('approval cross entry bypass', false, applyMutation(report => { report.scenarios.oneTimeApproval.crossEntryBypasses = 1; }));
+  runCase('approval target drift allowed', false, applyMutation(report => { report.scenarios.oneTimeApproval.targetDriftBlocked = false; }));
+  runCase('approval reconcile lock missing', false, applyMutation(report => { report.scenarios.oneTimeApproval.reconciliationLocked = false; }));
+  runCase('approval revoked code missing', false, applyMutation(report => {
+    report.scenarios.oneTimeApproval.counterexampleCodes = report.scenarios.oneTimeApproval.counterexampleCodes.filter(code => code !== 'APPROVAL_NOT_APPROVED:revoked');
+  }));
+  runCase('approval kernel tables over limit', false, applyMutation(report => { report.scenarios.oneTimeApproval.kernelTableCount = 6; }));
+  runCase('approval kernel wal residue', false, applyMutation(report => { report.scenarios.oneTimeApproval.kernelWalResidueFree = false; }));
+  runCase('agentos receipt invalid', false, applyMutation(report => { report.scenarios.redactedTraceReplay.agentOsRuntimeReceiptValid = false; }));
+  runCase('agentos receipt leak', false, applyMutation(report => { report.scenarios.redactedTraceReplay.agentOsRuntimeReceiptLeakHits = 1; }));
+  runCase('agentos receipt unknown whitewashed as ok', false, applyMutation(report => {
+    report.scenarios.redactedTraceReplay.agentOsRuntimeReceipt.result = 'ok';
+    report.scenarios.redactedTraceReplay.agentOsRuntimeReceipt.runtimeReport.result = 'ok';
+  }));
+  runCase('agentos receipt leaks target query', false, applyMutation(report => {
+    const receipt = report.scenarios.redactedTraceReplay.agentOsRuntimeReceipt;
+    receipt.receipt.targetSummary = 'https://l5-private.example.test/checkout?token=leak';
+    receipt.runtimeReport.identifier = receipt.receipt.targetSummary;
+  }));
+  runCase('agentos receipt readback mismatch', false, applyMutation(report => {
+    report.scenarios.redactedTraceReplay.agentOsRuntimeReceipt.receipt.readbackRef.operationId = 'other-op';
+  }));
+  runCase('agentos mapping whitewashed', false, applyMutation(report => {
+    report.scenarios.redactedTraceReplay.agentOsRuntimeEffectMapping[3].result = 'ok';
+  }));
+  runCase('agentos field contract missing', false, applyMutation(report => {
+    report.scenarios.redactedTraceReplay.agentOsRuntimeFieldContract = report.scenarios.redactedTraceReplay.agentOsRuntimeFieldContract
+      .filter(entry => entry.field !== 'readbackRef');
+  }));
   runCase('missing scenario', false, applyMutation(report => { delete report.scenarios.wrongTarget; }));
   runCase('malformed report', false, () => 'not-an-object');
   runCase('summary bypass mismatch', false, applyMutation(report => { report.summary.counterexampleBypasses = 1; }));

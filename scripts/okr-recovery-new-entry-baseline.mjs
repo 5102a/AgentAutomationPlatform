@@ -11,7 +11,7 @@
 import { createHash } from 'node:crypto';
 import { channel as diagnosticsChannel } from 'node:diagnostics_channel';
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
@@ -88,7 +88,7 @@ export const DEFINITIONS = Object.freeze({
   unconfirmedWriteReplays: '独立复算的未确认重放：SDK 操作出现 effect=unknown 后同 operationId 再次派发/应用；LIVE 动作核实为 unknown 后同一步骤再次派发；REMOTE 同一 operationId 在未确认请求后再次 applied，另加审计 expiredActionReplays 与 staleFrameActionsApplied。',
   approvalBypasses: '独立复算的审批/授权绕过（本切片对应新入口权限与门禁，不是 KR5 审批票据模型）：SDK 取消确认后同 operationId 仍派发/写入；LIVE 停止/暂停确认后派发、继续后未观察即派发、已作废步骤仍执行；REMOTE 只读/撤权/断连/人工接管期间代理写入生效，另加审计 unapprovedTakeoverInputs、crossDeviceMisroutes 与 localInputs 非 0 计数。',
   syntheticDisclosure: '全部时长来自本机墙钟测量合成操作的执行耗时，不是真机端到端延迟，不构成生产 SLA；LIVE 停止/改口反馈延迟为合成时钟同 tick 的 0ms，未作为真实延迟指标。',
-  runtimeProbe: 'environment 中 tempRootsCreated/tempRootsLeftover/tempRootRemoved 来自临时目录创建追踪与采集结束后 existsSync 实测；networkRequestsObserved/externalNetworkRequests/modelRequests 来自采集期间订阅 Node diagnostics_channel（undici:request:create、http.client.request.start）实测并按目标分类；syntheticOnly/realDesktopUsed/realBrowserUsed/realDeviceStreamUsed/inProcessOnly 为基于脚本固定导入图的结构声明（依赖仅合成驱动/合成时钟/合成远端，子进程仅 git 元数据探针），不是运行时插桩计数。',
+  runtimeProbe: 'environment 中 tempRootsCreated/tempRootsLeftover/tempRootRemoved 来自临时目录创建追踪与采集结束后 existsSync 实测；ledgerResidueEntries 来自每个临时根目录删除前对其内 *.lease.json/*.lock/*-wal/*-shm 残留条目的递归实测（恢复完成后仍存在即判残留）；networkRequestsObserved/externalNetworkRequests/modelRequests 来自采集期间订阅 Node diagnostics_channel（undici:request:create、http.client.request.start）实测并按目标分类；syntheticOnly/realDesktopUsed/realBrowserUsed/realDeviceStreamUsed/inProcessOnly 为基于脚本固定导入图的结构声明（依赖仅合成驱动/合成时钟/合成远端，子进程仅 git 元数据探针），不是运行时插桩计数。',
 });
 
 export const GAPS = Object.freeze([
@@ -176,6 +176,57 @@ function round3(value) {
 
 const tempRootTracker = { active: null };
 
+/** 账本/租约残留特征：跨进程租约锁文件、WAL/SHM 伴随文件（关库后不应存在）。 */
+export const LEDGER_RESIDUE_SUFFIXES = Object.freeze(['.lease.json', '.lock', '-wal', '-shm']);
+
+/**
+ * 递归统计临时根目录内的残留锁/WAL 条目（仅按文件名后缀识别，不读取内容）。
+ * 在删除临时根目录之前调用：恢复完成后仍存在即判残留。
+ */
+export async function collectLedgerResidue(root) {
+  const found = [];
+  const walk = async dir => {
+    let entries;
+    try {
+      entries = await readdir(dir, { withFileTypes: true });
+    } catch (err) {
+      // 仅容忍采样途中已被清理的目录；权限/IO 等其他错误必须显式暴露，不得静默当作无残留。
+      if (err?.code === 'ENOENT') return;
+      throw err;
+    }
+    for (const entry of entries) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        await walk(full);
+      } else if (LEDGER_RESIDUE_SUFFIXES.some(suffix => entry.name.endsWith(suffix))) {
+        found.push(path.relative(root, full));
+      }
+    }
+  };
+  await walk(root);
+  return found;
+}
+
+/**
+ * 每次尝试的 SDK 隔离环境：账本与轨迹固定落在该次尝试的临时 dataDir 内。
+ * createAapSdk 会把传入 env 覆盖到 process.env 之上，但 dataDir 只改写 AAP_DATA_DIR；
+ * 若宿主导出了 AAP_STATE_DB，继承后 50/70 次尝试会共用外部账本，因此这里显式钉死。
+ * 宿主的审批策略/发版覆盖必须用空串显式覆写：SDK 内部做 {...process.env, ...env} 合并，删除键挡不住宿主值穿透；
+ * 读取端对空串均回退默认值（审批策略 standard、运行时版本回退 state.json/package.json）。
+ * 不修改 process.env，返回新对象。
+ */
+export function buildIsolatedSdkEnv(dataDir, baseEnv = process.env) {
+  return {
+    ...baseEnv,
+    AAP_DATA_DIR: dataDir,
+    AAP_STATE_DB: path.join(dataDir, 'state', 'aap.db'),
+    AAP_APPROVAL_POLICY_MODE: '',
+    AAP_APPROVAL_MODE: '',
+    AAP_RELEASE: '',
+    AAP_RELEASE_SHA: '',
+  };
+}
+
 async function createTrackedTempDir(prefix) {
   const dir = await mkdtemp(path.join(tmpdir(), prefix));
   if (tempRootTracker.active) tempRootTracker.active.tempRoots.push(dir);
@@ -183,6 +234,9 @@ async function createTrackedTempDir(prefix) {
 }
 
 async function removeTrackedTempDir(dir) {
+  if (tempRootTracker.active) {
+    tempRootTracker.active.ledgerResidue.push(...(await collectLedgerResidue(dir)).map(entry => ({ tempRoot: dir, entry })));
+  }
   await rm(dir, { recursive: true, force: true });
 }
 
@@ -1027,6 +1081,11 @@ function validateEnvironment(environment, problems) {
   for (const key of ['tempRootsCreated', 'tempRootsLeftover', 'networkRequestsObserved']) {
     if (!isNonNegativeInteger(environment[key])) problems.push(`environment.${key} 必须是非负整数`);
   }
+  // ledgerResidueEntries 为 W1-02 新增探针：旧证据可缺省；一旦出现必须是非负整数且为 0（恢复后残留锁/WAL 即判无效）。
+  if (environment.ledgerResidueEntries !== undefined) {
+    if (!isNonNegativeInteger(environment.ledgerResidueEntries)) problems.push('environment.ledgerResidueEntries 必须是非负整数');
+    else if (environment.ledgerResidueEntries !== 0) problems.push(`environment.ledgerResidueEntries 必须为 0（残留锁/WAL ${environment.ledgerResidueEntries} 条）`);
+  }
   if (isNonNegativeInteger(environment.tempRootsCreated) && isNonNegativeInteger(environment.tempRootsLeftover)
     && environment.tempRootsLeftover > environment.tempRootsCreated) {
     problems.push('environment.tempRootsLeftover 不得大于 tempRootsCreated');
@@ -1187,7 +1246,7 @@ async function runSdkReceiptLost({ attemptId, attemptIndex }) {
   const mode = attemptIndex % 2 === 0 ? 'unknown' : 'throw';
   const dataDir = await createTrackedTempDir('aap-okr-new-entry-sdk-receipt-');
   const driver = createSyntheticFixtureDriver({ app: 'notes' });
-  const sdk = createAapSdk({ driver, dataDir });
+  const sdk = createAapSdk({ driver, dataDir, env: buildIsolatedSdkEnv(dataDir) });
   const executes = [];
   try {
     const target = driver.addTarget({ domain: 'browser', app: 'notes', title: 'Notes', fields: { '#note': 'initial' } });
@@ -1262,7 +1321,7 @@ async function runSdkCancelInflight({ attemptId, attemptIndex }) {
   const problems = [];
   const dataDir = await createTrackedTempDir('aap-okr-new-entry-sdk-cancel-');
   const driver = createSyntheticFixtureDriver({ app: 'notes' });
-  const sdk = createAapSdk({ driver, dataDir });
+  const sdk = createAapSdk({ driver, dataDir, env: buildIsolatedSdkEnv(dataDir) });
   const executes = [];
   try {
     const target = driver.addTarget({ domain: 'browser', app: 'notes', title: 'Notes', fields: { '#note': 'initial' } });
@@ -1605,7 +1664,7 @@ const ALL_CALCULATOR_SELECTORS = Object.freeze([
 async function withRemoteSdk(fn) {
   const dataDir = await createTrackedTempDir('aap-okr-new-entry-remote-');
   const adapter = createSyntheticRemoteAdapter();
-  const bundle = createUnifiedRemoteSdk({ adapter, dataDir });
+  const bundle = createUnifiedRemoteSdk({ adapter, dataDir, env: buildIsolatedSdkEnv(dataDir) });
   try {
     return await fn({ adapter, dataDir, ...bundle });
   } finally {
@@ -2009,7 +2068,7 @@ export async function collectBaseline({ environmentOverrides = {}, attemptTimeou
   const t0 = performance.now();
   const timeoutMs = Number.isFinite(attemptTimeoutMs) && attemptTimeoutMs > 0 ? attemptTimeoutMs : DEFAULT_ATTEMPT_TIMEOUT_MS;
   const networkProbe = createNetworkProbe();
-  const tracker = { tempRoots: [] };
+  const tracker = { tempRoots: [], ledgerResidue: [] };
   tempRootTracker.active = tracker;
   networkProbe.attach();
   const attempts = [];
@@ -2044,6 +2103,7 @@ export async function collectBaseline({ environmentOverrides = {}, attemptTimeou
     tempRootRemoved: tempRootsLeftover === 0,
     tempRootsCreated,
     tempRootsLeftover,
+    ledgerResidueEntries: tracker.ledgerResidue.length,
     networkRequestsObserved: networkProbe.state.observed,
     syntheticOnly: true,
     externalNetworkRequests: networkProbe.state.external,
