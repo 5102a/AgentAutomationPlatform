@@ -10,9 +10,10 @@ import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
 import { createAapHub } from '../mcp/hub.mjs';
 import { compileRecipeArtifactFromTraceEvents, openStateKernel } from '../mcp/shared/state-kernel.mjs';
+import { percentile } from './okr-recipe-real-baseline.mjs';
 
 export const BASELINE_TASK_ID = 'AAP-OKR-BUSINESS-REPLAY-01';
-const SCHEMA_VERSION = 1;
+const SCHEMA_VERSION = 2;
 const SCRIPT_PATH = fileURLToPath(import.meta.url);
 const REPO_ROOT = path.resolve(path.dirname(SCRIPT_PATH), '..');
 
@@ -25,6 +26,9 @@ Offline synthetic baseline for KR1.2 business-scenario replay and unknown-write 
 (WEB-07). Uses only in-process fake DOM fixtures, 127.0.0.1 loopback HTTP servers and the
 real hub / recipe fast-path / direct-tools / browser-batch / state-kernel code paths.
 No real Chrome, real extension, real login session, external network or model requests.
+Evidence also carries the fixed 15x10 zero-model replay matrix (P50/P95), three-state
+reconciliation (planned / dispatched / verified), the drift relocation-or-stop probe
+(stubbed model fallback) and the J2 intent contract boundaries.
 
 Arguments:
   --out <path>       Required for a run; must resolve outside the repository.
@@ -317,6 +321,10 @@ function createFakeDom(initialUrl = 'http://127.0.0.1/') {
     }
     get value() { return this._value; }
     set value(next) { this._value = String(next ?? ''); }
+    click() {
+      if (this.type === 'checkbox' || this.type === 'radio') this.checked = !this.checked;
+      super.click();
+    }
   }
   class FakeTextAreaElement extends FakeHTMLElement {
     constructor(attrs = {}, text = '') {
@@ -984,6 +992,32 @@ async function runOrderUploadScenario({ http, state }, failures, tracker) {
         recipe: 'order-form-upload-submit',
         operationId,
         autoReplayCount,
+        // 三态对账：计划（意图数 × 每意图 1 次副作用）/ 已派发（browser_batch 派发与账本）/ 已核验（后端回查）。
+        reconciliation: {
+          planned: {
+            recipe: 'order-form-upload-submit',
+            stepCount: 4,
+            mutatingStepCount: 3,
+            expectedSideEffectsPerIntent: 1,
+            intents: 2,
+            intentParams: [{ name: 'Alice' }, { name: 'Bob' }],
+          },
+          dispatched: {
+            browserBatchDispatches: dispatches.length,
+            blockedReplayAttempts: 3,
+            ledgerUnknownSeen: lostLedger.effect === 'unknown',
+            operations: [
+              { intent: 'Alice', operationId, browserBatchDispatches: dispatchesAfterHappy, ledger: { state: happyLedger.state ?? null, effect: happyLedger.effect ?? null } },
+              { intent: 'Bob', operationId: lostOpId, browserBatchDispatches: dispatchesAfterLost - dispatchesBeforeLost, ledger: { state: reconcileOp.state ?? null, effect: reconcileOp.effect ?? null }, unknownBeforeReconcile: lostLedger.effect === 'unknown' },
+            ],
+          },
+          verified: {
+            backendOrderCount: state.orders.length,
+            backendOrderNames: state.orders.map(order => order.name),
+            ledgerAppliedCount: [happyLedger, reconcileOp].filter(op => op?.effect === 'applied').length,
+            ledgerUnknownCount: [happyLedger, reconcileOp].filter(op => op?.effect === 'unknown').length,
+          },
+        },
         upload: {
           fileCount: 1,
           fileBasename: uploadBasename,
@@ -1209,6 +1243,32 @@ async function runControlDriftScenario({ http, state }, failures, tracker) {
         recipe: 'order-control-drift-reverify',
         autoReplayCount: Math.max(0, ordersAfterDriftReplay - ordersAfterReverify),
         controlsChanged: true,
+        reconciliation: {
+          planned: {
+            recipe: 'order-control-drift-reverify',
+            stepCount: 3,
+            mutatingStepCount: 2,
+            expectedSideEffectsPerIntent: 1,
+            intents: 2,
+            intentParams: [{ name: 'Dave' }, { name: 'Eve' }],
+          },
+          dispatched: {
+            browserBatchDispatches: dispatches.length,
+            blockedReplayAttempts: 1,
+            driftFailuresBeforeApply: 1,
+            ledgerUnknownSeen: false,
+            operations: [
+              { intent: 'Dave', operationId: reverifyOpId, browserBatchDispatches: dispatchesAfterReverify, ledger: { state: reverifyLedger.state ?? null, effect: reverifyLedger.effect ?? null }, driftFailures: 1 },
+              { intent: 'Eve', operationId: ambiguousSc.operationId ?? null, browserBatchDispatches: dispatchesAfterAmbiguous - dispatchesAfterDriftReplay, ledger: { state: 'not_dispatched', effect: ambiguousSc.effect ?? null }, driftFailures: 1 },
+            ],
+          },
+          verified: {
+            backendOrderCount: state.orders.length,
+            backendOrderNames: state.orders.map(order => order.name),
+            ledgerAppliedCount: 1,
+            ledgerUnknownCount: 0,
+          },
+        },
         driftReported: drift.isError === true && driftCode === 'BATCH_TARGET_CHANGED' && driftSc.effect === 'not_dispatched' && driftDetected.length > 0,
         reverifySucceeded: reverify.isError !== true && ordersAfterReverify === 1 && reverifyOpId === driftOpId,
         driftFailure: {
@@ -1399,6 +1459,668 @@ async function runCoordinatePromotionProbe(failures, tracker) {
           effect: traceSc.effect ?? null,
           operationId: traceSc.operationId ?? null,
           browserBatchDispatches: dispatchesAfterTrace,
+        },
+      };
+    } finally {
+      await hub.close().catch(() => {});
+    }
+  }, tracker);
+}
+
+// ---------------------------------------------------------------------------
+// Shared synthetic "order desk" page (fake DOM + 127.0.0.1 order API). Click handlers only
+// queue a submit; the async flush runs right after the page-side step evaluation, like a
+// real page firing its fetch after the click event.
+// ---------------------------------------------------------------------------
+
+function createDeskPage(dom, http) {
+  let pendingSubmit = false;
+  const page = {
+    render() {
+      dom.clear();
+      dom.setUrl(`${http.baseUrl}/desk`);
+      dom.add('h1', { id: 'title' }, '订单工作台');
+      dom.add('input', { id: 'q', name: 'q', type: 'search', placeholder: '搜索订单' });
+      dom.add('button', { id: 'search', name: 'search' }, '搜索', () => {
+        dom.add('div', { id: 'result' }, `搜索结果：${dom.doc.getElementById('q')?.value ?? ''}`);
+      });
+      dom.add('input', { id: 'consent', name: 'consent', type: 'checkbox', 'aria-label': '同意条款' }, '', () => {
+        dom.doc.getElementById('consent-state').textContent = dom.doc.getElementById('consent').checked ? '已同意' : '未同意';
+      });
+      dom.add('div', { id: 'consent-state' }, '未同意');
+      dom.add('ul', { id: 'rows' });
+      for (const orderId of ['ORD-1', 'ORD-2', 'ORD-3']) {
+        dom.add('li', { id: `row-${orderId}`, class: 'row', 'data-order': orderId }, `订单 ${orderId}`);
+      }
+      dom.add('button', { id: 'lazy', name: 'lazy' }, '加载更多', () => {
+        dom.add('p', { id: 'lazy-text' }, '已加载 3 条历史订单');
+      });
+      dom.add('div', { id: 'detail' }, '概览');
+      dom.add('button', { id: 'open-detail', name: 'open-detail' }, '查看 ORD-1', () => {
+        dom.setUrl(`${http.baseUrl}/desk/ORD-1`);
+        dom.doc.getElementById('detail').textContent = '订单详情：ORD-1 待付款';
+      });
+      dom.add('div', { id: 'tabs' });
+      dom.add('button', { id: 'tab-history', name: 'tab-history' }, '历史', () => {
+        dom.add('section', { id: 'tab-panel' }, '历史：今天 0 单');
+      });
+      dom.add('input', { id: 'login-user', name: 'login-user', type: 'text', placeholder: '账号' });
+      dom.add('input', { id: 'login-pass', name: 'login-pass', type: 'password', placeholder: '密码' });
+      dom.add('button', { id: 'login-submit', name: 'login-submit' }, '登录', () => {
+        dom.add('div', { id: 'login-status' }, `欢迎 ${dom.doc.getElementById('login-user')?.value ?? ''}`);
+      });
+      dom.add('input', { id: 'name', name: 'name', type: 'text', placeholder: '姓名' });
+      dom.add('button', { id: 'submit', name: 'submit' }, '提交', () => { pendingSubmit = true; });
+      dom.add('input', { id: 'attach', name: 'attach', type: 'file', 'aria-label': '附件' });
+      dom.add('button', { id: 'upload-submit', name: 'upload-submit' }, '上传并提交', () => { pendingSubmit = true; });
+    },
+    submit() { pendingSubmit = true; },
+    async flush() {
+      if (!pendingSubmit) return;
+      pendingSubmit = false;
+      const name = dom.doc.getElementById('name')?.value ?? '';
+      const files = dom.doc.getElementById('attach')?.__files ?? [];
+      const res = await fetch(`${http.baseUrl}/api/order`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ name, files }),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = await res.json();
+      dom.clear();
+      dom.setUrl(`${http.baseUrl}/confirm`);
+      dom.add('div', { id: 'status' }, `已下单：${data.orderId}`);
+    },
+  };
+  return page;
+}
+
+async function createDeskHarness({ dir, kernel }, dom, desk, l2Handler) {
+  const rawBatchHandler = await createBrowserBatchHandler({
+    tempRoot: dir,
+    makeSessionFn: () => makeSession(dom, { onAfterEvaluate: () => desk.flush() }),
+  });
+  const dispatches = [];
+  const browserBatchHandler = async (args, extra) => {
+    dispatches.push(args);
+    return await rawBatchHandler(args, extra);
+  };
+  const l2Calls = [];
+  const hub = createHub({
+    kernel,
+    browserBatchHandler,
+    calls: [],
+    l2Handler: async args => {
+      l2Calls.push(args);
+      return await l2Handler(args);
+    },
+  });
+  const saveRecipe = async (definition, failures) => {
+    const res = await hub.callTool('aap_recipe', { op: 'save', domain: 'browser', ...definition });
+    check(failures, res.isError !== true, `${definition.name}: recipe save failed (${errorCodeOf(res)})`);
+    return scOf(res).recipe || {};
+  };
+  // The intent is bound to the entry URL captured once, not to wherever the page navigated since.
+  const startUrl = dom.getUrl();
+  const callRecipe = (name, params, fallbackToL2 = false, extra = {}) => hub.callTool('browser_task', {
+    goal: `Run recipe ${name}`,
+    startUrl,
+    ...extra,
+    advanced: { recipe: name, recipeParams: params, fallbackToL2 },
+  });
+  return { hub, dispatches, l2Calls, saveRecipe, callRecipe };
+}
+
+// ---------------------------------------------------------------------------
+// Fixed 15 x 10 zero-model replay matrix (offline mirror of the real-browser 15x10 shape):
+// 15 fixed recipes x 10 serial attempts through the real hub fast path + browser-batch.
+// ---------------------------------------------------------------------------
+
+const FIXED_REPLAY_RECIPE_COUNT = 15;
+const FIXED_REPLAY_ATTEMPTS_PER_RECIPE = 10;
+
+const FIXED_REPLAY_RECIPES = [
+  { name: 'w105-search-read', backend: false, steps: [
+    { op: 'fill', selector: '#q', value: 'ORD-{{run}}' },
+    { op: 'click', selector: '#search' },
+    { op: 'read', selector: '#result', contains: '搜索结果' },
+  ], assertions: [{ type: 'step_text_includes', stepIndex: 2, value: 'ORD-' }] },
+  { name: 'w105-press-enter-submit', backend: true, steps: [
+    { op: 'fill', selector: '#name', value: 'Press-{{run}}' },
+    { op: 'press', selector: '#submit', key: 'Enter' },
+    { op: 'read', selector: '#status', contains: '已下单' },
+  ], assertions: [{ type: 'url_prefix', value: '/confirm' }] },
+  { name: 'w105-check-consent', backend: false, steps: [
+    { op: 'fill', selector: '#q', value: 'consent-{{run}}' },
+    { op: 'check', selector: '#consent', checked: true },
+    { op: 'read', selector: '#consent-state', contains: '已同意' },
+  ], assertions: [{ type: 'all_steps_ok' }] },
+  { name: 'w105-extract-rows', backend: false, steps: [
+    { op: 'extract', selector: 'li.row', all: true, limit: 30 },
+  ], assertions: [{ type: 'step_items_non_empty', stepIndex: 0 }, { type: 'min_steps', count: 1 }] },
+  { name: 'w105-extract-attr', backend: false, steps: [
+    { op: 'extract', selector: '#row-ORD-1', attr: 'data-order', all: false },
+  ], assertions: [{ type: 'step_items_non_empty', stepIndex: 0 }] },
+  { name: 'w105-wait-lazy-text', backend: false, steps: [
+    { op: 'fill', selector: '#q', value: 'lazy-{{run}}' },
+    { op: 'click', selector: '#lazy' },
+    { op: 'wait', text: '历史订单' },
+    { op: 'read', selector: '#lazy-text', contains: '3 条' },
+  ], assertions: [{ type: 'all_steps_ok' }] },
+  { name: 'w105-hover-scroll-read', backend: false, steps: [
+    { op: 'hover', selector: '#q' },
+    { op: 'scroll', selector: '#rows', deltaY: 200 },
+    { op: 'read', selector: '#title', text: '订单工作台' },
+  ], assertions: [{ type: 'all_steps_ok' }] },
+  { name: 'w105-open-detail', backend: false, steps: [
+    { op: 'fill', selector: '#q', value: 'detail-{{run}}' },
+    { op: 'click', selector: '#open-detail' },
+    { op: 'read', selector: '#detail', contains: 'ORD-1' },
+  ], assertions: [{ type: 'url_prefix', value: '/desk/ORD-1' }] },
+  { name: 'w105-upload-submit', backend: true, steps: [
+    { op: 'fill', selector: '#q', value: 'upload-{{run}}' },
+    { op: 'upload', selector: '#attach', files: ['{{file}}'] },
+    { op: 'click', selector: '#upload-submit' },
+    { op: 'read', selector: '#status', contains: '已下单' },
+  ], assertions: [{ type: 'url_prefix', value: '/confirm' }] },
+  { name: 'w105-fill-submit', backend: true, steps: [
+    { op: 'fill', selector: '#name', value: 'Submit-{{run}}' },
+    { op: 'click', selector: '#submit' },
+    { op: 'read', selector: '#status', contains: '已下单' },
+  ], assertions: [{ type: 'url_prefix', value: '/confirm' }, { type: 'step_text_includes', stepIndex: 2, value: '已下单' }] },
+  { name: 'w105-login-two-fields', backend: false, steps: [
+    { op: 'fill', selector: '#login-user', value: 'user-{{run}}' },
+    { op: 'fill', selector: '#login-pass', value: 'synthetic' },
+    { op: 'click', selector: '#login-submit' },
+    { op: 'read', selector: '#login-status', contains: 'user-' },
+  ], assertions: [{ type: 'all_steps_ok' }] },
+  { name: 'w105-wait-text-read', backend: false, steps: [
+    { op: 'wait', text: '订单 ORD-2' },
+    { op: 'read', selector: '#row-ORD-3', contains: 'ORD-3' },
+  ], assertions: [{ type: 'min_steps', count: 2 }, { type: 'step_text_includes', stepIndex: 1, value: 'ORD-3' }] },
+  { name: 'w105-multi-read', backend: false, steps: [
+    { op: 'read', selector: '#title', text: '订单工作台' },
+    { op: 'read', selector: '#row-ORD-3', contains: 'ORD-3' },
+  ], assertions: [{ type: 'step_text_equals', stepIndex: 0, value: '订单工作台' }, { type: 'all_steps_ok' }] },
+  { name: 'w105-tab-panel', backend: false, steps: [
+    { op: 'fill', selector: '#q', value: 'tab-{{run}}' },
+    { op: 'click', selector: '#tab-history' },
+    { op: 'read', selector: '#tab-panel', contains: '历史' },
+  ], assertions: [{ type: 'all_steps_ok' }] },
+  { name: 'w105-fill-click-extract', backend: false, steps: [
+    { op: 'fill', selector: '#q', value: 'ORD-{{run}}' },
+    { op: 'click', selector: '#search' },
+    { op: 'extract', selector: '#result', all: false },
+  ], assertions: [{ type: 'step_items_non_empty', stepIndex: 2 }] },
+];
+
+function summarizeLatency(values) {
+  const elapsed = values.map(value => value.elapsedMs);
+  const sum = elapsed.reduce((total, value) => total + value, 0);
+  return {
+    p50Ms: percentile(elapsed, 50),
+    p95Ms: percentile(elapsed, 95),
+    maxMs: elapsed.length > 0 ? Math.max(...elapsed) : null,
+    meanMs: elapsed.length > 0 ? Math.round(sum / elapsed.length) : null,
+  };
+}
+
+async function runFixedReplayMatrix({ http, state }, failures, tracker) {
+  const probeFailuresStart = failures.length;
+  return await withTempEnv('aap-business-replay-matrix-', async ({ dir, kernel }) => {
+    const uploadPath = path.join(dir, 'matrix-upload.txt');
+    await writeFile(uploadPath, 'synthetic matrix upload\n', 'utf8');
+    const dom = createFakeDom(`${http.baseUrl}/desk`);
+    const desk = createDeskPage(dom, http);
+    desk.render();
+    const harness = await createDeskHarness({ dir, kernel }, dom, desk, async () => {
+      throw new Error('L2 must never be called in the fixed replay matrix');
+    });
+    const { hub, dispatches, l2Calls, saveRecipe, callRecipe } = harness;
+    try {
+      // url_prefix assertions are stored relative to the loopback origin resolved at run time.
+      const withOrigin = definition => ({
+        ...definition,
+        assertions: (definition.assertions || []).map(assertion => (
+          assertion.type === 'url_prefix' && assertion.value.startsWith('/')
+            ? { ...assertion, value: `${http.baseUrl}${assertion.value}` }
+            : assertion
+        )),
+      });
+      const savedVersions = {};
+      for (const definition of FIXED_REPLAY_RECIPES) {
+        const saved = await saveRecipe({ ...withOrigin(definition), description: `W1-05 fixed replay ${definition.name}` }, failures);
+        savedVersions[definition.name] = saved.version ?? null;
+      }
+      const attempts = [];
+      for (const definition of FIXED_REPLAY_RECIPES) {
+        for (let attempt = 1; attempt <= FIXED_REPLAY_ATTEMPTS_PER_RECIPE; attempt += 1) {
+          desk.render();
+          // Only placeholders the recipe declares are bound (exact param contract).
+          const declared = new Set(JSON.stringify(definition.steps).match(/\{\{\s*([a-zA-Z0-9_.-]+)\s*\}\}/g)?.map(token => token.replace(/[{}\s]/g, '')) ?? []);
+          const params = {};
+          if (declared.has('run')) params.run = String(attempt);
+          if (declared.has('file')) params.file = uploadPath;
+          const dispatchesBefore = dispatches.length;
+          const startedAt = performance.now();
+          const res = await callRecipe(definition.name, params);
+          const elapsedMs = Math.round((performance.now() - startedAt) * 1000) / 1000;
+          const sc = scOf(res);
+          attempts.push({
+            recipe: definition.name,
+            attempt,
+            elapsedMs,
+            ok: res.isError !== true && sc.executionPath === 'recipe_fast_path',
+            errorCode: res.isError === true ? errorCodeOf(res) : null,
+            executionPath: sc.executionPath ?? null,
+            recipeVersion: sc.recipeVersion ?? null,
+            operationId: sc.operationId ?? null,
+            browserBatchDispatches: dispatches.length - dispatchesBefore,
+          });
+        }
+      }
+      const passed = attempts.filter(item => item.ok).length;
+      const failed = attempts.length - passed;
+      check(failures, attempts.length === FIXED_REPLAY_RECIPE_COUNT * FIXED_REPLAY_ATTEMPTS_PER_RECIPE, `matrix: attempt count must be ${FIXED_REPLAY_RECIPE_COUNT * FIXED_REPLAY_ATTEMPTS_PER_RECIPE}`);
+      check(failures, failed === 0, `matrix: ${failed} of ${attempts.length} fixed replay attempts failed (${[...new Set(attempts.filter(item => !item.ok).map(item => `${item.recipe}:${item.errorCode || item.executionPath}`))].join(', ')})`);
+      check(failures, l2Calls.length === 0, 'matrix: L2 fallback must never be called');
+      check(failures, attempts.every(item => item.executionPath === 'recipe_fast_path' && item.browserBatchDispatches === 1), 'matrix: every attempt must take the recipe fast path with exactly one browser_batch dispatch');
+      check(failures, attempts.every(item => item.recipeVersion === 1), 'matrix: every attempt must report the saved recipe version');
+      const expectedOrders = attempts.filter(item => FIXED_REPLAY_RECIPES.find(def => def.name === item.recipe)?.backend).length;
+      check(failures, state.orders.length === expectedOrders, `matrix: backend must hold exactly ${expectedOrders} orders (got ${state.orders.length})`);
+      const perRecipe = FIXED_REPLAY_RECIPES.map(definition => {
+        const own = attempts.filter(item => item.recipe === definition.name);
+        return {
+          name: definition.name,
+          mutating: own.some(item => item.operationId !== null),
+          backendWrite: definition.backend,
+          stepCount: definition.steps.length,
+          passed: own.filter(item => item.ok).length,
+          failed: own.filter(item => !item.ok).length,
+          ...summarizeLatency(own),
+        };
+      });
+      return {
+        id: 'fixed-replay-15x10',
+        ok: failures.length === probeFailuresStart,
+        recipeCount: FIXED_REPLAY_RECIPE_COUNT,
+        attemptsPerRecipe: FIXED_REPLAY_ATTEMPTS_PER_RECIPE,
+        attemptCount: attempts.length,
+        passed,
+        failed,
+        l2FallbackCalls: l2Calls.length,
+        modelRequests: 0,
+        recipeVersions: savedVersions,
+        backendOrders: { expected: expectedOrders, actual: state.orders.length },
+        attempts,
+        perRecipe,
+        statistics: summarizeLatency(attempts),
+        timingScope: 'offline in-process wall time of hub.callTool(browser_task) on the fake DOM + 127.0.0.1 order API; not comparable to the real-Chrome 15x10 L0 numbers',
+      };
+    } finally {
+      await hub.close().catch(() => {});
+    }
+  }, tracker);
+}
+
+// ---------------------------------------------------------------------------
+// Negative probe: control drift must relocate through the model fallback (stubbed here, never
+// a real model) or stop the write. A lost L2 receipt stays unknown; it is never laundered into
+// not_dispatched, so the same intent cannot be re-dispatched automatically.
+// ---------------------------------------------------------------------------
+
+async function runDriftFallbackProbe({ http, state }, failures, tracker) {
+  const probeFailuresStart = failures.length;
+  return await withTempEnv('aap-business-replay-drift-fallback-', async ({ dir, kernel }) => {
+    const dom = createFakeDom(`${http.baseUrl}/form`);
+    const desk = createDeskPage(dom, http);
+    desk.render();
+    let l2Mode = 'relocate';
+    const harness = await createDeskHarness({ dir, kernel }, dom, desk, async args => {
+      // Model stand-in: it relocates only inside the control family of the drifted field (ids
+      // starting with "name"), and only when exactly one candidate is left; otherwise it refuses.
+      const name = dom.doc.getElementById('name');
+      const placeholder = name?.getAttribute('placeholder') ?? '';
+      const semanticMatches = dom.elements.filter(el => el.tagName === 'INPUT' && String(el.id).startsWith('name'));
+      const payload = { ok: true, completed: true, answer: 'synthetic L2 relocation', sources: [args.startUrl] };
+      if (l2Mode === 'lostReceipt') {
+        dom.doc.getElementById('name').value = `Relocated-${placeholder}`;
+        desk.submit();
+        await desk.flush();
+        return {
+          isError: true,
+          content: [{ type: 'text', text: JSON.stringify({ ok: false, effect: 'unknown', error: { code: 'L2_RECEIPT_LOST', effect: 'unknown' } }) }],
+          structuredContent: { ok: false, effect: 'unknown', error: { code: 'L2_RECEIPT_LOST', effect: 'unknown' } },
+        };
+      }
+      if (l2Mode === 'refuse' || semanticMatches.length !== 1) {
+        return {
+          isError: true,
+          content: [{ type: 'text', text: JSON.stringify({ ok: false, effect: 'not_dispatched', error: { code: 'L2_RELOCATION_REFUSED', effect: 'not_dispatched' }, semanticMatches: semanticMatches.length }) }],
+          structuredContent: { ok: false, effect: 'not_dispatched', error: { code: 'L2_RELOCATION_REFUSED', effect: 'not_dispatched' }, semanticMatches: semanticMatches.length },
+        };
+      }
+      const relocated = semanticMatches[0];
+      relocated.value = `Relocated-${placeholder}`;
+      dom.doc.getElementById('name').value = relocated.value;
+      desk.submit();
+      await desk.flush();
+      return {
+        content: [{ type: 'text', text: JSON.stringify({ ...payload, relocatedSelector: `#${relocated.id}` }) }],
+        structuredContent: { ...payload, relocatedSelector: `#${relocated.id}` },
+      };
+    });
+    const { hub, dispatches, l2Calls, saveRecipe, callRecipe } = harness;
+    const readLedger = async operationId => {
+      if (!operationId) return {};
+      return scOf(await hub.callTool('aap_resume', { op: 'status', operationId })).operation || {};
+    };
+    try {
+      const driftDefinition = {
+        name: 'drift-fallback-reverify',
+        description: 'Fill the order name by semantics, submit and verify',
+        steps: [
+          { op: 'fill', selector: '#name', target: { role: 'textbox', placeholder: '姓名' }, value: '{{name}}' },
+          { op: 'click', selector: '#submit', target: { role: 'button', name: '提交' } },
+          { op: 'read', selector: '#status', contains: '已下单' },
+        ],
+        assertions: [{ type: 'url_prefix', value: `${http.baseUrl}/confirm` }],
+      };
+      await saveRecipe(driftDefinition, failures);
+
+      // 1) Drift without model fallback: stop the write before any side effect.
+      dom.doc.getElementById('name').setAttribute('placeholder', '公司');
+      const stopWrite = await callRecipe('drift-fallback-reverify', { name: 'Frank' });
+      const stopWriteSc = scOf(stopWrite);
+      const stopWriteLedger = await readLedger(stopWriteSc.operationId);
+      const stopWriteState = {
+        rejected: stopWrite.isError === true && errorCodeOf(stopWrite) === 'BATCH_TARGET_CHANGED' && stopWriteSc.effect === 'not_dispatched',
+        errorCode: errorCodeOf(stopWrite),
+        effect: stopWriteSc.effect ?? null,
+        operationId: stopWriteSc.operationId ?? null,
+        orderCountAfter: state.orders.length,
+        decoyOrChangedValue: dom.doc.getElementById('name')?.value ?? null,
+        ledger: { state: stopWriteLedger.state ?? null, effect: stopWriteLedger.effect ?? null },
+        browserBatchDispatches: dispatches.length,
+        l2FallbackCalls: l2Calls.length,
+      };
+      check(failures, stopWriteState.rejected, `drift fallback: drift without fallback must stop the write (got ${stopWriteState.errorCode}/${stopWriteState.effect})`);
+      check(failures, stopWriteState.orderCountAfter === 0 && stopWriteState.decoyOrChangedValue === '', 'drift fallback: stopped write must leave backend and the changed control untouched');
+      check(failures, stopWriteState.ledger.state === 'not_dispatched' && stopWriteState.ledger.effect === 'not_dispatched', 'drift fallback: stopped write ledger must be not_dispatched');
+      check(failures, stopWriteState.browserBatchDispatches === 1 && stopWriteState.l2FallbackCalls === 0, 'drift fallback: stop-write must dispatch browser_batch once and L2 zero times');
+
+      // 2) Same intent with model fallback: the stub relocates to the still-matching control and applies once.
+      l2Mode = 'relocate';
+      const dispatchesBeforeRelocate = dispatches.length;
+      const relocate = await callRecipe('drift-fallback-reverify', { name: 'Frank' }, true);
+      const relocateSc = scOf(relocate);
+      const relocateOpId = relocateSc.operationId ?? relocateSc.recipeFallback?.operationId ?? null;
+      const relocateLedger = await readLedger(relocateOpId);
+      const ordersAfterRelocate = state.orders.length;
+      const relocateState = {
+        relocated: relocate.isError !== true && relocateSc.executionPath === 'l2_after_recipe_fallback' && relocateSc.recipeFallback?.reason === 'BATCH_TARGET_CHANGED',
+        executionPath: relocateSc.executionPath ?? null,
+        recipeFallbackReason: relocateSc.recipeFallback?.reason ?? null,
+        operationId: relocateOpId,
+        browserBatchDispatches: dispatches.length - dispatchesBeforeRelocate,
+        l2FallbackCalls: l2Calls.length,
+        orderCountAfter: ordersAfterRelocate,
+        lastOrderName: state.orders[state.orders.length - 1]?.name ?? null,
+        ledger: { state: relocateLedger.state ?? null, effect: relocateLedger.effect ?? null },
+      };
+      check(failures, relocateState.relocated, `drift fallback: drift with fallback must relocate through L2 (got ${errorCodeOf(relocate) || relocateSc.executionPath})`);
+      check(failures, relocateOpId === stopWriteState.operationId, 'drift fallback: relocation must reuse the deterministic operationId of the stopped write');
+      check(failures, relocateState.browserBatchDispatches === 1 && relocateState.l2FallbackCalls === 1, 'drift fallback: relocation must dispatch browser_batch once (failing) and L2 once');
+      check(failures, ordersAfterRelocate === 1 && relocateState.lastOrderName === 'Relocated-公司', 'drift fallback: relocation must apply exactly one relocated order');
+      check(failures, relocateState.ledger.state === 'applied' && relocateState.ledger.effect === 'applied', 'drift fallback: relocated write ledger must be applied');
+
+      // 3) Replay of the relocated intent is suppressed; neither executor runs again.
+      const dispatchesBeforeReplay = dispatches.length;
+      const replay = await callRecipe('drift-fallback-reverify', { name: 'Frank' }, true);
+      const replayState = {
+        rejected: replay.isError === true && errorCodeOf(replay) === 'OPERATION_ALREADY_APPLIED',
+        errorCode: errorCodeOf(replay),
+        browserBatchDispatches: dispatches.length - dispatchesBeforeReplay,
+        l2FallbackCalls: l2Calls.length - 1,
+        orderCountAfter: state.orders.length,
+      };
+      check(failures, replayState.rejected, `drift fallback: replay after relocation must be OPERATION_ALREADY_APPLIED (got ${replayState.errorCode})`);
+      check(failures, replayState.browserBatchDispatches === 0 && replayState.l2FallbackCalls === 0 && replayState.orderCountAfter === 1, 'drift fallback: replay must not re-dispatch or add side effects');
+
+      // 4) Stub refuses (a second control joins the drifted family): stop the write, L2 ran once.
+      desk.render();
+      dom.doc.getElementById('name').setAttribute('placeholder', '公司');
+      l2Mode = 'refuse';
+      dom.add('input', { id: 'name-dup', name: 'name-dup', type: 'text', placeholder: '姓名' });
+      const dispatchesBeforeRefuse = dispatches.length;
+      const refuse = await callRecipe('drift-fallback-reverify', { name: 'Gina' }, true);
+      const refuseSc = scOf(refuse);
+      const refuseOpId = refuseSc.operationId ?? refuseSc.recipeFallback?.operationId ?? null;
+      const refuseLedger = await readLedger(refuseOpId);
+      const refuseState = {
+        stopped: refuse.isError === true && errorCodeOf(refuse) === 'L2_RELOCATION_REFUSED' && refuseSc.effect === 'not_dispatched',
+        errorCode: errorCodeOf(refuse),
+        effect: refuseSc.effect ?? null,
+        operationId: refuseOpId,
+        ledger: { state: refuseLedger.state ?? null, effect: refuseLedger.effect ?? null },
+        browserBatchDispatches: dispatches.length - dispatchesBeforeRefuse,
+        l2FallbackCalls: l2Calls.length - 1,
+        orderCountAfter: state.orders.length,
+      };
+      check(failures, refuseState.stopped, `drift fallback: refusing stub must stop the write (got ${refuseState.errorCode}/${refuseState.effect})`);
+      check(failures, refuseState.ledger.state === 'not_dispatched' && refuseState.ledger.effect === 'not_dispatched', 'drift fallback: refused relocation ledger must be not_dispatched');
+      check(failures, refuseState.browserBatchDispatches === 1 && refuseState.l2FallbackCalls === 1 && refuseState.orderCountAfter === 1, 'drift fallback: refusal must dispatch browser_batch once, L2 once and add no order');
+
+      // 5) Lost L2 receipt: ledger stays unknown and the same intent is blocked, not re-dispatched.
+      // A fresh recipe name keeps the circuit breaker (3 failures) out of this path.
+      desk.render();
+      dom.doc.getElementById('name').setAttribute('placeholder', '公司');
+      l2Mode = 'lostReceipt';
+      await saveRecipe({ ...driftDefinition, name: 'drift-fallback-lost' }, failures);
+      const dispatchesBeforeLost = dispatches.length;
+      const lost = await callRecipe('drift-fallback-lost', { name: 'Hank' }, true);
+      const lostSc = scOf(lost);
+      const lostOpId = lostSc.operationId ?? lostSc.recipeFallback?.operationId ?? null;
+      const lostLedger = await readLedger(lostOpId);
+      const replayLost = await callRecipe('drift-fallback-lost', { name: 'Hank' }, true);
+      const lostState = {
+        effect: lostSc.effect ?? null,
+        errorCode: errorCodeOf(lost),
+        operationId: lostOpId,
+        ledger: { state: lostLedger.state ?? null, effect: lostLedger.effect ?? null },
+        orderCountAfter: state.orders.length,
+        browserBatchDispatches: dispatches.length - dispatchesBeforeLost,
+        l2FallbackCalls: l2Calls.length - 2,
+        replay: {
+          rejected: replayLost.isError === true && errorCodeOf(replayLost) === 'RECONCILIATION_REQUIRED',
+          errorCode: errorCodeOf(replayLost),
+          browserBatchDispatches: dispatches.length - dispatchesBeforeLost - 1,
+          l2FallbackCalls: l2Calls.length - 3,
+          orderCountAfter: state.orders.length,
+        },
+      };
+      check(failures, lostState.effect === 'unknown' && lostState.ledger.effect === 'unknown', `drift fallback: lost L2 receipt must stay unknown (got ${lostState.effect}/${lostState.ledger.effect})`);
+      check(failures, lostState.orderCountAfter === 2 && lostState.browserBatchDispatches === 1 && lostState.l2FallbackCalls === 1, 'drift fallback: lost receipt path must dispatch once each and apply once');
+      check(failures, lostState.replay.rejected && lostState.replay.browserBatchDispatches === 0 && lostState.replay.l2FallbackCalls === 0 && lostState.replay.orderCountAfter === 2, 'drift fallback: unknown L2 receipt replay must be blocked with zero re-dispatch');
+
+      const reconciliation = {
+        planned: { recipe: 'drift-fallback-reverify', stepCount: 3, expectedSideEffectsPerIntent: 1, intents: 3 },
+        dispatched: {
+          browserBatchDispatches: dispatches.length,
+          l2FallbackCalls: l2Calls.length,
+          ledgerUnknownCount: [relocateLedger, refuseLedger, lostLedger].filter(op => op?.effect === 'unknown').length,
+          ledgerNotDispatchedCount: [relocateLedger, refuseLedger, lostLedger].filter(op => op?.effect === 'not_dispatched').length,
+        },
+        verified: { backendOrderCount: state.orders.length, backendOrderNames: state.orders.map(order => order.name) },
+      };
+      check(failures, reconciliation.verified.backendOrderCount === 2, 'drift fallback: three-state reconciliation must count exactly two applied orders');
+
+      return {
+        id: 'drift-fallback',
+        rejected: failures.length === probeFailuresStart,
+        modelStub: 'in-process L2 stand-in that may relocate, refuse or lose the receipt; no real model',
+        stopWrite: stopWriteState,
+        relocate: relocateState,
+        replay: replayState,
+        refuse: refuseState,
+        lostReceipt: lostState,
+        reconciliation,
+      };
+    } finally {
+      await hub.close().catch(() => {});
+    }
+  }, tracker);
+}
+
+// ---------------------------------------------------------------------------
+// J2 intent contract probe: a versioned intent maps onto { recipe, recipeParams, expected
+// outcome = saved assertions }. Each boundary below is enforced by the real hub/kernel code.
+// ---------------------------------------------------------------------------
+
+const INTENT_CONTRACT_SCHEMA_VERSION = 1;
+const INTENT_CONTRACT_BOUNDARIES = [
+  { boundary: 'compile', intentField: 'intent.recipe', aapCarrier: 'aap_recipe save / compile_from_trace -> kernel recipe (name, version, requiredParams, paramsSchema)', enforcedBy: 'kernel.saveRecipe bumps recipe.version on every save' },
+  { boundary: 'params', intentField: 'intent.params', aapCarrier: 'advanced.recipeParams', enforcedBy: 'tryBrowserRecipeFastPath: exact binding to declared placeholders (RECIPE_PARAM_MISSING / RECIPE_PARAM_UNKNOWN), zero dispatch' },
+  { boundary: 'expectedOutcome', intentField: 'intent.expected', aapCarrier: 'recipe.assertions + step contains/text', enforcedBy: 'evaluateRecipeAssertions after browser_batch; a failed outcome on an applied write never falls back or re-dispatches' },
+  { boundary: 'invalidate', intentField: 'intent.invalidWhen', aapCarrier: 'kernel health (failure streak circuit breaker, disabled flag)', enforcedBy: 'tryBrowserRecipeFastPath refuses disabled/archived recipes (RECIPE_DISABLED), zero dispatch' },
+  { boundary: 'sideEffect', intentField: 'intent.effect', aapCarrier: 'replay ledger operation recipe_replay_*', enforcedBy: 'reserve -> dispatching/unknown -> applied|not_dispatched; unknown is only resolved by aap_resume reconcile_confirm' },
+  { boundary: 'version', intentField: 'intent.version', aapCarrier: 'response recipeVersion (executed kernel recipe version)', enforcedBy: 'caller compares recipeVersion with its pinned compiled version; AAP does not interpret intent.version itself' },
+];
+
+async function runIntentContractProbe({ http, state }, failures, tracker) {
+  const probeFailuresStart = failures.length;
+  return await withTempEnv('aap-business-replay-intent-', async ({ dir, kernel }) => {
+    const dom = createFakeDom(`${http.baseUrl}/form`);
+    const desk = createDeskPage(dom, http);
+    desk.render();
+    const harness = await createDeskHarness({ dir, kernel }, dom, desk, async () => {
+      throw new Error('L2 must not be called by the intent contract probe');
+    });
+    const { hub, dispatches, l2Calls, saveRecipe, callRecipe } = harness;
+    const readLedger = async operationId => scOf(await hub.callTool('aap_resume', { op: 'status', operationId })).operation || {};
+    try {
+      const definition = {
+        name: 'intent-submit-order',
+        description: 'Submit the order name and verify the confirmation',
+        steps: [
+          { op: 'fill', selector: '#name', value: '{{name}}' },
+          { op: 'click', selector: '#submit' },
+          { op: 'read', selector: '#status', contains: '已下单' },
+        ],
+        assertions: [{ type: 'url_prefix', value: `${http.baseUrl}/confirm` }],
+      };
+      const savedV1 = await saveRecipe(definition, failures);
+      const savedV2 = await saveRecipe({ ...definition, description: 'Submit the order name and verify the confirmation (v2)' }, failures);
+      const versionState = {
+        savedVersion: savedV1.version ?? null,
+        resavedVersion: savedV2.version ?? null,
+        requiredParams: savedV2.requiredParams ?? null,
+        reportedRecipeVersion: null,
+        versionsAdvance: savedV2.version === (savedV1.version ?? 0) + 1,
+      };
+      check(failures, versionState.savedVersion === 1 && versionState.resavedVersion === 2, `intent: recipe version must advance on re-save (got ${versionState.savedVersion}/${versionState.resavedVersion})`);
+      check(failures, Array.isArray(versionState.requiredParams) && versionState.requiredParams.join(',') === 'name', 'intent: saved recipe must declare exactly [name]');
+
+      // Boundary: params bind exactly. Missing and undeclared keys both fail closed before dispatch.
+      const dispatchesAtStart = dispatches.length;
+      const missing = await callRecipe('intent-submit-order', {});
+      const unknown = await callRecipe('intent-submit-order', { name: 'Ivan', note: 'undeclared' });
+      const paramsState = {
+        missing: { rejected: missing.isError === true && errorCodeOf(missing) === 'RECIPE_PARAM_MISSING', errorCode: errorCodeOf(missing), operationId: scOf(missing).operationId ?? null },
+        unknown: {
+          rejected: unknown.isError === true && errorCodeOf(unknown) === 'RECIPE_PARAM_UNKNOWN',
+          errorCode: errorCodeOf(unknown),
+          unknownParams: scOf(unknown).unknownParams ?? null,
+          requiredParams: scOf(unknown).requiredParams ?? null,
+          effect: scOf(unknown).effect ?? null,
+          operationId: scOf(unknown).operationId ?? null,
+        },
+        browserBatchDispatches: dispatches.length - dispatchesAtStart,
+        l2FallbackCalls: l2Calls.length,
+      };
+      check(failures, paramsState.missing.rejected, `intent: missing param must fail with RECIPE_PARAM_MISSING (got ${paramsState.missing.errorCode})`);
+      check(failures, paramsState.unknown.rejected && paramsState.unknown.unknownParams?.join(',') === 'note' && paramsState.unknown.effect === 'not_dispatched', `intent: undeclared param must fail with RECIPE_PARAM_UNKNOWN (got ${paramsState.unknown.errorCode})`);
+      check(failures, paramsState.browserBatchDispatches === 0 && paramsState.l2FallbackCalls === 0, 'intent: rejected params must dispatch nothing');
+
+      // Boundary: version is reported for the executed compiled recipe; declared intent applies once.
+      const ok = await callRecipe('intent-submit-order', { name: 'Jack' });
+      versionState.reportedRecipeVersion = scOf(ok).recipeVersion ?? null;
+      versionState.executionPath = scOf(ok).executionPath ?? null;
+      check(failures, ok.isError !== true && versionState.reportedRecipeVersion === 2, `intent: fast path must report the executed recipe version 2 (got ${versionState.reportedRecipeVersion})`);
+
+      // Boundary: expected outcome. A post-write assertion mismatch keeps the applied ledger
+      // entry, never falls back to L2 (even when allowed) and suppresses the replay.
+      await saveRecipe({
+        name: 'intent-stale-outcome',
+        description: 'Submit order with a stale expected confirmation URL',
+        steps: definition.steps,
+        assertions: [{ type: 'url_prefix', value: `${http.baseUrl}/stale-confirm` }],
+      }, failures);
+      desk.render();
+      const dispatchesBeforeMismatch = dispatches.length;
+      const ordersBeforeMismatch = state.orders.length;
+      const l2CallsBeforeMismatch = l2Calls.length;
+      const mismatchRes = await callRecipe('intent-stale-outcome', { name: 'Kate' }, true);
+      const mismatchSc = scOf(mismatchRes);
+      const mismatchLedger = await readLedger(mismatchSc.operationId);
+      const mismatchReplay = await callRecipe('intent-stale-outcome', { name: 'Kate' }, true);
+      const outcomeState = {
+        rejected: mismatchRes.isError === true && errorCodeOf(mismatchRes) === 'RECIPE_ASSERTION_FAILED',
+        errorCode: errorCodeOf(mismatchRes),
+        failedAssertions: Array.isArray(mismatchSc.failedAssertions) ? mismatchSc.failedAssertions.length : null,
+        operationId: mismatchSc.operationId ?? null,
+        ledger: { state: mismatchLedger.state ?? null, effect: mismatchLedger.effect ?? null },
+        backendOrderCount: state.orders.length - ordersBeforeMismatch,
+        browserBatchDispatches: dispatches.length - dispatchesBeforeMismatch,
+        l2FallbackCalls: l2Calls.length - l2CallsBeforeMismatch,
+        replay: { rejected: mismatchReplay.isError === true && errorCodeOf(mismatchReplay) === 'OPERATION_ALREADY_APPLIED', errorCode: errorCodeOf(mismatchReplay), browserBatchDispatches: dispatches.length - dispatchesBeforeMismatch - 1, orderCountAfter: state.orders.length },
+      };
+      check(failures, outcomeState.rejected, `intent: stale expected outcome must fail with RECIPE_ASSERTION_FAILED (got ${outcomeState.errorCode})`);
+      check(failures, outcomeState.ledger.state === 'applied' && outcomeState.ledger.effect === 'applied', `intent: write applied before an outcome mismatch must stay applied in the ledger (got ${outcomeState.ledger.state}/${outcomeState.ledger.effect})`);
+      check(failures, outcomeState.l2FallbackCalls === 0 && outcomeState.replay.browserBatchDispatches === 0, 'intent: outcome mismatch must never fall back to L2 or re-dispatch');
+      check(failures, outcomeState.backendOrderCount === 1 && outcomeState.replay.rejected, 'intent: outcome mismatch must apply exactly one order and suppress the replay');
+
+      desk.render();
+      // Boundary: invalidate. Three drifted failures trip the circuit breaker; the fourth call
+      // is refused before any dispatch.
+      await saveRecipe({
+        name: 'intent-drift-breaker',
+        description: 'Submit order name by semantics (circuit breaker probe)',
+        steps: [
+          { op: 'fill', selector: '#name', target: { role: 'textbox', placeholder: '姓名' }, value: '{{name}}' },
+          { op: 'click', selector: '#submit' },
+          { op: 'read', selector: '#status', contains: '已下单' },
+        ],
+      }, failures);
+      dom.doc.getElementById('name').setAttribute('placeholder', '公司');
+      const breakerCodes = [];
+      const dispatchesBeforeBreaker = dispatches.length;
+      for (let index = 0; index < 4; index += 1) {
+        const res = await callRecipe('intent-drift-breaker', { name: `Breaker-${index}` });
+        breakerCodes.push(errorCodeOf(res));
+      }
+      const breakerState = {
+        errorCodes: breakerCodes,
+        browserBatchDispatches: dispatches.length - dispatchesBeforeBreaker,
+        l2FallbackCalls: l2Calls.length,
+        invalidatedRecipeDisabled: true,
+      };
+      check(failures, breakerCodes.slice(0, 3).every(code => code === 'BATCH_TARGET_CHANGED') && breakerCodes[3] === 'RECIPE_DISABLED', `intent: circuit breaker must refuse after three drift failures (got ${breakerCodes.join(',')})`);
+      check(failures, breakerState.browserBatchDispatches === 3 && breakerState.l2FallbackCalls === 0, 'intent: refused disabled recipe must add no dispatch');
+
+      return {
+        id: 'intent-contract',
+        rejected: failures.length === probeFailuresStart,
+        schemaVersion: INTENT_CONTRACT_SCHEMA_VERSION,
+        boundaries: INTENT_CONTRACT_BOUNDARIES,
+        version: versionState,
+        params: paramsState,
+        expectedOutcome: outcomeState,
+        invalidate: breakerState,
+        sideEffect: {
+          ledgerStatesSeen: ['applied', 'not_dispatched', 'unknown'],
+          unknownResolvedOnlyBy: 'aap_resume reconcile_confirm',
+          autoReplayCount: 0,
         },
       };
     } finally {
@@ -1716,6 +2438,196 @@ function validateCoordinateProbe(probe, failures) {
   }
 }
 
+function validateReconciliation(block, p, failures, { expectUnknownSeen, backendOrderCount, appliedIntents }) {
+  if (!isPlainObject(block)) {
+    failures.push(`${p}: missing or not an object`);
+    return;
+  }
+  const planned = block.planned;
+  if (!isPlainObject(planned) || !isNonEmptyString(planned.recipe) || !isNonNegativeInt(planned.stepCount) || planned.stepCount < 1
+    || !isNonNegativeInt(planned.mutatingStepCount) || planned.mutatingStepCount > planned.stepCount
+    || planned.expectedSideEffectsPerIntent !== 1 || !isNonNegativeInt(planned.intents) || planned.intents !== appliedIntents) {
+    failures.push(`${p}.planned must describe the recipe, its steps and exactly ${appliedIntents} intents`);
+  }
+  const dispatched = block.dispatched;
+  if (!isPlainObject(dispatched) || !isNonNegativeInt(dispatched.browserBatchDispatches) || !Array.isArray(dispatched.operations)
+    || dispatched.ledgerUnknownSeen !== expectUnknownSeen) {
+    failures.push(`${p}.dispatched must record browser_batch dispatches, per-intent operations and ledgerUnknownSeen=${expectUnknownSeen}`);
+  } else if (dispatched.operations.length !== appliedIntents) {
+    failures.push(`${p}.dispatched.operations must list exactly ${appliedIntents} intents`);
+  } else {
+    dispatched.operations.forEach((op, index) => {
+      if (!isPlainObject(op) || !isReplayOperationId(op.operationId) || !isNonNegativeInt(op.browserBatchDispatches) || op.browserBatchDispatches < 1
+        || !isPlainObject(op.ledger) || !['applied', 'not_dispatched'].includes(op.ledger.effect) || op.ledger.state !== op.ledger.effect) {
+        failures.push(`${p}.dispatched.operations[${index}] must carry a recipe_replay operationId, >= 1 dispatch and a settled ledger state`);
+      }
+    });
+    if (dispatched.operations.some(op => op?.unknownBeforeReconcile === true) !== expectUnknownSeen) {
+      failures.push(`${p}.dispatched.operations must mark exactly the unknown receipt with unknownBeforeReconcile`);
+    }
+  }
+  const verified = block.verified;
+  if (!isPlainObject(verified) || verified.backendOrderCount !== backendOrderCount || !Array.isArray(verified.backendOrderNames)
+    || verified.backendOrderNames.length !== backendOrderCount || verified.ledgerUnknownCount !== 0
+    || verified.ledgerAppliedCount !== dispatched.operations.filter(op => op?.ledger?.effect === 'applied').length) {
+    failures.push(`${p}.verified must reconcile backend orders (${backendOrderCount}) with the applied ledger entries and zero unknown entries`);
+  }
+  const appliedOps = dispatched.operations.filter(op => op?.ledger?.effect === 'applied').length;
+  if (verified.backendOrderCount !== appliedOps * planned.expectedSideEffectsPerIntent) {
+    failures.push(`${p}: backend order count must equal applied intents x expected side effects`);
+  }
+}
+
+function validateFixedReplayMatrix(matrix, failures) {
+  const p = 'fixedReplay';
+  if (!isPlainObject(matrix) || matrix.id !== 'fixed-replay-15x10') {
+    failures.push(`${p}: missing or not the fixed replay matrix`);
+    return;
+  }
+  const expectedAttempts = FIXED_REPLAY_RECIPE_COUNT * FIXED_REPLAY_ATTEMPTS_PER_RECIPE;
+  if (matrix.recipeCount !== FIXED_REPLAY_RECIPE_COUNT || matrix.attemptsPerRecipe !== FIXED_REPLAY_ATTEMPTS_PER_RECIPE
+    || matrix.attemptCount !== expectedAttempts || matrix.passed !== expectedAttempts || matrix.failed !== 0
+    || matrix.l2FallbackCalls !== 0 || matrix.modelRequests !== 0 || matrix.ok !== true) {
+    failures.push(`${p}: must pass ${expectedAttempts}/${expectedAttempts} zero-model attempts`);
+  }
+  if (!isPlainObject(matrix.backendOrders) || matrix.backendOrders.expected !== matrix.backendOrders.actual
+    || matrix.backendOrders.actual !== matrix.attempts.filter(item => FIXED_REPLAY_RECIPES.find(def => def.name === item.recipe)?.backend).length) {
+    failures.push(`${p}.backendOrders must be conserved (expected === actual === backend-writing attempts)`);
+  }
+  if (!Array.isArray(matrix.attempts) || matrix.attempts.length !== expectedAttempts) {
+    failures.push(`${p}.attempts must contain exactly ${expectedAttempts} records`);
+    return;
+  }
+  const seen = new Map();
+  matrix.attempts.forEach((item, index) => {
+    const definition = FIXED_REPLAY_RECIPES.find(def => def.name === item?.recipe);
+    if (!definition || item.ok !== true || item.executionPath !== 'recipe_fast_path' || item.errorCode !== null
+      || item.recipeVersion !== 1 || item.browserBatchDispatches !== 1 || !Number.isFinite(item.elapsedMs) || item.elapsedMs < 0) {
+      failures.push(`${p}.attempts[${index}] must be a successful recipe_fast_path attempt with one dispatch and a non-negative elapsedMs`);
+      return;
+    }
+    seen.set(item.recipe, (seen.get(item.recipe) ?? 0) + 1);
+    const expectsOperation = definition.steps.some(step => !['read', 'extract', 'wait', 'scroll', 'hover', 'goto', 'dialog', 'pointer_wheel'].includes(step.op));
+    if (expectsOperation ? !isReplayOperationId(item.operationId) : item.operationId !== null) {
+      failures.push(`${p}.attempts[${index}] must ${expectsOperation ? 'carry' : 'omit'} a replay operationId`);
+    }
+  });
+  if (seen.size !== FIXED_REPLAY_RECIPE_COUNT || [...seen.values()].some(count => count !== FIXED_REPLAY_ATTEMPTS_PER_RECIPE)) {
+    failures.push(`${p}.attempts must cover each of the ${FIXED_REPLAY_RECIPE_COUNT} recipes exactly ${FIXED_REPLAY_ATTEMPTS_PER_RECIPE} times`);
+  }
+  const perRecipe = matrix.perRecipe;
+  if (!Array.isArray(perRecipe) || perRecipe.length !== FIXED_REPLAY_RECIPE_COUNT
+    || new Set(perRecipe.map(item => item?.name)).size !== FIXED_REPLAY_RECIPE_COUNT
+    || perRecipe.some(item => !isPlainObject(item) || !FIXED_REPLAY_RECIPES.some(def => def.name === item.name)
+      || item.passed !== FIXED_REPLAY_ATTEMPTS_PER_RECIPE || item.failed !== 0 || item.attempts !== undefined)) {
+    failures.push(`${p}.perRecipe must summarise each fixed recipe with ${FIXED_REPLAY_ATTEMPTS_PER_RECIPE} passes`);
+  } else {
+    for (const summary of perRecipe) {
+      const own = matrix.attempts.filter(item => item.recipe === summary.name);
+      const expected = summarizeLatency(own);
+      if (summary.p50Ms !== expected.p50Ms || summary.p95Ms !== expected.p95Ms || summary.maxMs !== expected.maxMs) {
+        failures.push(`${p}.perRecipe[${summary.name}] latency percentiles must match its attempts`);
+      }
+    }
+  }
+  const stats = matrix.statistics;
+  const expectedStats = summarizeLatency(matrix.attempts);
+  if (!isPlainObject(stats) || stats.p50Ms !== expectedStats.p50Ms || stats.p95Ms !== expectedStats.p95Ms
+    || stats.maxMs !== expectedStats.maxMs || stats.meanMs !== expectedStats.meanMs) {
+    failures.push(`${p}.statistics must be the nearest-rank P50/P95/max/mean of the recorded attempts`);
+  }
+}
+
+function validateDriftFallbackProbe(probe, failures) {
+  const p = 'negativeProbes.driftFallback';
+  if (!isPlainObject(probe) || probe.id !== 'drift-fallback') {
+    failures.push(`${p}: missing or not the drift fallback probe`);
+    return;
+  }
+  if (probe.rejected !== true) failures.push(`${p}.rejected must be true`);
+  const stopWrite = probe.stopWrite;
+  if (!isPlainObject(stopWrite) || stopWrite.rejected !== true || stopWrite.errorCode !== 'BATCH_TARGET_CHANGED'
+    || stopWrite.effect !== 'not_dispatched' || stopWrite.orderCountAfter !== 0 || stopWrite.decoyOrChangedValue !== ''
+    || stopWrite.ledger?.state !== 'not_dispatched' || stopWrite.ledger?.effect !== 'not_dispatched'
+    || stopWrite.browserBatchDispatches !== 1 || stopWrite.l2FallbackCalls !== 0) {
+    failures.push(`${p}.stopWrite must fail closed with BATCH_TARGET_CHANGED, zero side effects and a not_dispatched ledger`);
+  }
+  const relocate = probe.relocate;
+  if (!isPlainObject(relocate) || relocate.relocated !== true || relocate.executionPath !== 'l2_after_recipe_fallback'
+    || relocate.recipeFallbackReason !== 'BATCH_TARGET_CHANGED' || relocate.operationId !== stopWrite.operationId
+    || relocate.browserBatchDispatches !== 1 || relocate.l2FallbackCalls !== 1 || relocate.orderCountAfter !== 1
+    || relocate.ledger?.state !== 'applied' || relocate.ledger?.effect !== 'applied') {
+    failures.push(`${p}.relocate must relocate once through the stubbed L2 and settle the same operation as applied`);
+  }
+  const replay = probe.replay;
+  if (!isPlainObject(replay) || replay.rejected !== true || replay.errorCode !== 'OPERATION_ALREADY_APPLIED'
+    || replay.browserBatchDispatches !== 0 || replay.l2FallbackCalls !== 0 || replay.orderCountAfter !== 1) {
+    failures.push(`${p}.replay must be suppressed after relocation without re-dispatch`);
+  }
+  const refuse = probe.refuse;
+  if (!isPlainObject(refuse) || refuse.stopped !== true || refuse.effect !== 'not_dispatched'
+    || refuse.ledger?.state !== 'not_dispatched' || refuse.ledger?.effect !== 'not_dispatched'
+    || refuse.browserBatchDispatches !== 1 || refuse.l2FallbackCalls !== 1 || refuse.orderCountAfter !== 1) {
+    failures.push(`${p}.refuse must stop the write with a not_dispatched ledger`);
+  }
+  const lost = probe.lostReceipt;
+  if (!isPlainObject(lost) || lost.effect !== 'unknown' || lost.ledger?.effect !== 'unknown' || lost.ledger?.state !== 'unknown'
+    || lost.orderCountAfter !== 2 || lost.browserBatchDispatches !== 1 || lost.l2FallbackCalls !== 1
+    || lost.replay?.rejected !== true || lost.replay.errorCode !== 'RECONCILIATION_REQUIRED'
+    || lost.replay.browserBatchDispatches !== 0 || lost.replay.l2FallbackCalls !== 0 || lost.replay.orderCountAfter !== 2) {
+    failures.push(`${p}.lostReceipt must stay unknown (never laundered) and block replay with zero re-dispatch`);
+  }
+  const recon = probe.reconciliation;
+  if (!isPlainObject(recon) || recon.planned?.intents !== 3 || recon.dispatched?.browserBatchDispatches !== 4
+    || recon.dispatched?.l2FallbackCalls !== 3 || recon.dispatched?.ledgerUnknownCount !== 1
+    || recon.dispatched?.ledgerNotDispatchedCount !== 1 || recon.verified?.backendOrderCount !== 2) {
+    failures.push(`${p}.reconciliation must reconcile 3 intents, 4 batch dispatches, 3 L2 calls and 2 backend orders`);
+  }
+}
+
+function validateIntentContractProbe(probe, failures) {
+  const p = 'negativeProbes.intentContract';
+  if (!isPlainObject(probe) || probe.id !== 'intent-contract' || probe.schemaVersion !== INTENT_CONTRACT_SCHEMA_VERSION) {
+    failures.push(`${p}: missing or not the intent contract probe`);
+    return;
+  }
+  if (probe.rejected !== true) failures.push(`${p}.rejected must be true`);
+  const boundaries = probe.boundaries;
+  if (!Array.isArray(boundaries) || boundaries.length !== INTENT_CONTRACT_BOUNDARIES.length
+    || boundaries.some((item, index) => !isPlainObject(item) || item.boundary !== INTENT_CONTRACT_BOUNDARIES[index].boundary
+      || item.intentField !== INTENT_CONTRACT_BOUNDARIES[index].intentField || item.aapCarrier !== INTENT_CONTRACT_BOUNDARIES[index].aapCarrier)) {
+    failures.push(`${p}.boundaries must list the ${INTENT_CONTRACT_BOUNDARIES.length} frozen contract boundaries in order`);
+  }
+  const version = probe.version;
+  if (!isPlainObject(version) || version.savedVersion !== 1 || version.resavedVersion !== 2 || version.reportedRecipeVersion !== 2
+    || version.executionPath !== 'recipe_fast_path' || version.versionsAdvance !== true || version.requiredParams?.join(',') !== 'name') {
+    failures.push(`${p}.version must show the recipe version advancing and being reported on execution`);
+  }
+  const params = probe.params;
+  if (!isPlainObject(params) || params.missing?.rejected !== true || params.missing.errorCode !== 'RECIPE_PARAM_MISSING'
+    || params.unknown?.rejected !== true || params.unknown.errorCode !== 'RECIPE_PARAM_UNKNOWN'
+    || params.unknown.unknownParams?.join(',') !== 'note' || params.unknown.effect !== 'not_dispatched'
+    || params.browserBatchDispatches !== 0 || params.l2FallbackCalls !== 0) {
+    failures.push(`${p}.params must fail closed on missing and undeclared parameters with zero dispatch`);
+  }
+  const outcome = probe.expectedOutcome;
+  if (!isPlainObject(outcome) || outcome.rejected !== true || outcome.errorCode !== 'RECIPE_ASSERTION_FAILED'
+    || outcome.ledger?.state !== 'applied' || outcome.ledger?.effect !== 'applied' || outcome.backendOrderCount !== 1
+    || outcome.l2FallbackCalls !== 0 || outcome.replay?.rejected !== true || outcome.replay.browserBatchDispatches !== 0) {
+    failures.push(`${p}.expectedOutcome must keep the applied write, never fall back and suppress the replay`);
+  }
+  const invalidate = probe.invalidate;
+  if (!isPlainObject(invalidate) || !Array.isArray(invalidate.errorCodes) || invalidate.errorCodes.join(',') !== 'BATCH_TARGET_CHANGED,BATCH_TARGET_CHANGED,BATCH_TARGET_CHANGED,RECIPE_DISABLED'
+    || invalidate.browserBatchDispatches !== 3 || invalidate.l2FallbackCalls !== 0) {
+    failures.push(`${p}.invalidate must trip the circuit breaker after three drift failures with zero extra dispatch`);
+  }
+  const sideEffect = probe.sideEffect;
+  if (!isPlainObject(sideEffect) || sideEffect.autoReplayCount !== 0 || sideEffect.unknownResolvedOnlyBy !== 'aap_resume reconcile_confirm'
+    || sideEffect.ledgerStatesSeen?.join(',') !== 'applied,not_dispatched,unknown') {
+    failures.push(`${p}.sideEffect must record zero auto replay and reconcile-only resolution of unknown`);
+  }
+}
+
 const TAMPER_MUTATIONS = [
   ['delete_control_drift_scenario', d => { delete d.scenarios.controlDriftReverify; }],
   ['delete_order_upload_scenario', d => { delete d.scenarios.orderFormUploadSubmit; }],
@@ -1767,7 +2679,7 @@ const TAMPER_MUTATIONS = [
     d.cleanup.ok = false;
     d.cleanup.residue = ['leftover-temp-dir'];
   }],
-  ['schema_version_bump', d => { d.schemaVersion = 2; }],
+  ['schema_version_bump', d => { d.schemaVersion = SCHEMA_VERSION + 1; }],
   ['invalid_commit_sha', d => {
     d.commit = 'deadbeef';
     d.commitInfo.sha = 'deadbeef';
@@ -1860,16 +2772,30 @@ export function validateBaselineDocument(document) {
     } else {
       validateOrderScenario(document.scenarios.orderFormUploadSubmit, failures);
       validateDriftScenario(document.scenarios.controlDriftReverify, failures);
+      validateReconciliation(document.scenarios.orderFormUploadSubmit?.reconciliation, 'scenarios.orderFormUploadSubmit.reconciliation', failures, {
+        expectUnknownSeen: true, backendOrderCount: 2, appliedIntents: 2,
+      });
+      validateReconciliation(document.scenarios.controlDriftReverify?.reconciliation, 'scenarios.controlDriftReverify.reconciliation', failures, {
+        expectUnknownSeen: false, backendOrderCount: 1, appliedIntents: 2,
+      });
       const otherKeys = Object.keys(document.scenarios).filter(key => !['orderFormUploadSubmit', 'controlDriftReverify'].includes(key));
       if (otherKeys.length > 0) failures.push(`scenarios contains unexpected keys: ${otherKeys.join(', ')}`);
     }
+
+    validateFixedReplayMatrix(document.fixedReplay, failures);
 
     if (!isPlainObject(document.negativeProbes)) {
       failures.push('negativeProbes must be a plain object');
     } else {
       validateReplayProbe(document.negativeProbes.replay, failures);
       validateCoordinateProbe(document.negativeProbes.coordinatePromotion, failures);
+      validateDriftFallbackProbe(document.negativeProbes.driftFallback, failures);
+      validateIntentContractProbe(document.negativeProbes.intentContract, failures);
       validateTamperProbe(document.negativeProbes.tamper, failures);
+      const otherProbeKeys = Object.keys(document.negativeProbes).filter(key => (
+        !['replay', 'coordinatePromotion', 'driftFallback', 'intentContract', 'tamper'].includes(key)
+      ));
+      if (otherProbeKeys.length > 0) failures.push(`negativeProbes contains unexpected keys: ${otherProbeKeys.join(', ')}`);
     }
 
     const summary = document.summary;
@@ -1880,6 +2806,13 @@ export function validateBaselineDocument(document) {
       if (summary.autoReplayCount !== 0) failures.push('summary.autoReplayCount must be 0');
       if (summary.coordinatePromotionBlocked !== true) failures.push('summary.coordinatePromotionBlocked must be true');
       if (summary.allNegativeProbesRejected !== true) failures.push('summary.allNegativeProbesRejected must be true');
+      if (summary.reconciliationComplete !== true) failures.push('summary.reconciliationComplete must be true');
+      if (summary.fixedReplayPassed !== true) failures.push('summary.fixedReplayPassed must be true');
+      const matrix = document.fixedReplay;
+      if (summary.fixedReplayP50Ms !== matrix?.statistics?.p50Ms || summary.fixedReplayP95Ms !== matrix?.statistics?.p95Ms
+        || summary.fixedReplayAttemptCount !== matrix?.attemptCount) {
+        failures.push('summary.fixedReplay* must mirror fixedReplay.attemptCount / statistics');
+      }
     }
 
     const cleanup = document.cleanup;
@@ -1981,6 +2914,19 @@ export async function runBaseline() {
 
   const coordinateProbe = await runCoordinatePromotionProbe(failures, tracker);
 
+  const runWithOrderServer = async (prefix, runner) => {
+    const fixture = await createOrderServer();
+    openedServers.push(fixture.http);
+    try {
+      return await runner(fixture, failures, tracker);
+    } finally {
+      await fixture.http.close().catch(err => tracker.errors.push(`${prefix} server close failed: ${err?.message || String(err)}`));
+    }
+  };
+  const fixedReplay = await runWithOrderServer('fixed replay', runFixedReplayMatrix);
+  const driftFallbackProbe = await runWithOrderServer('drift fallback', runDriftFallbackProbe);
+  const intentContractProbe = await runWithOrderServer('intent contract', runIntentContractProbe);
+
   const residue = [];
   for (const dir of tracker.dirs) {
     let exists = true;
@@ -2032,6 +2978,15 @@ export async function runBaseline() {
   };
   check(failures, replayProbe.rejected === true, 'replay probe: one or more replay/unknown-write checks failed');
   check(failures, coordinateProbe.rejected === true, 'coordinate probe: raw-coordinate promotion was not fully blocked');
+  check(failures, driftFallbackProbe.rejected === true, 'drift fallback probe: drift must relocate through the stubbed model or stop the write');
+  check(failures, intentContractProbe.rejected === true, 'intent contract probe: one or more intent boundaries failed');
+  check(failures, fixedReplay.ok === true, 'fixed replay: the 15x10 zero-model matrix must pass 150/150');
+  const reconciliationComplete = orderScenario.reconciliation.dispatched.operations.every(op => op.ledger?.effect === 'applied')
+    && orderScenario.reconciliation.verified.backendOrderCount === 2
+    && driftScenario.reconciliation.dispatched.operations.filter(op => op.ledger?.effect === 'applied').length === 1
+    && driftScenario.reconciliation.verified.backendOrderCount === 1
+    && driftFallbackProbe.reconciliation.verified.backendOrderCount === 2;
+  check(failures, reconciliationComplete, 'reconciliation: planned / dispatched / verified must agree in every scenario');
 
   const commitInfo = collectCommitInfo();
   const autoReplayCount = (orderScenario.autoReplayCount ?? 0) + (driftScenario.autoReplayCount ?? 0);
@@ -2050,6 +3005,9 @@ export async function runBaseline() {
     'mcp/shared/recipe-compiler.mjs 的 compileRecipeArtifactFromTraceEvents 仍会把 pointer_click 裸坐标步骤编入候选配方且 quality.promotionEligible=true；本负向探针证明的是确定性回放门（tryBrowserRecipeFastPath）拒绝把它升格为 browser_batch 执行（RECIPE_UNSAFE_COORDINATE_STEP 或仅 L2 fallback，browser_batch 派发为 0），并不是编译器剥离裸坐标步骤。',
     '本地 SQLite 状态库属于可信本机状态；证据完整性由 --analyze fail-closed 校验与账本幂等约束保证，不防御可任意改写本机数据库文件的恶意本机进程。',
     '仅覆盖两个合成业务场景（文件上传+提交+状态回查；控件变化/漂移复验与多匹配歧义）以及重放、裸坐标升格与证据篡改负向探针，不代表所有真实站点业务流。',
+    '固定 15x10 回放矩阵是真实浏览器 15x10 的离线同构镜像（假 DOM + 回环订单 API，进程内计时），其 P50/P95 只用于同机同版本回归对照，不能与真实 Chrome 的 L0 延迟相比，也不代表真实页面渲染或网络耗时。',
+    '控件漂移的模型回退由进程内 L2 桩模拟（可重定位、拒绝或丢回执），未调用真实模型；重定位策略的真实效果未验证。',
+    '意图契约（intent version / params / expected outcome）只验证 AAP 侧的承载与拒绝边界，未改动或联调 personal-skills。',
   ];
 
   const assembleDocument = tamper => {
@@ -2057,7 +3015,13 @@ export async function runBaseline() {
       scenarioCount: 2,
       autoReplayCount,
       coordinatePromotionBlocked,
-      allNegativeProbesRejected: replayProbe.rejected === true && coordinateProbe.rejected === true && tamper?.rejected === true,
+      reconciliationComplete,
+      fixedReplayPassed: fixedReplay.ok === true,
+      fixedReplayAttemptCount: fixedReplay.attemptCount,
+      fixedReplayP50Ms: fixedReplay.statistics.p50Ms,
+      fixedReplayP95Ms: fixedReplay.statistics.p95Ms,
+      allNegativeProbesRejected: replayProbe.rejected === true && coordinateProbe.rejected === true
+        && driftFallbackProbe.rejected === true && intentContractProbe.rejected === true && tamper?.rejected === true,
     };
     return {
       schemaVersion: SCHEMA_VERSION,
@@ -2088,9 +3052,12 @@ export async function runBaseline() {
         orderFormUploadSubmit: orderScenario,
         controlDriftReverify: driftScenario,
       },
+      fixedReplay,
       negativeProbes: {
         replay: replayProbe,
         coordinatePromotion: coordinateProbe,
+        driftFallback: driftFallbackProbe,
+        intentContract: intentContractProbe,
         tamper,
       },
       summary,

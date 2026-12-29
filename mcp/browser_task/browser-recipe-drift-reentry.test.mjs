@@ -1170,6 +1170,87 @@ test('browser recipe fallback keeps the derived replay ledger across L2 handoff'
   assert.equal(retriedRejected.isError, undefined, JSON.stringify(retriedRejected.structuredContent));
 });
 
+test('recipe fast-path binds recipeParams exactly to declared placeholders and reports the executed recipe version', async t => {
+  const { kernel } = await withTempAapEnv(t, 'aap-kr12-intent-params-');
+  const calls = [];
+  const hub = createHub({
+    kernel,
+    calls,
+    browserBatchHandler: async args => {
+      const payload = {
+        ok: true,
+        finalUrl: 'https://app.example.test/orders/done',
+        completedSteps: args.steps.length,
+        steps: args.steps.map(step => ({ op: step.op })),
+      };
+      return { content: [{ type: 'text', text: JSON.stringify(payload) }], structuredContent: payload };
+    },
+  });
+  t.after(async () => { await hub.close(); });
+
+  const saved = await hub.callTool('aap_recipe', {
+    op: 'save',
+    name: 'intent-exact-params',
+    domain: 'browser',
+    description: 'Submit one declared parameter',
+    steps: [
+      { op: 'fill', selector: '#name', value: '{{name}}' },
+      { op: 'click', selector: '#submit' },
+    ],
+  });
+  assert.equal(saved.isError, undefined);
+  const recipeVersion = saved.structuredContent?.recipe?.version ?? saved.structuredContent?.recipeVersion ?? saved.structuredContent?.version;
+  assert.notEqual(recipeVersion, undefined, `saved payload keys: ${Object.keys(saved.structuredContent || {}).join(",")}`);
+  assert.equal(recipeVersion, 1, `saved recipe must expose version (got ${JSON.stringify(saved.structuredContent)})`);
+
+  // Declared parameter only: one dispatch, executed recipe version reported.
+  const ok = await hub.callTool('browser_task', {
+    goal: 'Submit order',
+    startUrl: 'https://app.example.test/orders',
+    advanced: { recipe: 'intent-exact-params', recipeParams: { name: 'Alice' }, fallbackToL2: false },
+  });
+  assert.equal(ok.isError, undefined, JSON.stringify(ok.structuredContent));
+  assert.equal(ok.structuredContent.executionPath, 'recipe_fast_path');
+  assert.equal(ok.structuredContent.recipeVersion, recipeVersion);
+  assert.equal(calls.length, 1);
+
+  // Undeclared parameter keys are never ignored silently: fail closed, zero dispatch, no ledger row.
+  const unknown = await hub.callTool('browser_task', {
+    goal: 'Submit order',
+    startUrl: 'https://app.example.test/orders',
+    advanced: { recipe: 'intent-exact-params', recipeParams: { name: 'Bob', note: 'extra' }, fallbackToL2: false },
+  });
+  assert.equal(unknown.isError, true);
+  assert.equal(unknown.structuredContent.error.code, 'RECIPE_PARAM_UNKNOWN');
+  assert.deepEqual(unknown.structuredContent.unknownParams, ['note']);
+  assert.deepEqual(unknown.structuredContent.requiredParams, ['name']);
+  assert.equal(unknown.structuredContent.effect, 'not_dispatched');
+  assert.equal(unknown.structuredContent.operationId, undefined);
+  assert.equal(calls.length, 1, 'undeclared params must not dispatch browser_batch');
+
+  // The rejected intent left no ledger row: the declared subset still dispatches normally.
+  const bob = await hub.callTool('browser_task', {
+    goal: 'Submit order',
+    startUrl: 'https://app.example.test/orders',
+    advanced: { recipe: 'intent-exact-params', recipeParams: { name: 'Bob' }, fallbackToL2: false },
+  });
+  assert.equal(bob.isError, undefined, JSON.stringify(bob.structuredContent));
+  assert.equal(calls.length, 2, 'rejected intent must not reserve a replay ledger row');
+
+  // With fallbackToL2 the same violation hands off to L2 instead of executing a partially bound recipe.
+  const unknownFallback = await hub.callTool('browser_task', {
+    goal: 'Submit order',
+    startUrl: 'https://app.example.test/orders',
+    advanced: { recipe: 'intent-exact-params', recipeParams: { name: 'Carol', note: 'extra' }, fallbackToL2: true },
+  });
+  assert.equal(unknownFallback.isError, undefined, JSON.stringify(unknownFallback.structuredContent));
+  assert.equal(unknownFallback.structuredContent.executionPath, 'l2_after_recipe_fallback');
+  assert.equal(unknownFallback.structuredContent.recipeFallback.reason, 'RECIPE_PARAM_UNKNOWN');
+  assert.deepEqual(unknownFallback.structuredContent.recipeFallback.unknownParams, ['note']);
+  assert.equal(calls.length, 3, 'fallback must call L2 exactly once and never browser_batch');
+  assert.equal(calls[2].toolName, 'browser_task');
+});
+
 test('recipe replay operation id is invariant to parameter and attachTab key order', async t => {
   const { kernel } = await withTempAapEnv(t, 'aap-kr12-key-order-');
   const calls = [];
@@ -1194,13 +1275,17 @@ test('recipe replay operation id is invariant to parameter and attachTab key ord
     name: 'key-order-recipe',
     domain: 'browser',
     description: 'Key order replay recipe',
-    steps: [{ op: 'click', selector: '#submit' }],
+    steps: [
+      { op: 'fill', selector: '#a', value: '{{a}}' },
+      { op: 'fill', selector: '#b', value: '{{b_c}}/{{b_d}}' },
+      { op: 'click', selector: '#submit' },
+    ],
   });
 
   const firstArgs = {
     goal: 'Submit form',
     startUrl: 'https://app.example.test/orders',
-    advanced: { recipe: 'key-order-recipe', recipeParams: { a: '1', b: { c: 2, d: 3 } }, fallbackToL2: false },
+    advanced: { recipe: 'key-order-recipe', recipeParams: { a: '1', b_c: 2, b_d: 3 }, fallbackToL2: false },
   };
   const first = await hub.callTool('browser_task', firstArgs);
   assert.equal(first.isError, undefined, JSON.stringify(first.structuredContent));
@@ -1209,7 +1294,7 @@ test('recipe replay operation id is invariant to parameter and attachTab key ord
   assert.equal(calls.length, 1);
   const reordered = await hub.callTool('browser_task', {
     ...firstArgs,
-    advanced: { recipe: 'key-order-recipe', recipeParams: { b: { d: 3, c: 2 }, a: '1' }, fallbackToL2: false },
+    advanced: { recipe: 'key-order-recipe', recipeParams: { b_d: 3, b_c: 2, a: '1' }, fallbackToL2: false },
   });
   assert.equal(reordered.isError, true);
   assert.equal(reordered.structuredContent.error.code, 'OPERATION_ALREADY_APPLIED');
@@ -1220,7 +1305,7 @@ test('recipe replay operation id is invariant to parameter and attachTab key ord
     goal: 'Submit form',
     startUrl: 'https://app.example.test/orders',
     attachTab: { tabId: 42, active: true },
-    advanced: { recipe: 'key-order-recipe', recipeParams: { name: 'Tab' }, fallbackToL2: false },
+    advanced: { recipe: 'key-order-recipe', recipeParams: { a: '1', b_c: 2, b_d: 3 }, fallbackToL2: false },
   });
   assert.equal(tabFirst.isError, undefined, JSON.stringify(tabFirst.structuredContent));
   const tabOpId = tabFirst.structuredContent.operationId;
@@ -1229,7 +1314,7 @@ test('recipe replay operation id is invariant to parameter and attachTab key ord
     goal: 'Submit form',
     startUrl: 'https://app.example.test/orders',
     attachTab: { active: true, tabId: 42 },
-    advanced: { recipe: 'key-order-recipe', recipeParams: { name: 'Tab' }, fallbackToL2: false },
+    advanced: { recipe: 'key-order-recipe', recipeParams: { b_d: 3, b_c: 2, a: '1' }, fallbackToL2: false },
   });
   assert.equal(tabReordered.isError, true);
   assert.equal(tabReordered.structuredContent.error.code, 'OPERATION_ALREADY_APPLIED');
@@ -1590,10 +1675,11 @@ test('list select + modal confirm loopback fixture: replay is idempotent and mod
   assert.equal(saved.isError, undefined);
 
   const errorCodeOf = result => result?.structuredContent?.error?.code || result?.structuredContent?.code;
+  // Each run is a distinct intent bound by its start URL; params stay exactly declared (none).
   const callRecipe = (run = 'first') => hub.callTool('browser_task', {
     goal: 'Select item B and confirm',
-    startUrl: `${server.baseUrl}/list`,
-    advanced: { recipe: 'list-select-modal-confirm', recipeParams: { run }, fallbackToL2: false },
+    startUrl: `${server.baseUrl}/list?run=${run}`,
+    advanced: { recipe: 'list-select-modal-confirm', recipeParams: {}, fallbackToL2: false },
   });
 
   // 1) Happy path applies once; replay is suppressed by the ledger.

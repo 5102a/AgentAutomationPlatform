@@ -1011,7 +1011,11 @@ export async function tryBrowserRecipeFastPath({
     if (!origin) return null;
     const candidates = kernel.listRecipes({ domain: 'browser', origin, includeArchived: false })
       .filter(r => !r.disabled && !r.archived && (r.healthScore ?? 100) >= 60)
-      .filter(r => (r.requiredParams || []).every(p => Object.hasOwn(recipeParams, p)));
+      .filter(r => (r.requiredParams || []).every(p => Object.hasOwn(recipeParams, p)))
+      .filter(r => {
+        const declared = new Set([...(r.requiredParams || []), ...Object.keys(r.paramsSchema?.properties ?? {})]);
+        return Object.keys(recipeParams).every(key => declared.has(key));
+      });
     if (candidates.length === 0) return null;
 
     // 严禁按 candidates.length === 1 不看 goal/路由盲命中，必须显式匹配 goal 与路由模板
@@ -1039,6 +1043,26 @@ export async function tryBrowserRecipeFastPath({
   // 只读模式遇到含写操作的配方时，直接跳过快路径由 L2 readonly 护栏接管
   if (args?.mode === 'readonly' && !isBrowserStepsReadOnly(rec.steps)) {
     return null;
+  }
+
+  // Intent params bind exactly to the recipe's declared placeholders. An undeclared key never
+  // reaches rendering (where it would be dropped silently) nor the replay ledger key.
+  const declaredParams = new Set([
+    ...(Array.isArray(rec.requiredParams) ? rec.requiredParams : []),
+    ...Object.keys(rec.paramsSchema?.properties ?? {}),
+  ]);
+  const unknownParams = Object.keys(recipeParams).filter(key => !declaredParams.has(key)).sort();
+  if (unknownParams.length > 0) {
+    if (!fallbackToL2) {
+      return {
+        response: errJson(
+          'RECIPE_PARAM_UNKNOWN',
+          `Browser recipe "${rec.name}" does not declare parameter(s) ${unknownParams.map(key => `"${key}"`).join(', ')}; bind exactly the declared params.`,
+          { recipe: rec.name, unknownParams, requiredParams: [...declaredParams], effect: 'not_dispatched' },
+        ),
+      };
+    }
+    return { fallback: { recipe: rec.name, reason: 'RECIPE_PARAM_UNKNOWN', unknownParams } };
   }
 
   let renderedSteps;
@@ -1331,6 +1355,7 @@ export async function tryBrowserRecipeFastPath({
     completed: true,
     executionPath: 'recipe_fast_path',
     recipe: rec.name,
+    recipeVersion: rec.version,
     ...(replayOperationId ? { operationId: replayOperationId, effect: 'applied' } : {}),
     healthScore: updated?.healthScore,
     sources: Array.isArray(sc?.sources) && sc.sources.length > 0 ? sc.sources : [sc?.finalUrl || args.startUrl],
