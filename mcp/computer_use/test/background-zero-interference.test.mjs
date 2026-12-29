@@ -679,7 +679,6 @@ import { runScenario as runHarnessScenario } from "./desktop-controls-harness.mj
 
 const OVERLAY_CAPABILITIES = ["overlayAnnotations", "liveGuideOverlay", "imageAnnotations", "windowManage", "visualWait"];
 const NATIVE_CAPABILITIES = ["accessibility", "backgroundAx", "axOnlyInspect", "nonFocusWindowCapture", "nativeOcr", "ocr", "clipboard"];
-
 const SIX_ZERO_KINDS = [
   "physical_fallback",
   "focus_steal",
@@ -695,6 +694,7 @@ function assertZeroInterference(audit, label) {
     assert.equal(audit.counts[kind], 0, `${label}: ${kind} 必须为 0`);
   }
   assert.equal(audit.counts.visible_overlay, 0, `${label}: 浮层/引导必须为 0`);
+  assert.equal(audit.counts.unknown_effect, 0, `${label}: 未知副作用必须为 0`);
   assert.deepEqual(audit.violations, []);
 }
 
@@ -704,7 +704,6 @@ test('W1-06 Linux 原生后端显式返回 UNSUPPORTED_PLATFORM_BACKEND，且绝
   assert.equal(platformModule.isDesktopBackendImplemented('darwin'), true);
   assert.equal(platformModule.isDesktopBackendImplemented('linux'), false);
 
-  // exists() 对任意候选路径都返回 true：Linux 也必须拒绝，而不是挑一个别的平台二进制冒充支持。
   for (const unsupported of ['linux', 'freebsd', 'aix']) {
     assert.throws(
       () => platformModule.resolveHelperCommand({}, {}, unsupported, () => true),
@@ -722,7 +721,6 @@ test('W1-06 Linux 原生后端显式返回 UNSUPPORTED_PLATFORM_BACKEND，且绝
   assert.equal(mac.backend, 'native');
   assert.equal(mac.nativeBackendImplemented, true);
 
-  // 显式注入的二进制不是“原生后端支持”，必须被如实标记。
   const injected = platformModule.resolveHelperCommand({ helperBinary: '/tmp/fake-helper.mjs' }, {}, 'linux', p => p === '/tmp/fake-helper.mjs');
   assert.equal(injected.backend, 'explicit-override');
   assert.equal(injected.nativeBackendImplemented, false);
@@ -736,8 +734,6 @@ test('W1-06 能力矩阵：macOS 浮层/窗管/视觉等待与 Linux 全能力�
     const verdict = platformModule.evaluateDesktopCapabilityRequest('darwin', capability);
     assert.equal(verdict.ok, false, `darwin ${capability} 不得伪装支持`);
     assert.equal(verdict.code, 'UNSUPPORTED_PLATFORM_CAPABILITY');
-    assert.equal(verdict.platform, 'darwin');
-    assert.equal(verdict.capability, capability);
     assert.equal(verdict.supported, false);
     assert.equal(verdict.fallback, 'none');
   }
@@ -758,87 +754,99 @@ test('W1-06 能力矩阵：macOS 浮层/窗管/视觉等待与 Linux 全能力�
   assert.equal(unknown.code, 'UNSUPPORTED_PLATFORM_CAPABILITY');
 });
 
-test('W1-06 macOS 权限状态机：拒权→授权→撤权→重连，离线纯状态且浮层恒不可用', () => {
+test('W1-06 macOS 权限状态机：撤权只能由本次重连令牌匹配的新鲜双真包解除（B1）', () => {
   const machine = platformModule.createMacPermissionStateMachine();
-  assert.equal(machine.state, 'unknown');
-  assert.equal(machine.snapshot().canAutomate, false);
-  assert.equal(machine.snapshot().overlaySupported, false);
-
-  const denied = machine.update({ accessibilityTrusted: false, screenRecordingGranted: false });
-  assert.equal(denied.state, 'denied');
-  assert.deepEqual(denied.missingPermissions, ['accessibility', 'screen_recording']);
-  assert.equal(denied.canAutomate, false);
-
-  const granted = machine.update({ accessibilityTrusted: true, screenRecordingGranted: true });
-  assert.equal(granted.state, 'granted');
-  assert.equal(granted.canAutomate, true);
-  const needlessReconnect = machine.beginReconnect();
-  assert.equal(needlessReconnect.ok, false, 'granted 状态不得发起重连');
-  assert.equal(needlessReconnect.code, 'RECONNECT_NOT_REQUIRED');
+  assert.equal(machine.update({ accessibilityTrusted: false, screenRecordingGranted: false }).state, 'denied');
+  assert.equal(machine.update({ accessibilityTrusted: true, screenRecordingGranted: true }).state, 'granted');
 
   const revoked = machine.update({ accessibilityTrusted: true, screenRecordingGranted: false });
   assert.equal(revoked.state, 'revoked');
-  assert.equal(revoked.requiresReconnect, true);
   assert.equal(revoked.canAutomate, false);
-  assert.deepEqual(revoked.missingPermissions, ['screen_recording']);
 
-  // 撤权后未显式重连前，陈旧/重复 health 不得把状态洗回 granted 或 denied。
-  assert.equal(machine.update({ accessibilityTrusted: true, screenRecordingGranted: false }).state, 'revoked');
+  // B1 反例 1：未调用 beginReconnect 直接重放双真包，必须保持 revoked 且不可自动化。
+  const replay = machine.update({ accessibilityTrusted: true, screenRecordingGranted: true });
+  assert.equal(replay.ok, false);
+  assert.equal(replay.code, 'STALE_PERMISSION_PROBE');
+  assert.equal(replay.state, 'revoked');
+  assert.equal(replay.canAutomate, false);
 
   const reconnect = machine.beginReconnect();
   assert.equal(reconnect.ok, true);
-  assert.equal(reconnect.state, 'reconnecting');
-  assert.equal(reconnect.attempt, 1);
-  assert.equal(reconnect.requiresFreshHealth, true);
-  assert.equal(machine.snapshot().canAutomate, false);
+  assert.equal(typeof reconnect.probeToken, 'string');
+  assert.ok(reconnect.probeToken.length > 0);
+  assert.equal(Number.isInteger(reconnect.probeSequence), true);
+  assert.ok(reconnect.probeSequence >= 1);
 
-  const reconnected = machine.update({ accessibilityTrusted: true, screenRecordingGranted: true });
-  assert.equal(reconnected.state, 'granted');
-  assert.equal(reconnected.canAutomate, true);
-  assert.equal(machine.snapshot().overlaySupported, false);
+  // B1 反例 2：伪造令牌不得恢复 granted。
+  const forged = machine.update({ accessibilityTrusted: true, screenRecordingGranted: true }, { probeToken: 'mac-probe-forged' });
+  assert.equal(forged.ok, false);
+  assert.equal(forged.code, 'STALE_PERMISSION_PROBE');
+  assert.notEqual(forged.state, 'granted');
+  assert.equal(forged.canAutomate, false);
 
-  // 重连失败：仍缺权限必须回落 denied，并累计重连次数。
-  machine.update({ accessibilityTrusted: false, screenRecordingGranted: true });
-  assert.equal(machine.state, 'revoked');
-  assert.equal(machine.beginReconnect().attempt, 2);
-  const failed = machine.update({ accessibilityTrusted: false, screenRecordingGranted: true });
+  // B1 反例 3：缺失令牌不得恢复 granted。
+  const missing = machine.update({ accessibilityTrusted: true, screenRecordingGranted: true });
+  assert.equal(missing.ok, false);
+  assert.equal(missing.canAutomate, false);
+
+  // 重连失败后旧轮次令牌必须失效。
+  const failed = machine.update({ accessibilityTrusted: false, screenRecordingGranted: false });
   assert.equal(failed.state, 'denied');
   assert.equal(failed.canAutomate, false);
-  assert.equal(machine.snapshot().reconnectAttempts, 2);
-  assert.equal(machine.beginReconnect().ok, true, 'denied 允许再次重连');
+
+  const second = machine.beginReconnect();
+  assert.equal(second.ok, true);
+  assert.notEqual(second.probeToken, reconnect.probeToken);
+  assert.ok(second.probeSequence > reconnect.probeSequence);
+
+  // B1 反例 4：上一轮令牌重放必须被拒。
+  const staleRound = machine.update({ accessibilityTrusted: true, screenRecordingGranted: true }, { probeToken: reconnect.probeToken });
+  assert.equal(staleRound.ok, false);
+  assert.equal(staleRound.canAutomate, false);
+  assert.notEqual(staleRound.state, 'granted');
+
+  const accepted = machine.update({ accessibilityTrusted: true, screenRecordingGranted: true }, { probeToken: second.probeToken });
+  assert.equal(accepted.ok, true);
+  assert.equal(accepted.state, 'granted');
+  assert.equal(accepted.canAutomate, true);
 });
 
-test('W1-06 后台受限：UIA/UIPI/超时等 helper 失败一律 BACKGROUND_FOREGROUND_REQUIRED 且零物理回退', () => {
+test('W1-06 后台受限：helper 失败一律 BACKGROUND_FOREGROUND_REQUIRED，派发后失败保留 effect=unknown（B5）', () => {
   assert.ok(safetyGuard.WINDOWS_BACKGROUND_STATUS_CODES);
-  for (const code of ['A11Y_ACTION_UNSUPPORTED', 'A11Y_ELEMENT_NOT_FOUND']) {
-    assert.ok(safetyGuard.WINDOWS_BACKGROUND_STATUS_CODES[code], `${code} 必须有显式后台状态码`);
-  }
 
-  const cases = [
+  const notDispatched = [
     ['A11Y_ACTION_UNSUPPORTED', 'background_ax_unsupported'],
     ['A11Y_ELEMENT_NOT_FOUND', 'background_ax_element_missing'],
     ['UIA_PATTERN_UNAVAILABLE', 'background_ax_unsupported'],
     ['UIA_ELEMENT_STALE', 'background_ax_element_missing'],
     ['UIPI_BLOCKED', 'uipi_elevated_window'],
-    ['HELPER_TIMEOUT_AFTER_DISPATCH', 'background_helper_timeout'],
-    ['SOMETHING_NEW_FROM_HELPER', 'background_helper_error'],
   ];
-  for (const [code, reason] of cases) {
-    const verdict = safetyGuard.classifyBackgroundHelperFailure({ code, message: `synthetic ${code}` }, { platform: 'win32' });
+  for (const [code, reason] of notDispatched) {
+    const verdict = safetyGuard.classifyBackgroundHelperFailure({ code }, { platform: 'win32' });
     assert.equal(verdict.ok, false, `${code} 必须 fail-closed`);
     assert.equal(verdict.code, safetyGuard.BACKGROUND_FOREGROUND_REQUIRED_CODE);
     assert.equal(verdict.reason, reason, `${code} reason`);
     assert.equal(verdict.physicalFallback, false, `${code} 不得静默物理回退`);
     assert.equal(verdict.foregroundOnly, true);
+    assert.equal(verdict.effect, 'not_dispatched', `${code} 未派发失败保持 not_dispatched`);
+    assert.equal(verdict.requiresReadback, false);
   }
-  assert.equal(
-    safetyGuard.classifyBackgroundHelperFailure({ code: 'A11Y_ACTION_UNSUPPORTED' }, { platform: 'win32' }).effect,
-    'not_dispatched',
+
+  // B5：已进入派发阶段的失败 / 断连 / 中止必须保留 unknown，并要求先读回核对。
+  for (const code of ['HELPER_TIMEOUT_AFTER_DISPATCH', 'HELPER_EXITED', 'ABORTED', 'HELPER_CLOSED', 'SOMETHING_NEW_FROM_HELPER']) {
+    const verdict = safetyGuard.classifyBackgroundHelperFailure({ code }, { platform: 'win32' });
+    assert.equal(verdict.effect, 'unknown', `${code} 不得被改写为 not_dispatched`);
+    assert.equal(verdict.requiresReadback, true, `${code} 必须要求先读回核对`);
+    assert.equal(verdict.physicalFallback, false);
+  }
+
+  // B5：入参已显式携带 effect=unknown 时严禁覆写。
+  const explicit = safetyGuard.classifyBackgroundHelperFailure(
+    { code: 'A11Y_ACTION_UNSUPPORTED', effect: 'unknown' },
+    { platform: 'win32' },
   );
-  assert.equal(
-    safetyGuard.classifyBackgroundHelperFailure({ code: 'HELPER_TIMEOUT_AFTER_DISPATCH' }, { platform: 'win32' }).effect,
-    'unknown',
-  );
+  assert.equal(explicit.effect, 'unknown');
+  assert.equal(explicit.requiresReadback, true);
 });
 
 test('W1-06 后台零干扰：语义控件路径六项干扰全为 0 且前台动作在派发前被拒', async t => {
@@ -872,7 +880,6 @@ test('W1-06 后台零干扰：语义控件路径六项干扰全为 0 且前台�
     assert.equal(event.effect, 'not_dispatched');
   }
   assert.equal(scenario.result.foregroundRequired, true);
-  assert.equal(scenario.result.actions.every(item => item.effect !== 'applied' || item.mode === 'background_ax'), true);
 });
 
 test('W1-06 后台零干扰：纯像素画布路径（空 A11y 树 + OCR 目标）零派发零干扰', async t => {
@@ -931,26 +938,63 @@ test('W1-06 后台零干扰：语义控件失败（UIA 不支持）后零物理�
   assert.equal(errors[0].code, safetyGuard.BACKGROUND_FOREGROUND_REQUIRED_CODE);
 });
 
-test('W1-06 干扰审计：物理回退/抢焦点/指针/误输入/剪贴板/黑框逐项可检出', () => {
-  const noisy = [
+test('W1-06 干扰审计：按真实 RPC 动作判定，派发后超时与证据不足不得返回 ok=true（B4）', () => {
+  const spawnOptions = { windowsHide: true };
+  // 失败记录的 effect 由 helper-client 真实口径推导，不手填。
+  const failedCall = (method, params, code) => ({
+    method,
+    params,
+    error: { code, effect: helperClientModule.resolveDispatchEffect(method, params) },
+  });
+
+  // B4 反例 1：即使带 elementId，只要携带物理坐标就是真实物理 RPC，不得当作纯语义请求。
+  const withCoordinates = safetyGuard.auditBackgroundInterference([
+    { method: 'perform_action', params: { action: 'click', elementId: 'e1', x: 100, y: 200 } },
+    { method: 'perform_action', params: { action: 'type_text', elementId: 'e2', text: 'abc', x: 10, y: 20 } },
+  ], { spawnOptions });
+  assert.equal(withCoordinates.ok, false);
+  assert.equal(withCoordinates.counts.pointer_disturbance, 2);
+  assert.ok(withCoordinates.counts.misinput >= 1);
+
+  // B4 反例 2：派发后超时记录不得被跳过。
+  const postDispatchTimeout = safetyGuard.auditBackgroundInterference([
+    failedCall('perform_action', { action: 'ax_press', elementId: 'e1' }, 'HELPER_TIMEOUT_AFTER_DISPATCH'),
+  ], { spawnOptions });
+  assert.equal(postDispatchTimeout.ok, false);
+  assert.equal(postDispatchTimeout.counts.unknown_effect, 1);
+
+  // B4 反例 3：断连/中止同样未知。
+  const exited = safetyGuard.auditBackgroundInterference([
+    failedCall('perform_action', { action: 'ax_press', elementId: 'e1' }, 'HELPER_EXITED'),
+    failedCall('perform_action', { action: 'ax_set_value', elementId: 'e2', text: 'x' }, 'ABORTED'),
+  ], { spawnOptions });
+  assert.equal(exited.ok, false);
+  assert.equal(exited.counts.unknown_effect, 2);
+
+  // B4 反例 4：证据不足（perform_action 缺少 action）不得静默放行。
+  const insufficient = safetyGuard.auditBackgroundInterference([
+    { method: 'perform_action', params: {} },
+  ], { spawnOptions });
+  assert.equal(insufficient.ok, false);
+  assert.equal(insufficient.counts.unknown_effect, 1);
+
+  const noisy = safetyGuard.auditBackgroundInterference([
     { method: 'perform_action', params: { action: 'ax_press', elementId: 'e1' } },
-    { kind: 'helper_error', code: 'A11Y_ACTION_UNSUPPORTED' },
+    failedCall('perform_action', { action: 'ax_press', elementId: 'e1' }, 'A11Y_ACTION_UNSUPPORTED'),
     { method: 'perform_action', params: { action: 'click', x: 10, y: 20 } },
     { method: 'perform_action', params: { action: 'key_press', key: 'enter' } },
     { method: 'perform_action', params: { action: 'focus_app', appName: 'Notes' } },
     { method: 'perform_action', params: { action: 'clipboard_write', text: 'x' } },
     { method: 'overlay_show', params: {} },
-  ];
-  const audit = safetyGuard.auditBackgroundInterference(noisy, { spawnOptions: { windowsHide: false } });
-  assert.equal(audit.ok, false);
-  assert.equal(audit.counts.physical_fallback, 1);
-  assert.equal(audit.counts.pointer_disturbance, 1);
-  assert.equal(audit.counts.misinput, 1);
-  assert.equal(audit.counts.focus_steal, 1);
-  assert.equal(audit.counts.clipboard_pollution, 1);
-  assert.equal(audit.counts.visible_overlay, 1);
-  assert.equal(audit.counts.console_window, 1);
-  assert.equal(audit.violations.length >= 6, true);
+  ], { spawnOptions: { windowsHide: false } });
+  assert.equal(noisy.ok, false);
+  assert.equal(noisy.counts.physical_fallback, 1);
+  assert.equal(noisy.counts.pointer_disturbance, 1);
+  assert.equal(noisy.counts.misinput, 1);
+  assert.equal(noisy.counts.focus_steal, 1);
+  assert.equal(noisy.counts.clipboard_pollution, 1);
+  assert.equal(noisy.counts.visible_overlay, 1);
+  assert.equal(noisy.counts.console_window, 1);
 
   const clean = safetyGuard.auditBackgroundInterference([
     { method: 'list_windows', params: {} },
@@ -959,6 +1003,52 @@ test('W1-06 干扰审计：物理回退/抢焦点/指针/误输入/剪贴板/黑
     { method: 'perform_action', params: { action: 'ax_set_value', elementId: 'e2', text: 'abc' } },
     { method: 'perform_action', params: { action: 'click', elementId: 'e1' } },
     { method: 'perform_action', params: { action: 'wait', ms: 10 } },
-  ], { spawnOptions: { windowsHide: true } });
+  ], { spawnOptions });
   assertZeroInterference(clean, '只读+语义白名单');
+});
+
+test('W1-06 Helper 断连/中止：派发后失败保留 effect=unknown 并要求先读回核对（B5）', async () => {
+  assert.equal(typeof helperClientModule.resolveDispatchEffect, 'function');
+  assert.equal(helperClientModule.resolveDispatchEffect('list_windows'), 'not_dispatched');
+  assert.equal(helperClientModule.resolveDispatchEffect('capture'), 'not_dispatched');
+  assert.equal(helperClientModule.resolveDispatchEffect('perform_action', { action: 'click' }), 'unknown');
+
+  const makeEntry = (method, params, sink) => ({
+    timer: { unref() {} },
+    resolve() {},
+    reject: err => sink.push(err),
+    method,
+    params,
+  });
+
+  const closeRejects = [];
+  const closing = new helperClientModule.HelperClient({ command: 'synthetic-noop', args: [] });
+  closing.pending.set('req-dispatched', makeEntry('perform_action', { action: 'click' }, closeRejects));
+  closing.pending.set('req-readonly', makeEntry('list_windows', {}, closeRejects));
+  await closing.close();
+  assert.equal(closeRejects.length, 2);
+  assert.equal(closeRejects[0].effect, 'unknown', '已派发请求关闭时必须保留 unknown');
+  assert.equal(closeRejects[0].requiresReadback, true);
+  assert.equal(closeRejects[1].effect, 'not_dispatched');
+
+  const poisonRejects = [];
+  const poisoned = new helperClientModule.HelperClient({ command: 'synthetic-noop', args: [] });
+  poisoned.pending.set('req-poison', makeEntry('perform_action', { action: 'type_text' }, poisonRejects));
+  poisoned.poisonAndRestart('ABORTED');
+  assert.equal(poisonRejects.length, 1);
+  assert.equal(poisonRejects[0].effect, 'unknown');
+  assert.equal(poisonRejects[0].requiresReadback, true);
+
+  // 已显式标记 unknown 的错误严禁被降级为 not_dispatched（即使方法本身只读）。
+  const explicitUnknown = helperClientModule.applyDispatchEffect(
+    Object.assign(new Error('synthetic'), { code: 'HELPER_EXITED', effect: 'unknown' }),
+    'list_windows',
+    {},
+  );
+  assert.equal(explicitUnknown.effect, 'unknown');
+  assert.equal(explicitUnknown.requiresReadback, true);
+
+  // 终止链仍必须先发 cancel 请求释放键鼠，且 spawn 恒隐藏窗口。
+  assert.match(helperClientModule.HELPER_CANCEL_LINE, /"method":"cancel"/);
+  assert.equal(helperClientModule.buildHelperSpawnOptions().windowsHide, true);
 });

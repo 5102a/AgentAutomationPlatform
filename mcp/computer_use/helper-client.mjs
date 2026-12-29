@@ -28,6 +28,34 @@ export function buildHelperSpawnOptions() {
  */
 export const HELPER_CANCEL_LINE = '{"id":"__cancel__","method":"cancel","params":{}}\n';
 
+const READ_ONLY_METHODS = new Set([
+  'health', 'ping', 'list_windows', 'capture', 'accessibility_tree',
+  'cursor_position', 'overlay_status', 'guide_status',
+  'wait_for_visual', 'wait_for_settle',
+]);
+const READ_ONLY_PERFORM_ACTIONS = new Set(['wait', 'wait_for_visual', 'wait_for_settle']);
+
+/**
+ * 判定一次 RPC 失败时的副作用口径：只读观察/等待为 not_dispatched，
+ * 其余（任何可能已进入派发阶段的调用）一律 unknown，必须先读回核对。
+ */
+export function resolveDispatchEffect(method, params = {}) {
+  if (READ_ONLY_METHODS.has(method)) return 'not_dispatched';
+  if (method === 'perform_action' && READ_ONLY_PERFORM_ACTIONS.has(params?.action)) return 'not_dispatched';
+  return 'unknown';
+}
+
+/**
+ * 为错误补齐副作用口径；已显式标记的 effect 绝不覆写（尤其 unknown 不得降级为 not_dispatched）。
+ */
+export function applyDispatchEffect(err, method, params = {}) {
+  if (err.effect === undefined || err.effect === null) {
+    err.effect = resolveDispatchEffect(method, params);
+  }
+  err.requiresReadback = err.effect === 'unknown';
+  return err;
+}
+
 /**
  * 管理常驻 Desktop Helper 子进程（NDJSON over stdio）。
  * - 单进程串行或并发请求按 id 精准匹配；
@@ -168,7 +196,7 @@ export class HelperClient {
         this.clearTimeout(entry.timer);
         const err = new Error(`${reason}${stderrTail ? ` (${stderrTail.trim()})` : ''}`);
         err.code = 'HELPER_EXITED';
-        entry.reject(err);
+        entry.reject(applyDispatchEffect(err, entry.method, entry.params));
       }
       if (this.child === child) {
         this.child = null;
@@ -237,13 +265,14 @@ export class HelperClient {
     this.child = null;
     this.rl?.close();
     this.rl = null;
-    const err = new Error(`Desktop helper poisoned and restarted (${reason}).`);
-    err.code = reason;
     const entries = [...this.pending.values()];
     this.pending.clear();
     for (const entry of entries) {
       this.clearTimeout(entry.timer);
-      entry.reject(err);
+      // 每个在途请求单独构造错误：派发阶段失败的副作用口径必须各自保留 unknown。
+      const err = new Error(`Desktop helper poisoned and restarted (${reason}).`);
+      err.code = reason;
+      entry.reject(applyDispatchEffect(err, entry.method, entry.params));
     }
     void this._terminateChild(child);
   }
@@ -252,6 +281,7 @@ export class HelperClient {
     if (signal?.aborted) {
       const err = new Error('Desktop helper call aborted.');
       err.code = 'ABORTED';
+      applyDispatchEffect(err, method, params);
       throw err;
     }
     await this.ensureStarted();
@@ -275,6 +305,7 @@ export class HelperClient {
           cleanup();
           const err = new Error(`Desktop helper call '${method}' aborted.`);
           err.code = 'ABORTED';
+          applyDispatchEffect(err, method, params);
           if (isBlockingRpc) {
             this.poisonAndRestart('ABORTED');
           }
@@ -286,7 +317,9 @@ export class HelperClient {
           cleanup();
           const err = new Error(`Desktop helper call '${method}' timed out after ${timeoutMs}ms.`);
           err.code = isReadOnlyMethod ? 'HELPER_TIMEOUT' : 'HELPER_TIMEOUT_AFTER_DISPATCH';
+          // 派发后超时必须保留 unknown（严禁降级为 not_dispatched），并要求先读回核对。
           err.effect = isReadOnlyMethod ? 'not_dispatched' : 'unknown';
+          applyDispatchEffect(err, method, params);
           reject(err);
         }, timeoutMs);
         timer.unref?.();
@@ -294,6 +327,8 @@ export class HelperClient {
         signal?.addEventListener('abort', onAbort, { once: true });
         this.pending.set(id, {
           timer,
+          method,
+          params,
           resolve: value => {
             cleanup();
             resolve(value);
@@ -308,7 +343,7 @@ export class HelperClient {
           if (err && this.pending.has(id)) {
             this.pending.delete(id);
             cleanup();
-            reject(err);
+            reject(applyDispatchEffect(err, method, params));
           }
         });
       });
@@ -340,13 +375,13 @@ export class HelperClient {
 
   async close() {
     this.closed = true;
-    const closeErr = new Error('Desktop helper client closed.');
-    closeErr.code = 'HELPER_CLOSED';
     const entries = [...this.pending.values()];
     this.pending.clear();
     for (const entry of entries) {
       this.clearTimeout(entry.timer);
-      entry.reject(closeErr);
+      const closeErr = new Error('Desktop helper client closed.');
+      closeErr.code = 'HELPER_CLOSED';
+      entry.reject(applyDispatchEffect(closeErr, entry.method, entry.params));
     }
     const child = this.child;
     this.child = null;

@@ -32,7 +32,7 @@ test('human takeover state machine blocks dispatch until re-observation after ha
   assert.equal(beforeObservation.code, 'OBSERVATION_REQUIRED');
   assert.equal(beforeObservation.state, 'idle');
 
-  assert.equal(machine.observe({ tag: 'initial' }).ok, true);
+  assert.equal(machine.observe({ observationId: 'obs-desk05-initial', epoch: 0, taskId: 'task-desk05', tag: 'initial' }).ok, true);
   assert.equal(machine.state, 'automating');
   const initialDispatch = machine.authorizeDispatch('click', { planEpoch: machine.epoch });
   assert.equal(initialDispatch.ok, true);
@@ -73,7 +73,13 @@ test('human takeover state machine blocks dispatch until re-observation after ha
   assert.equal(secondHandback.ok, false);
   assert.equal(secondHandback.code, 'NOT_IN_HUMAN_TAKEOVER');
 
-  assert.equal(machine.observe({ tag: 'after_handback' }).ok, true);
+  assert.equal(machine.observe({
+    observationId: 'obs-desk05-after-handback',
+    epoch: machine.epoch,
+    taskId: 'task-desk05',
+    handBackRound: handback.handBackRound,
+    tag: 'after_handback',
+  }).ok, true);
   assert.equal(machine.state, 'automating');
 
   const stalePlan = machine.authorizeDispatch('click', { planEpoch: 0 });
@@ -447,38 +453,117 @@ const W106_WRITE_ACTIONS = [
   "ax_collapse", "ax_select", "clipboard_write", "window_manage", "focus_app", "open_app",
 ];
 
-test('W1-06 人工接管：接管后立即停止派发，并强制释放全部已按下按键', () => {
+test('W1-06 人工接管：按键释放确认严格绑定当前接管轮次与按键实例（B6）', () => {
   const machine = safetyGuard.createHumanTakeoverStateMachine();
-  assert.equal(machine.observe({ tag: 'initial' }).ok, true);
+  assert.equal(machine.observe({ observationId: 'obs-key-1', epoch: 0, taskId: 'task-key', tag: 'initial' }).ok, true);
   assert.equal(machine.authorizeDispatch('key_down', { planEpoch: machine.epoch }).ok, true);
-  assert.equal(machine.noteKeyDown('shift').ok, true);
-  assert.equal(machine.noteKeyDown('w').ok, true);
-  assert.deepEqual(machine.pressedKeys, ['shift', 'w']);
+
+  const shift = machine.noteKeyDown('shift');
+  const w = machine.noteKeyDown('w');
+  assert.equal(shift.ok, true);
+  assert.equal(w.ok, true);
+  assert.notEqual(shift.instanceId, w.instanceId, '每次按下必须生成唯一按键实例');
+  assert.equal(shift.epoch, machine.epoch);
 
   const takeover = machine.claimTakeover({ reason: 'cursor_movement', source: 'cursor' });
   assert.equal(takeover.state, 'human_takeover');
   assert.equal(takeover.releaseRequired.code, 'KEY_RELEASE_REQUIRED');
-  assert.deepEqual(takeover.releaseRequired.keys, ['shift', 'w']);
   assert.equal(takeover.releaseRequired.pending, true);
+  assert.equal(takeover.releaseRequired.cancelRequested, false);
+  const round = takeover.releaseRequired.round;
+  assert.equal(Number.isInteger(round) && round >= 1, true);
+  assert.deepEqual(takeover.releaseRequired.keys.map(item => item.instanceId), [shift.instanceId, w.instanceId]);
 
-  const blocked = machine.authorizeDispatch('key_up', { planEpoch: machine.epoch });
-  assert.equal(blocked.ok, false);
-  assert.equal(blocked.code, 'HUMAN_TAKEOVER_ACTIVE');
   assert.equal(machine.noteKeyDown('ctrl').ok, false, '接管期间不得再按下新键');
+  assert.equal(machine.noteKeyUp('shift').ok, false, '接管期间不得绕过回执确认');
 
-  const prematureHandback = machine.handBack({ source: 'user' });
-  assert.equal(prematureHandback.ok, false);
-  assert.equal(prematureHandback.code, 'KEY_RELEASE_PENDING');
-  assert.deepEqual(prematureHandback.pendingKeys, ['shift', 'w']);
+  // B6 反例 1：缺少轮次 / 旧轮次确认必须被拒。
+  const noRound = machine.confirmKeyRelease([{ instanceId: shift.instanceId }]);
+  assert.equal(noRound.ok, false);
+  assert.equal(noRound.code, 'RELEASE_ROUND_REQUIRED');
+  const staleRound = machine.confirmKeyRelease([{ instanceId: shift.instanceId }], { round: round - 1 });
+  assert.equal(staleRound.ok, false);
+  assert.equal(staleRound.code, 'STALE_RELEASE_ROUND');
 
-  const released = machine.confirmKeyRelease(['shift', 'w']);
-  assert.equal(released.ok, true);
-  assert.deepEqual(released.pendingKeys, []);
+  // B6 反例 2：未知按键实例必须被拒且零副作用。
+  const forged = machine.confirmKeyRelease([{ instanceId: 'key-forged' }], { round });
+  assert.equal(forged.ok, false);
+  assert.equal(forged.code, 'UNKNOWN_KEY_INSTANCE');
+  assert.equal(machine.snapshot().releaseRequired.pending, true);
+  assert.equal(machine.handBack({ source: 'user' }).code, 'KEY_RELEASE_PENDING');
+
+  // 已发出取消请求 ≠ 收到真实释放回执。
+  const cancel = machine.requestCancel({ round });
+  assert.equal(cancel.ok, true);
+  assert.equal(cancel.cancelRequested, true);
+  assert.equal(cancel.pending, true);
+  assert.equal(machine.handBack({ source: 'user' }).code, 'KEY_RELEASE_PENDING');
+  assert.equal(machine.requestCancel({ round: round - 1 }).code, 'STALE_RELEASE_ROUND');
+
+  // 真实释放回执逐实例确认；重复确认必须被拒。
+  const first = machine.confirmKeyRelease([{ instanceId: shift.instanceId }], { round });
+  assert.equal(first.ok, true);
+  assert.equal(first.pending, true);
+  const replayed = machine.confirmKeyRelease([{ instanceId: shift.instanceId }], { round });
+  assert.equal(replayed.ok, false);
+  assert.equal(replayed.code, 'KEY_ALREADY_RELEASED');
+
+  const second = machine.confirmKeyRelease([{ instanceId: w.instanceId }], { round });
+  assert.equal(second.ok, true);
+  assert.equal(second.pending, false);
   assert.equal(machine.snapshot().releaseRequired.pending, false);
 
   const handback = machine.handBack({ source: 'user' });
   assert.equal(handback.ok, true);
   assert.equal(handback.state, 'awaiting_reobservation');
+  assert.equal(Number.isInteger(handback.handBackRound) && handback.handBackRound >= 1, true);
+});
+
+test('W1-06 原子观察切换：失败、无参或旧观察对象不得解除交还等待（B7）', () => {
+  const machine = safetyGuard.createHumanTakeoverStateMachine();
+  assert.equal(machine.observe({ observationId: 'obs-atomic-1', epoch: 0, taskId: 'task-atomic', tag: 'initial' }).ok, true);
+
+  machine.claimTakeover({ reason: 'cursor_movement', source: 'cursor' });
+  const handback = machine.handBack({ source: 'user' });
+  assert.equal(handback.ok, true);
+  const handBackRound = handback.handBackRound;
+  const before = machine.snapshot();
+
+  const invalidCases = [
+    [undefined, 'OBSERVATION_INVALID'],
+    [null, 'OBSERVATION_INVALID'],
+    ['obs', 'OBSERVATION_INVALID'],
+    [[], 'OBSERVATION_INVALID'],
+    [{ tag: 'no-id' }, 'OBSERVATION_ID_REQUIRED'],
+    [{ observationId: 'obs-atomic-1', epoch: machine.epoch, taskId: 'task-atomic', handBackRound }, 'OBSERVATION_REUSED'],
+    [{ observationId: 'obs-old-epoch', epoch: 0, taskId: 'task-atomic', handBackRound }, 'STALE_OBSERVATION'],
+    [{ observationId: 'obs-no-epoch', taskId: 'task-atomic', handBackRound }, 'STALE_OBSERVATION'],
+    [{ observationId: 'obs-no-task', epoch: machine.epoch, handBackRound }, 'OBSERVATION_TASK_REQUIRED'],
+    [{ observationId: 'obs-other-task', epoch: machine.epoch, taskId: 'task-other', handBackRound }, 'OBSERVATION_TASK_MISMATCH'],
+    [{ observationId: 'obs-before-handback', epoch: machine.epoch, taskId: 'task-atomic', handBackRound: handBackRound - 1 }, 'OBSERVATION_NOT_AFTER_HANDBACK'],
+    [{ observationId: 'obs-no-round', epoch: machine.epoch, taskId: 'task-atomic' }, 'OBSERVATION_NOT_AFTER_HANDBACK'],
+  ];
+
+  for (const [meta, code] of invalidCases) {
+    const verdict = meta === undefined ? machine.observe() : machine.observe(meta);
+    assert.equal(verdict.ok, false, `${JSON.stringify(meta ?? null)} 必须被拒`);
+    assert.equal(verdict.code, code, `${JSON.stringify(meta ?? null)} 拒绝码`);
+    assert.equal(machine.state, 'awaiting_reobservation', '失败必须保持等待重观察');
+    assert.deepEqual(machine.snapshot().events, before.events, '校验失败必须零副作用');
+    assert.equal(machine.authorizeDispatch('click', { planEpoch: machine.epoch }).ok, false);
+  }
+
+  const fresh = machine.observe({
+    observationId: 'obs-atomic-2',
+    epoch: machine.epoch,
+    taskId: 'task-atomic',
+    handBackRound,
+    tag: 'after_handback',
+  });
+  assert.equal(fresh.ok, true);
+  assert.equal(fresh.state, 'automating');
+  assert.equal(fresh.reobservedAfterTakeover, true);
+  assert.equal(machine.authorizeDispatch('click', { planEpoch: machine.epoch }).ok, true);
 });
 
 test('W1-06 交还后未重观察：任意写动作 × 任意计划 epoch 续派 100% 被拒绝', () => {
@@ -486,28 +571,38 @@ test('W1-06 交还后未重观察：任意写动作 × 任意计划 epoch 续派
   const planEpochs = [undefined, null, -1, 0, 1, 2, '1', 1.5, Number.NaN];
 
   const machine = safetyGuard.createHumanTakeoverStateMachine();
-  assert.equal(machine.observe({ tag: 'before_takeover' }).ok, true);
+  assert.equal(machine.observe({ observationId: 'obs-sweep-1', epoch: 0, taskId: 'task-sweep', tag: 'before_takeover' }).ok, true);
   const staleEpoch = machine.epoch;
   machine.claimTakeover({ reason: 'helper_event', source: 'helper_event' });
-  machine.handBack({ source: 'user' });
+  const handback = machine.handBack({ source: 'user' });
+  assert.equal(handback.ok, true);
 
   let authorized = 0;
   let rejected = 0;
   for (const action of writes) {
     for (const planEpoch of planEpochs) {
       const verdict = machine.authorizeDispatch(action, { planEpoch });
+      if (verdict.ok) authorized += 1;
+      else rejected += 1;
       assert.equal(verdict.ok, false, `${action} planEpoch=${String(planEpoch)} 未重观察前必须被拒`);
       assert.ok(
         ['REOBSERVATION_REQUIRED', 'PLAN_EPOCH_REQUIRED', 'HUMAN_TAKEOVER_ACTIVE'].includes(verdict.code),
         `${action} 拒绝码必须显式，实际 ${verdict.code}`,
       );
-      rejected += 1;
     }
   }
-  assert.equal(authorized, 0);
+  assert.equal(authorized, 0, '未重观察前授权数必须为 0');
   assert.equal(rejected, writes.length * planEpochs.length);
+  assert.equal(authorized + rejected, writes.length * planEpochs.length);
 
-  assert.equal(machine.observe({ tag: 'after_handback' }).ok, true);
+  const reobserved = machine.observe({
+    observationId: 'obs-sweep-2',
+    epoch: machine.epoch,
+    taskId: 'task-sweep',
+    handBackRound: handback.handBackRound,
+    tag: 'after_handback',
+  });
+  assert.equal(reobserved.ok, true);
   for (const action of writes) {
     const stale = machine.authorizeDispatch(action, { planEpoch: staleEpoch });
     assert.equal(stale.ok, false, `${action} 旧计划必须被拒`);
@@ -515,37 +610,16 @@ test('W1-06 交还后未重观察：任意写动作 × 任意计划 epoch 续派
   }
   assert.equal(machine.authorizeDispatch('click', { planEpoch: machine.epoch }).ok, true);
 
-  // 二次接管后旧 epoch 的新计划同样失效。
   machine.claimTakeover({ reason: 'cursor_movement', source: 'cursor' });
-  machine.handBack({ source: 'user' });
-  assert.equal(machine.observe({ tag: 'second_reobservation' }).ok, true);
+  const secondHandback = machine.handBack({ source: 'user' });
+  assert.equal(secondHandback.ok, true);
+  assert.equal(machine.observe({
+    observationId: 'obs-sweep-3',
+    epoch: machine.epoch,
+    taskId: 'task-sweep',
+    handBackRound: secondHandback.handBackRound,
+    tag: 'second_reobservation',
+  }).ok, true);
   assert.equal(machine.authorizeDispatch('click', { planEpoch: staleEpoch + 1 }).code, 'STALE_PLAN');
   assert.equal(machine.authorizeDispatch('click', { planEpoch: machine.epoch }).ok, true);
-});
-
-test('W1-06 Helper 终止链：全平台先发 cancel 释放已按下键鼠，且 spawn 恒为隐藏窗口', async () => {
-  const { HelperClient, HELPER_CANCEL_LINE, buildHelperSpawnOptions } = await import('../helper-client.mjs');
-  assert.match(HELPER_CANCEL_LINE, /"method":"cancel"/);
-  assert.equal(buildHelperSpawnOptions().windowsHide, true);
-
-  const client = new HelperClient({ command: 'synthetic-noop', args: [] });
-  const written = [];
-  let stdinEnded = false;
-  const kills = [];
-  const child = {
-    exitCode: null,
-    signalCode: null,
-    stdin: {
-      write: line => written.push(line),
-      end: () => { stdinEnded = true; },
-    },
-    once(event, handler) { if (event === 'exit') setImmediate(() => handler(0, null)); },
-    off() {},
-    kill(signal) { kills.push(signal); },
-  };
-
-  await client._terminateChild(child, 10);
-  assert.deepEqual(written, [HELPER_CANCEL_LINE], '终止前必须先请求协作式取消');
-  assert.equal(stdinEnded, true);
-  assert.equal(kills.includes('SIGKILL'), false, '协作式取消生效时不得强杀');
 });

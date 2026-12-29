@@ -316,8 +316,10 @@ export const MACOS_PERMISSION_STATES = Object.freeze({
 /**
  * macOS 辅助功能/屏幕录制权限状态机（纯状态，不请求真实权限、不打开系统设置）：
  * - 从未授权且缺权限 → denied；两项齐全 → granted；
- * - 曾授权后任一项变假 → revoked，必须显式 beginReconnect() 并以新的 health 复核才能恢复；
- * - 重连期间仍缺权限 → denied，并累计重连次数；
+ * - 曾授权后任一项变假 → revoked：只有本轮 beginReconnect() 签发的探针令牌匹配的新鲜双真
+ *   health 包才能恢复 granted；直接重放旧双真包、缺失令牌或旧轮次令牌一律保持 revoked 且
+ *   canAutomate=false（零副作用，不改写已观测 health）；
+ * - 重连期间仍缺权限 → denied，并作废当前探针，累计重连次数；
  * - 浮层/引导能力在 macOS 恒不可用（见 getDesktopPlatformCapabilities）。
  */
 export function createMacPermissionStateMachine() {
@@ -325,6 +327,8 @@ export function createMacPermissionStateMachine() {
   let health = { accessibilityTrusted: false, screenRecordingGranted: false };
   let everGranted = false;
   let reconnectAttempts = 0;
+  let probeSequence = 0;
+  let activeProbe = null;
   const events = [];
   const pushEvent = (type, extra = {}) => events.push({ type, state, ...extra });
 
@@ -342,6 +346,8 @@ export function createMacPermissionStateMachine() {
     canAutomate: state === MACOS_PERMISSION_STATES.GRANTED,
     requiresReconnect: state === MACOS_PERMISSION_STATES.REVOKED || state === MACOS_PERMISSION_STATES.RECONNECTING,
     reconnectAttempts,
+    probeRequired: everGranted && state !== MACOS_PERMISSION_STATES.GRANTED,
+    activeProbe: activeProbe ? { ...activeProbe } : null,
     overlaySupported: false,
     events: events.map(event => ({ ...event })),
   });
@@ -350,34 +356,92 @@ export function createMacPermissionStateMachine() {
     get state() { return state; },
     get reconnectAttempts() { return reconnectAttempts; },
     snapshot,
-    update(next = {}) {
+    /**
+     * 上报一次 health 观察。撤权之后必须携带本轮 beginReconnect() 签发的 probeToken，
+     * 否则一律拒绝（ok:false / STALE_PERMISSION_PROBE）且不产生任何状态副作用。
+     */
+    update(next = {}, { probeToken } = {}) {
       const previous = state;
-      health = {
+      const observed = {
         accessibilityTrusted: next?.accessibilityTrusted === true,
         screenRecordingGranted: next?.screenRecordingGranted === true,
       };
-      const allGranted = health.accessibilityTrusted && health.screenRecordingGranted;
+      const allGranted = observed.accessibilityTrusted && observed.screenRecordingGranted;
+      const tokenMatches = typeof probeToken === 'string'
+        && activeProbe !== null
+        && probeToken === activeProbe.token;
+
+      if (everGranted) {
+        if (!allGranted) {
+          health = observed;
+          if (state === MACOS_PERMISSION_STATES.RECONNECTING) {
+            state = MACOS_PERMISSION_STATES.DENIED;
+            activeProbe = null;
+          } else {
+            state = MACOS_PERMISSION_STATES.REVOKED;
+          }
+          pushEvent('health_update', { previousState: previous, ...observed, accepted: true });
+          return { ...snapshot(), ok: true };
+        }
+        if (state === MACOS_PERMISSION_STATES.RECONNECTING && tokenMatches) {
+          health = observed;
+          state = MACOS_PERMISSION_STATES.GRANTED;
+          activeProbe = null;
+          pushEvent('health_update', { previousState: previous, ...observed, accepted: true, probeToken });
+          return { ...snapshot(), ok: true };
+        }
+        // 旧双真包重放 / 未 beginReconnect / 令牌不匹配：保持 revoked，零副作用。
+        pushEvent('health_update', {
+          previousState: previous,
+          ...observed,
+          accepted: false,
+          reason: 'STALE_PERMISSION_PROBE',
+        });
+        return { ...snapshot(), ok: false, code: 'STALE_PERMISSION_PROBE' };
+      }
+
+      if (state === MACOS_PERMISSION_STATES.RECONNECTING && !tokenMatches) {
+        pushEvent('health_update', {
+          previousState: previous,
+          ...observed,
+          accepted: false,
+          reason: 'STALE_PERMISSION_PROBE',
+        });
+        return { ...snapshot(), ok: false, code: 'STALE_PERMISSION_PROBE' };
+      }
+
+      health = observed;
       if (allGranted) {
         everGranted = true;
         state = MACOS_PERMISSION_STATES.GRANTED;
-      } else if (state === MACOS_PERMISSION_STATES.RECONNECTING) {
-        state = MACOS_PERMISSION_STATES.DENIED;
-      } else if (everGranted) {
-        state = MACOS_PERMISSION_STATES.REVOKED;
+        activeProbe = null;
       } else {
         state = MACOS_PERMISSION_STATES.DENIED;
       }
-      pushEvent('health_update', { previousState: previous, ...health });
-      return snapshot();
+      pushEvent('health_update', { previousState: previous, ...observed, accepted: true });
+      return { ...snapshot(), ok: true };
     },
+    /**
+     * 发起新一轮重连并签发单调递增的探针序号与令牌；仅本轮令牌匹配的双真包可恢复 granted。
+     */
     beginReconnect() {
       if (state !== MACOS_PERMISSION_STATES.REVOKED && state !== MACOS_PERMISSION_STATES.DENIED) {
         return { ok: false, code: 'RECONNECT_NOT_REQUIRED', state };
       }
-      state = MACOS_PERMISSION_STATES.RECONNECTING;
       reconnectAttempts += 1;
-      pushEvent('reconnect_begin', { attempt: reconnectAttempts });
-      return { ok: true, state, attempt: reconnectAttempts, requiresFreshHealth: true };
+      probeSequence += 1;
+      const token = `mac-probe-${reconnectAttempts}-${probeSequence}`;
+      activeProbe = { round: reconnectAttempts, token, sequence: probeSequence, issuedAt: Date.now() };
+      state = MACOS_PERMISSION_STATES.RECONNECTING;
+      pushEvent('reconnect_begin', { attempt: reconnectAttempts, probeToken: token, probeSequence });
+      return {
+        ok: true,
+        state,
+        attempt: reconnectAttempts,
+        probeToken: token,
+        probeSequence,
+        requiresFreshHealth: true,
+      };
     },
   };
 }

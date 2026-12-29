@@ -191,32 +191,62 @@ export function createHumanTakeoverStateMachine() {
   let epoch = 0;
   let takeover = null;
   let observedEpoch = null;
-  const pressedKeys = new Set();
+  let keyInstanceSeq = 0;
+  let takeoverRound = 0;
+  let handBackRound = 0;
+  let boundTaskId = null;
+  const pressedKeys = new Map();
+  const seenObservationIds = new Set();
+  let releaseManifest = null;
   const events = [];
   const pushEvent = (type, extra = {}) => {
     events.push({ type, at: Date.now(), state, epoch, ...extra });
   };
-  const releaseRequired = () => ({
-    code: 'KEY_RELEASE_REQUIRED',
-    keys: [...pressedKeys],
-    pending: pressedKeys.size > 0,
-  });
+
+  const pendingFromManifest = () => {
+    if (!releaseManifest) return [];
+    return [...releaseManifest.entries.values()]
+      .filter(entry => !entry.released)
+      .map(entry => ({ instanceId: entry.instanceId, key: entry.key }));
+  };
+  const releaseRequired = () => {
+    const entries = releaseManifest
+      ? [...releaseManifest.entries.values()].map(entry => ({ ...entry }))
+      : [...pressedKeys.values()].map(entry => ({ ...entry, released: false }));
+    const pendingKeys = entries
+      .filter(entry => !entry.released)
+      .map(entry => ({ instanceId: entry.instanceId, key: entry.key }));
+    return {
+      code: 'KEY_RELEASE_REQUIRED',
+      round: releaseManifest ? releaseManifest.round : takeoverRound,
+      keys: entries,
+      pendingKeys,
+      pending: pendingKeys.length > 0,
+      cancelRequested: releaseManifest ? releaseManifest.cancelRequested === true : false,
+    };
+  };
   const snapshot = () => ({
     state,
     epoch,
     takeover: takeover ? { ...takeover } : null,
+    takeoverRound,
+    handBackRound,
+    boundTaskId,
     requiresReobservationToResume: state === HUMAN_TAKEOVER_STATES.HUMAN_TAKEOVER
       || state === HUMAN_TAKEOVER_STATES.AWAITING_REOBSERVATION,
     releaseRequired: releaseRequired(),
     events: events.map(event => ({ ...event })),
   });
+
   return {
     get state() { return state; },
     get epoch() { return epoch; },
-    get pressedKeys() { return [...pressedKeys]; },
+    get handBackRound() { return handBackRound; },
+    get pressedKeys() { return [...pressedKeys.values()].map(entry => ({ ...entry })); },
     snapshot,
     /**
-     * 记录一个已按下但尚未释放的按键（key_down / key_hold）。接管或待重观察期间一律拒绝。
+     * 记录一次按键按下，生成绑定当前 epoch 的唯一按键实例（instanceId）。
+     * 接管与待重观察期间一律拒绝新按下。
      */
     noteKeyDown(key) {
       if (state === HUMAN_TAKEOVER_STATES.HUMAN_TAKEOVER) {
@@ -227,44 +257,156 @@ export function createHumanTakeoverStateMachine() {
       }
       const name = String(key ?? '').trim();
       if (!name) return { ok: false, code: 'KEY_REQUIRED', state };
-      pressedKeys.add(name);
-      pushEvent('key_down', { key: name });
-      return { ok: true, state, pressedKeys: [...pressedKeys] };
-    },
-    noteKeyUp(key) {
-      const name = String(key ?? '').trim();
-      const existed = pressedKeys.delete(name);
-      if (existed) pushEvent('key_up', { key: name });
-      return { ok: existed, state, pressedKeys: [...pressedKeys] };
+      keyInstanceSeq += 1;
+      const instance = { instanceId: `key-${epoch}-${keyInstanceSeq}`, key: name, epoch };
+      pressedKeys.set(instance.instanceId, instance);
+      pushEvent('key_down', { instanceId: instance.instanceId, key: name });
+      return { ok: true, state, instanceId: instance.instanceId, key: name, epoch, pressedKeys: [...pressedKeys.values()].map(entry => ({ ...entry })) };
     },
     /**
-     * 接管后必须显式确认全部已按下按键已释放；未释放完不得交还控制权。
+     * 正常自动化期间观察到按键释放。接管期间必须走 confirmKeyRelease 回执确认，禁止绕过。
      */
-    confirmKeyRelease(keys = []) {
-      const released = [];
-      for (const key of Array.isArray(keys) ? keys : [keys]) {
-        const name = String(key ?? '').trim();
-        if (name && pressedKeys.delete(name)) released.push(name);
+    noteKeyUp(keyOrInstanceId) {
+      if (state === HUMAN_TAKEOVER_STATES.HUMAN_TAKEOVER) {
+        return { ok: false, code: 'USE_CONFIRM_KEY_RELEASE', state };
       }
-      if (released.length > 0) pushEvent('key_release_confirmed', { keys: released });
-      return { ok: true, state, released, pendingKeys: [...pressedKeys] };
+      const wanted = String(keyOrInstanceId ?? '').trim();
+      if (!wanted) return { ok: false, code: 'KEY_REQUIRED', state };
+      let instanceId = pressedKeys.has(wanted) ? wanted : null;
+      if (!instanceId) {
+        for (const [id, entry] of pressedKeys) {
+          if (entry.key === wanted) { instanceId = id; break; }
+        }
+      }
+      if (!instanceId) return { ok: false, code: 'KEY_NOT_PRESSED', state };
+      pressedKeys.delete(instanceId);
+      pushEvent('key_up', { instanceId, key: wanted });
+      return { ok: true, state, instanceId, pressedKeys: [...pressedKeys.values()].map(entry => ({ ...entry })) };
     },
-    observe(meta = {}) {
+    /**
+     * 接管期间发出取消请求（请求 Helper 释放键鼠）。仅标记「已发出取消请求」，
+     * 绝不等同于收到真实释放回执；handBack 仍被 KEY_RELEASE_PENDING 阻断。
+     */
+    requestCancel({ round } = {}) {
+      if (state !== HUMAN_TAKEOVER_STATES.HUMAN_TAKEOVER || !releaseManifest) {
+        return { ok: false, code: 'NOT_IN_HUMAN_TAKEOVER', state };
+      }
+      if (!Number.isInteger(round)) {
+        return { ok: false, code: 'RELEASE_ROUND_REQUIRED', state, expectedRound: releaseManifest.round };
+      }
+      if (round !== releaseManifest.round) {
+        return { ok: false, code: 'STALE_RELEASE_ROUND', state, round, expectedRound: releaseManifest.round };
+      }
+      releaseManifest.cancelRequested = true;
+      pushEvent('cancel_requested', { round });
+      return { ok: true, state, round, cancelRequested: true, pending: pendingFromManifest().length > 0 };
+    },
+    /**
+     * 收到真实释放回执：必须绑定当前接管轮次与按键实例；旧轮次、未知实例、重复回执一律拒绝，
+     * 且拒绝时零副作用（先完整校验，再原子提交）。
+     */
+    confirmKeyRelease(receipts = [], { round } = {}) {
+      if (state !== HUMAN_TAKEOVER_STATES.HUMAN_TAKEOVER || !releaseManifest) {
+        return { ok: false, code: 'NOT_IN_HUMAN_TAKEOVER', state };
+      }
+      if (!Number.isInteger(round)) {
+        return { ok: false, code: 'RELEASE_ROUND_REQUIRED', state, expectedRound: releaseManifest.round };
+      }
+      if (round !== releaseManifest.round) {
+        return { ok: false, code: 'STALE_RELEASE_ROUND', state, round, expectedRound: releaseManifest.round };
+      }
+      const list = (Array.isArray(receipts) ? receipts : [receipts])
+        .map(item => (typeof item === 'string' ? item : item?.instanceId))
+        .map(item => String(item ?? '').trim())
+        .filter(Boolean);
+      if (list.length === 0) {
+        return { ok: false, code: 'KEY_RELEASE_RECEIPT_REQUIRED', state, expectedRound: releaseManifest.round };
+      }
+      for (const instanceId of list) {
+        const entry = releaseManifest.entries.get(instanceId);
+        if (!entry) {
+          return { ok: false, code: 'UNKNOWN_KEY_INSTANCE', state, instanceId, expectedRound: releaseManifest.round };
+        }
+        if (entry.released) {
+          return { ok: false, code: 'KEY_ALREADY_RELEASED', state, instanceId, expectedRound: releaseManifest.round };
+        }
+      }
+      const released = [];
+      for (const instanceId of list) {
+        const entry = releaseManifest.entries.get(instanceId);
+        entry.released = true;
+        pressedKeys.delete(instanceId);
+        released.push(instanceId);
+      }
+      pushEvent('key_release_confirmed', { round, instanceIds: released });
+      const pendingKeys = pendingFromManifest();
+      return {
+        ok: true,
+        state,
+        round,
+        released,
+        pendingKeys,
+        pending: pendingKeys.length > 0,
+      };
+    },
+    /**
+     * 原子观察切换：先完整校验（参数、观察 ID 唯一性、epoch、任务绑定、本轮 handBack 之后的新鲜性），
+     * 全部通过才切换到 automating 并更新 observedEpoch；任何失败保持原状态且零副作用。
+     */
+    observe(meta) {
       if (state === HUMAN_TAKEOVER_STATES.HUMAN_TAKEOVER) {
         return { ok: false, code: 'HUMAN_TAKEOVER_ACTIVE', state };
       }
-      if (state === HUMAN_TAKEOVER_STATES.AWAITING_REOBSERVATION) {
-        state = HUMAN_TAKEOVER_STATES.AUTOMATING;
-        observedEpoch = epoch;
-        pushEvent('observation', { tag: meta.tag, reobservedAfterTakeover: true });
-        return { ok: true, state, epoch };
+      if (meta === null || meta === undefined || typeof meta !== 'object' || Array.isArray(meta)) {
+        return { ok: false, code: 'OBSERVATION_INVALID', state };
       }
-      if (state === HUMAN_TAKEOVER_STATES.IDLE) {
-        state = HUMAN_TAKEOVER_STATES.AUTOMATING;
+      const reobserving = state === HUMAN_TAKEOVER_STATES.AWAITING_REOBSERVATION;
+      const observationId = typeof meta.observationId === 'string' ? meta.observationId.trim() : '';
+      if (reobserving && !observationId) {
+        return { ok: false, code: 'OBSERVATION_ID_REQUIRED', state };
       }
+      if (observationId && seenObservationIds.has(observationId)) {
+        return { ok: false, code: 'OBSERVATION_REUSED', state, observationId };
+      }
+      if (meta.epoch === undefined) {
+        if (reobserving) {
+          return { ok: false, code: 'STALE_OBSERVATION', state, epoch, observationEpoch: null };
+        }
+      } else if (!Number.isInteger(meta.epoch) || meta.epoch !== epoch) {
+        return { ok: false, code: 'STALE_OBSERVATION', state, epoch, observationEpoch: meta.epoch ?? null };
+      }
+      const taskId = typeof meta.taskId === 'string' ? meta.taskId.trim() : '';
+      if (reobserving && !taskId) {
+        return { ok: false, code: 'OBSERVATION_TASK_REQUIRED', state };
+      }
+      if (taskId && boundTaskId !== null && taskId !== boundTaskId) {
+        return { ok: false, code: 'OBSERVATION_TASK_MISMATCH', state, boundTaskId, taskId };
+      }
+      if (reobserving) {
+        if (!Number.isInteger(meta.handBackRound) || meta.handBackRound !== handBackRound) {
+          return { ok: false, code: 'OBSERVATION_NOT_AFTER_HANDBACK', state, handBackRound };
+        }
+      } else if (meta.handBackRound !== undefined && meta.handBackRound !== handBackRound) {
+        return { ok: false, code: 'OBSERVATION_NOT_AFTER_HANDBACK', state, handBackRound };
+      }
+
+      // 校验全部通过后原子提交。
+      if (observationId) seenObservationIds.add(observationId);
+      if (taskId && boundTaskId === null) boundTaskId = taskId;
+      state = HUMAN_TAKEOVER_STATES.AUTOMATING;
       observedEpoch = epoch;
-      pushEvent('observation', { tag: meta.tag });
-      return { ok: true, state, epoch };
+      pushEvent('observation', {
+        observationId: observationId || null,
+        tag: meta.tag ?? null,
+        reobservedAfterTakeover: reobserving,
+      });
+      return {
+        ok: true,
+        state,
+        epoch,
+        observationId: observationId || null,
+        reobservedAfterTakeover: reobserving,
+      };
     },
     authorizeDispatch(action, options = {}) {
       const planEpoch = options?.planEpoch;
@@ -288,12 +430,21 @@ export function createHumanTakeoverStateMachine() {
     claimTakeover({ reason = 'human_takeover', source = 'helper_event', detail = null } = {}) {
       if (state === HUMAN_TAKEOVER_STATES.HUMAN_TAKEOVER) return snapshot();
       epoch += 1;
+      takeoverRound += 1;
       state = HUMAN_TAKEOVER_STATES.HUMAN_TAKEOVER;
       observedEpoch = null;
       takeover = { reason, source, ...(detail ? { detail } : {}) };
-      pushEvent('human_takeover', { reason, source });
-      if (pressedKeys.size > 0) {
-        pushEvent('key_release_required', { keys: [...pressedKeys] });
+      releaseManifest = {
+        round: takeoverRound,
+        entries: new Map([...pressedKeys.values()].map(entry => [entry.instanceId, { ...entry, released: false }])),
+        cancelRequested: false,
+      };
+      pushEvent('human_takeover', { reason, source, round: takeoverRound });
+      if (releaseManifest.entries.size > 0) {
+        pushEvent('key_release_required', {
+          round: takeoverRound,
+          instanceIds: [...releaseManifest.entries.keys()],
+        });
       }
       return snapshot();
     },
@@ -301,12 +452,14 @@ export function createHumanTakeoverStateMachine() {
       if (state !== HUMAN_TAKEOVER_STATES.HUMAN_TAKEOVER) {
         return { ok: false, code: 'NOT_IN_HUMAN_TAKEOVER', state };
       }
-      if (pressedKeys.size > 0) {
-        return { ok: false, code: 'KEY_RELEASE_PENDING', state, pendingKeys: [...pressedKeys] };
+      const pendingKeys = pendingFromManifest();
+      if (pendingKeys.length > 0) {
+        return { ok: false, code: 'KEY_RELEASE_PENDING', state, pendingKeys };
       }
+      handBackRound += 1;
       state = HUMAN_TAKEOVER_STATES.AWAITING_REOBSERVATION;
-      pushEvent('hand_back', { source });
-      return { ok: true, state, epoch, requiresReobservation: true };
+      pushEvent('hand_back', { source, handBackRound });
+      return { ok: true, state, epoch, requiresReobservation: true, handBackRound };
     },
   };
 }
@@ -659,12 +812,30 @@ export const WINDOWS_BACKGROUND_STATUS_CODES = Object.freeze({
 });
 
 /**
+ * 明确在派发前失败（Helper 未执行任何副作用）的错误码；其余一律按未知副作用处理。
+ */
+export const BACKGROUND_NOT_DISPATCHED_CODES = Object.freeze([
+  'A11Y_ACTION_UNSUPPORTED',
+  'A11Y_ELEMENT_NOT_FOUND',
+  'UIA_PATTERN_UNAVAILABLE',
+  'UIA_ELEMENT_STALE',
+  'UIPI_BLOCKED',
+  'UIPI_ELEVATED_WINDOW',
+]);
+
+/**
  * 后台模式下 helper 调用失败的归类：fail-closed，绝不静默物理回退。
+ * effect 严格保留：显式 unknown、断连（HELPER_EXITED）、中止（ABORTED）、派发后超时或任何
+ * 无法证明未派发的失败一律 unknown + requiresReadback，严禁改写为 not_dispatched。
  */
 export function classifyBackgroundHelperFailure(error, { platform = process.platform } = {}) {
   const helperCode = String(error?.code ?? '').trim().toUpperCase();
   const reason = WINDOWS_BACKGROUND_STATUS_CODES[helperCode] ?? 'background_helper_error';
-  const effect = helperCode === 'HELPER_TIMEOUT_AFTER_DISPATCH' ? 'unknown' : 'not_dispatched';
+  const explicitEffect = typeof error?.effect === 'string' ? error.effect.trim().toLowerCase() : null;
+  const dispatched = explicitEffect === 'unknown'
+    || error?.dispatched === true
+    || !BACKGROUND_NOT_DISPATCHED_CODES.includes(helperCode);
+  const effect = dispatched ? 'unknown' : 'not_dispatched';
   const category = reason.startsWith('background_ax')
     ? 'background_ax'
     : (reason === 'uipi_elevated_window' ? 'uipi_guard' : 'background_helper');
@@ -678,7 +849,9 @@ export function classifyBackgroundHelperFailure(error, { platform = process.plat
     category,
     physicalFallback: false,
     effect,
-    message: `${BACKGROUND_FOREGROUND_REQUIRED_CODE}: helper reported ${helperCode || 'an unknown failure'} in strict background mode (${reason}). No physical fallback was attempted.`,
+    requiresReadback: effect === 'unknown',
+    message: `${BACKGROUND_FOREGROUND_REQUIRED_CODE}: helper reported ${helperCode || 'an unknown failure'} in strict background mode (${reason}). No physical fallback was attempted.`
+      + (effect === 'unknown' ? ' Side effects are unknown; read back the target before retrying.' : ''),
   };
 }
 
@@ -688,9 +861,14 @@ export const DESKTOP_GROUNDING_GUARD_CODES = Object.freeze({
   DISPLAY_MISMATCH: 'DISPLAY_MISMATCH',
   MULTI_DISPLAY_AMBIGUOUS: 'MULTI_DISPLAY_AMBIGUOUS',
   SCALE_FACTOR_MISMATCH: 'SCALE_FACTOR_MISMATCH',
+  DISPLAY_METRICS_INVALID: 'DISPLAY_METRICS_INVALID',
+  COORDINATE_UNIT_UNKNOWN: 'COORDINATE_UNIT_UNKNOWN',
   AMBIGUOUS_TARGET_WINDOW: 'AMBIGUOUS_TARGET_WINDOW',
   TARGET_WINDOW_NOT_FOUND: 'TARGET_WINDOW_NOT_FOUND',
+  TARGET_WINDOW_CONSTRAINT_MISMATCH: 'TARGET_WINDOW_CONSTRAINT_MISMATCH',
 });
+
+export const DESKTOP_COORDINATE_UNITS = Object.freeze(['physical_px', 'logical_pt']);
 
 function groundingFailure(code, message, extra = {}) {
   return {
@@ -700,7 +878,7 @@ function groundingFailure(code, message, extra = {}) {
     effect: 'not_dispatched',
     recovery: {
       mode: 'agent',
-      action: 'Re-observe the desktop topology and re-run with an unambiguous target (explicit windowId / displayId).',
+      action: 'Re-observe the desktop topology and re-run with an unambiguous target (explicit windowId / displayId / coordinateUnit).',
     },
     ...extra,
   };
@@ -722,23 +900,37 @@ function rectsIntersect(left, right) {
     && right.y < left.y + left.height;
 }
 
+const isPositiveFinite = value => typeof value === 'number' && Number.isFinite(value) && value > 0;
+
 /**
  * 多屏作用域护栏（离线纯函数）：
  * - 无显示拓扑 → DISPLAY_TOPOLOGY_UNKNOWN；
  * - 显式 displayId 不存在 → DISPLAY_NOT_FOUND；与目标窗口不一致或窗口越界 → DISPLAY_MISMATCH；
- * - 多屏且未显式指定 displayId → MULTI_DISPLAY_AMBIGUOUS（fail-closed，不猜屏幕）。
+ * - 多屏且未显式指定 displayId → MULTI_DISPLAY_AMBIGUOUS（fail-closed，不猜屏幕）；
+ * - 支持直接传入组合校验已解析出的唯一窗口对象（window），并与显式 targetWindowId 交叉核对。
  */
-export function checkDisplayScope(snapshot, { displayId, targetWindowId } = {}) {
+export function checkDisplayScope(snapshot, { displayId, targetWindowId, window: resolvedWindow } = {}) {
   const displays = Array.isArray(snapshot?.displays) ? snapshot.displays : [];
   if (displays.length === 0) {
     return groundingFailure('DISPLAY_TOPOLOGY_UNKNOWN', 'No display topology was reported; refusing to ground coordinates.');
   }
   const windows = Array.isArray(snapshot?.windows) ? snapshot.windows : [];
-  const target = targetWindowId === undefined || targetWindowId === null
-    ? null
-    : (windows.find(window => window.windowId === targetWindowId) ?? null);
-  if (targetWindowId !== undefined && targetWindowId !== null && !target) {
-    return groundingFailure('TARGET_WINDOW_NOT_FOUND', `Target window ${targetWindowId} is not present in the latest snapshot.`, { targetWindowId });
+
+  let target = null;
+  if (resolvedWindow && typeof resolvedWindow === 'object') {
+    if (targetWindowId !== undefined && targetWindowId !== null && resolvedWindow.windowId !== targetWindowId) {
+      return groundingFailure(
+        'TARGET_WINDOW_CONSTRAINT_MISMATCH',
+        `Resolved window ${resolvedWindow.windowId} contradicts explicit targetWindowId ${targetWindowId}.`,
+        { windowId: resolvedWindow.windowId, targetWindowId },
+      );
+    }
+    target = resolvedWindow;
+  } else if (targetWindowId !== undefined && targetWindowId !== null) {
+    target = windows.find(window => window.windowId === targetWindowId) ?? null;
+    if (!target) {
+      return groundingFailure('TARGET_WINDOW_NOT_FOUND', `Target window ${targetWindowId} is not present in the latest snapshot.`, { targetWindowId });
+    }
   }
 
   if (displayId !== undefined && displayId !== null) {
@@ -776,9 +968,14 @@ export function checkDisplayScope(snapshot, { displayId, targetWindowId } = {}) 
 }
 
 /**
- * DPI 缩放一致性护栏（离线纯函数）：逻辑尺寸 × scaleFactor 必须等于上报像素尺寸。
+ * DPI 缩放一致性护栏（离线纯函数）：
+ * - 实测 bounds / pixelWidth / pixelHeight / scaleFactor 必须是正且有限的 number，
+ *   缺失、非数字、<=0、NaN、Infinity 一律 DISPLAY_METRICS_INVALID，严禁代填期望值；
+ * - 必须显式声明坐标单位口径：
+ *   physical_px（Windows Helper 实际构造：bounds 与物理像素同值，scaleFactor 仅信息）
+ *   或 logical_pt（pixel = bounds × scaleFactor）；口径未知一律 COORDINATE_UNIT_UNKNOWN。
  */
-export function checkScaleConsistency(snapshot, { displayId } = {}) {
+export function checkScaleConsistency(snapshot, { displayId, coordinateUnit } = {}) {
   const displays = Array.isArray(snapshot?.displays) ? snapshot.displays : [];
   if (displays.length === 0) {
     return groundingFailure('DISPLAY_TOPOLOGY_UNKNOWN', 'No display topology was reported; refusing to trust coordinates.');
@@ -789,52 +986,90 @@ export function checkScaleConsistency(snapshot, { displayId } = {}) {
   if (scoped.length === 0) {
     return groundingFailure('DISPLAY_NOT_FOUND', `Display ${displayId} is not present in the latest topology.`, { displayId });
   }
+
+  const units = [];
   for (const display of scoped) {
+    const unit = coordinateUnit ?? display?.coordinateUnit ?? snapshot?.coordinateUnit ?? null;
+    if (!DESKTOP_COORDINATE_UNITS.includes(unit)) {
+      return groundingFailure(
+        'COORDINATE_UNIT_UNKNOWN',
+        `Display ${display.id} does not declare an explicit coordinate unit (physical_px | logical_pt); refusing to guess.`,
+        { displayId: display.id, coordinateUnit: unit },
+      );
+    }
     const bounds = display?.bounds;
-    const scaleFactor = display?.scaleFactor;
-    if (!bounds || typeof bounds.width !== 'number' || typeof bounds.height !== 'number') {
-      return groundingFailure('SCALE_FACTOR_MISMATCH', `Display ${display.id} has no usable logical bounds.`, { displayId: display.id });
+    if (!bounds || !isPositiveFinite(bounds.width) || !isPositiveFinite(bounds.height)) {
+      return groundingFailure('DISPLAY_METRICS_INVALID', `Display ${display.id} has invalid logical bounds.`, { displayId: display.id, bounds: bounds ?? null });
     }
-    if (typeof scaleFactor !== 'number' || !Number.isFinite(scaleFactor) || scaleFactor <= 0) {
-      return groundingFailure('SCALE_FACTOR_MISMATCH', `Display ${display.id} has no usable scaleFactor.`, { displayId: display.id });
+    if (!isPositiveFinite(display.pixelWidth) || !isPositiveFinite(display.pixelHeight)) {
+      return groundingFailure(
+        'DISPLAY_METRICS_INVALID',
+        `Display ${display.id} must report positive finite measured pixelWidth/pixelHeight; substitution is forbidden.`,
+        { displayId: display.id, pixelWidth: display.pixelWidth ?? null, pixelHeight: display.pixelHeight ?? null },
+      );
     }
-    const expectedWidth = Math.round(bounds.width * scaleFactor);
-    const expectedHeight = Math.round(bounds.height * scaleFactor);
-    const pixelWidth = display.pixelWidth ?? expectedWidth;
-    const pixelHeight = display.pixelHeight ?? expectedHeight;
-    if (Math.abs(pixelWidth - expectedWidth) > 1 || Math.abs(pixelHeight - expectedHeight) > 1) {
+    if (!isPositiveFinite(display.scaleFactor)) {
+      return groundingFailure('DISPLAY_METRICS_INVALID', `Display ${display.id} must report a positive finite scaleFactor.`, { displayId: display.id, scaleFactor: display.scaleFactor ?? null });
+    }
+
+    const expectedWidth = unit === 'physical_px' ? bounds.width : Math.round(bounds.width * display.scaleFactor);
+    const expectedHeight = unit === 'physical_px' ? bounds.height : Math.round(bounds.height * display.scaleFactor);
+    if (Math.abs(display.pixelWidth - expectedWidth) > 1 || Math.abs(display.pixelHeight - expectedHeight) > 1) {
       return groundingFailure(
         'SCALE_FACTOR_MISMATCH',
-        `Display ${display.id} pixel size ${pixelWidth}x${pixelHeight} does not match ${bounds.width}x${bounds.height} @${scaleFactor}x.`,
+        `Display ${display.id} pixel size ${display.pixelWidth}x${display.pixelHeight} does not match ${bounds.width}x${bounds.height} under ${unit}.`,
         {
           displayId: display.id,
+          coordinateUnit: unit,
           expected: { pixelWidth: expectedWidth, pixelHeight: expectedHeight },
-          actual: { pixelWidth, pixelHeight },
-          scaleFactor,
+          actual: { pixelWidth: display.pixelWidth, pixelHeight: display.pixelHeight },
+          scaleFactor: display.scaleFactor,
         },
       );
     }
+    units.push(unit);
   }
-  return { ok: true, scaleFactors: scoped.map(display => display.scaleFactor) };
+
+  return {
+    ok: true,
+    coordinateUnit: units[0],
+    scaleFactors: scoped.map(display => display.scaleFactor),
+  };
 }
 
 /**
- * 同名目标窗口歧义护栏（离线纯函数）：按应用名/标题匹配到多个候选时必须拒绝并列出候选窗口。
+ * 同名目标窗口歧义护栏（离线纯函数）：
+ * - 未给 windowId 时按 app/title 匹配，多候选必须拒绝并列出候选窗口；
+ * - 显式 windowId 与同时传入的 app/title 约束矛盾时一律 TARGET_WINDOW_CONSTRAINT_MISMATCH。
  */
 export function checkAmbiguousTargetWindow(snapshot, { targetApp, targetTitle, targetWindowId } = {}) {
   const windows = Array.isArray(snapshot?.windows) ? snapshot.windows : [];
+  const allowedApps = (Array.isArray(targetApp) ? targetApp : (targetApp ? [targetApp] : []))
+    .map(item => String(item ?? '').trim())
+    .filter(Boolean);
+  const wantedTitle = String(targetTitle ?? '').trim().toLowerCase();
+
   if (targetWindowId !== undefined && targetWindowId !== null) {
     const window = windows.find(item => item.windowId === targetWindowId);
     if (!window) {
       return groundingFailure('TARGET_WINDOW_NOT_FOUND', `Target window ${targetWindowId} is not present in the latest snapshot.`, { targetWindowId });
     }
+    if (allowedApps.length > 0 && !allowedApps.some(wanted => matchesAppName(window.appName, wanted))) {
+      return groundingFailure(
+        'TARGET_WINDOW_CONSTRAINT_MISMATCH',
+        `Window ${targetWindowId} ("${window.appName}") contradicts explicit targetApp ${JSON.stringify(allowedApps)}.`,
+        { targetWindowId, windowApp: window.appName ?? null, targetApp: allowedApps },
+      );
+    }
+    if (wantedTitle && String(window.title ?? '').trim().toLowerCase() !== wantedTitle) {
+      return groundingFailure(
+        'TARGET_WINDOW_CONSTRAINT_MISMATCH',
+        `Window ${targetWindowId} ("${window.title}") contradicts explicit targetTitle "${wantedTitle}".`,
+        { targetWindowId, windowTitle: window.title ?? null, targetTitle: wantedTitle },
+      );
+    }
     return { ok: true, window, candidateWindowIds: [window.windowId] };
   }
-
-  const allowedApps = (Array.isArray(targetApp) ? targetApp : (targetApp ? [targetApp] : []))
-    .map(item => String(item ?? '').trim())
-    .filter(Boolean);
-  const wantedTitle = String(targetTitle ?? '').trim().toLowerCase();
 
   let candidates = windows;
   if (allowedApps.length > 0) {
@@ -860,14 +1095,23 @@ export function checkAmbiguousTargetWindow(snapshot, { targetApp, targetTitle, t
 }
 
 /**
- * 组合坐标接地护栏：同名歧义 → 多屏作用域 → DPI 缩放，任一失败即拒绝且不派发。
+ * 组合坐标接地护栏：先解析唯一目标窗口（含显式约束交叉核对），再把该窗口对象向下传递给
+ * 多屏作用域与 DPI 口径校验；任一失败即拒绝且不派发。
  */
 export function checkCoordinateGrounding(snapshot, options = {}) {
   const ambiguity = checkAmbiguousTargetWindow(snapshot, options);
   if (!ambiguity.ok) return ambiguity;
-  const display = checkDisplayScope(snapshot, options);
+  const display = checkDisplayScope(snapshot, { ...options, window: ambiguity.window });
   if (!display.ok) return display;
-  return checkScaleConsistency(snapshot, options);
+  const scale = checkScaleConsistency(snapshot, { displayId: display.displayId, coordinateUnit: options.coordinateUnit });
+  if (!scale.ok) return scale;
+  return {
+    ok: true,
+    window: ambiguity.window,
+    displayId: display.displayId,
+    coordinateUnit: scale.coordinateUnit,
+    scaleFactors: scale.scaleFactors,
+  };
 }
 
 export const BACKGROUND_INTERFERENCE_KINDS = Object.freeze([
@@ -878,6 +1122,7 @@ export const BACKGROUND_INTERFERENCE_KINDS = Object.freeze([
   'clipboard_pollution',
   'console_window',
   'visible_overlay',
+  'unknown_effect',
 ]);
 
 const AUDIT_POINTER_ACTIONS = new Set([
@@ -893,10 +1138,21 @@ const AUDIT_OVERLAY_METHODS = new Set([
 const AUDIT_A11Y_FAILURE_CODES = new Set([
   'A11Y_ACTION_UNSUPPORTED', 'A11Y_ELEMENT_NOT_FOUND', 'UIA_PATTERN_UNAVAILABLE', 'UIA_ELEMENT_STALE',
 ]);
+const AUDIT_RAW_COORDINATE_KEYS = ['x', 'y', 'startX', 'startY', 'endX', 'endY', 'dx', 'dy'];
+
+function hasRawCoordinates(params) {
+  if (!params || typeof params !== 'object') return false;
+  for (const key of AUDIT_RAW_COORDINATE_KEYS) {
+    if (typeof params[key] === 'number') return true;
+  }
+  return Array.isArray(params.points) && params.points.length > 0;
+}
 
 /**
- * 后台零干扰离线审计：对 helper 调用日志逐条判定六类干扰（静默物理回退 / 抢焦点 / 指针扰动 /
- * 误输入 / 剪贴板污染 / 黑框）以及浮层显示。严格后台模式下这些计数必须全为 0。
+ * 后台零干扰离线审计：对 helper 调用日志逐条按真实 RPC 动作与派发阶段判定
+ * 六类干扰（静默物理回退 / 抢焦点 / 指针扰动 / 误输入 / 剪贴板污染 / 黑框）、浮层显示与未知副作用。
+ * - 携带物理坐标的 perform_action 即使同时带 elementId 也按物理 RPC 判定；
+ * - 派发后超时、断连、中止或证据不足的调用必须计入 unknown_effect，严禁据此返回 ok=true。
  */
 export function auditBackgroundInterference(helperCalls = [], { spawnOptions = null } = {}) {
   const counts = Object.fromEntries(BACKGROUND_INTERFERENCE_KINDS.map(kind => [kind, 0]));
@@ -911,9 +1167,17 @@ export function auditBackgroundInterference(helperCalls = [], { spawnOptions = n
     const method = call?.method;
     const params = call?.params ?? {};
     const errorCode = String(call?.error?.code ?? call?.code ?? '').trim().toUpperCase();
-    if (call?.kind === 'helper_error' || errorCode) {
-      if (AUDIT_A11Y_FAILURE_CODES.has(errorCode)) pendingPhysicalFallback = true;
-      continue;
+    const hasError = call?.kind === 'helper_error' || Boolean(errorCode);
+    if (hasError) {
+      if (AUDIT_A11Y_FAILURE_CODES.has(errorCode)) {
+        pendingPhysicalFallback = true;
+      } else {
+        record('unknown_effect', {
+          method: method ?? null,
+          code: errorCode || null,
+          effect: call?.error?.effect ?? call?.effect ?? null,
+        });
+      }
     }
     if (AUDIT_OVERLAY_METHODS.has(method)) {
       record('visible_overlay', { method });
@@ -922,19 +1186,24 @@ export function auditBackgroundInterference(helperCalls = [], { spawnOptions = n
     if (method !== 'perform_action') continue;
 
     const action = String(params.action ?? '').trim().toLowerCase();
-    if (evaluateBackgroundAction(action, params).ok) continue;
+    if (!action) {
+      record('unknown_effect', { method, action: null, reason: 'missing_action' });
+      continue;
+    }
 
-    const detail = { method, action, elementId: params.elementId ?? null };
+    const rawCoordinates = hasRawCoordinates(params);
+    if (evaluateBackgroundAction(action, params).ok && !rawCoordinates) continue;
+
+    const detail = { method, action, elementId: params.elementId ?? null, rawCoordinates };
     if (pendingPhysicalFallback) {
       record('physical_fallback', detail);
       pendingPhysicalFallback = false;
     }
     if (AUDIT_FOCUS_ACTIONS.has(action)) record('focus_steal', detail);
     if (AUDIT_CLIPBOARD_ACTIONS.has(action)) record('clipboard_pollution', detail);
-    if (AUDIT_POINTER_ACTIONS.has(action) || (typeof params.x === 'number' && typeof params.y === 'number')) {
-      record('pointer_disturbance', detail);
-    }
-    if (AUDIT_KEY_ACTIONS.has(action) || (!AUDIT_FOCUS_ACTIONS.has(action) && !AUDIT_CLIPBOARD_ACTIONS.has(action) && !AUDIT_POINTER_ACTIONS.has(action))) {
+    if (AUDIT_POINTER_ACTIONS.has(action) || rawCoordinates) record('pointer_disturbance', detail);
+    if (AUDIT_KEY_ACTIONS.has(action)
+      || (!AUDIT_FOCUS_ACTIONS.has(action) && !AUDIT_CLIPBOARD_ACTIONS.has(action) && !AUDIT_POINTER_ACTIONS.has(action))) {
       record('misinput', detail);
     }
   }

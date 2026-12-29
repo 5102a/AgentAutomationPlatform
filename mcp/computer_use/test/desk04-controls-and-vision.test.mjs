@@ -375,20 +375,33 @@ const DUAL_DISPLAYS = [
   { id: 2, isMain: false, bounds: { x: 1280, y: 0, width: 1920, height: 1080 }, pixelWidth: 1920, pixelHeight: 1080, scaleFactor: 1 },
 ];
 
+// 逻辑点口径：bounds 为逻辑点，pixelWidth/Height = bounds × scaleFactor。
 function w106Snapshot(overrides = {}) {
   return {
-    platform: "win32",
+    platform: 'win32',
+    coordinateUnit: 'logical_pt',
     displays: [
       { id: 1, isMain: true, bounds: { x: 0, y: 0, width: 1280, height: 800 }, pixelWidth: 2560, pixelHeight: 1600, scaleFactor: 2 },
     ],
-    focusedApp: "Notes",
+    focusedApp: 'Notes',
     focusedWindowId: 20,
     windows: [
-      { windowId: 10, pid: 100, appName: "Terminal", title: "zsh", displayId: 1, bounds: { x: 0, y: 0, width: 800, height: 600 }, sensitive: false },
-      { windowId: 20, pid: 200, appName: "Notes", title: "Memo", displayId: 1, bounds: { x: 100, y: 100, width: 600, height: 500 }, sensitive: false },
+      { windowId: 10, pid: 100, appName: 'Terminal', title: 'zsh', displayId: 1, bounds: { x: 0, y: 0, width: 800, height: 600 }, sensitive: false },
+      { windowId: 20, pid: 200, appName: 'Notes', title: 'Memo', displayId: 1, bounds: { x: 100, y: 100, width: 600, height: 500 }, sensitive: false },
     ],
     ...overrides,
   };
+}
+
+// 真实 Windows Helper 构造：bounds 与物理像素同为 1920x1080，scaleFactor=1.25（DesktopHelper.EnumerateDisplays）。
+function w106WindowsPhysicalSnapshot(overrides = {}) {
+  return w106Snapshot({
+    coordinateUnit: 'physical_px',
+    displays: [
+      { id: 1, isMain: true, bounds: { x: 0, y: 0, width: 1920, height: 1080 }, pixelWidth: 1920, pixelHeight: 1080, scaleFactor: 1.25 },
+    ],
+    ...overrides,
+  });
 }
 
 test('W1-06 多屏歧义离线拦截：未指定屏幕、跨屏窗口与未知屏幕一律拒绝', () => {
@@ -401,9 +414,7 @@ test('W1-06 多屏歧义离线拦截：未指定屏幕、跨屏窗口与未知�
   assert.equal(ambiguous.code, 'MULTI_DISPLAY_AMBIGUOUS');
   assert.deepEqual(ambiguous.candidateDisplayIds, [1, 2]);
 
-  const explicit = safetyGuard.checkDisplayScope(dual, { targetWindowId: 20, displayId: 1 });
-  assert.equal(explicit.ok, true);
-  assert.equal(explicit.displayId, 1);
+  assert.equal(safetyGuard.checkDisplayScope(dual, { targetWindowId: 20, displayId: 1 }).ok, true);
 
   const mismatch = safetyGuard.checkDisplayScope(dual, { targetWindowId: 20, displayId: 2 });
   assert.equal(mismatch.ok, false);
@@ -420,9 +431,7 @@ test('W1-06 多屏歧义离线拦截：未指定屏幕、跨屏窗口与未知�
     ],
     focusedWindowId: 30,
   });
-  const spanned = safetyGuard.checkDisplayScope(spanning, { targetWindowId: 30 });
-  assert.equal(spanned.ok, false);
-  assert.equal(spanned.code, 'MULTI_DISPLAY_AMBIGUOUS');
+  assert.equal(safetyGuard.checkDisplayScope(spanning, { targetWindowId: 30 }).code, 'MULTI_DISPLAY_AMBIGUOUS');
 
   const offscreen = w106Snapshot({
     windows: [
@@ -432,36 +441,58 @@ test('W1-06 多屏歧义离线拦截：未指定屏幕、跨屏窗口与未知�
   });
   assert.equal(safetyGuard.checkDisplayScope(offscreen, { targetWindowId: 40 }).code, 'DISPLAY_MISMATCH');
 
-  const noTopology = w106Snapshot({ displays: [] });
-  assert.equal(safetyGuard.checkDisplayScope(noTopology, { targetWindowId: 20 }).code, 'DISPLAY_TOPOLOGY_UNKNOWN');
-
-  // 无目标窗口且多屏时必须显式指定屏幕。
+  assert.equal(safetyGuard.checkDisplayScope(w106Snapshot({ displays: [] }), { targetWindowId: 20 }).code, 'DISPLAY_TOPOLOGY_UNKNOWN');
   assert.equal(safetyGuard.checkDisplayScope(dual, {}).code, 'MULTI_DISPLAY_AMBIGUOUS');
 });
 
-test('W1-06 DPI 缩放离线拦截：逻辑尺寸与像素尺寸不一致必须拒绝', () => {
-  const consistent = safetyGuard.checkScaleConsistency(w106Snapshot());
-  assert.equal(consistent.ok, true);
-  assert.deepEqual(consistent.scaleFactors, [2]);
+test('W1-06 DPI 口径：真实 Windows 物理像素回报不得误杀，非法实测值严禁代填（B3）', () => {
+  // 真实 Windows Helper：bounds 与像素同为 1920x1080、scale=1.25，必须放行。
+  const physical = safetyGuard.checkScaleConsistency(w106WindowsPhysicalSnapshot());
+  assert.equal(physical.ok, true, '真实 Windows 物理像素回报不得被误杀');
+  assert.equal(physical.coordinateUnit, 'physical_px');
+  assert.deepEqual(physical.scaleFactors, [1.25]);
 
-  const wrongPixels = w106Snapshot({
+  // 逻辑点口径：pixel = bounds × scaleFactor。
+  const logical = safetyGuard.checkScaleConsistency(w106Snapshot());
+  assert.equal(logical.ok, true);
+  assert.equal(logical.coordinateUnit, 'logical_pt');
+
+  // 口径与实测值矛盾必须拒绝（物理像素口径下 pixel 不等于 bounds）。
+  const wrongConvention = safetyGuard.checkScaleConsistency(w106WindowsPhysicalSnapshot({
     displays: [
-      { id: 1, isMain: true, bounds: { x: 0, y: 0, width: 1280, height: 800 }, pixelWidth: 1280, pixelHeight: 800, scaleFactor: 2 },
+      { id: 1, isMain: true, bounds: { x: 0, y: 0, width: 1920, height: 1080 }, pixelWidth: 2400, pixelHeight: 1350, scaleFactor: 1.25 },
     ],
-  });
-  const mismatch = safetyGuard.checkScaleConsistency(wrongPixels);
-  assert.equal(mismatch.ok, false);
-  assert.equal(mismatch.code, 'SCALE_FACTOR_MISMATCH');
-  assert.equal(mismatch.displayId, 1);
+  }));
+  assert.equal(wrongConvention.ok, false);
+  assert.equal(wrongConvention.code, 'SCALE_FACTOR_MISMATCH');
 
-  const missingScale = w106Snapshot({
-    displays: [{ id: 1, isMain: true, bounds: { x: 0, y: 0, width: 1280, height: 800 } }],
-  });
-  assert.equal(safetyGuard.checkScaleConsistency(missingScale).code, 'SCALE_FACTOR_MISMATCH');
+  // B3 反例：实测值缺失/非数字/非正/NaN/Infinity 一律显式拒绝，严禁代填期望值。
+  const invalidDisplays = [
+    { label: 'pixelWidth 缺失', display: { id: 1, isMain: true, bounds: { x: 0, y: 0, width: 1920, height: 1080 }, pixelHeight: 1080, scaleFactor: 1.25 } },
+    { label: 'pixelWidth 非数字', display: { id: 1, isMain: true, bounds: { x: 0, y: 0, width: 1920, height: 1080 }, pixelWidth: 'bad', pixelHeight: 1080, scaleFactor: 1.25 } },
+    { label: 'pixelHeight 为 0', display: { id: 1, isMain: true, bounds: { x: 0, y: 0, width: 1920, height: 1080 }, pixelWidth: 1920, pixelHeight: 0, scaleFactor: 1.25 } },
+    { label: 'pixelWidth 为负', display: { id: 1, isMain: true, bounds: { x: 0, y: 0, width: 1920, height: 1080 }, pixelWidth: -1920, pixelHeight: 1080, scaleFactor: 1.25 } },
+    { label: 'pixelWidth NaN', display: { id: 1, isMain: true, bounds: { x: 0, y: 0, width: 1920, height: 1080 }, pixelWidth: Number.NaN, pixelHeight: 1080, scaleFactor: 1.25 } },
+    { label: 'pixelHeight Infinity', display: { id: 1, isMain: true, bounds: { x: 0, y: 0, width: 1920, height: 1080 }, pixelWidth: 1920, pixelHeight: Number.POSITIVE_INFINITY, scaleFactor: 1.25 } },
+    { label: 'scaleFactor 字符串', display: { id: 1, isMain: true, bounds: { x: 0, y: 0, width: 1920, height: 1080 }, pixelWidth: 1920, pixelHeight: 1080, scaleFactor: '1.25' } },
+    { label: 'scaleFactor 缺失', display: { id: 1, isMain: true, bounds: { x: 0, y: 0, width: 1920, height: 1080 }, pixelWidth: 1920, pixelHeight: 1080 } },
+    { label: 'bounds 宽度非正', display: { id: 1, isMain: true, bounds: { x: 0, y: 0, width: 0, height: 1080 }, pixelWidth: 1920, pixelHeight: 1080, scaleFactor: 1.25 } },
+  ];
+  for (const { label, display } of invalidDisplays) {
+    const verdict = safetyGuard.checkScaleConsistency(w106WindowsPhysicalSnapshot({ displays: [display] }));
+    assert.equal(verdict.ok, false, `${label} 必须拒绝`);
+    assert.equal(verdict.code, 'DISPLAY_METRICS_INVALID', `${label} 必须显式报非法实测值`);
+  }
 
-  const unknownDisplay = safetyGuard.checkScaleConsistency(w106Snapshot({ displays: DUAL_DISPLAYS }), { displayId: 7 });
-  assert.equal(unknownDisplay.ok, false);
-  assert.equal(unknownDisplay.code, 'DISPLAY_NOT_FOUND');
+  // 口径未知不得猜测。
+  const unknownUnit = safetyGuard.checkScaleConsistency(w106Snapshot({ coordinateUnit: undefined }));
+  assert.equal(unknownUnit.ok, false);
+  assert.equal(unknownUnit.code, 'COORDINATE_UNIT_UNKNOWN');
+
+  assert.equal(
+    safetyGuard.checkScaleConsistency(w106Snapshot({ displays: DUAL_DISPLAYS }), { displayId: 7 }).code,
+    'DISPLAY_NOT_FOUND',
+  );
 });
 
 test('W1-06 同名目标窗口歧义离线拦截：多候选必须拒绝并列出候选', () => {
@@ -487,18 +518,40 @@ test('W1-06 同名目标窗口歧义离线拦截：多候选必须拒绝并列�
   assert.equal(safetyGuard.checkAmbiguousTargetWindow(w106Snapshot(), { targetApp: 'Notes', targetTitle: 'Other' }).code, 'TARGET_WINDOW_NOT_FOUND');
 });
 
-test('W1-06 组合坐标接地护栏：任一子护栏失败即拒绝且不派发', () => {
+test('W1-06 组合校验：显式 windowId 与 app/title/displayId 矛盾一律拒绝，并向下传递唯一窗口（B2）', () => {
   const ok = safetyGuard.checkCoordinateGrounding(w106Snapshot(), { targetApp: 'Notes', targetWindowId: 20, displayId: 1 });
   assert.equal(ok.ok, true);
+  assert.equal(ok.window.windowId, 20);
 
-  const dual = w106Snapshot({ displays: DUAL_DISPLAYS });
-  assert.equal(safetyGuard.checkCoordinateGrounding(dual, { targetWindowId: 20 }).code, 'MULTI_DISPLAY_AMBIGUOUS');
-  assert.equal(
-    safetyGuard.checkCoordinateGrounding(w106Snapshot({
-      displays: [{ id: 1, isMain: true, bounds: { x: 0, y: 0, width: 1280, height: 800 }, pixelWidth: 1280, pixelHeight: 800, scaleFactor: 2 }],
-    }), { targetWindowId: 20 }).code,
-    'SCALE_FACTOR_MISMATCH',
-  );
+  // B2 反例 1：显式 windowId 与同时传入的 app 矛盾。
+  const appConflict = safetyGuard.checkCoordinateGrounding(w106Snapshot(), { targetWindowId: 20, targetApp: 'Terminal' });
+  assert.equal(appConflict.ok, false);
+  assert.equal(appConflict.code, 'TARGET_WINDOW_CONSTRAINT_MISMATCH');
+  assert.equal(appConflict.effect, 'not_dispatched');
+
+  // B2 反例 2：显式 windowId 与同时传入的 title 矛盾。
+  const titleConflict = safetyGuard.checkCoordinateGrounding(w106Snapshot(), { targetWindowId: 20, targetTitle: 'zsh' });
+  assert.equal(titleConflict.ok, false);
+  assert.equal(titleConflict.code, 'TARGET_WINDOW_CONSTRAINT_MISMATCH');
+
+  // B2 反例 3：显式 windowId 与 displayId 矛盾。
+  const displayConflict = safetyGuard.checkCoordinateGrounding(w106Snapshot({ displays: DUAL_DISPLAYS }), { targetWindowId: 20, displayId: 2 });
+  assert.equal(displayConflict.ok, false);
+  assert.equal(displayConflict.code, 'DISPLAY_MISMATCH');
+
+  // B2 反例 4：单窗口解析也必须把唯一窗口传给后续校验（窗口越界时不得放行）。
+  const offscreen = w106Snapshot({
+    windows: [
+      { windowId: 20, pid: 200, appName: 'Notes', title: 'Memo', displayId: 1, bounds: { x: 5000, y: 5000, width: 100, height: 100 }, sensitive: false },
+    ],
+    focusedWindowId: 20,
+  });
+  assert.equal(safetyGuard.checkCoordinateGrounding(offscreen, { targetApp: 'Notes' }).code, 'DISPLAY_MISMATCH');
+
+  // 组合校验必须复用同一 DPI 口径判定。
+  const physical = safetyGuard.checkCoordinateGrounding(w106WindowsPhysicalSnapshot(), { targetApp: 'Notes', targetWindowId: 20 });
+  assert.equal(physical.ok, true);
+
   const ambiguous = safetyGuard.checkCoordinateGrounding(w106Snapshot({
     windows: [
       { windowId: 20, pid: 200, appName: 'Notes', title: 'Memo', displayId: 1, bounds: { x: 100, y: 100, width: 600, height: 500 }, sensitive: false },

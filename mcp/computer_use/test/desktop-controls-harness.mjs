@@ -165,6 +165,8 @@ export function createFakeHelper(dir, options = {}) {
     const focused = windows.find(item => item.windowId === state.focusedWindowId);
     return {
       platform,
+      // 合成夹具显式声明坐标单位口径（逻辑点：pixel = bounds × scaleFactor）。
+      coordinateUnit: 'logical_pt',
       displays: displays.map(item => ({ ...item, bounds: { ...item.bounds } })),
       focusedApp: focused?.appName,
       focusedWindowId: state.focusedWindowId,
