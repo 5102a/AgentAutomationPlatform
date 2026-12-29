@@ -23,6 +23,12 @@ export function buildHelperSpawnOptions() {
 }
 
 /**
+ * 终止 Helper 前先发起的协作式取消：请求 Helper 进入 ActionInterrupt 并在 finally 中释放
+ * 已按下的按键/鼠标按钮，避免强杀把键鼠卡在按下态。全平台统一发送（不再仅限 Windows）。
+ */
+export const HELPER_CANCEL_LINE = '{"id":"__cancel__","method":"cancel","params":{}}\n';
+
+/**
  * 管理常驻 Desktop Helper 子进程（NDJSON over stdio）。
  * - 单进程串行或并发请求按 id 精准匹配；
  * - 异常退出时拒绝在途请求并在下次调用自动重启；
@@ -92,13 +98,12 @@ export class HelperClient {
       };
       child.once?.('exit', finish);
       child.once?.('close', finish);
-      if (process.platform === 'win32') {
-        // Windows 上直接 kill('SIGTERM') 等同于 TerminateProcess 硬杀，会导致正在执行的 drag/key_hold 卡死键鼠；
-        // 先发 cancel 并关闭 stdin 让 Helper 触发 ActionInterrupt 进入 finally 释放键鼠并自然退出，超时后再 SIGKILL 兜底。
-        try { child.stdin?.write('{"id":"__cancel__","method":"cancel","params":{}}\n'); } catch {}
-        try { child.stdin?.end(); } catch {}
-      } else {
-        try { child.stdin?.end(); } catch {}
+      // 全平台先发 cancel 并关闭 stdin：让 Helper 触发 ActionInterrupt 进入 finally 释放已按下的键鼠。
+      // Windows 上直接 kill('SIGTERM') 等同于 TerminateProcess 硬杀，会导致正在执行的 drag/key_hold 卡死键鼠，
+      // 因此 Windows 不发 SIGTERM，仅靠 cancel + stdin 关闭自然退出，超时后再 SIGKILL 兜底。
+      try { child.stdin?.write(HELPER_CANCEL_LINE); } catch {}
+      try { child.stdin?.end(); } catch {}
+      if (process.platform !== 'win32') {
         try { child.kill('SIGTERM'); } catch {}
       }
       const effectiveForceDelay = process.platform === 'win32' ? Math.max(250, Math.min(forceDelayMs, 600)) : forceDelayMs;

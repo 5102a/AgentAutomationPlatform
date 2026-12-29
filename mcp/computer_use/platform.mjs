@@ -126,9 +126,34 @@ export async function resolveGatewayAuthToken(config, env = process.env, signal)
   });
 }
 
+export const UNSUPPORTED_PLATFORM_BACKEND_CODE = 'UNSUPPORTED_PLATFORM_BACKEND';
+export const UNSUPPORTED_PLATFORM_CAPABILITY_CODE = 'UNSUPPORTED_PLATFORM_CAPABILITY';
+export const DESKTOP_BACKEND_PLATFORMS = Object.freeze(['win32', 'darwin']);
+
+/**
+ * 该平台的原生 Desktop Helper 后端是否已实现。Linux 等未实现平台必须显式拒绝，
+ * 不得伪装支持，也不得静默回退到其他平台二进制或物理输入。
+ */
+export function isDesktopBackendImplemented(platform = process.platform) {
+  return DESKTOP_BACKEND_PLATFORMS.includes(platform);
+}
+
+export function createUnsupportedPlatformBackendError(platform, detail = '') {
+  const err = new Error(
+    `${UNSUPPORTED_PLATFORM_BACKEND_CODE}: no native desktop helper backend is implemented for platform "${platform}"`
+    + `${detail ? ` (${detail})` : ''}. No fallback binary was selected and no desktop action was dispatched.`,
+  );
+  err.code = UNSUPPORTED_PLATFORM_BACKEND_CODE;
+  err.platform = platform;
+  err.effect = 'not_dispatched';
+  err.fallback = 'none';
+  return err;
+}
+
 /**
  * 解析 Desktop Helper 启动命令（Windows 为 C# 助手，macOS 为 Rust 助手）。
  * 支持通过 AAP_COMPUTER_HELPER_BIN 注入自定义二进制或测试 Mock 脚本（.mjs/.js）。
+ * 未实现原生后端的平台（Linux 等）显式抛出 UNSUPPORTED_PLATFORM_BACKEND，不做任何回退。
  */
 export function resolveHelperCommand(config, env = process.env, platform = process.platform, exists = existsSync) {
   const override = asTrimmedString(env.AAP_COMPUTER_HELPER_BIN) || asTrimmedString(config?.helperBinary);
@@ -136,10 +161,20 @@ export function resolveHelperCommand(config, env = process.env, platform = proce
     if (!exists(override)) {
       throw new Error(`Configured desktop helper binary does not exist: ${override}`);
     }
+    // 显式注入不是“原生后端已支持”，返回值如实标注，避免把测试替身读成平台能力。
+    const injected = {
+      platform,
+      backend: 'explicit-override',
+      nativeBackendImplemented: isDesktopBackendImplemented(platform),
+    };
     if (override.endsWith('.mjs') || override.endsWith('.js') || override.endsWith('.cjs')) {
-      return { command: process.execPath, args: [override], path: override };
+      return { command: process.execPath, args: [override], path: override, ...injected };
     }
-    return { command: override, args: [], path: override };
+    return { command: override, args: [], path: override, ...injected };
+  }
+
+  if (!isDesktopBackendImplemented(platform)) {
+    throw createUnsupportedPlatformBackendError(platform);
   }
 
   const ext = platform === 'win32' ? '.exe' : '';
@@ -155,7 +190,7 @@ export function resolveHelperCommand(config, env = process.env, platform = proce
 
   for (const candidate of candidates) {
     if (exists(candidate)) {
-      return { command: candidate, args: [], path: candidate };
+      return { command: candidate, args: [], path: candidate, platform, backend: 'native', nativeBackendImplemented: true };
     }
   }
 
@@ -238,5 +273,111 @@ export function getDesktopPlatformCapabilities(platform = process.platform) {
       visualWait: false,
     },
     notes: 'Best-effort desktop tier: Linux native helper backend is not implemented in this build.',
+  };
+}
+
+/**
+ * 单项桌面能力请求的平台判定（纯函数，不启动 Helper、不触碰桌面）：
+ * 未实现的能力一律显式返回 UNSUPPORTED_PLATFORM_CAPABILITY，绝不伪装支持或静默降级。
+ */
+export function evaluateDesktopCapabilityRequest(platform = process.platform, capability) {
+  const name = String(capability ?? '').trim();
+  const info = getDesktopPlatformCapabilities(platform);
+  const supported = Object.prototype.hasOwnProperty.call(info.capabilities, name) && info.capabilities[name] === true;
+  if (supported) {
+    return { ok: true, platform, capability: name, supported: true, tier: info.tier };
+  }
+  return {
+    ok: false,
+    code: UNSUPPORTED_PLATFORM_CAPABILITY_CODE,
+    platform,
+    capability: name,
+    supported: false,
+    tier: info.tier,
+    backendImplemented: isDesktopBackendImplemented(platform),
+    fallback: 'none',
+    effect: 'not_dispatched',
+    message: `${UNSUPPORTED_PLATFORM_CAPABILITY_CODE}: desktop capability "${name || 'unknown'}" is not implemented on ${platform}. No fallback was attempted and nothing was dispatched.`,
+    recovery: {
+      mode: 'human',
+      action: 'Run this step manually, or use a platform where the capability is implemented.',
+    },
+  };
+}
+
+export const MACOS_PERMISSION_STATES = Object.freeze({
+  UNKNOWN: 'unknown',
+  GRANTED: 'granted',
+  DENIED: 'denied',
+  REVOKED: 'revoked',
+  RECONNECTING: 'reconnecting',
+});
+
+/**
+ * macOS 辅助功能/屏幕录制权限状态机（纯状态，不请求真实权限、不打开系统设置）：
+ * - 从未授权且缺权限 → denied；两项齐全 → granted；
+ * - 曾授权后任一项变假 → revoked，必须显式 beginReconnect() 并以新的 health 复核才能恢复；
+ * - 重连期间仍缺权限 → denied，并累计重连次数；
+ * - 浮层/引导能力在 macOS 恒不可用（见 getDesktopPlatformCapabilities）。
+ */
+export function createMacPermissionStateMachine() {
+  let state = MACOS_PERMISSION_STATES.UNKNOWN;
+  let health = { accessibilityTrusted: false, screenRecordingGranted: false };
+  let everGranted = false;
+  let reconnectAttempts = 0;
+  const events = [];
+  const pushEvent = (type, extra = {}) => events.push({ type, state, ...extra });
+
+  const missingPermissions = () => {
+    const missing = [];
+    if (!health.accessibilityTrusted) missing.push('accessibility');
+    if (!health.screenRecordingGranted) missing.push('screen_recording');
+    return missing;
+  };
+  const snapshot = () => ({
+    platform: 'darwin',
+    state,
+    health: { ...health },
+    missingPermissions: missingPermissions(),
+    canAutomate: state === MACOS_PERMISSION_STATES.GRANTED,
+    requiresReconnect: state === MACOS_PERMISSION_STATES.REVOKED || state === MACOS_PERMISSION_STATES.RECONNECTING,
+    reconnectAttempts,
+    overlaySupported: false,
+    events: events.map(event => ({ ...event })),
+  });
+
+  return {
+    get state() { return state; },
+    get reconnectAttempts() { return reconnectAttempts; },
+    snapshot,
+    update(next = {}) {
+      const previous = state;
+      health = {
+        accessibilityTrusted: next?.accessibilityTrusted === true,
+        screenRecordingGranted: next?.screenRecordingGranted === true,
+      };
+      const allGranted = health.accessibilityTrusted && health.screenRecordingGranted;
+      if (allGranted) {
+        everGranted = true;
+        state = MACOS_PERMISSION_STATES.GRANTED;
+      } else if (state === MACOS_PERMISSION_STATES.RECONNECTING) {
+        state = MACOS_PERMISSION_STATES.DENIED;
+      } else if (everGranted) {
+        state = MACOS_PERMISSION_STATES.REVOKED;
+      } else {
+        state = MACOS_PERMISSION_STATES.DENIED;
+      }
+      pushEvent('health_update', { previousState: previous, ...health });
+      return snapshot();
+    },
+    beginReconnect() {
+      if (state !== MACOS_PERMISSION_STATES.REVOKED && state !== MACOS_PERMISSION_STATES.DENIED) {
+        return { ok: false, code: 'RECONNECT_NOT_REQUIRED', state };
+      }
+      state = MACOS_PERMISSION_STATES.RECONNECTING;
+      reconnectAttempts += 1;
+      pushEvent('reconnect_begin', { attempt: reconnectAttempts });
+      return { ok: true, state, attempt: reconnectAttempts, requiresFreshHealth: true };
+    },
   };
 }

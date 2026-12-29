@@ -191,22 +191,64 @@ export function createHumanTakeoverStateMachine() {
   let epoch = 0;
   let takeover = null;
   let observedEpoch = null;
+  const pressedKeys = new Set();
   const events = [];
   const pushEvent = (type, extra = {}) => {
     events.push({ type, at: Date.now(), state, epoch, ...extra });
   };
+  const releaseRequired = () => ({
+    code: 'KEY_RELEASE_REQUIRED',
+    keys: [...pressedKeys],
+    pending: pressedKeys.size > 0,
+  });
   const snapshot = () => ({
     state,
     epoch,
     takeover: takeover ? { ...takeover } : null,
     requiresReobservationToResume: state === HUMAN_TAKEOVER_STATES.HUMAN_TAKEOVER
       || state === HUMAN_TAKEOVER_STATES.AWAITING_REOBSERVATION,
+    releaseRequired: releaseRequired(),
     events: events.map(event => ({ ...event })),
   });
   return {
     get state() { return state; },
     get epoch() { return epoch; },
+    get pressedKeys() { return [...pressedKeys]; },
     snapshot,
+    /**
+     * 记录一个已按下但尚未释放的按键（key_down / key_hold）。接管或待重观察期间一律拒绝。
+     */
+    noteKeyDown(key) {
+      if (state === HUMAN_TAKEOVER_STATES.HUMAN_TAKEOVER) {
+        return { ok: false, code: 'HUMAN_TAKEOVER_ACTIVE', state };
+      }
+      if (state === HUMAN_TAKEOVER_STATES.AWAITING_REOBSERVATION) {
+        return { ok: false, code: 'REOBSERVATION_REQUIRED', state };
+      }
+      const name = String(key ?? '').trim();
+      if (!name) return { ok: false, code: 'KEY_REQUIRED', state };
+      pressedKeys.add(name);
+      pushEvent('key_down', { key: name });
+      return { ok: true, state, pressedKeys: [...pressedKeys] };
+    },
+    noteKeyUp(key) {
+      const name = String(key ?? '').trim();
+      const existed = pressedKeys.delete(name);
+      if (existed) pushEvent('key_up', { key: name });
+      return { ok: existed, state, pressedKeys: [...pressedKeys] };
+    },
+    /**
+     * 接管后必须显式确认全部已按下按键已释放；未释放完不得交还控制权。
+     */
+    confirmKeyRelease(keys = []) {
+      const released = [];
+      for (const key of Array.isArray(keys) ? keys : [keys]) {
+        const name = String(key ?? '').trim();
+        if (name && pressedKeys.delete(name)) released.push(name);
+      }
+      if (released.length > 0) pushEvent('key_release_confirmed', { keys: released });
+      return { ok: true, state, released, pendingKeys: [...pressedKeys] };
+    },
     observe(meta = {}) {
       if (state === HUMAN_TAKEOVER_STATES.HUMAN_TAKEOVER) {
         return { ok: false, code: 'HUMAN_TAKEOVER_ACTIVE', state };
@@ -250,11 +292,17 @@ export function createHumanTakeoverStateMachine() {
       observedEpoch = null;
       takeover = { reason, source, ...(detail ? { detail } : {}) };
       pushEvent('human_takeover', { reason, source });
+      if (pressedKeys.size > 0) {
+        pushEvent('key_release_required', { keys: [...pressedKeys] });
+      }
       return snapshot();
     },
     handBack({ source = 'user' } = {}) {
       if (state !== HUMAN_TAKEOVER_STATES.HUMAN_TAKEOVER) {
         return { ok: false, code: 'NOT_IN_HUMAN_TAKEOVER', state };
+      }
+      if (pressedKeys.size > 0) {
+        return { ok: false, code: 'KEY_RELEASE_PENDING', state, pendingKeys: [...pressedKeys] };
       }
       state = HUMAN_TAKEOVER_STATES.AWAITING_REOBSERVATION;
       pushEvent('hand_back', { source });
@@ -594,4 +642,310 @@ export function createBackgroundForegroundRequiredError(action, detail = '', { r
   err.foregroundOnly = true;
   err.effect = 'not_dispatched';
   return err;
+}
+
+/**
+ * Windows UIA / UIPI 等 helper 失败在严格后台模式下的显式状态码映射。
+ * 任何后台无法完成的动作都必须落到 BACKGROUND_FOREGROUND_REQUIRED，且 physicalFallback 恒为 false。
+ */
+export const WINDOWS_BACKGROUND_STATUS_CODES = Object.freeze({
+  A11Y_ACTION_UNSUPPORTED: 'background_ax_unsupported',
+  A11Y_ELEMENT_NOT_FOUND: 'background_ax_element_missing',
+  UIA_PATTERN_UNAVAILABLE: 'background_ax_unsupported',
+  UIA_ELEMENT_STALE: 'background_ax_element_missing',
+  UIPI_BLOCKED: 'uipi_elevated_window',
+  UIPI_ELEVATED_WINDOW: 'uipi_elevated_window',
+  HELPER_TIMEOUT_AFTER_DISPATCH: 'background_helper_timeout',
+});
+
+/**
+ * 后台模式下 helper 调用失败的归类：fail-closed，绝不静默物理回退。
+ */
+export function classifyBackgroundHelperFailure(error, { platform = process.platform } = {}) {
+  const helperCode = String(error?.code ?? '').trim().toUpperCase();
+  const reason = WINDOWS_BACKGROUND_STATUS_CODES[helperCode] ?? 'background_helper_error';
+  const effect = helperCode === 'HELPER_TIMEOUT_AFTER_DISPATCH' ? 'unknown' : 'not_dispatched';
+  const category = reason.startsWith('background_ax')
+    ? 'background_ax'
+    : (reason === 'uipi_elevated_window' ? 'uipi_guard' : 'background_helper');
+  return {
+    ok: false,
+    code: BACKGROUND_FOREGROUND_REQUIRED_CODE,
+    foregroundOnly: true,
+    platform,
+    helperCode: helperCode || null,
+    reason,
+    category,
+    physicalFallback: false,
+    effect,
+    message: `${BACKGROUND_FOREGROUND_REQUIRED_CODE}: helper reported ${helperCode || 'an unknown failure'} in strict background mode (${reason}). No physical fallback was attempted.`,
+  };
+}
+
+export const DESKTOP_GROUNDING_GUARD_CODES = Object.freeze({
+  DISPLAY_TOPOLOGY_UNKNOWN: 'DISPLAY_TOPOLOGY_UNKNOWN',
+  DISPLAY_NOT_FOUND: 'DISPLAY_NOT_FOUND',
+  DISPLAY_MISMATCH: 'DISPLAY_MISMATCH',
+  MULTI_DISPLAY_AMBIGUOUS: 'MULTI_DISPLAY_AMBIGUOUS',
+  SCALE_FACTOR_MISMATCH: 'SCALE_FACTOR_MISMATCH',
+  AMBIGUOUS_TARGET_WINDOW: 'AMBIGUOUS_TARGET_WINDOW',
+  TARGET_WINDOW_NOT_FOUND: 'TARGET_WINDOW_NOT_FOUND',
+});
+
+function groundingFailure(code, message, extra = {}) {
+  return {
+    ok: false,
+    code,
+    message,
+    effect: 'not_dispatched',
+    recovery: {
+      mode: 'agent',
+      action: 'Re-observe the desktop topology and re-run with an unambiguous target (explicit windowId / displayId).',
+    },
+    ...extra,
+  };
+}
+
+function rectsContain(outer, inner) {
+  if (!outer || !inner) return false;
+  return inner.x >= outer.x
+    && inner.y >= outer.y
+    && inner.x + inner.width <= outer.x + outer.width
+    && inner.y + inner.height <= outer.y + outer.height;
+}
+
+function rectsIntersect(left, right) {
+  if (!left || !right) return false;
+  return left.x < right.x + right.width
+    && right.x < left.x + left.width
+    && left.y < right.y + right.height
+    && right.y < left.y + left.height;
+}
+
+/**
+ * 多屏作用域护栏（离线纯函数）：
+ * - 无显示拓扑 → DISPLAY_TOPOLOGY_UNKNOWN；
+ * - 显式 displayId 不存在 → DISPLAY_NOT_FOUND；与目标窗口不一致或窗口越界 → DISPLAY_MISMATCH；
+ * - 多屏且未显式指定 displayId → MULTI_DISPLAY_AMBIGUOUS（fail-closed，不猜屏幕）。
+ */
+export function checkDisplayScope(snapshot, { displayId, targetWindowId } = {}) {
+  const displays = Array.isArray(snapshot?.displays) ? snapshot.displays : [];
+  if (displays.length === 0) {
+    return groundingFailure('DISPLAY_TOPOLOGY_UNKNOWN', 'No display topology was reported; refusing to ground coordinates.');
+  }
+  const windows = Array.isArray(snapshot?.windows) ? snapshot.windows : [];
+  const target = targetWindowId === undefined || targetWindowId === null
+    ? null
+    : (windows.find(window => window.windowId === targetWindowId) ?? null);
+  if (targetWindowId !== undefined && targetWindowId !== null && !target) {
+    return groundingFailure('TARGET_WINDOW_NOT_FOUND', `Target window ${targetWindowId} is not present in the latest snapshot.`, { targetWindowId });
+  }
+
+  if (displayId !== undefined && displayId !== null) {
+    const display = displays.find(item => item.id === displayId);
+    if (!display) {
+      return groundingFailure('DISPLAY_NOT_FOUND', `Display ${displayId} is not present in the latest topology.`, { displayId });
+    }
+    if (target) {
+      if (target.displayId !== undefined && target.displayId !== null && target.displayId !== displayId) {
+        return groundingFailure('DISPLAY_MISMATCH', `Window ${target.windowId} is on display ${target.displayId}, not ${displayId}.`, { displayId, windowId: target.windowId });
+      }
+      if (!rectsContain(display.bounds, target.bounds)) {
+        return groundingFailure('DISPLAY_MISMATCH', `Window ${target.windowId} bounds are not contained in display ${displayId}.`, { displayId, windowId: target.windowId });
+      }
+    }
+    return { ok: true, displayId, display };
+  }
+
+  if (displays.length > 1) {
+    if (target && !displays.some(display => rectsIntersect(display.bounds, target.bounds))) {
+      return groundingFailure('DISPLAY_MISMATCH', `Window ${target.windowId} does not intersect any reported display.`, { windowId: target.windowId });
+    }
+    return groundingFailure(
+      'MULTI_DISPLAY_AMBIGUOUS',
+      `Multiple displays (${displays.map(display => display.id).join(', ')}) are reported and no displayId was given; refusing to guess the target display.`,
+      { candidateDisplayIds: displays.map(display => display.id) },
+    );
+  }
+
+  const only = displays[0];
+  if (target && !rectsContain(only.bounds, target.bounds)) {
+    return groundingFailure('DISPLAY_MISMATCH', `Window ${target.windowId} bounds are outside display ${only.id}.`, { displayId: only.id, windowId: target.windowId });
+  }
+  return { ok: true, displayId: only.id, display: only };
+}
+
+/**
+ * DPI 缩放一致性护栏（离线纯函数）：逻辑尺寸 × scaleFactor 必须等于上报像素尺寸。
+ */
+export function checkScaleConsistency(snapshot, { displayId } = {}) {
+  const displays = Array.isArray(snapshot?.displays) ? snapshot.displays : [];
+  if (displays.length === 0) {
+    return groundingFailure('DISPLAY_TOPOLOGY_UNKNOWN', 'No display topology was reported; refusing to trust coordinates.');
+  }
+  const scoped = displayId === undefined || displayId === null
+    ? displays
+    : displays.filter(display => display.id === displayId);
+  if (scoped.length === 0) {
+    return groundingFailure('DISPLAY_NOT_FOUND', `Display ${displayId} is not present in the latest topology.`, { displayId });
+  }
+  for (const display of scoped) {
+    const bounds = display?.bounds;
+    const scaleFactor = display?.scaleFactor;
+    if (!bounds || typeof bounds.width !== 'number' || typeof bounds.height !== 'number') {
+      return groundingFailure('SCALE_FACTOR_MISMATCH', `Display ${display.id} has no usable logical bounds.`, { displayId: display.id });
+    }
+    if (typeof scaleFactor !== 'number' || !Number.isFinite(scaleFactor) || scaleFactor <= 0) {
+      return groundingFailure('SCALE_FACTOR_MISMATCH', `Display ${display.id} has no usable scaleFactor.`, { displayId: display.id });
+    }
+    const expectedWidth = Math.round(bounds.width * scaleFactor);
+    const expectedHeight = Math.round(bounds.height * scaleFactor);
+    const pixelWidth = display.pixelWidth ?? expectedWidth;
+    const pixelHeight = display.pixelHeight ?? expectedHeight;
+    if (Math.abs(pixelWidth - expectedWidth) > 1 || Math.abs(pixelHeight - expectedHeight) > 1) {
+      return groundingFailure(
+        'SCALE_FACTOR_MISMATCH',
+        `Display ${display.id} pixel size ${pixelWidth}x${pixelHeight} does not match ${bounds.width}x${bounds.height} @${scaleFactor}x.`,
+        {
+          displayId: display.id,
+          expected: { pixelWidth: expectedWidth, pixelHeight: expectedHeight },
+          actual: { pixelWidth, pixelHeight },
+          scaleFactor,
+        },
+      );
+    }
+  }
+  return { ok: true, scaleFactors: scoped.map(display => display.scaleFactor) };
+}
+
+/**
+ * 同名目标窗口歧义护栏（离线纯函数）：按应用名/标题匹配到多个候选时必须拒绝并列出候选窗口。
+ */
+export function checkAmbiguousTargetWindow(snapshot, { targetApp, targetTitle, targetWindowId } = {}) {
+  const windows = Array.isArray(snapshot?.windows) ? snapshot.windows : [];
+  if (targetWindowId !== undefined && targetWindowId !== null) {
+    const window = windows.find(item => item.windowId === targetWindowId);
+    if (!window) {
+      return groundingFailure('TARGET_WINDOW_NOT_FOUND', `Target window ${targetWindowId} is not present in the latest snapshot.`, { targetWindowId });
+    }
+    return { ok: true, window, candidateWindowIds: [window.windowId] };
+  }
+
+  const allowedApps = (Array.isArray(targetApp) ? targetApp : (targetApp ? [targetApp] : []))
+    .map(item => String(item ?? '').trim())
+    .filter(Boolean);
+  const wantedTitle = String(targetTitle ?? '').trim().toLowerCase();
+
+  let candidates = windows;
+  if (allowedApps.length > 0) {
+    candidates = candidates.filter(window => allowedApps.some(wanted => matchesAppName(window.appName, wanted)));
+  }
+  if (wantedTitle) {
+    candidates = candidates.filter(window => String(window.title ?? '').trim().toLowerCase() === wantedTitle);
+  }
+  if (candidates.length === 0) {
+    return groundingFailure('TARGET_WINDOW_NOT_FOUND', 'No visible window matches the requested target.', {
+      targetApp: allowedApps,
+      targetTitle: wantedTitle || null,
+    });
+  }
+  if (candidates.length > 1) {
+    return groundingFailure(
+      'AMBIGUOUS_TARGET_WINDOW',
+      `${candidates.length} windows match the requested target; re-observe and pass an explicit windowId.`,
+      { candidateWindowIds: candidates.map(window => window.windowId) },
+    );
+  }
+  return { ok: true, window: candidates[0], candidateWindowIds: [candidates[0].windowId] };
+}
+
+/**
+ * 组合坐标接地护栏：同名歧义 → 多屏作用域 → DPI 缩放，任一失败即拒绝且不派发。
+ */
+export function checkCoordinateGrounding(snapshot, options = {}) {
+  const ambiguity = checkAmbiguousTargetWindow(snapshot, options);
+  if (!ambiguity.ok) return ambiguity;
+  const display = checkDisplayScope(snapshot, options);
+  if (!display.ok) return display;
+  return checkScaleConsistency(snapshot, options);
+}
+
+export const BACKGROUND_INTERFERENCE_KINDS = Object.freeze([
+  'physical_fallback',
+  'focus_steal',
+  'pointer_disturbance',
+  'misinput',
+  'clipboard_pollution',
+  'console_window',
+  'visible_overlay',
+]);
+
+const AUDIT_POINTER_ACTIONS = new Set([
+  'click', 'double_click', 'right_click', 'scroll', 'drag', 'drag_path',
+  'move', 'mouse_move_relative', 'mouse_down', 'mouse_up',
+]);
+const AUDIT_KEY_ACTIONS = new Set(['type_text', 'key_press', 'key_down', 'key_up', 'key_hold', 'hotkey']);
+const AUDIT_FOCUS_ACTIONS = new Set(['focus_app', 'focus_pid', 'open_app']);
+const AUDIT_CLIPBOARD_ACTIONS = new Set(['clipboard_read', 'clipboard_write']);
+const AUDIT_OVERLAY_METHODS = new Set([
+  'overlay_show', 'overlay_update', 'overlay_hide', 'guide_show', 'guide_clear', 'guide_step', 'recording',
+]);
+const AUDIT_A11Y_FAILURE_CODES = new Set([
+  'A11Y_ACTION_UNSUPPORTED', 'A11Y_ELEMENT_NOT_FOUND', 'UIA_PATTERN_UNAVAILABLE', 'UIA_ELEMENT_STALE',
+]);
+
+/**
+ * 后台零干扰离线审计：对 helper 调用日志逐条判定六类干扰（静默物理回退 / 抢焦点 / 指针扰动 /
+ * 误输入 / 剪贴板污染 / 黑框）以及浮层显示。严格后台模式下这些计数必须全为 0。
+ */
+export function auditBackgroundInterference(helperCalls = [], { spawnOptions = null } = {}) {
+  const counts = Object.fromEntries(BACKGROUND_INTERFERENCE_KINDS.map(kind => [kind, 0]));
+  const violations = [];
+  const record = (kind, detail) => {
+    counts[kind] += 1;
+    violations.push({ kind, ...detail });
+  };
+  let pendingPhysicalFallback = false;
+
+  for (const call of Array.isArray(helperCalls) ? helperCalls : []) {
+    const method = call?.method;
+    const params = call?.params ?? {};
+    const errorCode = String(call?.error?.code ?? call?.code ?? '').trim().toUpperCase();
+    if (call?.kind === 'helper_error' || errorCode) {
+      if (AUDIT_A11Y_FAILURE_CODES.has(errorCode)) pendingPhysicalFallback = true;
+      continue;
+    }
+    if (AUDIT_OVERLAY_METHODS.has(method)) {
+      record('visible_overlay', { method });
+      continue;
+    }
+    if (method !== 'perform_action') continue;
+
+    const action = String(params.action ?? '').trim().toLowerCase();
+    if (evaluateBackgroundAction(action, params).ok) continue;
+
+    const detail = { method, action, elementId: params.elementId ?? null };
+    if (pendingPhysicalFallback) {
+      record('physical_fallback', detail);
+      pendingPhysicalFallback = false;
+    }
+    if (AUDIT_FOCUS_ACTIONS.has(action)) record('focus_steal', detail);
+    if (AUDIT_CLIPBOARD_ACTIONS.has(action)) record('clipboard_pollution', detail);
+    if (AUDIT_POINTER_ACTIONS.has(action) || (typeof params.x === 'number' && typeof params.y === 'number')) {
+      record('pointer_disturbance', detail);
+    }
+    if (AUDIT_KEY_ACTIONS.has(action) || (!AUDIT_FOCUS_ACTIONS.has(action) && !AUDIT_CLIPBOARD_ACTIONS.has(action) && !AUDIT_POINTER_ACTIONS.has(action))) {
+      record('misinput', detail);
+    }
+  }
+
+  if (spawnOptions && spawnOptions.windowsHide !== true) {
+    record('console_window', { method: 'spawn', windowsHide: spawnOptions.windowsHide ?? null });
+  }
+
+  return {
+    ok: violations.length === 0,
+    counts,
+    violations,
+  };
 }

@@ -440,3 +440,112 @@ export { z };`,
   assert.match(helperPayload.humanTakeover?.resume || '', /new desktop_task/);
   assert.match(helperPayload.humanTakeover?.resume || '', /re-observe/);
 });
+
+const W106_WRITE_ACTIONS = [
+  "click", "double_click", "right_click", "type_text", "key_press", "key_down", "key_up", "key_hold",
+  "hotkey", "scroll", "drag", "drag_path", "ax_press", "ax_set_value", "ax_toggle", "ax_expand",
+  "ax_collapse", "ax_select", "clipboard_write", "window_manage", "focus_app", "open_app",
+];
+
+test('W1-06 人工接管：接管后立即停止派发，并强制释放全部已按下按键', () => {
+  const machine = safetyGuard.createHumanTakeoverStateMachine();
+  assert.equal(machine.observe({ tag: 'initial' }).ok, true);
+  assert.equal(machine.authorizeDispatch('key_down', { planEpoch: machine.epoch }).ok, true);
+  assert.equal(machine.noteKeyDown('shift').ok, true);
+  assert.equal(machine.noteKeyDown('w').ok, true);
+  assert.deepEqual(machine.pressedKeys, ['shift', 'w']);
+
+  const takeover = machine.claimTakeover({ reason: 'cursor_movement', source: 'cursor' });
+  assert.equal(takeover.state, 'human_takeover');
+  assert.equal(takeover.releaseRequired.code, 'KEY_RELEASE_REQUIRED');
+  assert.deepEqual(takeover.releaseRequired.keys, ['shift', 'w']);
+  assert.equal(takeover.releaseRequired.pending, true);
+
+  const blocked = machine.authorizeDispatch('key_up', { planEpoch: machine.epoch });
+  assert.equal(blocked.ok, false);
+  assert.equal(blocked.code, 'HUMAN_TAKEOVER_ACTIVE');
+  assert.equal(machine.noteKeyDown('ctrl').ok, false, '接管期间不得再按下新键');
+
+  const prematureHandback = machine.handBack({ source: 'user' });
+  assert.equal(prematureHandback.ok, false);
+  assert.equal(prematureHandback.code, 'KEY_RELEASE_PENDING');
+  assert.deepEqual(prematureHandback.pendingKeys, ['shift', 'w']);
+
+  const released = machine.confirmKeyRelease(['shift', 'w']);
+  assert.equal(released.ok, true);
+  assert.deepEqual(released.pendingKeys, []);
+  assert.equal(machine.snapshot().releaseRequired.pending, false);
+
+  const handback = machine.handBack({ source: 'user' });
+  assert.equal(handback.ok, true);
+  assert.equal(handback.state, 'awaiting_reobservation');
+});
+
+test('W1-06 交还后未重观察：任意写动作 × 任意计划 epoch 续派 100% 被拒绝', () => {
+  const writes = W106_WRITE_ACTIONS;
+  const planEpochs = [undefined, null, -1, 0, 1, 2, '1', 1.5, Number.NaN];
+
+  const machine = safetyGuard.createHumanTakeoverStateMachine();
+  assert.equal(machine.observe({ tag: 'before_takeover' }).ok, true);
+  const staleEpoch = machine.epoch;
+  machine.claimTakeover({ reason: 'helper_event', source: 'helper_event' });
+  machine.handBack({ source: 'user' });
+
+  let authorized = 0;
+  let rejected = 0;
+  for (const action of writes) {
+    for (const planEpoch of planEpochs) {
+      const verdict = machine.authorizeDispatch(action, { planEpoch });
+      assert.equal(verdict.ok, false, `${action} planEpoch=${String(planEpoch)} 未重观察前必须被拒`);
+      assert.ok(
+        ['REOBSERVATION_REQUIRED', 'PLAN_EPOCH_REQUIRED', 'HUMAN_TAKEOVER_ACTIVE'].includes(verdict.code),
+        `${action} 拒绝码必须显式，实际 ${verdict.code}`,
+      );
+      rejected += 1;
+    }
+  }
+  assert.equal(authorized, 0);
+  assert.equal(rejected, writes.length * planEpochs.length);
+
+  assert.equal(machine.observe({ tag: 'after_handback' }).ok, true);
+  for (const action of writes) {
+    const stale = machine.authorizeDispatch(action, { planEpoch: staleEpoch });
+    assert.equal(stale.ok, false, `${action} 旧计划必须被拒`);
+    assert.equal(stale.code, 'STALE_PLAN');
+  }
+  assert.equal(machine.authorizeDispatch('click', { planEpoch: machine.epoch }).ok, true);
+
+  // 二次接管后旧 epoch 的新计划同样失效。
+  machine.claimTakeover({ reason: 'cursor_movement', source: 'cursor' });
+  machine.handBack({ source: 'user' });
+  assert.equal(machine.observe({ tag: 'second_reobservation' }).ok, true);
+  assert.equal(machine.authorizeDispatch('click', { planEpoch: staleEpoch + 1 }).code, 'STALE_PLAN');
+  assert.equal(machine.authorizeDispatch('click', { planEpoch: machine.epoch }).ok, true);
+});
+
+test('W1-06 Helper 终止链：全平台先发 cancel 释放已按下键鼠，且 spawn 恒为隐藏窗口', async () => {
+  const { HelperClient, HELPER_CANCEL_LINE, buildHelperSpawnOptions } = await import('../helper-client.mjs');
+  assert.match(HELPER_CANCEL_LINE, /"method":"cancel"/);
+  assert.equal(buildHelperSpawnOptions().windowsHide, true);
+
+  const client = new HelperClient({ command: 'synthetic-noop', args: [] });
+  const written = [];
+  let stdinEnded = false;
+  const kills = [];
+  const child = {
+    exitCode: null,
+    signalCode: null,
+    stdin: {
+      write: line => written.push(line),
+      end: () => { stdinEnded = true; },
+    },
+    once(event, handler) { if (event === 'exit') setImmediate(() => handler(0, null)); },
+    off() {},
+    kill(signal) { kills.push(signal); },
+  };
+
+  await client._terminateChild(child, 10);
+  assert.deepEqual(written, [HELPER_CANCEL_LINE], '终止前必须先请求协作式取消');
+  assert.equal(stdinEnded, true);
+  assert.equal(kills.includes('SIGKILL'), false, '协作式取消生效时不得强杀');
+});

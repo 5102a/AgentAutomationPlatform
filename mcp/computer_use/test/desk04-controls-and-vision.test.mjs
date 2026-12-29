@@ -367,3 +367,145 @@ test('recording virtual cursor is drawn only into captured frames and temporary 
   assert.ok(entries.some(item => item.endsWith('.html')), 'encoded HTML replay must exist');
   assert.equal(entries.filter(item => item.startsWith('.frames-')).length, 0, 'temporary frames directory must be removed');
 });
+
+import * as safetyGuard from "../safety-guard.mjs";
+
+const DUAL_DISPLAYS = [
+  { id: 1, isMain: true, bounds: { x: 0, y: 0, width: 1280, height: 800 }, pixelWidth: 2560, pixelHeight: 1600, scaleFactor: 2 },
+  { id: 2, isMain: false, bounds: { x: 1280, y: 0, width: 1920, height: 1080 }, pixelWidth: 1920, pixelHeight: 1080, scaleFactor: 1 },
+];
+
+function w106Snapshot(overrides = {}) {
+  return {
+    platform: "win32",
+    displays: [
+      { id: 1, isMain: true, bounds: { x: 0, y: 0, width: 1280, height: 800 }, pixelWidth: 2560, pixelHeight: 1600, scaleFactor: 2 },
+    ],
+    focusedApp: "Notes",
+    focusedWindowId: 20,
+    windows: [
+      { windowId: 10, pid: 100, appName: "Terminal", title: "zsh", displayId: 1, bounds: { x: 0, y: 0, width: 800, height: 600 }, sensitive: false },
+      { windowId: 20, pid: 200, appName: "Notes", title: "Memo", displayId: 1, bounds: { x: 100, y: 100, width: 600, height: 500 }, sensitive: false },
+    ],
+    ...overrides,
+  };
+}
+
+test('W1-06 多屏歧义离线拦截：未指定屏幕、跨屏窗口与未知屏幕一律拒绝', () => {
+  const single = w106Snapshot();
+  assert.equal(safetyGuard.checkDisplayScope(single, { targetWindowId: 20 }).ok, true);
+
+  const dual = w106Snapshot({ displays: DUAL_DISPLAYS });
+  const ambiguous = safetyGuard.checkDisplayScope(dual, { targetWindowId: 20 });
+  assert.equal(ambiguous.ok, false);
+  assert.equal(ambiguous.code, 'MULTI_DISPLAY_AMBIGUOUS');
+  assert.deepEqual(ambiguous.candidateDisplayIds, [1, 2]);
+
+  const explicit = safetyGuard.checkDisplayScope(dual, { targetWindowId: 20, displayId: 1 });
+  assert.equal(explicit.ok, true);
+  assert.equal(explicit.displayId, 1);
+
+  const mismatch = safetyGuard.checkDisplayScope(dual, { targetWindowId: 20, displayId: 2 });
+  assert.equal(mismatch.ok, false);
+  assert.equal(mismatch.code, 'DISPLAY_MISMATCH');
+
+  const unknown = safetyGuard.checkDisplayScope(dual, { targetWindowId: 20, displayId: 9 });
+  assert.equal(unknown.ok, false);
+  assert.equal(unknown.code, 'DISPLAY_NOT_FOUND');
+
+  const spanning = w106Snapshot({
+    displays: DUAL_DISPLAYS,
+    windows: [
+      { windowId: 30, pid: 300, appName: 'Notes', title: 'Memo', displayId: 1, bounds: { x: 1000, y: 100, width: 800, height: 500 }, sensitive: false },
+    ],
+    focusedWindowId: 30,
+  });
+  const spanned = safetyGuard.checkDisplayScope(spanning, { targetWindowId: 30 });
+  assert.equal(spanned.ok, false);
+  assert.equal(spanned.code, 'MULTI_DISPLAY_AMBIGUOUS');
+
+  const offscreen = w106Snapshot({
+    windows: [
+      { windowId: 40, pid: 400, appName: 'Notes', title: 'Memo', displayId: 1, bounds: { x: 5000, y: 5000, width: 100, height: 100 }, sensitive: false },
+    ],
+    focusedWindowId: 40,
+  });
+  assert.equal(safetyGuard.checkDisplayScope(offscreen, { targetWindowId: 40 }).code, 'DISPLAY_MISMATCH');
+
+  const noTopology = w106Snapshot({ displays: [] });
+  assert.equal(safetyGuard.checkDisplayScope(noTopology, { targetWindowId: 20 }).code, 'DISPLAY_TOPOLOGY_UNKNOWN');
+
+  // 无目标窗口且多屏时必须显式指定屏幕。
+  assert.equal(safetyGuard.checkDisplayScope(dual, {}).code, 'MULTI_DISPLAY_AMBIGUOUS');
+});
+
+test('W1-06 DPI 缩放离线拦截：逻辑尺寸与像素尺寸不一致必须拒绝', () => {
+  const consistent = safetyGuard.checkScaleConsistency(w106Snapshot());
+  assert.equal(consistent.ok, true);
+  assert.deepEqual(consistent.scaleFactors, [2]);
+
+  const wrongPixels = w106Snapshot({
+    displays: [
+      { id: 1, isMain: true, bounds: { x: 0, y: 0, width: 1280, height: 800 }, pixelWidth: 1280, pixelHeight: 800, scaleFactor: 2 },
+    ],
+  });
+  const mismatch = safetyGuard.checkScaleConsistency(wrongPixels);
+  assert.equal(mismatch.ok, false);
+  assert.equal(mismatch.code, 'SCALE_FACTOR_MISMATCH');
+  assert.equal(mismatch.displayId, 1);
+
+  const missingScale = w106Snapshot({
+    displays: [{ id: 1, isMain: true, bounds: { x: 0, y: 0, width: 1280, height: 800 } }],
+  });
+  assert.equal(safetyGuard.checkScaleConsistency(missingScale).code, 'SCALE_FACTOR_MISMATCH');
+
+  const unknownDisplay = safetyGuard.checkScaleConsistency(w106Snapshot({ displays: DUAL_DISPLAYS }), { displayId: 7 });
+  assert.equal(unknownDisplay.ok, false);
+  assert.equal(unknownDisplay.code, 'DISPLAY_NOT_FOUND');
+});
+
+test('W1-06 同名目标窗口歧义离线拦截：多候选必须拒绝并列出候选', () => {
+  const unique = safetyGuard.checkAmbiguousTargetWindow(w106Snapshot(), { targetApp: 'Notes' });
+  assert.equal(unique.ok, true);
+  assert.equal(unique.window.windowId, 20);
+
+  const duplicated = w106Snapshot({
+    windows: [
+      { windowId: 20, pid: 200, appName: 'Notes', title: 'Memo', displayId: 1, bounds: { x: 100, y: 100, width: 600, height: 500 }, sensitive: false },
+      { windowId: 21, pid: 201, appName: 'Notes', title: 'Memo', displayId: 1, bounds: { x: 200, y: 200, width: 600, height: 500 }, sensitive: false },
+    ],
+    focusedWindowId: 20,
+  });
+  const ambiguous = safetyGuard.checkAmbiguousTargetWindow(duplicated, { targetApp: 'Notes' });
+  assert.equal(ambiguous.ok, false);
+  assert.equal(ambiguous.code, 'AMBIGUOUS_TARGET_WINDOW');
+  assert.deepEqual(ambiguous.candidateWindowIds, [20, 21]);
+
+  assert.equal(safetyGuard.checkAmbiguousTargetWindow(duplicated, { targetApp: 'Notes', targetWindowId: 21 }).ok, true);
+  assert.equal(safetyGuard.checkAmbiguousTargetWindow(duplicated, { targetApp: 'Notes', targetWindowId: 99 }).code, 'TARGET_WINDOW_NOT_FOUND');
+  assert.equal(safetyGuard.checkAmbiguousTargetWindow(w106Snapshot(), { targetApp: 'Calculator' }).code, 'TARGET_WINDOW_NOT_FOUND');
+  assert.equal(safetyGuard.checkAmbiguousTargetWindow(w106Snapshot(), { targetApp: 'Notes', targetTitle: 'Other' }).code, 'TARGET_WINDOW_NOT_FOUND');
+});
+
+test('W1-06 组合坐标接地护栏：任一子护栏失败即拒绝且不派发', () => {
+  const ok = safetyGuard.checkCoordinateGrounding(w106Snapshot(), { targetApp: 'Notes', targetWindowId: 20, displayId: 1 });
+  assert.equal(ok.ok, true);
+
+  const dual = w106Snapshot({ displays: DUAL_DISPLAYS });
+  assert.equal(safetyGuard.checkCoordinateGrounding(dual, { targetWindowId: 20 }).code, 'MULTI_DISPLAY_AMBIGUOUS');
+  assert.equal(
+    safetyGuard.checkCoordinateGrounding(w106Snapshot({
+      displays: [{ id: 1, isMain: true, bounds: { x: 0, y: 0, width: 1280, height: 800 }, pixelWidth: 1280, pixelHeight: 800, scaleFactor: 2 }],
+    }), { targetWindowId: 20 }).code,
+    'SCALE_FACTOR_MISMATCH',
+  );
+  const ambiguous = safetyGuard.checkCoordinateGrounding(w106Snapshot({
+    windows: [
+      { windowId: 20, pid: 200, appName: 'Notes', title: 'Memo', displayId: 1, bounds: { x: 100, y: 100, width: 600, height: 500 }, sensitive: false },
+      { windowId: 21, pid: 201, appName: 'Notes', title: 'Memo', displayId: 1, bounds: { x: 200, y: 200, width: 600, height: 500 }, sensitive: false },
+    ],
+    focusedWindowId: 20,
+  }), { targetApp: 'Notes' });
+  assert.equal(ambiguous.code, 'AMBIGUOUS_TARGET_WINDOW');
+  assert.equal(ambiguous.effect, 'not_dispatched');
+});

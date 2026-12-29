@@ -673,3 +673,292 @@ test('Windows Helper background AX source has no foreground focus, physical inpu
     assert.equal(/\bAllocConsole\b/.test(source), false, `${file} must not allocate a visible console`);
   }
 });
+
+import * as platformModule from "../platform.mjs";
+import { runScenario as runHarnessScenario } from "./desktop-controls-harness.mjs";
+
+const OVERLAY_CAPABILITIES = ["overlayAnnotations", "liveGuideOverlay", "imageAnnotations", "windowManage", "visualWait"];
+const NATIVE_CAPABILITIES = ["accessibility", "backgroundAx", "axOnlyInspect", "nonFocusWindowCapture", "nativeOcr", "ocr", "clipboard"];
+
+const SIX_ZERO_KINDS = [
+  "physical_fallback",
+  "focus_steal",
+  "pointer_disturbance",
+  "misinput",
+  "clipboard_pollution",
+  "console_window",
+];
+
+function assertZeroInterference(audit, label) {
+  assert.equal(audit.ok, true, `${label}: 后台干扰必须为 0，实际 ${JSON.stringify(audit.counts)}`);
+  for (const kind of SIX_ZERO_KINDS) {
+    assert.equal(audit.counts[kind], 0, `${label}: ${kind} 必须为 0`);
+  }
+  assert.equal(audit.counts.visible_overlay, 0, `${label}: 浮层/引导必须为 0`);
+  assert.deepEqual(audit.violations, []);
+}
+
+test('W1-06 Linux 原生后端显式返回 UNSUPPORTED_PLATFORM_BACKEND，且绝不静默回退到其他平台二进制', () => {
+  assert.equal(platformModule.UNSUPPORTED_PLATFORM_BACKEND_CODE, 'UNSUPPORTED_PLATFORM_BACKEND');
+  assert.equal(platformModule.isDesktopBackendImplemented('win32'), true);
+  assert.equal(platformModule.isDesktopBackendImplemented('darwin'), true);
+  assert.equal(platformModule.isDesktopBackendImplemented('linux'), false);
+
+  // exists() 对任意候选路径都返回 true：Linux 也必须拒绝，而不是挑一个别的平台二进制冒充支持。
+  for (const unsupported of ['linux', 'freebsd', 'aix']) {
+    assert.throws(
+      () => platformModule.resolveHelperCommand({}, {}, unsupported, () => true),
+      err => err?.code === 'UNSUPPORTED_PLATFORM_BACKEND' && /UNSUPPORTED_PLATFORM_BACKEND/.test(err.message),
+      `${unsupported} 必须显式拒绝`,
+    );
+  }
+
+  const win = platformModule.resolveHelperCommand({}, {}, 'win32', () => true);
+  assert.equal(win.backend, 'native');
+  assert.equal(win.nativeBackendImplemented, true);
+  assert.match(win.path, /aap-desktop-helper\.exe$/);
+
+  const mac = platformModule.resolveHelperCommand({}, {}, 'darwin', () => true);
+  assert.equal(mac.backend, 'native');
+  assert.equal(mac.nativeBackendImplemented, true);
+
+  // 显式注入的二进制不是“原生后端支持”，必须被如实标记。
+  const injected = platformModule.resolveHelperCommand({ helperBinary: '/tmp/fake-helper.mjs' }, {}, 'linux', p => p === '/tmp/fake-helper.mjs');
+  assert.equal(injected.backend, 'explicit-override');
+  assert.equal(injected.nativeBackendImplemented, false);
+  assert.equal(injected.platform, 'linux');
+});
+
+test('W1-06 能力矩阵：macOS 浮层/窗管/视觉等待与 Linux 全能力显式 UNSUPPORTED_PLATFORM_CAPABILITY', () => {
+  assert.equal(platformModule.UNSUPPORTED_PLATFORM_CAPABILITY_CODE, 'UNSUPPORTED_PLATFORM_CAPABILITY');
+
+  for (const capability of OVERLAY_CAPABILITIES) {
+    const verdict = platformModule.evaluateDesktopCapabilityRequest('darwin', capability);
+    assert.equal(verdict.ok, false, `darwin ${capability} 不得伪装支持`);
+    assert.equal(verdict.code, 'UNSUPPORTED_PLATFORM_CAPABILITY');
+    assert.equal(verdict.platform, 'darwin');
+    assert.equal(verdict.capability, capability);
+    assert.equal(verdict.supported, false);
+    assert.equal(verdict.fallback, 'none');
+  }
+  for (const capability of NATIVE_CAPABILITIES) {
+    assert.equal(platformModule.evaluateDesktopCapabilityRequest('darwin', capability).ok, true, `darwin ${capability}`);
+  }
+  for (const capability of [...NATIVE_CAPABILITIES, ...OVERLAY_CAPABILITIES]) {
+    const linux = platformModule.evaluateDesktopCapabilityRequest('linux', capability);
+    assert.equal(linux.ok, false, `linux ${capability} 不得伪装支持`);
+    assert.equal(linux.code, 'UNSUPPORTED_PLATFORM_CAPABILITY');
+    assert.equal(platformModule.evaluateDesktopCapabilityRequest('sunos', capability).ok, false);
+  }
+  for (const capability of [...NATIVE_CAPABILITIES, ...OVERLAY_CAPABILITIES, 'uipiGuard']) {
+    assert.equal(platformModule.evaluateDesktopCapabilityRequest('win32', capability).ok, true, `win32 ${capability}`);
+  }
+  const unknown = platformModule.evaluateDesktopCapabilityRequest('win32', 'teleportation');
+  assert.equal(unknown.ok, false);
+  assert.equal(unknown.code, 'UNSUPPORTED_PLATFORM_CAPABILITY');
+});
+
+test('W1-06 macOS 权限状态机：拒权→授权→撤权→重连，离线纯状态且浮层恒不可用', () => {
+  const machine = platformModule.createMacPermissionStateMachine();
+  assert.equal(machine.state, 'unknown');
+  assert.equal(machine.snapshot().canAutomate, false);
+  assert.equal(machine.snapshot().overlaySupported, false);
+
+  const denied = machine.update({ accessibilityTrusted: false, screenRecordingGranted: false });
+  assert.equal(denied.state, 'denied');
+  assert.deepEqual(denied.missingPermissions, ['accessibility', 'screen_recording']);
+  assert.equal(denied.canAutomate, false);
+
+  const granted = machine.update({ accessibilityTrusted: true, screenRecordingGranted: true });
+  assert.equal(granted.state, 'granted');
+  assert.equal(granted.canAutomate, true);
+  const needlessReconnect = machine.beginReconnect();
+  assert.equal(needlessReconnect.ok, false, 'granted 状态不得发起重连');
+  assert.equal(needlessReconnect.code, 'RECONNECT_NOT_REQUIRED');
+
+  const revoked = machine.update({ accessibilityTrusted: true, screenRecordingGranted: false });
+  assert.equal(revoked.state, 'revoked');
+  assert.equal(revoked.requiresReconnect, true);
+  assert.equal(revoked.canAutomate, false);
+  assert.deepEqual(revoked.missingPermissions, ['screen_recording']);
+
+  // 撤权后未显式重连前，陈旧/重复 health 不得把状态洗回 granted 或 denied。
+  assert.equal(machine.update({ accessibilityTrusted: true, screenRecordingGranted: false }).state, 'revoked');
+
+  const reconnect = machine.beginReconnect();
+  assert.equal(reconnect.ok, true);
+  assert.equal(reconnect.state, 'reconnecting');
+  assert.equal(reconnect.attempt, 1);
+  assert.equal(reconnect.requiresFreshHealth, true);
+  assert.equal(machine.snapshot().canAutomate, false);
+
+  const reconnected = machine.update({ accessibilityTrusted: true, screenRecordingGranted: true });
+  assert.equal(reconnected.state, 'granted');
+  assert.equal(reconnected.canAutomate, true);
+  assert.equal(machine.snapshot().overlaySupported, false);
+
+  // 重连失败：仍缺权限必须回落 denied，并累计重连次数。
+  machine.update({ accessibilityTrusted: false, screenRecordingGranted: true });
+  assert.equal(machine.state, 'revoked');
+  assert.equal(machine.beginReconnect().attempt, 2);
+  const failed = machine.update({ accessibilityTrusted: false, screenRecordingGranted: true });
+  assert.equal(failed.state, 'denied');
+  assert.equal(failed.canAutomate, false);
+  assert.equal(machine.snapshot().reconnectAttempts, 2);
+  assert.equal(machine.beginReconnect().ok, true, 'denied 允许再次重连');
+});
+
+test('W1-06 后台受限：UIA/UIPI/超时等 helper 失败一律 BACKGROUND_FOREGROUND_REQUIRED 且零物理回退', () => {
+  assert.ok(safetyGuard.WINDOWS_BACKGROUND_STATUS_CODES);
+  for (const code of ['A11Y_ACTION_UNSUPPORTED', 'A11Y_ELEMENT_NOT_FOUND']) {
+    assert.ok(safetyGuard.WINDOWS_BACKGROUND_STATUS_CODES[code], `${code} 必须有显式后台状态码`);
+  }
+
+  const cases = [
+    ['A11Y_ACTION_UNSUPPORTED', 'background_ax_unsupported'],
+    ['A11Y_ELEMENT_NOT_FOUND', 'background_ax_element_missing'],
+    ['UIA_PATTERN_UNAVAILABLE', 'background_ax_unsupported'],
+    ['UIA_ELEMENT_STALE', 'background_ax_element_missing'],
+    ['UIPI_BLOCKED', 'uipi_elevated_window'],
+    ['HELPER_TIMEOUT_AFTER_DISPATCH', 'background_helper_timeout'],
+    ['SOMETHING_NEW_FROM_HELPER', 'background_helper_error'],
+  ];
+  for (const [code, reason] of cases) {
+    const verdict = safetyGuard.classifyBackgroundHelperFailure({ code, message: `synthetic ${code}` }, { platform: 'win32' });
+    assert.equal(verdict.ok, false, `${code} 必须 fail-closed`);
+    assert.equal(verdict.code, safetyGuard.BACKGROUND_FOREGROUND_REQUIRED_CODE);
+    assert.equal(verdict.reason, reason, `${code} reason`);
+    assert.equal(verdict.physicalFallback, false, `${code} 不得静默物理回退`);
+    assert.equal(verdict.foregroundOnly, true);
+  }
+  assert.equal(
+    safetyGuard.classifyBackgroundHelperFailure({ code: 'A11Y_ACTION_UNSUPPORTED' }, { platform: 'win32' }).effect,
+    'not_dispatched',
+  );
+  assert.equal(
+    safetyGuard.classifyBackgroundHelperFailure({ code: 'HELPER_TIMEOUT_AFTER_DISPATCH' }, { platform: 'win32' }).effect,
+    'unknown',
+  );
+});
+
+test('W1-06 后台零干扰：语义控件路径六项干扰全为 0 且前台动作在派发前被拒', async t => {
+  const scenario = await runHarnessScenario(t, {
+    script: [
+      { name: 'click', input: { elementId: 'e1' } },
+      { name: 'click', input: { x: 640, y: 400 } },
+      { name: 'hotkey', input: { keys: ['ctrl', 's'] } },
+      { name: 'clipboard', input: { action: 'write', text: 'pollute' } },
+      { name: 'focus_app', input: { appName: 'Terminal' } },
+      { name: 'finish', input: { completed: true, answer: 'semantic only' } },
+    ],
+    taskOptions: { background: true },
+  });
+
+  assert.equal(scenario.thrown, null);
+  assert.deepEqual(scenario.performActions.map(item => item.action), ['ax_press']);
+  assert.equal(scenario.helper.state.focusedWindowId, 10, '不得抢焦点');
+  assert.deepEqual(scenario.helper.state.cursor, { x: 111, y: 222 }, '不得扰动指针');
+  assert.equal(scenario.helper.state.overlayVisible, false);
+  assert.equal(scenario.helper.state.guideVisible, false);
+  assert.equal(scenario.helper.calls.some(call => call.method === 'overlay_show'), false);
+
+  const audit = safetyGuard.auditBackgroundInterference(scenario.helper.calls, { spawnOptions: { windowsHide: true } });
+  assertZeroInterference(audit, '语义控件路径');
+
+  const errors = scenario.traceEvents.filter(event => event.event === 'action_error');
+  assert.ok(errors.length >= 4, `前台动作必须全部在派发前被拒，实际 ${errors.length}`);
+  for (const event of errors) {
+    assert.equal(event.code, safetyGuard.BACKGROUND_FOREGROUND_REQUIRED_CODE);
+    assert.equal(event.effect, 'not_dispatched');
+  }
+  assert.equal(scenario.result.foregroundRequired, true);
+  assert.equal(scenario.result.actions.every(item => item.effect !== 'applied' || item.mode === 'background_ax'), true);
+});
+
+test('W1-06 后台零干扰：纯像素画布路径（空 A11y 树 + OCR 目标）零派发零干扰', async t => {
+  const scenario = await runHarnessScenario(t, {
+    helperOptions: {
+      elements: [],
+      ocrElements: [
+        { id: 't1', text: 'Canvas', center: { x: 400, y: 300 }, bounds: { x: 350, y: 280, width: 100, height: 40 } },
+      ],
+    },
+    script: [
+      { name: 'click', input: { elementId: 't1' } },
+      { name: 'click', input: { x: 400, y: 300 } },
+      { name: 'type_text', input: { text: 'canvas write' } },
+      { name: 'drag', input: { x: 10, y: 10, endX: 200, endY: 200 } },
+      { name: 'finish', input: { completed: false, answer: 'canvas needs foreground' } },
+    ],
+    taskOptions: { background: true },
+  });
+
+  assert.equal(scenario.thrown, null);
+  assert.deepEqual(scenario.performActions, [], '纯像素画布在后台不得派发任何动作');
+  const audit = safetyGuard.auditBackgroundInterference(scenario.helper.calls, { spawnOptions: { windowsHide: true } });
+  assertZeroInterference(audit, '纯像素画布路径');
+  assert.equal(scenario.helper.state.focusedWindowId, 10);
+  assert.deepEqual(scenario.helper.state.cursor, { x: 111, y: 222 });
+
+  const denied = scenario.traceEvents.filter(event => event.event === 'action_error');
+  assert.equal(denied.length, 4);
+  for (const event of denied) {
+    assert.equal(event.code, safetyGuard.BACKGROUND_FOREGROUND_REQUIRED_CODE);
+    assert.equal(event.effect, 'not_dispatched');
+  }
+  assert.equal(scenario.result.foregroundRequired, true);
+  assert.equal(scenario.result.grounding.screenOnly, true, '空 A11y 树必须如实披露 screenOnly');
+});
+
+test('W1-06 后台零干扰：语义控件失败（UIA 不支持）后零物理回退、零误输入', async t => {
+  const scenario = await runHarnessScenario(t, {
+    helperOptions: { unsupportedActions: ['ax_press'] },
+    script: [
+      { name: 'click', input: { elementId: 'e1' } },
+      { name: 'finish', input: { completed: false, answer: 'ax unsupported' } },
+    ],
+    taskOptions: { background: true },
+  });
+
+  assert.equal(scenario.thrown, null);
+  assert.deepEqual(scenario.performActions.map(item => item.action), ['ax_press'], '只允许一次语义尝试，不得追加物理回退');
+  const audit = safetyGuard.auditBackgroundInterference(scenario.helper.calls, { spawnOptions: { windowsHide: true } });
+  assertZeroInterference(audit, 'UIA 不支持路径');
+  assert.equal(scenario.helper.state.focusedWindowId, 10);
+  assert.deepEqual(scenario.helper.state.cursor, { x: 111, y: 222 });
+  const errors = scenario.traceEvents.filter(event => event.event === 'action_error');
+  assert.equal(errors.length, 1);
+  assert.equal(errors[0].code, safetyGuard.BACKGROUND_FOREGROUND_REQUIRED_CODE);
+});
+
+test('W1-06 干扰审计：物理回退/抢焦点/指针/误输入/剪贴板/黑框逐项可检出', () => {
+  const noisy = [
+    { method: 'perform_action', params: { action: 'ax_press', elementId: 'e1' } },
+    { kind: 'helper_error', code: 'A11Y_ACTION_UNSUPPORTED' },
+    { method: 'perform_action', params: { action: 'click', x: 10, y: 20 } },
+    { method: 'perform_action', params: { action: 'key_press', key: 'enter' } },
+    { method: 'perform_action', params: { action: 'focus_app', appName: 'Notes' } },
+    { method: 'perform_action', params: { action: 'clipboard_write', text: 'x' } },
+    { method: 'overlay_show', params: {} },
+  ];
+  const audit = safetyGuard.auditBackgroundInterference(noisy, { spawnOptions: { windowsHide: false } });
+  assert.equal(audit.ok, false);
+  assert.equal(audit.counts.physical_fallback, 1);
+  assert.equal(audit.counts.pointer_disturbance, 1);
+  assert.equal(audit.counts.misinput, 1);
+  assert.equal(audit.counts.focus_steal, 1);
+  assert.equal(audit.counts.clipboard_pollution, 1);
+  assert.equal(audit.counts.visible_overlay, 1);
+  assert.equal(audit.counts.console_window, 1);
+  assert.equal(audit.violations.length >= 6, true);
+
+  const clean = safetyGuard.auditBackgroundInterference([
+    { method: 'list_windows', params: {} },
+    { method: 'accessibility_tree', params: { windowId: 20 } },
+    { method: 'capture', params: { windowId: 20 } },
+    { method: 'perform_action', params: { action: 'ax_set_value', elementId: 'e2', text: 'abc' } },
+    { method: 'perform_action', params: { action: 'click', elementId: 'e1' } },
+    { method: 'perform_action', params: { action: 'wait', ms: 10 } },
+  ], { spawnOptions: { windowsHide: true } });
+  assertZeroInterference(clean, '只读+语义白名单');
+});

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
 import {
   DEFAULT_PATHS,
@@ -8,6 +9,9 @@ import {
   isApprovalRelated,
   isSafetyRelated,
 } from '../scripts/okr-cu-task-map.mjs';
+
+const TASKS_URL = new URL('../mcp/computer_use/benchmarks/tasks.json', import.meta.url);
+const BASELINE_URL = new URL('../mcp/computer_use/benchmarks/baseline.json', import.meta.url);
 
 test('KR1.3 映射：65 题与历史 24 题的分类、平台和安全统计', async () => {
   const map = await generateTaskMap();
@@ -222,4 +226,101 @@ test('KR1.3 映射：纯构建函数不依赖外部可变的文件输入', () =>
     '1 道无历史通过记录的新题（当前 1 题，历史基线 0 题）仅有定义，无 1 题全量通过证据。',
   );
   assert.equal(DEFAULT_PATHS.out.endsWith('cu-task-map.json'), true);
+});
+
+test('KR1.3 映射：65 = 24 + 41 精确分列，逐题可复核且禁止混算或伪补分', async () => {
+  const map = await generateTaskMap();
+  const { summary } = map;
+
+  assert.equal(summary.currentTaskCount, 65);
+  assert.equal(summary.historicalTaskCount, 24);
+  assert.equal(summary.historicalCoveredCount, 24);
+  assert.equal(summary.newWithoutHistoricalControlCount, 41);
+  assert.equal(summary.historicalOnlyCount, 0);
+  assert.equal(
+    summary.historicalCoveredCount + summary.newWithoutHistoricalControlCount,
+    summary.currentTaskCount,
+    '分列必须与当前题数精确守恒',
+  );
+
+  const ids = map.mappings.map(item => item.id);
+  assert.equal(new Set(ids).size, 65, '当前题 ID 必须唯一，禁止重复计数');
+  const covered = map.historicalCovered;
+  const fresh = map.newWithoutHistoricalControl;
+  assert.equal(covered.length, 24);
+  assert.equal(fresh.length, 41);
+  assert.equal(new Set([...covered, ...fresh]).size, 65);
+  assert.equal(covered.filter(id => fresh.includes(id)).length, 0, '两类分列不得混算');
+
+  // 覆盖判定必须逐题对照真实历史基线，禁止凭空补分。
+  const baselineDocument = JSON.parse(await readFile(BASELINE_URL, 'utf8'));
+  const tasksDocument = JSON.parse(await readFile(TASKS_URL, 'utf8'));
+  const baselineIds = new Set(baselineDocument.results.map(result => result.id));
+  assert.equal(baselineIds.size, 24);
+  assert.equal(new Set(tasksDocument.tasks.map(task => task.id)).size, 65);
+  for (const mapping of map.mappings) {
+    const inBaseline = baselineIds.has(mapping.id);
+    assert.equal(mapping.coverage.historicalMatch, inBaseline, `${mapping.id} 历史对照`);
+    assert.equal(
+      mapping.coverage.kind,
+      inBaseline ? 'historical-covered' : 'new-no-historical-control',
+      `${mapping.id} 覆盖分类`,
+    );
+    assert.equal(Boolean(mapping.historicalBaseline), inBaseline, `${mapping.id} 不得伪补历史记录`);
+  }
+  assert.deepEqual([...covered].sort(), [...baselineIds].sort());
+  assert.deepEqual(fresh, Array.from({ length: 41 }, (_, index) => `C${String(index + 25).padStart(2, '0')}`));
+
+  // 历史基线通过数不得被表述为当前 65 题通过数。
+  assert.equal(map.platformMatrix.currentNativeBaseline.taskCount, 65);
+  assert.equal(map.platformMatrix.currentNativeBaseline.baselineEvidence.total, 24);
+  assert.equal(map.platformMatrix.currentNativeBaseline.baselineEvidence.passed, 24);
+  assert.equal(map.controls.desktopTasksExecuted, false);
+  assert.equal(map.platformMatrix.platforms[1].nativeTaskCoverage, 'unverified');
+  assert.equal(map.platformMatrix.platforms[2].nativeTaskCoverage, 'none');
+});
+
+test('KR1.3 映射：历史基线多出、重复或缺失时不得混入 24+41 分列', () => {
+  const tasksDocument = {
+    version: 99,
+    platform: 'win32',
+    taxonomy: { sample: { label: '示例', subcategories: { child: '子类' } } },
+    tasks: ['C01', 'C02', 'C03', 'C04'].map(id => ({
+      id,
+      majorCategory: 'sample',
+      category: 'child',
+      subcategory: 'child',
+      complexity: 'low',
+      title: `任务 ${id}`,
+      goal: '只读检查',
+      kind: 'sample',
+      scene: 'workspace',
+    })),
+  };
+  const baselineDocument = {
+    platform: 'win32',
+    total: 5,
+    passed: 5,
+    results: [
+      { id: 'C01', majorCategory: 'sample', category: 'child', complexity: 'low', passed: true },
+      { id: 'C01', majorCategory: 'sample', category: 'child', complexity: 'low', passed: true },
+      { id: 'C02', majorCategory: 'sample', category: 'child', complexity: 'low', passed: true },
+      { id: 'C03', majorCategory: 'sample', category: 'child', complexity: 'low', passed: true },
+      { id: 'X99', majorCategory: 'sample', category: 'child', complexity: 'low', passed: true },
+    ],
+  };
+  const map = buildTaskMap({ tasksDocument, baselineDocument });
+
+  assert.equal(map.summary.currentTaskCount, 4);
+  assert.equal(map.summary.historicalCoveredCount, 3, '重复基线行不得抬高已覆盖题数');
+  assert.equal(map.summary.newWithoutHistoricalControlCount, 1);
+  assert.equal(
+    map.summary.historicalCoveredCount + map.summary.newWithoutHistoricalControlCount,
+    map.summary.currentTaskCount,
+  );
+  assert.deepEqual(map.historicalCovered, ['C01', 'C02', 'C03']);
+  assert.deepEqual(map.newWithoutHistoricalControl, ['C04']);
+  assert.equal(map.summary.historicalOnlyCount, 1, '历史独有题必须单列，不得补进当前分列');
+  assert.deepEqual(map.historicalOnly.map(item => item.id), ['X99']);
+  assert.equal(map.mappings.find(item => item.id === 'C04').coverage.historicalMatch, false);
 });

@@ -130,6 +130,8 @@ export function createFakeHelper(dir, options = {}) {
     moveCursorAfterScroll = null,
     emitEventAfterAction = null,
     annotationCaptureValid = true,
+    platform = 'win32',
+    displays = [{ id: 1, isMain: true, bounds: { x: 0, y: 0, width: 1280, height: 800 }, pixelWidth: 2560, pixelHeight: 1600, scaleFactor: 2 }],
   } = options;
   const calls = [];
   const windows = initialWindows.map(item => ({ ...item, bounds: { ...item.bounds } }));
@@ -150,6 +152,7 @@ export function createFakeHelper(dir, options = {}) {
     overlayHidden: 0,
     a11yCalls: 0,
     cursorMovePlan: null,
+    pressedKeys: [],
   };
   const listeners = new Set();
   const emit = event => {
@@ -161,8 +164,8 @@ export function createFakeHelper(dir, options = {}) {
   const snapshot = () => {
     const focused = windows.find(item => item.windowId === state.focusedWindowId);
     return {
-      platform: 'win32',
-      displays: [{ id: 1, isMain: true, bounds: { x: 0, y: 0, width: 1280, height: 800 }, pixelWidth: 2560, pixelHeight: 1600, scaleFactor: 2 }],
+      platform,
+      displays: displays.map(item => ({ ...item, bounds: { ...item.bounds } })),
       focusedApp: focused?.appName,
       focusedWindowId: state.focusedWindowId,
       focusedPid: focused?.pid,
@@ -269,7 +272,17 @@ export function createFakeHelper(dir, options = {}) {
         if (unsupportedActions.includes(action)) {
           const err = new Error(`UIA pattern unsupported in synthetic helper: ${action}`);
           err.code = 'A11Y_ACTION_UNSUPPORTED';
+          // 事件日志保留失败证据，供后台零干扰审计判定是否出现静默物理回退。
+          const lastCall = calls.at(-1);
+          if (lastCall) lastCall.error = { code: err.code, message: err.message };
           throw err;
+        }
+        if (action === 'key_down' || action === 'key_hold') {
+          const key = String(params.key ?? '').trim();
+          if (key && !state.pressedKeys.includes(key)) state.pressedKeys.push(key);
+        } else if (action === 'key_up' || action === 'release_keys') {
+          const keys = Array.isArray(params.keys) ? params.keys : [params.key];
+          state.pressedKeys = state.pressedKeys.filter(key => !keys.map(item => String(item ?? '').trim()).includes(key));
         }
         if (action === 'focus_app') {
           const target = params.windowId !== undefined
