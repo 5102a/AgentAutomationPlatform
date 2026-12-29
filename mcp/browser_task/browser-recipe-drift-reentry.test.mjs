@@ -1251,6 +1251,130 @@ test('recipe fast-path binds recipeParams exactly to declared placeholders and r
   assert.equal(calls[2].toolName, 'browser_task');
 });
 
+test('recipe fast-path rejects malformed recipeParams fail-closed and binds only placeholders the recipe actually uses', async t => {
+  const { kernel } = await withTempAapEnv(t, 'aap-kr12-intent-shape-');
+  const calls = [];
+  const rendered = [];
+  const hub = createHub({
+    kernel,
+    calls,
+    browserBatchHandler: async args => {
+      rendered.push(args.steps.map(step => step.value));
+      const payload = {
+        ok: true,
+        finalUrl: 'https://app.example.test/orders/done',
+        completedSteps: args.steps.length,
+        steps: args.steps.map(step => ({ op: step.op })),
+      };
+      return { content: [{ type: 'text', text: JSON.stringify(payload) }], structuredContent: payload };
+    },
+    l2Handler: async () => {
+      const payload = { ok: true, completed: true, answer: 'L2 fallback', sources: [] };
+      return { content: [{ type: 'text', text: JSON.stringify(payload) }], structuredContent: payload };
+    },
+  });
+  t.after(async () => { await hub.close(); });
+
+  // `note` is declared in paramsSchema but never used by a step: it must not widen the binding.
+  const saved = await hub.callTool('aap_recipe', {
+    op: 'save',
+    name: 'intent-param-shape',
+    domain: 'browser',
+    description: 'Submit one declared parameter',
+    steps: [
+      { op: 'fill', selector: '#name', value: '{{name}}' },
+      { op: 'fill', selector: '#count', value: '{{count}}' },
+      { op: 'fill', selector: '#agree', value: '{{agree}}' },
+      { op: 'click', selector: '#submit' },
+    ],
+    paramsSchema: { properties: { note: { type: 'string' } } },
+  });
+  assert.equal(saved.isError, undefined);
+  assert.deepEqual(saved.structuredContent.recipe.requiredParams, ['name', 'count', 'agree']);
+  const call = recipeParams => hub.callTool('browser_task', {
+    goal: 'Submit order',
+    startUrl: 'https://app.example.test/orders',
+    advanced: { recipe: 'intent-param-shape', recipeParams, fallbackToL2: false },
+  });
+
+  // 1) Non-plain-object params: null, arrays, scalars and class instances all fail closed.
+  class PseudoParams {}
+  const malformed = [null, [], ['Alice'], 'Alice', 7, true, new PseudoParams()];
+  for (const recipeParams of malformed) {
+    calls.length = 0;
+    const res = await call(recipeParams);
+    assert.equal(res.isError, true, `recipeParams ${String(recipeParams)} must be rejected`);
+    assert.equal(res.structuredContent.error.code, 'RECIPE_PARAM_INVALID', JSON.stringify(res.structuredContent));
+    assert.equal(res.structuredContent.effect, 'not_dispatched');
+    assert.equal(res.structuredContent.recipeVersion, 1);
+    assert.equal(res.structuredContent.operationId, undefined);
+    assert.equal(calls.length, 0, 'malformed recipeParams must dispatch nothing');
+  }
+
+  // 2) Non-scalar or non-finite values are never stringified into the write.
+  const badValues = [{ a: 1 }, ['a', 'b'], NaN, Infinity, -Infinity, null, undefined];
+  for (const value of badValues) {
+    calls.length = 0;
+    const res = await call({ name: 'Alice', count: value });
+    assert.equal(res.isError, true, `param value ${String(value)} must be rejected`);
+    assert.equal(res.structuredContent.error.code, 'RECIPE_PARAM_INVALID', JSON.stringify(res.structuredContent));
+    assert.deepEqual(res.structuredContent.invalidParams, ['count']);
+    assert.equal(res.structuredContent.effect, 'not_dispatched');
+    assert.equal(calls.length, 0, 'invalid param values must dispatch nothing');
+  }
+
+  // 3) A paramsSchema-only key is undeclared: rejected, and it cannot mint a second operationId.
+  const first = await call({ name: 'Alice', count: 2, agree: true });
+  assert.equal(first.isError, undefined, JSON.stringify(first.structuredContent));
+  assert.deepEqual(rendered.at(-1), ['Alice', '2', 'true', undefined]);
+  assert.equal(first.structuredContent.recipeVersion, 1);
+  const withNote = await call({ name: 'Alice', count: 2, agree: true, note: 'schema-only' });
+  assert.equal(withNote.isError, true);
+  assert.equal(withNote.structuredContent.error.code, 'RECIPE_PARAM_UNKNOWN');
+  assert.deepEqual(withNote.structuredContent.unknownParams, ['note']);
+  assert.deepEqual(withNote.structuredContent.requiredParams, ['name', 'count', 'agree']);
+  assert.equal(calls.length, 1, 'schema-only key must not dispatch or widen the binding');
+  const reordered = await call({ agree: true, count: 2, name: 'Alice' });
+  assert.equal(reordered.structuredContent.error.code, 'OPERATION_ALREADY_APPLIED');
+  assert.equal(reordered.structuredContent.operationId, first.structuredContent.operationId);
+
+  // 4) Pre-dispatch rejections carry recipeVersion + not_dispatched; fallback carries recipeVersion.
+  const missing = await call({ name: 'Alice' });
+  assert.equal(missing.structuredContent.error.code, 'RECIPE_PARAM_MISSING');
+  assert.equal(missing.structuredContent.effect, 'not_dispatched');
+  assert.equal(missing.structuredContent.recipeVersion, 1);
+  const disabled = await hub.callTool('aap_recipe', { op: 'save', name: 'intent-param-disabled', domain: 'browser', description: 'x', steps: [{ op: 'read', selector: '#s' }] });
+  assert.equal(disabled.isError, undefined);
+  assert.equal(kernel.recordRecipeOutcome('intent-param-disabled', false).disabled, false);
+  kernel.recordRecipeOutcome('intent-param-disabled', false);
+  assert.equal(kernel.recordRecipeOutcome('intent-param-disabled', false).disabled, true);
+  const disabledRes = await hub.callTool('browser_task', {
+    goal: 'Read status',
+    startUrl: 'https://app.example.test/orders',
+    advanced: { recipe: 'intent-param-disabled', fallbackToL2: false },
+  });
+  assert.equal(disabledRes.structuredContent.error.code, 'RECIPE_DISABLED');
+  assert.equal(disabledRes.structuredContent.effect, 'not_dispatched');
+  assert.equal(disabledRes.structuredContent.recipeVersion, 1);
+  const l2Fallback = await hub.callTool('browser_task', {
+    goal: 'Submit order',
+    startUrl: 'https://app.example.test/orders',
+    advanced: { recipe: 'intent-param-shape', recipeParams: { name: 'Bob', count: 1, agree: false, extra: 1 }, fallbackToL2: true },
+  });
+  assert.equal(l2Fallback.isError, undefined, JSON.stringify(l2Fallback.structuredContent));
+  assert.equal(l2Fallback.structuredContent.recipeFallback.reason, 'RECIPE_PARAM_UNKNOWN');
+  assert.equal(l2Fallback.structuredContent.recipeFallback.recipeVersion, 1);
+  const invalidFallback = await hub.callTool('browser_task', {
+    goal: 'Submit order',
+    startUrl: 'https://app.example.test/orders',
+    advanced: { recipe: 'intent-param-shape', recipeParams: [], fallbackToL2: true },
+  });
+  assert.equal(invalidFallback.isError, undefined, JSON.stringify(invalidFallback.structuredContent));
+  assert.equal(invalidFallback.structuredContent.recipeFallback.reason, 'RECIPE_PARAM_INVALID');
+  assert.equal(invalidFallback.structuredContent.recipeFallback.recipeVersion, 1);
+  assert.equal(rendered.length, 1, 'fallbacks must never render a partially bound recipe');
+});
+
 test('recipe replay operation id is invariant to parameter and attachTab key order', async t => {
   const { kernel } = await withTempAapEnv(t, 'aap-kr12-key-order-');
   const calls = [];

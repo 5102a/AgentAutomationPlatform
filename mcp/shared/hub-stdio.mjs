@@ -43,6 +43,20 @@ function isRawCoordinateRecipeStep(step) {
   if (!step || typeof step !== 'object') return false;
   return RAW_COORDINATE_RECIPE_OPS.has(step.op) || (step.op === 'tap' && !step.selector);
 }
+function isPlainParamRecord(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+function isFiniteScalarParam(value) {
+  return typeof value === 'string' || typeof value === 'boolean' || (typeof value === 'number' && Number.isFinite(value));
+}
+// Only placeholders the recipe steps actually render (kernel requiredParams) bind params. A
+// paramsSchema.properties key that no step references stays undeclared: assertions are not
+// rendered, so neither are their placeholders.
+function recipeParamKeys(recipe) {
+  return new Set(Array.isArray(recipe?.requiredParams) ? recipe.requiredParams.filter(key => typeof key === 'string') : []);
+}
 function canonicalizeForHash(value) {
   if (Array.isArray(value)) return value.map(canonicalizeForHash);
   if (value && typeof value === 'object') {
@@ -991,18 +1005,29 @@ export async function tryBrowserRecipeFastPath({
 
   // An approval binds the exact batch. Never transfer that grant to another executor.
   const fallbackToL2 = adv?.fallbackToL2 !== false && !args.approvalId;
-  const recipeParams = adv?.recipeParams && typeof adv.recipeParams === 'object' ? adv.recipeParams : {};
+  // Params must be a plain record of finite scalars; a malformed envelope fails closed below,
+  // once the hit recipe is known, so the rejection can name the recipe version.
+  const rawParams = adv?.recipeParams;
+  const paramShapeInvalid = rawParams !== undefined && !isPlainParamRecord(rawParams);
+  const recipeParams = !paramShapeInvalid && rawParams ? rawParams : {};
   let rec = null;
 
   if (explicitName) {
     const found = kernel.getRecipe(explicitName);
     if (!found || found.domain !== 'browser') {
-      if (!fallbackToL2) return { response: errJson('RECIPE_NOT_FOUND', `Browser recipe "${explicitName}" not found.`) };
+      if (!fallbackToL2) return { response: errJson('RECIPE_NOT_FOUND', `Browser recipe "${explicitName}" not found.`, { effect: 'not_dispatched' }) };
       return { fallback: { recipe: explicitName, reason: 'RECIPE_NOT_FOUND' } };
     }
     if (found.disabled || found.archived) {
-      if (!fallbackToL2) return { response: errJson('RECIPE_DISABLED', `Browser recipe "${explicitName}" is disabled/archived; fall back to L2 browser_task.`) };
-      return { fallback: { recipe: explicitName, reason: found.disabled ? 'RECIPE_DISABLED' : 'RECIPE_ARCHIVED', disabled: Boolean(found.disabled) } };
+      const reason = found.disabled ? 'RECIPE_DISABLED' : 'RECIPE_ARCHIVED';
+      if (!fallbackToL2) {
+        return {
+          response: errJson('RECIPE_DISABLED', `Browser recipe "${explicitName}" is disabled/archived; fall back to L2 browser_task.`, {
+            recipe: explicitName, recipeVersion: found.version, effect: 'not_dispatched',
+          }),
+        };
+      }
+      return { fallback: { recipe: explicitName, reason, recipeVersion: found.version, disabled: Boolean(found.disabled) } };
     }
     rec = found;
   } else {
@@ -1011,10 +1036,10 @@ export async function tryBrowserRecipeFastPath({
     if (!origin) return null;
     const candidates = kernel.listRecipes({ domain: 'browser', origin, includeArchived: false })
       .filter(r => !r.disabled && !r.archived && (r.healthScore ?? 100) >= 60)
-      .filter(r => (r.requiredParams || []).every(p => Object.hasOwn(recipeParams, p)))
       .filter(r => {
-        const declared = new Set([...(r.requiredParams || []), ...Object.keys(r.paramsSchema?.properties ?? {})]);
-        return Object.keys(recipeParams).every(key => declared.has(key));
+        const declared = recipeParamKeys(r);
+        return [...declared].every(p => Object.hasOwn(recipeParams, p))
+          && Object.keys(recipeParams).every(key => declared.has(key));
       });
     if (candidates.length === 0) return null;
 
@@ -1045,34 +1070,45 @@ export async function tryBrowserRecipeFastPath({
     return null;
   }
 
-  // Intent params bind exactly to the recipe's declared placeholders. An undeclared key never
-  // reaches rendering (where it would be dropped silently) nor the replay ledger key.
-  const declaredParams = new Set([
-    ...(Array.isArray(rec.requiredParams) ? rec.requiredParams : []),
-    ...Object.keys(rec.paramsSchema?.properties ?? {}),
-  ]);
+  // Intent params bind exactly to the placeholders the recipe steps actually render. A
+  // paramsSchema-only key stays undeclared, so an unused key can never widen the binding or
+  // mint a second replay ledger key for the same rendered write.
+  const declaredParams = recipeParamKeys(rec);
+  const rejectParams = (code, message, detail) => {
+    const info = { recipe: rec.name, recipeVersion: rec.version, effect: 'not_dispatched', requiredParams: [...declaredParams], ...detail };
+    if (!fallbackToL2) return { response: errJson(code, message, info) };
+    return { fallback: { recipe: rec.name, recipeVersion: rec.version, reason: code, ...detail } };
+  };
+  if (paramShapeInvalid) {
+    return rejectParams(
+      'RECIPE_PARAM_INVALID',
+      `Browser recipe "${rec.name}" requires recipeParams to be a plain object of scalar values (got ${Array.isArray(rawParams) ? 'array' : typeof rawParams}).`,
+      { recipeParamsType: Array.isArray(rawParams) ? 'array' : typeof rawParams },
+    );
+  }
+  const invalidParams = Object.keys(recipeParams).filter(key => !isFiniteScalarParam(recipeParams[key])).sort();
+  if (invalidParams.length > 0) {
+    return rejectParams(
+      'RECIPE_PARAM_INVALID',
+      `Browser recipe "${rec.name}" parameter(s) ${invalidParams.map(key => `"${key}"`).join(', ')} must be finite scalars (string, finite number or boolean).`,
+      { invalidParams },
+    );
+  }
   const unknownParams = Object.keys(recipeParams).filter(key => !declaredParams.has(key)).sort();
   if (unknownParams.length > 0) {
-    if (!fallbackToL2) {
-      return {
-        response: errJson(
-          'RECIPE_PARAM_UNKNOWN',
-          `Browser recipe "${rec.name}" does not declare parameter(s) ${unknownParams.map(key => `"${key}"`).join(', ')}; bind exactly the declared params.`,
-          { recipe: rec.name, unknownParams, requiredParams: [...declaredParams], effect: 'not_dispatched' },
-        ),
-      };
-    }
-    return { fallback: { recipe: rec.name, reason: 'RECIPE_PARAM_UNKNOWN', unknownParams } };
+    return rejectParams(
+      'RECIPE_PARAM_UNKNOWN',
+      `Browser recipe "${rec.name}" does not declare parameter(s) ${unknownParams.map(key => `"${key}"`).join(', ')}; bind exactly the declared params.`,
+      { unknownParams },
+    );
   }
 
   let renderedSteps;
   try {
     renderedSteps = renderRecipeSteps(rec.steps, recipeParams);
   } catch (err) {
-    if (!fallbackToL2) {
-      return { response: errJson(err.code || 'RECIPE_PARAM_MISSING', err.message, { recipe: rec.name, requiredParams: rec.requiredParams }) };
-    }
-    return { fallback: { recipe: rec.name, reason: err.code || 'RECIPE_PARAM_MISSING' } };
+    const code = err.code || 'RECIPE_PARAM_MISSING';
+    return rejectParams(code, err.message, { missingParam: err.param ?? null });
   }
 
   // 若首步 goto 与 startUrl 同源同路径且同查询串，剔除冗余导航并在断言评估时重映射索引 -1
@@ -1160,7 +1196,7 @@ export async function tryBrowserRecipeFastPath({
         response: errJson(
           'RECIPE_UNSAFE_COORDINATE_STEP',
           `Browser recipe "${rec.name}" contains raw-coordinate step ${unsafeCoordinateIndex + 1} (${unsafeStep.op}) that cannot be replayed safely; re-record it with locators or run L2.`,
-          { recipe: rec.name, stepIndex: unsafeCoordinateIndex, op: unsafeStep.op, effect: 'not_dispatched', disabled: Boolean(updated?.disabled) },
+          { recipe: rec.name, recipeVersion: rec.version, stepIndex: unsafeCoordinateIndex, op: unsafeStep.op, effect: 'not_dispatched', disabled: Boolean(updated?.disabled) },
         ),
       };
     }
@@ -1169,6 +1205,7 @@ export async function tryBrowserRecipeFastPath({
     return {
       fallback: {
         recipe: rec.name,
+        recipeVersion: rec.version,
         reason: 'RECIPE_UNSAFE_COORDINATE_STEP',
         failedStep: unsafeCoordinateIndex,
         disabled: Boolean(updated?.disabled),
@@ -1284,6 +1321,7 @@ export async function tryBrowserRecipeFastPath({
     return {
       fallback: {
         recipe: rec.name,
+        recipeVersion: rec.version,
         reason: errCode,
         failedStep: sc?.failedStep,
         disabled: Boolean(updated?.disabled),
@@ -1332,6 +1370,7 @@ export async function tryBrowserRecipeFastPath({
       return {
         fallback: {
           recipe: rec.name,
+          recipeVersion: rec.version,
           reason: 'RECIPE_ASSERTION_FAILED',
           failedAssertions: check.failed,
           disabled: Boolean(updated?.disabled),

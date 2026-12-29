@@ -196,6 +196,13 @@ test('baseline script produces fail-closed evidence and --analyze rejects tamper
   assert.ok(matrix.statistics.p50Ms <= matrix.statistics.p95Ms && matrix.statistics.p95Ms <= matrix.statistics.maxMs);
   assert.equal(doc.summary.fixedReplayP50Ms, matrix.statistics.p50Ms);
   assert.equal(doc.summary.fixedReplayP95Ms, matrix.statistics.p95Ms);
+  assert.equal(typeof matrix.statistics.meanMs, 'number');
+  assert.ok(Number.isFinite(matrix.statistics.meanMs) && matrix.statistics.meanMs > 0);
+  assert.equal(matrix.timingScope, 'offline in-process wall time of hub.callTool(browser_task) on the fake DOM + 127.0.0.1 order API; not comparable to the real-Chrome 15x10 L0 numbers');
+  assert.ok(matrix.perRecipe.every(item => item.p95EqualsMax === (item.p95Ms === item.maxMs)));
+  // 样本编号按固定配方顺序 1..10 连续
+  const expectedSequence = matrix.perRecipe.flatMap(item => Array.from({ length: 10 }, (_v, i) => `${item.name}#${i + 1}`));
+  assert.deepEqual(matrix.attempts.map(item => `${item.recipe}#${item.attempt}`), expectedSequence);
 
   // 控件漂移：重定位（模型回退桩）或停写；unknown 不洗白
   const driftFallback = doc.negativeProbes.driftFallback;
@@ -215,6 +222,12 @@ test('baseline script produces fail-closed evidence and --analyze rejects tamper
   assert.equal(driftFallback.lostReceipt.replay.errorCode, 'RECONCILIATION_REQUIRED');
   assert.equal(driftFallback.lostReceipt.replay.l2FallbackCalls, 0);
   assert.deepEqual(driftFallback.reconciliation.verified.backendOrderNames, ['Relocated-公司', 'Relocated-公司']);
+  assert.equal(driftFallback.relocate.lastOrderName, 'Relocated-公司');
+  assert.equal(driftFallback.lostReceipt.lastOrderName, 'Relocated-公司');
+  assert.equal(driftFallback.relocate.recipeFallbackRecipeVersion, 1);
+  assert.equal(driftRecon.verified.ledgerAppliedCount, 1);
+  assert.equal(driftRecon.verified.ledgerUnknownCount, 0);
+  assert.equal(driftRecon.dispatched.operations[1].ledger.state, 'not_dispatched');
 
   // J2 意图契约边界
   const intent = doc.negativeProbes.intentContract;
@@ -235,6 +248,23 @@ test('baseline script produces fail-closed evidence and --analyze rejects tamper
   assert.equal(intent.expectedOutcome.replay.errorCode, 'OPERATION_ALREADY_APPLIED');
   assert.deepEqual(intent.invalidate.errorCodes, ['BATCH_TARGET_CHANGED', 'BATCH_TARGET_CHANGED', 'BATCH_TARGET_CHANGED', 'RECIPE_DISABLED']);
   assert.equal(intent.invalidate.browserBatchDispatches, 3);
+  assert.equal(intent.invalidate.invalidatedRecipeDisabled, true);
+  assert.equal(intent.invalidate.invalidatedRecipeFailureStreak, 3);
+  assert.equal(intent.params.invalid.errorCode, 'RECIPE_PARAM_INVALID');
+  assert.deepEqual(intent.params.invalid.invalidParams, ['name']);
+  assert.equal(intent.params.nonObject.errorCode, 'RECIPE_PARAM_INVALID');
+  assert.equal(intent.params.nonObject.recipeParamsType, 'array');
+  assert.equal(intent.params.missing.effect, 'not_dispatched');
+  assert.equal(intent.params.missing.recipeVersion, 2);
+  // 副作用边界由真实丢回执 + reconcile_confirm 实测
+  assert.equal(intent.sideEffect.lostReceipt.effect, 'unknown');
+  assert.equal(intent.sideEffect.lostReceipt.ledger.effect, 'unknown');
+  assert.equal(intent.sideEffect.lostReceipt.backendOrderCount, 1);
+  assert.equal(intent.sideEffect.blockedReplay.errorCode, 'RECONCILIATION_REQUIRED');
+  assert.equal(intent.sideEffect.reconcileConfirm.isError, false);
+  assert.equal(intent.sideEffect.reconcileConfirm.resolvedLedger.effect, 'applied');
+  assert.equal(intent.sideEffect.afterReconcileReplay.errorCode, 'OPERATION_ALREADY_APPLIED');
+  assert.deepEqual(intent.sideEffect.ledgerEffectsSeen, ['applied', 'not_dispatched', 'unknown']);
   assert.equal(intent.sideEffect.autoReplayCount, 0);
 
   assert.equal(doc.negativeProbes.replay.rejected, true);
@@ -258,6 +288,10 @@ test('baseline script produces fail-closed evidence and --analyze rejects tamper
   assert.equal(doc.negativeProbes.tamper.cases.length, 22);
   assert.equal(new Set(doc.negativeProbes.tamper.cases.map(item => item.id)).size, 22);
   assert.ok(doc.negativeProbes.tamper.cases.every(item => item.rejected === true));
+  // 22 条内置篡改互相独立：首错各不相同
+  assert.equal(doc.negativeProbes.tamper.distinctFirstFailureCount, 22);
+  assert.equal(new Set(doc.negativeProbes.tamper.cases.map(item => item.firstFailure)).size, 22);
+  assert.ok(doc.negativeProbes.tamper.cases.every(item => typeof item.firstFailure === 'string' && item.firstFailure.length > 0 && item.failures >= 1));
 
   assert.equal(doc.cleanup.ok, true);
   assert.equal(doc.cleanup.absent, true);
@@ -313,7 +347,25 @@ test('baseline script produces fail-closed evidence and --analyze rejects tamper
     ['matrix-l2-fallback-claimed', d => { d.fixedReplay.l2FallbackCalls = 1; }],
     ['matrix-missing', d => { delete d.fixedReplay; }],
     ['matrix-backend-leak', d => { d.fixedReplay.backendOrders.actual = 31; }],
-    ['summary-matrix-p50-mismatch', d => { d.summary.fixedReplayP50Ms = 0; }],
+    ['summary-matrix-p50-mismatch', d => { d.summary.fixedReplayP50Ms += 1; }],
+    ['schema-version-stale', d => { d.schemaVersion = 1; }],
+    ['schema-version-future', d => { d.schemaVersion = 3; }],
+    ['matrix-timing-scope-removed', d => { delete d.fixedReplay.timingScope; }],
+    ['matrix-timing-scope-real-chrome', d => { d.fixedReplay.timingScope = 'real Chrome L0 comparable'; }],
+    ['matrix-per-recipe-mean-forged', d => { d.fixedReplay.perRecipe[0].meanMs = 999999; }],
+    ['matrix-attempt-number-forged', d => { d.fixedReplay.attempts[0].attempt = 999; }],
+    ['matrix-attempt-number-swapped', d => { d.fixedReplay.attempts[1].attempt = 1; }],
+    ['intent-invalidate-not-disabled', d => { d.negativeProbes.intentContract.invalidate.invalidatedRecipeDisabled = false; }],
+    ['drift-fallback-order-names-forged', d => { d.negativeProbes.driftFallback.reconciliation.verified.backendOrderNames = ['FORGED', 'FORGED']; }],
+    ['scenario-order-names-forged', d => { d.scenarios.orderFormUploadSubmit.reconciliation.verified.backendOrderNames = ['Alice', 'FORGED']; }],
+    ['intent-lost-receipt-laundered', d => {
+      d.negativeProbes.intentContract.sideEffect.lostReceipt.ledger.effect = 'not_dispatched';
+      d.negativeProbes.intentContract.sideEffect.blockedReplay.errorCode = 'OPERATION_ALREADY_APPLIED';
+    }],
+    ['tamper-first-failure-collapsed', d => { d.negativeProbes.tamper.cases[1].firstFailure = d.negativeProbes.tamper.cases[0].firstFailure; }],
+    ['tamper-distinct-count-forged', d => { d.negativeProbes.tamper.distinctFirstFailureCount = 21; }],
+    ['matrix-p95-equals-max-forged', d => { d.fixedReplay.perRecipe[0].p95EqualsMax = !d.fixedReplay.perRecipe[0].p95EqualsMax; }],
+    ['intent-param-invalid-accepted', d => { d.negativeProbes.intentContract.params.invalid.rejected = false; }],
     ['reconciliation-backend-mismatch', d => { d.scenarios.orderFormUploadSubmit.reconciliation.verified.backendOrderCount = 3; }],
     ['reconciliation-unknown-laundered', d => {
       d.scenarios.orderFormUploadSubmit.reconciliation.dispatched.operations[1].unknownBeforeReconcile = false;

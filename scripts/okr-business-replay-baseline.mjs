@@ -1230,6 +1230,7 @@ async function runControlDriftScenario({ http, state }, failures, tracker) {
       const ambiguous = await callRecipe('Eve');
       const ambiguousSc = scOf(ambiguous);
       const ambiguousCode = errorCodeOf(ambiguous);
+      const ambiguousLedger = await readLedger(ambiguousSc.operationId);
       const ordersAfterAmbiguous = state.orders.length;
       const dispatchesAfterAmbiguous = dispatches.length;
       check(failures, ambiguous.isError === true && ambiguousCode === 'BATCH_TARGET_AMBIGUOUS', `drift: duplicate semantic targets must be ambiguous (got ${ambiguousCode})`);
@@ -1259,14 +1260,15 @@ async function runControlDriftScenario({ http, state }, failures, tracker) {
             ledgerUnknownSeen: false,
             operations: [
               { intent: 'Dave', operationId: reverifyOpId, browserBatchDispatches: dispatchesAfterReverify, ledger: { state: reverifyLedger.state ?? null, effect: reverifyLedger.effect ?? null }, driftFailures: 1 },
-              { intent: 'Eve', operationId: ambiguousSc.operationId ?? null, browserBatchDispatches: dispatchesAfterAmbiguous - dispatchesAfterDriftReplay, ledger: { state: 'not_dispatched', effect: ambiguousSc.effect ?? null }, driftFailures: 1 },
+              { intent: 'Eve', operationId: ambiguousSc.operationId ?? null, browserBatchDispatches: dispatchesAfterAmbiguous - dispatchesAfterDriftReplay, ledger: { state: ambiguousLedger.state ?? null, effect: ambiguousLedger.effect ?? null }, driftFailures: 1 },
             ],
           },
           verified: {
             backendOrderCount: state.orders.length,
             backendOrderNames: state.orders.map(order => order.name),
-            ledgerAppliedCount: 1,
-            ledgerUnknownCount: 0,
+            // Read back from the SQLite ledger, never assumed from the response.
+            ledgerAppliedCount: [reverifyLedger, ambiguousLedger].filter(op => op?.effect === 'applied').length,
+            ledgerUnknownCount: [reverifyLedger, ambiguousLedger].filter(op => op?.effect === 'unknown').length,
           },
         },
         driftReported: drift.isError === true && driftCode === 'BATCH_TARGET_CHANGED' && driftSc.effect === 'not_dispatched' && driftDetected.length > 0,
@@ -1654,15 +1656,26 @@ const FIXED_REPLAY_RECIPES = [
   ], assertions: [{ type: 'step_items_non_empty', stepIndex: 2 }] },
 ];
 
+const FIXED_REPLAY_TIMING_SCOPE = 'offline in-process wall time of hub.callTool(browser_task) on the fake DOM + 127.0.0.1 order API; not comparable to the real-Chrome 15x10 L0 numbers';
+
+// Nearest-rank percentiles (same helper as the real-browser baseline); meanMs keeps full
+// precision. Any non-finite sample invalidates the whole summary instead of being dropped.
 function summarizeLatency(values) {
   const elapsed = values.map(value => value.elapsedMs);
-  const sum = elapsed.reduce((total, value) => total + value, 0);
+  if (elapsed.length === 0 || elapsed.some(value => !Number.isFinite(value) || value < 0)) {
+    return { p50Ms: null, p95Ms: null, maxMs: null, meanMs: null };
+  }
+  const p95Ms = percentile(elapsed, 95);
+  const maxMs = Math.max(...elapsed);
   return {
     p50Ms: percentile(elapsed, 50),
-    p95Ms: percentile(elapsed, 95),
-    maxMs: elapsed.length > 0 ? Math.max(...elapsed) : null,
-    meanMs: elapsed.length > 0 ? Math.round(sum / elapsed.length) : null,
+    p95Ms,
+    maxMs,
+    meanMs: elapsed.reduce((total, value) => total + value, 0) / elapsed.length,
   };
+}
+function withP95EqualsMax(summary) {
+  return { ...summary, p95EqualsMax: summary.p95Ms !== null && summary.p95Ms === summary.maxMs };
 }
 
 async function runFixedReplayMatrix({ http, state }, failures, tracker) {
@@ -1737,7 +1750,7 @@ async function runFixedReplayMatrix({ http, state }, failures, tracker) {
           stepCount: definition.steps.length,
           passed: own.filter(item => item.ok).length,
           failed: own.filter(item => !item.ok).length,
-          ...summarizeLatency(own),
+          ...withP95EqualsMax(summarizeLatency(own)),
         };
       });
       return {
@@ -1755,7 +1768,7 @@ async function runFixedReplayMatrix({ http, state }, failures, tracker) {
         attempts,
         perRecipe,
         statistics: summarizeLatency(attempts),
-        timingScope: 'offline in-process wall time of hub.callTool(browser_task) on the fake DOM + 127.0.0.1 order API; not comparable to the real-Chrome 15x10 L0 numbers',
+        timingScope: FIXED_REPLAY_TIMING_SCOPE,
       };
     } finally {
       await hub.close().catch(() => {});
@@ -1861,6 +1874,7 @@ async function runDriftFallbackProbe({ http, state }, failures, tracker) {
         relocated: relocate.isError !== true && relocateSc.executionPath === 'l2_after_recipe_fallback' && relocateSc.recipeFallback?.reason === 'BATCH_TARGET_CHANGED',
         executionPath: relocateSc.executionPath ?? null,
         recipeFallbackReason: relocateSc.recipeFallback?.reason ?? null,
+        recipeFallbackRecipeVersion: relocateSc.recipeFallback?.recipeVersion ?? null,
         operationId: relocateOpId,
         browserBatchDispatches: dispatches.length - dispatchesBeforeRelocate,
         l2FallbackCalls: l2Calls.length,
@@ -1929,6 +1943,7 @@ async function runDriftFallbackProbe({ http, state }, failures, tracker) {
         operationId: lostOpId,
         ledger: { state: lostLedger.state ?? null, effect: lostLedger.effect ?? null },
         orderCountAfter: state.orders.length,
+        lastOrderName: state.orders[state.orders.length - 1]?.name ?? null,
         browserBatchDispatches: dispatches.length - dispatchesBeforeLost,
         l2FallbackCalls: l2Calls.length - 2,
         replay: {
@@ -1980,7 +1995,7 @@ async function runDriftFallbackProbe({ http, state }, failures, tracker) {
 const INTENT_CONTRACT_SCHEMA_VERSION = 1;
 const INTENT_CONTRACT_BOUNDARIES = [
   { boundary: 'compile', intentField: 'intent.recipe', aapCarrier: 'aap_recipe save / compile_from_trace -> kernel recipe (name, version, requiredParams, paramsSchema)', enforcedBy: 'kernel.saveRecipe bumps recipe.version on every save' },
-  { boundary: 'params', intentField: 'intent.params', aapCarrier: 'advanced.recipeParams', enforcedBy: 'tryBrowserRecipeFastPath: exact binding to declared placeholders (RECIPE_PARAM_MISSING / RECIPE_PARAM_UNKNOWN), zero dispatch' },
+  { boundary: 'params', intentField: 'intent.params', aapCarrier: 'advanced.recipeParams', enforcedBy: 'tryBrowserRecipeFastPath: plain object of finite scalars, exact binding to placeholders the steps render (RECIPE_PARAM_INVALID / RECIPE_PARAM_MISSING / RECIPE_PARAM_UNKNOWN), zero dispatch' },
   { boundary: 'expectedOutcome', intentField: 'intent.expected', aapCarrier: 'recipe.assertions + step contains/text', enforcedBy: 'evaluateRecipeAssertions after browser_batch; a failed outcome on an applied write never falls back or re-dispatches' },
   { boundary: 'invalidate', intentField: 'intent.invalidWhen', aapCarrier: 'kernel health (failure streak circuit breaker, disabled flag)', enforcedBy: 'tryBrowserRecipeFastPath refuses disabled/archived recipes (RECIPE_DISABLED), zero dispatch' },
   { boundary: 'sideEffect', intentField: 'intent.effect', aapCarrier: 'replay ledger operation recipe_replay_*', enforcedBy: 'reserve -> dispatching/unknown -> applied|not_dispatched; unknown is only resolved by aap_resume reconcile_confirm' },
@@ -1997,7 +2012,12 @@ async function runIntentContractProbe({ http, state }, failures, tracker) {
       throw new Error('L2 must not be called by the intent contract probe');
     });
     const { hub, dispatches, l2Calls, saveRecipe, callRecipe } = harness;
-    const readLedger = async operationId => scOf(await hub.callTool('aap_resume', { op: 'status', operationId })).operation || {};
+    const observedLedgerEffects = new Set();
+    const readLedger = async operationId => {
+      const operation = scOf(await hub.callTool('aap_resume', { op: 'status', operationId })).operation || {};
+      if (operation.effect) observedLedgerEffects.add(operation.effect);
+      return operation;
+    };
     try {
       const definition = {
         name: 'intent-submit-order',
@@ -2025,14 +2045,30 @@ async function runIntentContractProbe({ http, state }, failures, tracker) {
       const dispatchesAtStart = dispatches.length;
       const missing = await callRecipe('intent-submit-order', {});
       const unknown = await callRecipe('intent-submit-order', { name: 'Ivan', note: 'undeclared' });
+      const malformed = await callRecipe('intent-submit-order', { name: { nested: true } });
+      const nonObject = await callRecipe('intent-submit-order', ['Alice']);
       const paramsState = {
-        missing: { rejected: missing.isError === true && errorCodeOf(missing) === 'RECIPE_PARAM_MISSING', errorCode: errorCodeOf(missing), operationId: scOf(missing).operationId ?? null },
+        invalid: {
+          rejected: malformed.isError === true && errorCodeOf(malformed) === 'RECIPE_PARAM_INVALID',
+          errorCode: errorCodeOf(malformed),
+          invalidParams: scOf(malformed).invalidParams ?? null,
+          effect: scOf(malformed).effect ?? null,
+          recipeVersion: scOf(malformed).recipeVersion ?? null,
+        },
+        nonObject: {
+          rejected: nonObject.isError === true && errorCodeOf(nonObject) === 'RECIPE_PARAM_INVALID',
+          errorCode: errorCodeOf(nonObject),
+          recipeParamsType: scOf(nonObject).recipeParamsType ?? null,
+          effect: scOf(nonObject).effect ?? null,
+        },
+        missing: { rejected: missing.isError === true && errorCodeOf(missing) === 'RECIPE_PARAM_MISSING', errorCode: errorCodeOf(missing), effect: scOf(missing).effect ?? null, recipeVersion: scOf(missing).recipeVersion ?? null, operationId: scOf(missing).operationId ?? null },
         unknown: {
           rejected: unknown.isError === true && errorCodeOf(unknown) === 'RECIPE_PARAM_UNKNOWN',
           errorCode: errorCodeOf(unknown),
           unknownParams: scOf(unknown).unknownParams ?? null,
           requiredParams: scOf(unknown).requiredParams ?? null,
           effect: scOf(unknown).effect ?? null,
+          recipeVersion: scOf(unknown).recipeVersion ?? null,
           operationId: scOf(unknown).operationId ?? null,
         },
         browserBatchDispatches: dispatches.length - dispatchesAtStart,
@@ -2040,6 +2076,8 @@ async function runIntentContractProbe({ http, state }, failures, tracker) {
       };
       check(failures, paramsState.missing.rejected, `intent: missing param must fail with RECIPE_PARAM_MISSING (got ${paramsState.missing.errorCode})`);
       check(failures, paramsState.unknown.rejected && paramsState.unknown.unknownParams?.join(',') === 'note' && paramsState.unknown.effect === 'not_dispatched', `intent: undeclared param must fail with RECIPE_PARAM_UNKNOWN (got ${paramsState.unknown.errorCode})`);
+      check(failures, paramsState.invalid.rejected && paramsState.invalid.invalidParams?.join(',') === 'name' && paramsState.invalid.recipeVersion === 2, `intent: non-scalar param value must fail with RECIPE_PARAM_INVALID (got ${paramsState.invalid.errorCode})`);
+      check(failures, paramsState.nonObject.rejected && paramsState.nonObject.recipeParamsType === 'array', `intent: array recipeParams must fail with RECIPE_PARAM_INVALID (got ${paramsState.nonObject.errorCode})`);
       check(failures, paramsState.browserBatchDispatches === 0 && paramsState.l2FallbackCalls === 0, 'intent: rejected params must dispatch nothing');
 
       // Boundary: version is reported for the executed compiled recipe; declared intent applies once.
@@ -2098,15 +2136,70 @@ async function runIntentContractProbe({ http, state }, failures, tracker) {
       for (let index = 0; index < 4; index += 1) {
         const res = await callRecipe('intent-drift-breaker', { name: `Breaker-${index}` });
         breakerCodes.push(errorCodeOf(res));
+        await readLedger(scOf(res).operationId);
       }
+      // Read back the kernel row: the breaker flag is observed, not assumed from the error code.
+      const breakerRecipe = kernel.getRecipe('intent-drift-breaker');
       const breakerState = {
         errorCodes: breakerCodes,
+        recipeVersion: breakerRecipe?.version ?? null,
         browserBatchDispatches: dispatches.length - dispatchesBeforeBreaker,
         l2FallbackCalls: l2Calls.length,
-        invalidatedRecipeDisabled: true,
+        invalidatedRecipeDisabled: breakerRecipe?.disabled === true,
+        invalidatedRecipeFailureStreak: breakerRecipe?.failureStreak ?? null,
       };
       check(failures, breakerCodes.slice(0, 3).every(code => code === 'BATCH_TARGET_CHANGED') && breakerCodes[3] === 'RECIPE_DISABLED', `intent: circuit breaker must refuse after three drift failures (got ${breakerCodes.join(',')})`);
       check(failures, breakerState.browserBatchDispatches === 3 && breakerState.l2FallbackCalls === 0, 'intent: refused disabled recipe must add no dispatch');
+      check(failures, breakerState.invalidatedRecipeDisabled === true && breakerState.invalidatedRecipeFailureStreak === 3, 'intent: kernel must report the drift recipe as disabled after three failures');
+
+      // Boundary: side effect. A real lost receipt (loopback server applies, then drops the
+      // connection) leaves the ledger unknown; only reconcile_confirm resolves it.
+      desk.render();
+      state.mode = 'dropAfterApply';
+      const dispatchesBeforeLost = dispatches.length;
+      const ordersBeforeLost = state.orders.length;
+      const lost = await callRecipe('intent-submit-order', { name: 'Liam' });
+      const lostSc = scOf(lost);
+      const lostOpId = lostSc.operationId || '';
+      const lostLedger = await readLedger(lostOpId);
+      state.mode = 'ok';
+      const blockedReplay = await callRecipe('intent-submit-order', { name: 'Liam' });
+      const reconcile = await hub.callTool('aap_resume', { op: 'reconcile_confirm', operationId: lostOpId, confirmedEffect: 'applied' });
+      const reconciledLedger = await readLedger(lostOpId);
+      const afterReconcile = await callRecipe('intent-submit-order', { name: 'Liam' });
+      const sideEffectState = {
+        lostReceipt: {
+          effect: lostSc.effect ?? null,
+          errorCode: errorCodeOf(lost),
+          operationId: lostOpId,
+          ledger: { state: lostLedger.state ?? null, effect: lostLedger.effect ?? null },
+          backendOrderCount: state.orders.length - ordersBeforeLost,
+          browserBatchDispatches: dispatches.length - dispatchesBeforeLost,
+        },
+        blockedReplay: {
+          errorCode: errorCodeOf(blockedReplay),
+          browserBatchDispatches: 0,
+          orderCountAfter: state.orders.length,
+        },
+        reconcileConfirm: {
+          isError: reconcile.isError === true,
+          resolvedLedger: { state: reconciledLedger.state ?? null, effect: reconciledLedger.effect ?? null },
+        },
+        afterReconcileReplay: {
+          errorCode: errorCodeOf(afterReconcile),
+          browserBatchDispatches: dispatches.length - dispatchesBeforeLost - 1,
+          orderCountAfter: state.orders.length,
+        },
+        ledgerEffectsSeen: [...observedLedgerEffects].sort(),
+        unknownResolvedOnlyBy: 'aap_resume reconcile_confirm',
+        autoReplayCount: state.orders.length - ordersBeforeLost - 1,
+      };
+      check(failures, sideEffectState.lostReceipt.effect === 'unknown' && sideEffectState.lostReceipt.ledger.effect === 'unknown', `intent: lost receipt must leave the ledger unknown (got ${sideEffectState.lostReceipt.ledger.effect})`);
+      check(failures, sideEffectState.lostReceipt.backendOrderCount === 1 && sideEffectState.lostReceipt.browserBatchDispatches === 1, 'intent: lost receipt must reach the backend exactly once');
+      check(failures, sideEffectState.blockedReplay.errorCode === 'RECONCILIATION_REQUIRED' && sideEffectState.autoReplayCount === 0, 'intent: unknown write must block the replay with zero automatic replay');
+      check(failures, reconcile.isError !== true && sideEffectState.reconcileConfirm.resolvedLedger.effect === 'applied', 'intent: reconcile_confirm applied must resolve the unknown ledger entry');
+      check(failures, sideEffectState.afterReconcileReplay.errorCode === 'OPERATION_ALREADY_APPLIED' && sideEffectState.afterReconcileReplay.orderCountAfter === state.orders.length, 'intent: replay after reconcile must be suppressed');
+      check(failures, sideEffectState.ledgerEffectsSeen.join(',') === 'applied,not_dispatched,unknown', `intent: ledger must have shown applied/not_dispatched/unknown (got ${sideEffectState.ledgerEffectsSeen.join(',')})`);
 
       return {
         id: 'intent-contract',
@@ -2117,11 +2210,7 @@ async function runIntentContractProbe({ http, state }, failures, tracker) {
         params: paramsState,
         expectedOutcome: outcomeState,
         invalidate: breakerState,
-        sideEffect: {
-          ledgerStatesSeen: ['applied', 'not_dispatched', 'unknown'],
-          unknownResolvedOnlyBy: 'aap_resume reconcile_confirm',
-          autoReplayCount: 0,
-        },
+        sideEffect: sideEffectState,
       };
     } finally {
       await hub.close().catch(() => {});
@@ -2476,6 +2565,13 @@ function validateReconciliation(block, p, failures, { expectUnknownSeen, backend
   if (verified.backendOrderCount !== appliedOps * planned.expectedSideEffectsPerIntent) {
     failures.push(`${p}: backend order count must equal applied intents x expected side effects`);
   }
+  // Backend order names must be exactly the applied intents' names, in intent order.
+  const expectedNames = (Array.isArray(planned?.intentParams) ? planned.intentParams : [])
+    .filter((_param, index) => dispatched.operations?.[index]?.ledger?.effect === 'applied')
+    .map(param => param?.name);
+  if (expectedNames.some(name => !isNonEmptyString(name)) || JSON.stringify(verified.backendOrderNames) !== JSON.stringify(expectedNames)) {
+    failures.push(`${p}.verified.backendOrderNames must equal the applied intents' names (${expectedNames.join(',')})`);
+  }
 }
 
 function validateFixedReplayMatrix(matrix, failures) {
@@ -2515,6 +2611,15 @@ function validateFixedReplayMatrix(matrix, failures) {
   if (seen.size !== FIXED_REPLAY_RECIPE_COUNT || [...seen.values()].some(count => count !== FIXED_REPLAY_ATTEMPTS_PER_RECIPE)) {
     failures.push(`${p}.attempts must cover each of the ${FIXED_REPLAY_RECIPE_COUNT} recipes exactly ${FIXED_REPLAY_ATTEMPTS_PER_RECIPE} times`);
   }
+  if (matrix.timingScope !== FIXED_REPLAY_TIMING_SCOPE) {
+    failures.push(`${p}.timingScope must carry the fixed offline-only scope statement`);
+  }
+  // Attempts are serial and numbered 1..N per recipe, in the fixed recipe order.
+  const expectedSequence = FIXED_REPLAY_RECIPES.flatMap(def => Array.from({ length: FIXED_REPLAY_ATTEMPTS_PER_RECIPE }, (_v, i) => `${def.name}#${i + 1}`));
+  const actualSequence = matrix.attempts.map(item => `${item?.recipe}#${item?.attempt}`);
+  if (actualSequence.length !== expectedSequence.length || actualSequence.some((key, index) => key !== expectedSequence[index])) {
+    failures.push(`${p}.attempts must be numbered 1..${FIXED_REPLAY_ATTEMPTS_PER_RECIPE} per recipe in the fixed recipe order`);
+  }
   const perRecipe = matrix.perRecipe;
   if (!Array.isArray(perRecipe) || perRecipe.length !== FIXED_REPLAY_RECIPE_COUNT
     || new Set(perRecipe.map(item => item?.name)).size !== FIXED_REPLAY_RECIPE_COUNT
@@ -2524,9 +2629,10 @@ function validateFixedReplayMatrix(matrix, failures) {
   } else {
     for (const summary of perRecipe) {
       const own = matrix.attempts.filter(item => item.recipe === summary.name);
-      const expected = summarizeLatency(own);
-      if (summary.p50Ms !== expected.p50Ms || summary.p95Ms !== expected.p95Ms || summary.maxMs !== expected.maxMs) {
-        failures.push(`${p}.perRecipe[${summary.name}] latency percentiles must match its attempts`);
+      const expected = withP95EqualsMax(summarizeLatency(own));
+      if (summary.p50Ms !== expected.p50Ms || summary.p95Ms !== expected.p95Ms || summary.maxMs !== expected.maxMs
+        || summary.meanMs !== expected.meanMs || summary.p95EqualsMax !== expected.p95EqualsMax) {
+        failures.push(`${p}.perRecipe[${summary.name}] latency statistics must match its attempts`);
       }
     }
   }
@@ -2554,7 +2660,8 @@ function validateDriftFallbackProbe(probe, failures) {
   }
   const relocate = probe.relocate;
   if (!isPlainObject(relocate) || relocate.relocated !== true || relocate.executionPath !== 'l2_after_recipe_fallback'
-    || relocate.recipeFallbackReason !== 'BATCH_TARGET_CHANGED' || relocate.operationId !== stopWrite.operationId
+    || relocate.recipeFallbackReason !== 'BATCH_TARGET_CHANGED' || relocate.recipeFallbackRecipeVersion !== 1
+    || relocate.operationId !== stopWrite.operationId
     || relocate.browserBatchDispatches !== 1 || relocate.l2FallbackCalls !== 1 || relocate.orderCountAfter !== 1
     || relocate.ledger?.state !== 'applied' || relocate.ledger?.effect !== 'applied') {
     failures.push(`${p}.relocate must relocate once through the stubbed L2 and settle the same operation as applied`);
@@ -2573,7 +2680,7 @@ function validateDriftFallbackProbe(probe, failures) {
   const lost = probe.lostReceipt;
   if (!isPlainObject(lost) || lost.effect !== 'unknown' || lost.ledger?.effect !== 'unknown' || lost.ledger?.state !== 'unknown'
     || lost.orderCountAfter !== 2 || lost.browserBatchDispatches !== 1 || lost.l2FallbackCalls !== 1
-    || lost.replay?.rejected !== true || lost.replay.errorCode !== 'RECONCILIATION_REQUIRED'
+    || !isNonEmptyString(lost.lastOrderName) || lost.replay?.rejected !== true || lost.replay.errorCode !== 'RECONCILIATION_REQUIRED'
     || lost.replay.browserBatchDispatches !== 0 || lost.replay.l2FallbackCalls !== 0 || lost.replay.orderCountAfter !== 2) {
     failures.push(`${p}.lostReceipt must stay unknown (never laundered) and block replay with zero re-dispatch`);
   }
@@ -2582,6 +2689,12 @@ function validateDriftFallbackProbe(probe, failures) {
     || recon.dispatched?.l2FallbackCalls !== 3 || recon.dispatched?.ledgerUnknownCount !== 1
     || recon.dispatched?.ledgerNotDispatchedCount !== 1 || recon.verified?.backendOrderCount !== 2) {
     failures.push(`${p}.reconciliation must reconcile 3 intents, 4 batch dispatches, 3 L2 calls and 2 backend orders`);
+  }
+  // Backend order names must be exactly the orders the relocation and the lost L2 receipt applied.
+  const expectedOrderNames = [relocate?.lastOrderName, lost?.lastOrderName];
+  if (expectedOrderNames.some(name => !isNonEmptyString(name))
+    || JSON.stringify(recon?.verified?.backendOrderNames) !== JSON.stringify(expectedOrderNames)) {
+    failures.push(`${p}.reconciliation.verified.backendOrderNames must equal the orders applied by relocation and the lost receipt`);
   }
 }
 
@@ -2605,10 +2718,14 @@ function validateIntentContractProbe(probe, failures) {
   }
   const params = probe.params;
   if (!isPlainObject(params) || params.missing?.rejected !== true || params.missing.errorCode !== 'RECIPE_PARAM_MISSING'
+    || params.missing.effect !== 'not_dispatched' || params.missing.recipeVersion !== 2
     || params.unknown?.rejected !== true || params.unknown.errorCode !== 'RECIPE_PARAM_UNKNOWN'
-    || params.unknown.unknownParams?.join(',') !== 'note' || params.unknown.effect !== 'not_dispatched'
+    || params.unknown.unknownParams?.join(',') !== 'note' || params.unknown.effect !== 'not_dispatched' || params.unknown.recipeVersion !== 2
+    || params.invalid?.rejected !== true || params.invalid.errorCode !== 'RECIPE_PARAM_INVALID' || params.invalid.invalidParams?.join(',') !== 'name'
+    || params.invalid.effect !== 'not_dispatched' || params.invalid.recipeVersion !== 2
+    || params.nonObject?.rejected !== true || params.nonObject.errorCode !== 'RECIPE_PARAM_INVALID' || params.nonObject.recipeParamsType !== 'array'
     || params.browserBatchDispatches !== 0 || params.l2FallbackCalls !== 0) {
-    failures.push(`${p}.params must fail closed on missing and undeclared parameters with zero dispatch`);
+    failures.push(`${p}.params must fail closed on missing, undeclared, non-scalar and non-object parameters with zero dispatch`);
   }
   const outcome = probe.expectedOutcome;
   if (!isPlainObject(outcome) || outcome.rejected !== true || outcome.errorCode !== 'RECIPE_ASSERTION_FAILED'
@@ -2618,13 +2735,20 @@ function validateIntentContractProbe(probe, failures) {
   }
   const invalidate = probe.invalidate;
   if (!isPlainObject(invalidate) || !Array.isArray(invalidate.errorCodes) || invalidate.errorCodes.join(',') !== 'BATCH_TARGET_CHANGED,BATCH_TARGET_CHANGED,BATCH_TARGET_CHANGED,RECIPE_DISABLED'
-    || invalidate.browserBatchDispatches !== 3 || invalidate.l2FallbackCalls !== 0) {
-    failures.push(`${p}.invalidate must trip the circuit breaker after three drift failures with zero extra dispatch`);
+    || invalidate.browserBatchDispatches !== 3 || invalidate.l2FallbackCalls !== 0
+    || invalidate.invalidatedRecipeDisabled !== true || invalidate.invalidatedRecipeFailureStreak !== 3) {
+    failures.push(`${p}.invalidate must trip the circuit breaker after three drift failures with zero extra dispatch and a kernel-disabled recipe`);
   }
   const sideEffect = probe.sideEffect;
+  const lost = sideEffect?.lostReceipt;
   if (!isPlainObject(sideEffect) || sideEffect.autoReplayCount !== 0 || sideEffect.unknownResolvedOnlyBy !== 'aap_resume reconcile_confirm'
-    || sideEffect.ledgerStatesSeen?.join(',') !== 'applied,not_dispatched,unknown') {
-    failures.push(`${p}.sideEffect must record zero auto replay and reconcile-only resolution of unknown`);
+    || sideEffect.ledgerEffectsSeen?.join(',') !== 'applied,not_dispatched,unknown'
+    || !isPlainObject(lost) || !isReplayOperationId(lost.operationId) || lost.effect !== 'unknown' || lost.ledger?.effect !== 'unknown'
+    || lost.backendOrderCount !== 1 || lost.browserBatchDispatches !== 1
+    || sideEffect.blockedReplay?.errorCode !== 'RECONCILIATION_REQUIRED' || sideEffect.blockedReplay.browserBatchDispatches !== 0
+    || sideEffect.reconcileConfirm?.isError !== false || sideEffect.reconcileConfirm.resolvedLedger?.effect !== 'applied'
+    || sideEffect.afterReconcileReplay?.errorCode !== 'OPERATION_ALREADY_APPLIED' || sideEffect.afterReconcileReplay.browserBatchDispatches !== 0) {
+    failures.push(`${p}.sideEffect must record a real unknown receipt, zero auto replay and reconcile-only resolution`);
   }
 }
 
@@ -2636,7 +2760,6 @@ const TAMPER_MUTATIONS = [
     d.scenarios.orderFormUploadSubmit.autoReplayCount = 1;
   }],
   ['unknown_replay_side_effect_leak', d => {
-    d.scenarios.orderFormUploadSubmit.lostReceipt.autoReplayCount = 1;
     d.scenarios.orderFormUploadSubmit.lostReceipt.replaySideEffectsAfter =
       d.scenarios.orderFormUploadSubmit.lostReceipt.replaySideEffectsBefore + 1;
   }],
@@ -2698,6 +2821,12 @@ function validateTamperProbe(probe, failures) {
   }
   if (probe.id !== 'tamper') failures.push(`${p}.id must be tamper`);
   if (probe.rejected !== true) failures.push(`${p}.rejected must be true`);
+  if (probe.distinctFirstFailureCount !== TAMPER_MUTATION_IDS.length) {
+    failures.push(`${p}.distinctFirstFailureCount must equal the number of mutation cases (${TAMPER_MUTATION_IDS.length})`);
+  }
+  if (Array.isArray(probe.cases) && new Set(probe.cases.map(item => item?.firstFailure)).size !== probe.cases.length) {
+    failures.push(`${p}.cases must each be rejected on a distinct first failure`);
+  }
   if (!Array.isArray(probe.cases) || probe.cases.length !== TAMPER_MUTATION_IDS.length) {
     failures.push(`${p}.cases must contain exactly ${TAMPER_MUTATION_IDS.length} mutation cases`);
     return;
@@ -2715,6 +2844,10 @@ function validateTamperProbe(probe, failures) {
     seen.add(item.id);
     if (item.rejected !== true) {
       failures.push(`${p}.cases: mutation case ${item.id} must be rejected`);
+      return;
+    }
+    if (!isNonEmptyString(item.firstFailure) || !isNonNegativeInt(item.failures) || item.failures < 1) {
+      failures.push(`${p}.cases: mutation case ${item.id} must record its first failure and failure count`);
       return;
     }
   }
@@ -2858,10 +2991,15 @@ function buildTamperProbe(baseDoc) {
       firstFailure: result.failures[0] ?? null,
     };
   });
+  // Each mutation must be rejected on its own first failure: no two cases may share one, so a
+  // single validator rule cannot mask a missing independent check.
+  const firstFailures = new Set(cases.map(item => item.firstFailure));
   return {
     id: 'tamper',
     rejected: cases.length === TAMPER_MUTATION_IDS.length
-      && cases.every((item, index) => item.id === TAMPER_MUTATION_IDS[index] && item.rejected === true),
+      && cases.every((item, index) => item.id === TAMPER_MUTATION_IDS[index] && item.rejected === true)
+      && firstFailures.size === cases.length,
+    distinctFirstFailureCount: firstFailures.size,
     cases,
   };
 }
@@ -3070,7 +3208,8 @@ export async function runBaseline() {
   const provisionalTamper = {
     id: 'tamper',
     rejected: true,
-    cases: TAMPER_MUTATION_IDS.map(id => ({ id, rejected: true })),
+    distinctFirstFailureCount: TAMPER_MUTATION_IDS.length,
+    cases: TAMPER_MUTATION_IDS.map(id => ({ id, rejected: true, failures: 1, firstFailure: `provisional:${id}` })),
   };
   const provisionalDoc = assembleDocument(provisionalTamper);
   const provisionalValidation = validateBaselineDocument(provisionalDoc);
