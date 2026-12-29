@@ -331,10 +331,22 @@ export function createHumanTakeoverStateMachine() {
       const list = [];
       for (const item of items) {
         let value = null;
-        if (typeof item === 'string') {
-          value = item.trim();
-        } else if (item && typeof item === 'object' && !Array.isArray(item) && typeof item.instanceId === 'string') {
-          value = item.instanceId.trim();
+        try {
+          if (typeof item === 'string') {
+            value = item.trim();
+          } else if (item && typeof item === 'object' && !Array.isArray(item)) {
+            // 回执项 instanceId getter 可能抛错：必须结构化拒绝且状态零污染。
+            const raw = item.instanceId;
+            if (typeof raw === 'string') value = raw.trim();
+          }
+        } catch (err) {
+          return {
+            ok: false,
+            code: 'KEY_RELEASE_RECEIPT_INVALID',
+            state,
+            expectedRound: releaseManifest.round,
+            reason: String(err?.message || err),
+          };
         }
         if (!value) {
           return { ok: false, code: 'KEY_RELEASE_RECEIPT_INVALID', state, expectedRound: releaseManifest.round };
@@ -831,7 +843,7 @@ export function evaluateBackgroundHelperCall(method, params = {}) {
   return evaluateBackgroundAction(action, params);
 }
 
-export function createBackgroundForegroundRequiredError(action, detail = '', { reason, category = 'foreground_only' } = {}) {
+export function createBackgroundForegroundRequiredError(action, detail = '', { reason, category = 'foreground_only', effect, dispatched } = {}) {
   const act = String(action ?? 'desktop_action');
   const why = detail || BACKGROUND_FOREGROUND_ONLY_ACTIONS[act]?.reason || 'foreground-only desktop capability';
   const err = new Error(backgroundMessage(act, why));
@@ -839,7 +851,15 @@ export function createBackgroundForegroundRequiredError(action, detail = '', { r
   err.reason = reason || act;
   err.category = category || BACKGROUND_FOREGROUND_ONLY_ACTIONS[act]?.category || 'foreground_only';
   err.foregroundOnly = true;
-  err.effect = 'not_dispatched';
+  // 入参已显式携带 unknown 或已派发时保留 unknown，绝不硬编码降级为 not_dispatched。
+  if (typeof effect === 'string' && effect.trim().toLowerCase() === 'unknown') {
+    err.effect = 'unknown';
+  } else if (dispatched === true) {
+    err.effect = 'unknown';
+  } else {
+    err.effect = 'not_dispatched';
+  }
+  err.requiresReadback = err.effect === 'unknown';
   return err;
 }
 
@@ -977,6 +997,31 @@ function findDuplicateWindowIds(windows) {
   return [...duplicates];
 }
 
+/**
+ * displays 拓扑中出现重复 id 时显式拒绝，严禁 displays.find 静默命中首项。
+ */
+function findDuplicateDisplayIds(displays) {
+  const seen = new Set();
+  const duplicates = new Set();
+  for (const display of displays) {
+    const id = display?.id;
+    if (id === undefined || id === null) continue;
+    if (seen.has(id)) duplicates.add(id);
+    seen.add(id);
+  }
+  return [...duplicates];
+}
+
+function duplicateDisplayFailure(displays) {
+  const duplicateDisplayIds = findDuplicateDisplayIds(displays);
+  if (duplicateDisplayIds.length === 0) return null;
+  return groundingFailure(
+    'DUPLICATE_DISPLAY_ID',
+    `Snapshot contains duplicate display ids (${duplicateDisplayIds.join(', ')}); refusing to silently take the first match.`,
+    { duplicateDisplayIds },
+  );
+}
+
 function isFinitePoint(point) {
   return Boolean(point) && isFiniteNumber(point.x) && isFiniteNumber(point.y);
 }
@@ -993,6 +1038,8 @@ export function checkDisplayScope(snapshot, { displayId, targetWindowId, window:
   if (displays.length === 0) {
     return groundingFailure('DISPLAY_TOPOLOGY_UNKNOWN', 'No display topology was reported; refusing to ground coordinates.');
   }
+  const duplicateDisplays = duplicateDisplayFailure(displays);
+  if (duplicateDisplays) return duplicateDisplays;
   const windows = Array.isArray(snapshot?.windows) ? snapshot.windows : [];
 
   const duplicateIds = findDuplicateWindowIds(windows);
@@ -1045,8 +1092,27 @@ export function checkDisplayScope(snapshot, { displayId, targetWindowId, window:
     if (!isFinitePoint(point)) {
       return groundingFailure('TARGET_POINT_OUT_OF_DISPLAY', 'Target point must be finite numbers.', { point });
     }
-    const host = displays.find(display => rectsContain(display.bounds, { x: point.x, y: point.y, width: 1, height: 1 }));
-    if (!host) {
+    // 目标点必须严格落入「目标屏」边界：显式 displayId 优先，其次目标窗口自述 displayId，
+    // 再次唯一屏；不得只校验「落入拓扑中任意一块屏」。
+    const targetDisplayId = displayId !== undefined && displayId !== null
+      ? displayId
+      : (target && target.displayId !== undefined && target.displayId !== null
+        ? target.displayId
+        : (displays.length === 1 ? displays[0].id : null));
+    const targetDisplay = targetDisplayId === null ? null : displays.find(display => display.id === targetDisplayId);
+    if (targetDisplayId !== null && !targetDisplay) {
+      return groundingFailure('DISPLAY_NOT_FOUND', `Display ${targetDisplayId} is not present in the latest topology.`, { displayId: targetDisplayId });
+    }
+    const probe = { x: point.x, y: point.y, width: 1, height: 1 };
+    if (targetDisplay) {
+      if (!rectsContain(targetDisplay.bounds, probe)) {
+        return groundingFailure(
+          'TARGET_POINT_OUT_OF_DISPLAY',
+          `Target point (${point.x}, ${point.y}) is outside the target display ${targetDisplay.id}.`,
+          { point, displayId: targetDisplay.id, displayIds: displays.map(item => item.id) },
+        );
+      }
+    } else if (!displays.some(display => rectsContain(display.bounds, probe))) {
       return groundingFailure(
         'TARGET_POINT_OUT_OF_DISPLAY',
         `Target point (${point.x}, ${point.y}) is outside every reported display.`,
@@ -1102,6 +1168,8 @@ export function checkScaleConsistency(snapshot, { displayId, coordinateUnit } = 
   if (displays.length === 0) {
     return groundingFailure('DISPLAY_TOPOLOGY_UNKNOWN', 'No display topology was reported; refusing to trust coordinates.');
   }
+  const duplicateDisplays = duplicateDisplayFailure(displays);
+  if (duplicateDisplays) return duplicateDisplays;
   const scoped = displayId === undefined || displayId === null
     ? displays
     : displays.filter(display => display.id === displayId);
@@ -1148,7 +1216,14 @@ export function checkScaleConsistency(snapshot, { displayId, coordinateUnit } = 
     }
     const unit = provided[0].value;
     const bounds = display?.bounds;
-    if (!bounds || !isPositiveFinite(bounds.width) || !isPositiveFinite(bounds.height)) {
+    if (!bounds || !isFiniteNumber(bounds.x) || !isFiniteNumber(bounds.y)) {
+      return groundingFailure(
+        'DISPLAY_METRICS_INVALID',
+        `Display ${display.id} must report finite numeric bounds origin (x/y).`,
+        { displayId: display.id, bounds: bounds ?? null },
+      );
+    }
+    if (!isPositiveFinite(bounds.width) || !isPositiveFinite(bounds.height)) {
       return groundingFailure('DISPLAY_METRICS_INVALID', `Display ${display.id} has invalid logical bounds.`, { displayId: display.id, bounds: bounds ?? null });
     }
     if (!isPositiveFinite(display.pixelWidth) || !isPositiveFinite(display.pixelHeight)) {
@@ -1266,6 +1341,11 @@ export function checkAmbiguousTargetWindow(snapshot, { targetApp, targetTitle, t
  * 多屏作用域与 DPI 口径校验；任一失败即拒绝且不派发。
  */
 export function checkCoordinateGrounding(snapshot, options = {}) {
+  const displays = Array.isArray(snapshot?.displays) ? snapshot.displays : [];
+  if (displays.length > 0) {
+    const duplicateDisplays = duplicateDisplayFailure(displays);
+    if (duplicateDisplays) return duplicateDisplays;
+  }
   const ambiguity = checkAmbiguousTargetWindow(snapshot, options);
   if (!ambiguity.ok) return ambiguity;
   const display = checkDisplayScope(snapshot, { ...options, window: ambiguity.window });
@@ -1354,8 +1434,14 @@ export function auditBackgroundInterference(helperCalls = [], { spawnOptions = n
     const hasResponse = call?.response !== undefined && call?.response !== null;
     const hasError = call?.kind === 'helper_error' || Boolean(errorCode);
 
-    // unknown 优先：已派发失败 / 显式 unknown / 已派发但缺响应证据。
-    if (hasError && (errorEffect === 'unknown' || dispatched)) {
+    // unknown 优先：与 classifyBackgroundHelperFailure / resolveDispatchEffect 同口径。
+    // 只有能明确证明未派发（effect === not_dispatched 且 dispatched !== true 且错误码属明确派发前失败码）
+    // 的失败记录才放行；缺失 effect/dispatched 的失败记录一律保守计入 unknown_effect。
+    const provenNotDispatched = hasError
+      && errorEffect === 'not_dispatched'
+      && !dispatched
+      && BACKGROUND_NOT_DISPATCHED_CODES.includes(errorCode);
+    if (hasError && !provenNotDispatched) {
       record('unknown_effect', { method: method ?? null, code: errorCode || null, effect: errorEffect, dispatched });
     } else if (!hasError && dispatched && !hasResponse) {
       record('unknown_effect', { method: method ?? null, code: null, effect: null, dispatched, reason: 'missing_response' });

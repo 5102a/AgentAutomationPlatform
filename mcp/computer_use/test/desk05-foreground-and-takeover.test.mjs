@@ -707,3 +707,31 @@ test('W1-06 R3 B7：observe 先提取全部字段（含 throwing getter）再原
   assert.equal(machine.state, 'automating');
   assert.equal(machine.authorizeDispatch('click', { planEpoch: machine.epoch }).ok, true);
 });
+
+test('W1-06 R4 P2 B6-A：回执项 instanceId getter 抛错必须结构化拒绝且零污染', () => {
+  const machine = safetyGuard.createHumanTakeoverStateMachine();
+  assert.equal(machine.observe({ observationId: 'obs-b6a-1', epoch: 0, taskId: 'task-b6a', tag: 'initial' }).ok, true);
+  const key = machine.noteKeyDown('shift');
+  assert.equal(key.ok, true);
+  machine.claimTakeover({ reason: 'cursor_movement', source: 'cursor' });
+  const round = machine.snapshot().releaseRequired.round;
+  const before = machine.snapshot();
+
+  const throwing = {};
+  Object.defineProperty(throwing, 'instanceId', {
+    enumerable: true,
+    get() { throw new Error('instanceId getter exploded'); },
+  });
+  const verdict = machine.confirmKeyRelease([throwing], { round });
+  assert.equal(verdict.ok, false);
+  assert.equal(verdict.code, 'KEY_RELEASE_RECEIPT_INVALID');
+  assert.deepEqual(machine.snapshot(), before, '抛错必须保持全快照不变');
+  assert.equal(machine.snapshot().releaseRequired.pending, true);
+  assert.equal(machine.handBack({ source: 'user' }).code, 'KEY_RELEASE_PENDING');
+
+  // 抛错不得污染状态：真实回执仍可正常确认
+  const released = machine.confirmKeyRelease([{ instanceId: key.instanceId }], { round });
+  assert.equal(released.ok, true);
+  assert.equal(released.pending, false);
+  assert.equal(machine.handBack({ source: 'user' }).ok, true);
+});

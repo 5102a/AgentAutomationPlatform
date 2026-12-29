@@ -95,8 +95,12 @@ export function cloneDispatchError(err) {
 export function createHelperProtocolError(msg, dispatchMeta = null) {
   const err = new Error(msg?.error?.message || 'Desktop helper returned an error.');
   err.code = msg?.error?.code || 'HELPER_ERROR';
-  if (msg?.error?.effect !== undefined) err.effect = msg.error.effect;
+  const rawEffect = msg?.error?.effect;
+  const normalizedEffect = typeof rawEffect === 'string' ? rawEffect.trim().toLowerCase() : null;
   if (msg?.error?.dispatched !== undefined) err.dispatched = msg.error.dispatched === true;
+  if (normalizedEffect !== null) err.effect = normalizedEffect;
+  // 矛盾组合（effect=not_dispatched 但 dispatched=true）按 unknown 保守优先。
+  if (err.dispatched === true && err.effect !== 'unknown') err.effect = 'unknown';
   return applyDispatchEffect(err, dispatchMeta ?? msg?.method ?? 'unknown', {});
 }
 
@@ -337,9 +341,17 @@ export class HelperClient {
       throw err;
     }
     const id = randomUUID();
-    const payload = JSON.stringify({ id, method, params }) + '\n';
-    // 派发瞬间冻结派发元数据快照：后续调用方篡改 params.action 不得让失败口径降级。
-    const dispatchMeta = createDispatchMeta(method, params);
+    const payloadLine = JSON.stringify({ id, method, params });
+    const payload = payloadLine + '\n';
+    // 派发元数据必须取自序列化后的纯数据对象：杜绝双读 getter / { toJSON, toString }
+    // 导致「线缆写 click、元数据标 wait/not_dispatched」的错配。
+    let wireParams = {};
+    try {
+      wireParams = JSON.parse(payloadLine)?.params ?? {};
+    } catch {
+      wireParams = {};
+    }
+    const dispatchMeta = createDispatchMeta(method, wireParams);
     const isReadOnlyMethod = READ_ONLY_METHODS.has(method)
       || (method === 'perform_action' && READ_ONLY_PERFORM_ACTIONS.has(dispatchMeta.action));
     const isBlockingRpc = method === 'wait_for_visual'

@@ -1341,3 +1341,93 @@ test('W1-06 R3 R4：夹具失败记录如实携带 effect/dispatched；终止链
     assert.deepEqual(order, ['write:cancel', 'stdin.end', 'kill:SIGTERM']);
   }
 });
+
+test('W1-06 R4 P1 B4-A：缺失 effect/dispatched 的失败记录必须保守计入 unknown_effect', () => {
+  const spawnOptions = { windowsHide: true };
+
+  // 缺失 effect 与 dispatched 的失败记录：保守判 unknown（不得因未显式标注而放行）
+  for (const record of [
+    { method: 'perform_action', params: { action: 'ax_press', elementId: 'e1' }, error: { code: 'A11Y_ACTION_UNSUPPORTED' } },
+    { method: 'perform_action', params: { action: 'ax_press', elementId: 'e1' }, error: { code: 'HELPER_EXITED' } },
+    { method: 'perform_action', params: { action: 'ax_set_value', elementId: 'e2', text: 'x' }, error: { code: 'A11Y_ELEMENT_NOT_FOUND' } },
+    { method: 'list_windows', params: {}, error: { code: 'HELPER_ERROR' } },
+  ]) {
+    const audit = safetyGuard.auditBackgroundInterference([record], { spawnOptions });
+    assert.equal(audit.ok, false, `${JSON.stringify(record.error)} 必须保守判不通过`);
+    assert.equal(audit.counts.unknown_effect, 1, `${JSON.stringify(record.error)} 必须计入 unknown_effect`);
+  }
+
+  // 矛盾组合（effect=not_dispatched 但 dispatched=true）按 unknown 保守优先
+  const contradictory = safetyGuard.auditBackgroundInterference([
+    {
+      method: 'perform_action',
+      params: { action: 'ax_press', elementId: 'e1' },
+      error: { code: 'A11Y_ACTION_UNSUPPORTED', effect: 'not_dispatched', dispatched: true },
+    },
+  ], { spawnOptions });
+  assert.equal(contradictory.ok, false);
+  assert.equal(contradictory.counts.unknown_effect, 1);
+
+  // 只有能明确证明未派发的记录才不计入 unknown
+  const proven = safetyGuard.auditBackgroundInterference([
+    {
+      method: 'perform_action',
+      params: { action: 'ax_press', elementId: 'e1' },
+      dispatched: false,
+      response: null,
+      error: { code: 'A11Y_ACTION_UNSUPPORTED', effect: 'not_dispatched', dispatched: false },
+    },
+  ], { spawnOptions });
+  assert.equal(proven.counts.unknown_effect, 0);
+});
+
+test('W1-06 R4 P2 B5-A/B：协议错误 effect 归一化与矛盾组合保守优先；元数据必须取自线缆负载', async () => {
+  const upper = helperClientModule.createHelperProtocolError({ error: { code: 'HELPER_EXITED', effect: 'UNKNOWN' } });
+  assert.equal(upper.effect, 'unknown');
+  assert.equal(upper.requiresReadback, true);
+
+  const contradictory = helperClientModule.createHelperProtocolError({
+    error: { code: 'A11Y_ACTION_UNSUPPORTED', effect: 'not_dispatched', dispatched: true },
+  });
+  assert.equal(contradictory.effect, 'unknown', '矛盾组合必须按 unknown 保守优先');
+  assert.equal(contradictory.requiresReadback, true);
+
+  // 元数据必须取自序列化后的纯数据对象：双读 getter 不得让线缆写 click、元数据标 wait
+  let reads = 0;
+  const params = {};
+  Object.defineProperty(params, 'action', {
+    enumerable: true,
+    get() { reads += 1; return reads === 1 ? 'click' : 'wait'; },
+  });
+  const client = new helperClientModule.HelperClient(
+    { command: 'synthetic-noop', args: [] },
+    { timers: { setTimeout: () => ({ unref() {} }), clearTimeout() {} } },
+  );
+  client.ensureStarted = async () => {
+    client.child = {
+      exitCode: null,
+      signalCode: null,
+      stdin: { write() { return true; }, on() {}, end() {} },
+      on() {}, once() {}, off() {}, kill() {},
+    };
+  };
+  const pending = client.call('perform_action', params).catch(err => err);
+  await new Promise(resolve => setImmediate(resolve));
+  await client.close();
+  const err = await pending;
+  assert.equal(err.code, 'HELPER_CLOSED');
+  assert.equal(err.effect, 'unknown', '线缆写的是 click，元数据不得标成 wait/not_dispatched');
+  assert.equal(err.requiresReadback, true);
+});
+
+test('W1-06 R4 附带：createBackgroundForegroundRequiredError 保留 unknown 而不硬编码降级', () => {
+  const explicitUnknown = safetyGuard.createBackgroundForegroundRequiredError('click', '', { effect: 'unknown' });
+  assert.equal(explicitUnknown.effect, 'unknown');
+  assert.equal(explicitUnknown.requiresReadback, true);
+
+  const dispatched = safetyGuard.createBackgroundForegroundRequiredError('click', '', { dispatched: true });
+  assert.equal(dispatched.effect, 'unknown');
+  assert.equal(dispatched.requiresReadback, true);
+
+  assert.equal(safetyGuard.createBackgroundForegroundRequiredError('click').effect, 'not_dispatched');
+});

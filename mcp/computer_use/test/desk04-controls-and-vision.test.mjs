@@ -659,3 +659,76 @@ test('W1-06 R3 B3：显式非法坐标单位不得被合法来源覆盖；多来
   assert.equal(none.ok, false);
   assert.equal(none.code, 'COORDINATE_UNIT_UNKNOWN');
 });
+
+test('W1-06 R4 P1 B2-B：目标点必须严格落入目标屏边界，而非拓扑中任意一块屏', () => {
+  const dual = w106Snapshot({
+    displays: DUAL_DISPLAYS,
+    windows: [
+      { windowId: 20, pid: 200, appName: 'Notes', title: 'Memo', displayId: 2, bounds: { x: 1400, y: 100, width: 600, height: 500 }, sensitive: false },
+    ],
+    focusedWindowId: 20,
+  });
+
+  // 显式 displayId=2 但点在屏 1：必须拒绝（不得只校验「落入任意一块屏」）
+  const crossScreen = safetyGuard.checkDisplayScope(dual, { displayId: 2, targetWindowId: 20, point: { x: 400, y: 300 } });
+  assert.equal(crossScreen.ok, false);
+  assert.equal(crossScreen.code, 'TARGET_POINT_OUT_OF_DISPLAY');
+  assert.equal(crossScreen.effect, 'not_dispatched');
+
+  // 点在目标屏内才放行
+  assert.equal(safetyGuard.checkDisplayScope(dual, { displayId: 2, targetWindowId: 20, point: { x: 1500, y: 300 } }).ok, true);
+
+  // 目标窗口在屏 2、未显式传 displayId 时，点在屏 1 同样必须拒绝
+  const byWindow = safetyGuard.checkDisplayScope(dual, { targetWindowId: 20, point: { x: 400, y: 300 } });
+  assert.equal(byWindow.ok, false);
+  assert.equal(byWindow.code, 'TARGET_POINT_OUT_OF_DISPLAY');
+
+  // 单屏场景仍按该屏边界校验
+  assert.equal(safetyGuard.checkDisplayScope(w106Snapshot(), { targetWindowId: 20, point: { x: 400, y: 300 } }).ok, true);
+  assert.equal(
+    safetyGuard.checkDisplayScope(w106Snapshot(), { targetWindowId: 20, point: { x: 5000, y: 5000 } }).code,
+    'TARGET_POINT_OUT_OF_DISPLAY',
+  );
+});
+
+test('W1-06 R4 P1 B2-A：重复 display.id 必须在三处入口显式拒绝（严禁 find 静默命中首项）', () => {
+  const duplicatedDisplays = [
+    { id: 1, isMain: true, bounds: { x: 0, y: 0, width: 1280, height: 800 }, pixelWidth: 2560, pixelHeight: 1600, scaleFactor: 2 },
+    { id: 1, isMain: false, bounds: { x: 1280, y: 0, width: 1920, height: 1080 }, pixelWidth: 1920, pixelHeight: 1080, scaleFactor: 1 },
+  ];
+  const snapshot = w106Snapshot({ displays: duplicatedDisplays });
+
+  const scope = safetyGuard.checkDisplayScope(snapshot, { displayId: 1, targetWindowId: 20 });
+  assert.equal(scope.ok, false);
+  assert.equal(scope.code, 'DUPLICATE_DISPLAY_ID');
+  assert.deepEqual(scope.duplicateDisplayIds, [1]);
+
+  const scale = safetyGuard.checkScaleConsistency(snapshot);
+  assert.equal(scale.ok, false);
+  assert.equal(scale.code, 'DUPLICATE_DISPLAY_ID');
+
+  const combined = safetyGuard.checkCoordinateGrounding(snapshot, { targetApp: 'Notes', targetWindowId: 20, displayId: 1 });
+  assert.equal(combined.ok, false);
+  assert.equal(combined.code, 'DUPLICATE_DISPLAY_ID');
+
+  // 无显式 displayId 的入口同样必须拒绝
+  assert.equal(safetyGuard.checkDisplayScope(snapshot, {}).code, 'DUPLICATE_DISPLAY_ID');
+  assert.equal(safetyGuard.checkCoordinateGrounding(snapshot, { targetApp: 'Notes' }).code, 'DUPLICATE_DISPLAY_ID');
+});
+
+test('W1-06 R4 P2 B3-A：display.bounds.x / bounds.y 必须为有限 number', () => {
+  for (const bounds of [
+    { x: Number.NaN, y: 0, width: 1920, height: 1080 },
+    { x: 0, y: Number.POSITIVE_INFINITY, width: 1920, height: 1080 },
+    { x: '0', y: 0, width: 1920, height: 1080 },
+    { x: 0, y: null, width: 1920, height: 1080 },
+  ]) {
+    const snapshot = w106WindowsPhysicalSnapshot({
+      displays: [{ id: 1, isMain: true, bounds, pixelWidth: 1920, pixelHeight: 1080, scaleFactor: 1.25 }],
+    });
+    const verdict = safetyGuard.checkScaleConsistency(snapshot);
+    assert.equal(verdict.ok, false, `bounds=${JSON.stringify(bounds)} 必须拒绝`);
+    assert.equal(verdict.code, 'DISPLAY_METRICS_INVALID');
+  }
+  assert.equal(safetyGuard.checkScaleConsistency(w106WindowsPhysicalSnapshot()).ok, true);
+});
