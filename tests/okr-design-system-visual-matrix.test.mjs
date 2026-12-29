@@ -469,4 +469,35 @@ test('固定计划结构与禁用值/回退拒绝：非法维度值与空参数�
     assert.throws(() => parseArgs(argv), /不能为空/, JSON.stringify(argv));
   }
   assert.throws(() => parseArgs(['--screenshots', '   ']), /不能为空/);
+
+  // 以 - 开头的 flag 不得被当作目录名或浏览器路径
+  for (const argv of [
+    ['--screenshots', '-h'],
+    ['--screenshots', '--out'],
+    ['--out', '-x'],
+    ['--browser', '-v'],
+    ['--screenshots=-h'],
+    ['--out=-x'],
+    ['--browser=-v'],
+  ]) {
+    assert.throws(() => parseArgs(argv), /缺少参数值|不能以 - 开头/, JSON.stringify(argv));
+  }
+
+  // --browser 空白需裁剪
+  assert.equal(parseArgs(['--screenshots', 'shots', '--browser', '  chrome.exe  ']).browser, 'chrome.exe');
+  assert.equal(parseArgs(['--screenshots=shots', '--browser= edge.exe ']).browser, 'edge.exe');
+
+  // 原型链键不得污染维度桶
+  const polluted = buildMatrixPlan().map(syntheticCapture);
+  polluted[0].panel = 'constructor';
+  polluted[1].theme = '__proto__';
+  polluted[2].width = 'toString';
+  const { summary } = summarizeCaptures(polluted, 420);
+  assert.equal(Object.hasOwn(summary.byPanel, 'constructor'), false);
+  assert.equal(Object.hasOwn(summary.byTheme, '__proto__'), false);
+  assert.equal(Object.hasOwn(summary.byWidth, 'toString'), false);
+  assert.equal(summary.byPanel.headers, 17);
+  assert.equal(summary.byTheme.dark, 26);
+  assert.equal(summary.byWidth['1440'], 17);
+  assert.equal(summary.captured, EXPECTED_CAPTURE_COUNT);
 });

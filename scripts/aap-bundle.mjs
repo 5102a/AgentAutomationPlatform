@@ -17,21 +17,21 @@ const DIGEST = /^[a-f0-9]{64}$/;
 const SEMVER = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
 const NATIVE_HOST_PROTOCOL_VERSION = 1;
 
-export const PLATFORM_SOURCES = [
+export const PLATFORM_SOURCES = Object.freeze([
   'dist',
   'mcp/shared',
   'scripts/windows.pyw',
   'package.json',
-];
+]);
 
-export const MCP_SHARED_FILES = [
+export const MCP_SHARED_FILES = Object.freeze([
   'mcp/catalog.mjs',
   'mcp/clients.mjs',
   'mcp/hub.mjs',
   'mcp/stdio.pyw',
   'mcp/supervisor.mjs',
   'mcp/shared',
-];
+]);
 
 /** release-manifest.json 声明的组件键（当前无独立 sdk 组件）。 */
 export const BUNDLE_COMPONENT_KEYS = Object.freeze(['cli', 'mcp', 'extension', 'skill', 'nativeHost']);
@@ -47,10 +47,22 @@ export function auditSdkDistribution({
   mcpSharedFiles = MCP_SHARED_FILES,
   componentKeys = BUNDLE_COMPONENT_KEYS,
 } = {}) {
-  const normalize = value => String(value).replaceAll('\\', '/').replace(/^\.\//, '');
-  const sources = [...platformSources, ...mcpSharedFiles].map(normalize);
+  const normalize = value => {
+    const raw = String(value).replaceAll('\\', '/').replace(/^\.\//, '');
+    const parts = [];
+    for (const segment of raw.split('/')) {
+      if (segment === '' || segment === '.') continue;
+      if (segment === '..') {
+        parts.pop();
+        continue;
+      }
+      parts.push(segment);
+    }
+    return parts.join('/');
+  };
+  const sources = [...new Set([...platformSources, ...mcpSharedFiles].map(normalize))].filter(Boolean);
   const covered = source => sources.some(entry => source === entry || source.startsWith(`${entry}/`));
-  const files = sdkFiles.map(normalize);
+  const files = [...new Set(sdkFiles.map(normalize))];
   const dependencies = [...new Set(sdkDependencies.map(normalize))];
   const unbundledSdkFiles = files.filter(file => !covered(file));
   const bundledSdkDependencies = dependencies.filter(covered);

@@ -754,3 +754,81 @@ test('13 场景资源泄漏记录器离线契约：13/13 钉死且四类残留�
     dropped.id,
   );
 });
+
+test('显式 null 的 queueMs/runMs/cacheStatus 判非法，非法样本单列 invalidIndexes 不混入未知项', () => {
+  const runs = [
+    makeRun(1, { queueMs: null }),
+    makeRun(2, { runMs: null }),
+    makeRun(3, { cacheStatus: null }),
+    makeRun(4, { queueMs: 40, runMs: 1400, cacheStatus: 'hit' }),
+  ];
+  const validation = validateLedger({ runs, expectedRuns: 4 });
+  assert.equal(validation.ok, false);
+  assert.ok(validation.errors.some(error => error.code === 'invalid_duration' && error.field === 'queueMs' && error.index === 1));
+  assert.ok(validation.errors.some(error => error.code === 'invalid_duration' && error.field === 'runMs' && error.index === 2));
+  assert.ok(validation.errors.some(error => error.code === 'invalid_field_type' && error.field === 'cacheStatus' && error.index === 3));
+
+  const aggregated = aggregateLedger({ runs, expectedRuns: 4 });
+  assert.equal(aggregated.ok, false);
+  assert.deepEqual(aggregated.summary.queueInvalidIndexes, [1]);
+  assert.deepEqual(aggregated.summary.runInvalidIndexes, [2]);
+  assert.deepEqual(aggregated.summary.cache.invalidIndexes, [3]);
+  assert.deepEqual(aggregated.summary.queueUnknownIndexes, [2, 3]);
+  assert.deepEqual(aggregated.summary.runUnknownIndexes, [1, 3]);
+  assert.deepEqual(aggregated.summary.cache.unknownIndexes, [1, 2]);
+  assert.equal(aggregated.summary.queueUnknownCount, 2);
+  assert.equal(aggregated.summary.runUnknownCount, 2);
+  assert.equal(aggregated.durations.queue.sampleCount, 1);
+  assert.equal(aggregated.durations.queue.p50Ms, 40);
+  assert.equal(aggregated.durations.run.sampleCount, 1);
+  assert.equal(aggregated.durations.run.p50Ms, 1400);
+  assert.equal(aggregated.summary.cache.hit, 1);
+  assert.equal(aggregated.summary.cache.miss, 0);
+  assert.equal(aggregated.summary.cache.unknown, 2);
+  assert.equal(aggregated.runs[0].queueMs, null);
+  assert.equal(aggregated.runs[2].cacheStatus, null);
+});
+
+test('泄漏账本未知键、非法数值、缺字段与重复场景 ID 全部被拒', () => {
+  const unknownGlobal = makeLeakDocument();
+  unknownGlobal.globalLeaks.extra = 1;
+  assert.ok(
+    validateBaselineDocument(unknownGlobal).failures.includes('globalLeaks has unknown key extra'),
+    JSON.stringify(validateBaselineDocument(unknownGlobal).failures.slice(0, 5)),
+  );
+
+  const unknownTotal = makeLeakDocument();
+  unknownTotal.leaks.extra = 1;
+  assert.ok(validateBaselineDocument(unknownTotal).failures.includes('leaks has unknown key extra'));
+
+  const unknownScenario = makeLeakDocument();
+  unknownScenario.scenarios[0].leaks.extra = 1;
+  assert.ok(
+    validateBaselineDocument(unknownScenario).failures
+      .some(failure => failure === 'scenarios[0].leaks has unknown key extra'),
+  );
+
+  for (const bad of [-1, Number.NaN, '0', null, undefined]) {
+    const globalDoc = makeLeakDocument();
+    if (bad === undefined) delete globalDoc.globalLeaks.leases;
+    else globalDoc.globalLeaks.leases = bad;
+    assert.ok(
+      validateBaselineDocument(globalDoc).failures.includes('globalLeaks.leases must be a non-negative integer'),
+      `globalLeaks.leases=${String(bad)}`,
+    );
+
+    const totalDoc = makeLeakDocument();
+    if (bad === undefined) delete totalDoc.leaks.walHandles;
+    else totalDoc.leaks.walHandles = bad;
+    assert.ok(
+      validateBaselineDocument(totalDoc).failures.includes('leaks.walHandles must be a non-negative integer'),
+      `leaks.walHandles=${String(bad)}`,
+    );
+  }
+
+  const duplicated = makeLeakDocument();
+  duplicated.scenarios.push({ ...duplicated.scenarios[0] });
+  const duplicateResult = validateBaselineDocument(duplicated);
+  assert.equal(duplicateResult.ok, false);
+  assert.ok(duplicateResult.failures.some(failure => /duplicate/.test(failure)));
+});

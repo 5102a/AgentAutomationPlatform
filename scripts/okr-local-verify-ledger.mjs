@@ -34,13 +34,18 @@ const RUN_OUTCOMES = new Set(['passed', 'failed', 'signaled', 'spawn_error']);
 export const CACHE_STATUSES = Object.freeze(['hit', 'miss', 'unknown']);
 const OPTIONAL_DURATION_FIELDS = Object.freeze(['queueMs', 'runMs']);
 
-function resolveCacheStatus(run) {
-  return CACHE_STATUSES.includes(run?.cacheStatus) ? run.cacheStatus : 'unknown';
+function readOptionalDuration(run, field) {
+  const value = run?.[field];
+  if (value === undefined) return { state: 'unknown', value: null };
+  if (typeof value === 'number' && Number.isFinite(value) && value >= 0) return { state: 'known', value };
+  return { state: 'invalid', value: null };
 }
 
-function optionalDurationMs(run, field) {
-  const value = run?.[field];
-  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;
+function readCacheStatus(run) {
+  const value = run?.cacheStatus;
+  if (value === undefined) return { state: 'unknown', value: 'unknown' };
+  if (typeof value === 'string' && CACHE_STATUSES.includes(value)) return { state: 'known', value };
+  return { state: 'invalid', value: null };
 }
 
 export class UsageError extends Error {
@@ -180,12 +185,12 @@ export function validateLedger({ runs, expectedRuns, plan = null, loadErrors = [
     }
     for (const field of OPTIONAL_DURATION_FIELDS) {
       const value = run[field];
-      if (value === undefined || value === null) continue;
+      if (value === undefined) continue;
       if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
         errors.push({ code: 'invalid_duration', index, field, message: `${field} 非法：${String(value)}` });
       }
     }
-    if (run.cacheStatus !== undefined && run.cacheStatus !== null
+    if (run.cacheStatus !== undefined
       && (typeof run.cacheStatus !== 'string' || !CACHE_STATUSES.includes(run.cacheStatus))) {
       errors.push({ code: 'invalid_field_type', index, field: 'cacheStatus', message: `cacheStatus 非法：${String(run.cacheStatus)}` });
     }
@@ -248,8 +253,10 @@ export function aggregateLedger({ runs, expectedRuns, plan = null, loadErrors = 
   const durationsQueue = [];
   const durationsRun = [];
   const queueUnknownIndexes = [];
+  const queueInvalidIndexes = [];
   const runUnknownIndexes = [];
-  const cache = { hit: 0, miss: 0, unknown: 0, unknownIndexes: [] };
+  const runInvalidIndexes = [];
+  const cache = { hit: 0, miss: 0, unknown: 0, unknownIndexes: [], invalidIndexes: [] };
   const exitCodeHistogram = {};
   const failureClasses = {};
   let nonzeroExitCount = 0;
@@ -260,15 +267,22 @@ export function aggregateLedger({ runs, expectedRuns, plan = null, loadErrors = 
       if (run.exitCode === 0) durationsPassed.push(run.durationMs);
       else durationsFailed.push(run.durationMs);
     }
-    const queueMs = optionalDurationMs(run, 'queueMs');
-    if (queueMs === null) queueUnknownIndexes.push(run.index ?? null);
-    else durationsQueue.push(queueMs);
-    const runMs = optionalDurationMs(run, 'runMs');
-    if (runMs === null) runUnknownIndexes.push(run.index ?? null);
-    else durationsRun.push(runMs);
-    const cacheStatus = resolveCacheStatus(run);
-    cache[cacheStatus] += 1;
-    if (cacheStatus === 'unknown') cache.unknownIndexes.push(run.index ?? null);
+    const queue = readOptionalDuration(run, 'queueMs');
+    if (queue.state === 'known') durationsQueue.push(queue.value);
+    else if (queue.state === 'unknown') queueUnknownIndexes.push(run.index ?? null);
+    else queueInvalidIndexes.push(run.index ?? null);
+    const execution = readOptionalDuration(run, 'runMs');
+    if (execution.state === 'known') durationsRun.push(execution.value);
+    else if (execution.state === 'unknown') runUnknownIndexes.push(run.index ?? null);
+    else runInvalidIndexes.push(run.index ?? null);
+    const cacheState = readCacheStatus(run);
+    if (cacheState.state === 'invalid') {
+      cache.invalidIndexes.push(run.index ?? null);
+    } else {
+      const status = cacheState.state === 'known' ? cacheState.value : 'unknown';
+      cache[status] += 1;
+      if (status === 'unknown') cache.unknownIndexes.push(run.index ?? null);
+    }
     if (Number.isInteger(run.exitCode)) {
       const key = String(run.exitCode);
       exitCodeHistogram[key] = (exitCodeHistogram[key] ?? 0) + 1;
@@ -316,8 +330,10 @@ export function aggregateLedger({ runs, expectedRuns, plan = null, loadErrors = 
       failureClasses,
       queueUnknownCount: queueUnknownIndexes.length,
       queueUnknownIndexes,
+      queueInvalidIndexes,
       runUnknownCount: runUnknownIndexes.length,
       runUnknownIndexes,
+      runInvalidIndexes,
       cache,
     },
     durations: {
@@ -333,9 +349,9 @@ export function aggregateLedger({ runs, expectedRuns, plan = null, loadErrors = 
       outcome: run.outcome ?? classifyFailure(run),
       failureClass: classifyFailure(run),
       durationMs: run.durationMs,
-      queueMs: optionalDurationMs(run, 'queueMs'),
-      runMs: optionalDurationMs(run, 'runMs'),
-      cacheStatus: resolveCacheStatus(run),
+      queueMs: readOptionalDuration(run, 'queueMs').value,
+      runMs: readOptionalDuration(run, 'runMs').value,
+      cacheStatus: readCacheStatus(run).value,
       startedAt: run.startedAt,
       finishedAt: run.finishedAt,
       commit: run.commit,
@@ -746,9 +762,11 @@ function unreadableAggregate(loadErrors) {
       failureClasses: {},
       queueUnknownCount: 0,
       queueUnknownIndexes: [],
+      queueInvalidIndexes: [],
       runUnknownCount: 0,
       runUnknownIndexes: [],
-      cache: { hit: 0, miss: 0, unknown: 0, unknownIndexes: [] },
+      runInvalidIndexes: [],
+      cache: { hit: 0, miss: 0, unknown: 0, unknownIndexes: [], invalidIndexes: [] },
     },
     durations: {
       all: summarizeDurations([]),

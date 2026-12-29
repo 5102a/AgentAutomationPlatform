@@ -59,13 +59,38 @@ export const AUTHORIZATION_VALUES = Object.freeze(['not_required', 'granted', 'p
  * 其 statusDetail/nextStep/evidence 不得自述为离线、合成或未运行执行（防伪标 real）。
  */
 export const REAL_PASS_CONTRADICTION_PATTERNS = Object.freeze([
-  /runMode\s*[=:]\s*(?:offline|synthetic|not_run)/i,
-  /pending_user/i,
+  /runMode"?\s*[=:]\s*"?(?:offline|synthetic|not_run)/i,
+  /offline/i,
+  /synthetic/i,
+  /mock/i,
+  /not[\s_-]?run/i,
+  /pending/i,
+  /unverified/i,
+  /dry[\s_-]?run/i,
+  /离线/,
+  /合成/,
+  /模拟/,
   /未运行/,
-  /待(?:用户)?授权/,
-  /离线(?:合成|模拟|验证|执行|运行|基线|样例|安装|驱动)/,
-  /合成(?:夹具|基线|驱动|验证|执行|运行|样例|脚本)/,
-  /\b(?:offline|synthetic)\s+(?:run|baseline|fixture|evidence|execution)\b/i,
+  /未执行/,
+  /未跑/,
+  /未实测/,
+  /未测/,
+  /未验证/,
+  /未验/,
+  /未做/,
+  /未触/,
+  /未覆盖/,
+  /尚未/,
+  /待验证/,
+  /待授权/,
+  /待用户授权/,
+  /待真机/,
+  /待实测/,
+  /待重型/,
+  /无真机/,
+  /无真实运行/,
+  /未取得真实/,
+  /已本地验收待合并/,
 ]);
 
 export const ITEM_REQUIRED_KEYS = Object.freeze([
@@ -692,6 +717,7 @@ export function validateState(state, snapshot) {
           ['statusDetail', item.statusDetail],
           ['nextStep', item.nextStep],
           ...(evidenceOk ? item.evidence.map((entry, position) => [`evidence[${position}]`, entry]) : []),
+          ...(gapsOk ? item.gaps.map((entry, position) => [`gaps[${position}]`, entry]) : []),
         ];
         for (const [field, text] of declared) {
           if (!isNonEmptyString(text)) continue;

@@ -393,3 +393,25 @@ test('SDK 独立分发缺口离线核对：sdk/ 未纳入打包白名单且清�
   assert.ok(audit.unbundledSdkDependencies.includes('sdk/synthetic-driver.mjs'));
   assert.ok(audit.gaps.some(gap => /sdk/.test(gap)));
 });
+
+test('SDK 独立分发缺口离线核对：导出常量冻结与 auditSdkDistribution 规范化尾部斜杠/.. 与去重', () => {
+  assert.equal(Object.isFrozen(PLATFORM_SOURCES), true);
+  assert.equal(Object.isFrozen(MCP_SHARED_FILES), true);
+  assert.equal(Object.isFrozen(BUNDLE_COMPONENT_KEYS), true);
+  assert.throws(() => { PLATFORM_SOURCES.push('sdk'); }, TypeError);
+  assert.throws(() => { MCP_SHARED_FILES[0] = 'sdk/index.mjs'; }, TypeError);
+
+  const audit = auditSdkDistribution({
+    sdkFiles: ['sdk/index.mjs', 'sdk/index.mjs', './sdk/index.mjs', 'sdk/compat/', 'sdk\\compat\\compat.mjs'],
+    sdkDependencies: ['mcp/hub.mjs', 'mcp/hub.mjs', 'sdk/../sdk/compat/compat.mjs', 'mcp/shared/../shared/state-kernel.mjs', './mcp/shared/trace-engine.mjs'],
+    platformSources: ['dist/', './dist'],
+    mcpSharedFiles: ['mcp/shared/', 'mcp/hub.mjs'],
+    componentKeys: ['cli', 'mcp'],
+  });
+  assert.deepEqual(audit.unbundledSdkFiles, ['sdk/index.mjs', 'sdk/compat', 'sdk/compat/compat.mjs']);
+  assert.deepEqual(audit.unbundledSdkDependencies, ['sdk/compat/compat.mjs']);
+  assert.deepEqual(audit.bundledSdkDependencies, ['mcp/hub.mjs', 'mcp/shared/state-kernel.mjs', 'mcp/shared/trace-engine.mjs']);
+  assert.equal(audit.sdkComponentDeclared, false);
+  assert.equal(audit.ok, false);
+  assert.ok(audit.gaps.some(gap => gap.includes('sdk/compat/compat.mjs')));
+});

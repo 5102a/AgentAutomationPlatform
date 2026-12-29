@@ -599,6 +599,9 @@ export function validateBaselineDocument(document) {
         failures.push(`globalLeaks.${key} must be 0`);
       }
     }
+    for (const key of Object.keys(document.globalLeaks)) {
+      if (!LEAK_KEYS.includes(key)) failures.push(`globalLeaks has unknown key ${key}`);
+    }
   }
 
   if (!isPlainObject(document.leaks)) {
@@ -617,6 +620,9 @@ export function validateBaselineDocument(document) {
       if (value !== scenarioLeakSums[key] + globalValue) {
         failures.push(`leaks.${key} must equal scenario sum + global leaks`);
       }
+    }
+    for (const key of Object.keys(document.leaks)) {
+      if (!LEAK_KEYS.includes(key) && key !== 'total') failures.push(`leaks has unknown key ${key}`);
     }
     if (document.leaks.total !== sum) failures.push('leaks.total must equal sum of leak keys');
     if (document.leaks.total !== 0) failures.push('leaks.total must be 0');
