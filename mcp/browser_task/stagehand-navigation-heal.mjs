@@ -144,6 +144,8 @@ export function isNavigationSettled({ currentUrl, expectedUrl, readyState, bodyT
     // 路径必须真的到位。只比 origin 会把"导航去了别处"也判成就绪，
     // 那等于把错误页当成成功——比慢得多的时间更危险。
     const normalize = p => p.replace(/\/+$/, '') || '/';
+    if (expected.search && actual.search !== expected.search) return false;
+    if (expected.hash && actual.hash !== expected.hash) return false;
     if (normalize(actual.pathname) === normalize(expected.pathname)) return true;
     // 应用可能把地址规范化到别处（ACP 的 /subjects -> /library?category=person）。
     // 这种情况只认"地址确实变了且不是根路径"，交给调用方自己的路由断言兜底。
@@ -183,7 +185,7 @@ export async function navigateWithHealing(page, url, {
   const healOrThrow = async error => {
     const message = String(error?.message ?? error);
     // 只有超时才考虑自愈；导航被取消、地址非法、连接断开都不该被吞掉。
-    if (!/timeout|Timeout/i.test(message)) throw error;
+    if (!/timeout|timed out/i.test(message)) throw error;
     // 探针失败（页面已崩、调试器断开）时保留原始超时错误，
     // 否则调用方会看到一个与真实原因无关的探针异常。
     let state = null;
@@ -233,6 +235,7 @@ export async function navigateWithHealing(page, url, {
     .finally(() => { done = true; });
 
   let settledSince = null;
+  let settledUrl;
   let firstProbe = true;
   let attempt = 0;
   let lastSignature = null;
@@ -255,7 +258,9 @@ export async function navigateWithHealing(page, url, {
        * 退避的含义很直接：页面若真的卡住了，早 300ms 发现也没有价值；
        * 而页面正常时，首轮探针（无等待）就已经命中。
        */
-      const wait = Math.min(pollMs * 2 ** Math.min(attempt, 4), pollMaxMs);
+      const backoff = Math.min(pollMs * 2 ** Math.min(attempt, 4), pollMaxMs);
+      // Only back off after an actual probe. Once ready, wake at the stability boundary.
+      const wait = settledSince === null ? backoff : Math.min(backoff, Math.max(0, settledSince + settleAfterMs - Date.now()));
       let timer;
       try {
         await Promise.race([gotoPromise, new Promise(resolve => {
@@ -264,7 +269,6 @@ export async function navigateWithHealing(page, url, {
       } finally {
         clearTimeout(timer);
       }
-      attempt += 1;
     }
     firstProbe = false;
     if (done) break;
@@ -282,6 +286,7 @@ export async function navigateWithHealing(page, url, {
       throw new Error(`NAVIGATION_TIMEOUT: ${url} did not settle within ${elapsed}ms.`);
     }
     if (elapsed < probeStartAfterMs) continue;
+    attempt += 1;
     const state = await evaluateWhenReady(readState, { retries: 2, delayMs: 100 }).catch(() => null);
     /**
      * 状态有任何推进就重置退避。
@@ -301,6 +306,8 @@ export async function navigateWithHealing(page, url, {
       if (!state) attempt += 1;
       continue;
     }
+    if (settledUrl !== state.currentUrl) settledSince = null;
+    settledUrl = state.currentUrl;
     settledSince ??= Date.now();
     if (Date.now() - settledSince >= settleAfterMs) {
       // 页面确实就绪了：不再等原始超时。goto 继续在后台跑完即可，

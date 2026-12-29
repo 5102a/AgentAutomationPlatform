@@ -185,12 +185,13 @@ export function reviewInk(request) {
         continue;
       }
       if (m.selector) {
-        let node = boundNodes.get(m.id);
-        if (!boundNodes.has(m.id)) {
-          const found = target(m.selector);
-          node = found?.getBoundingClientRect ? found : null;
-          boundNodes.set(m.id, node);
+        let bindings = boundNodes.get(m.id);
+        if (!bindings) {
+          bindings = new Map();
+          boundNodes.set(m.id, bindings);
         }
+        if (!bindings.has(m.selector)) bindings.set(m.selector, target(m.selector));
+        const node = bindings.get(m.selector);
         if (node && node.isConnected !== false && typeof node.getBoundingClientRect === 'function') {
           m.box = boxOf(node.getBoundingClientRect());
           delete m.missing;
@@ -561,8 +562,12 @@ export function reviewInk(request) {
     remember();
     for (const m of marks) {
       if (!selected.includes(m.id) || !m.selector) continue;
-      const node = target(m.selector)?.parentElement;
-      if (node) m.selector = selectorOf(node);
+      const bindings = boundNodes.get(m.id);
+      const node = bindings?.get(m.selector);
+      if (node?.isConnected !== false && node?.parentElement) {
+        m.selector = selectorOf(node.parentElement);
+        bindings.set(m.selector, node.parentElement);
+      }
     }
     draw();
   }

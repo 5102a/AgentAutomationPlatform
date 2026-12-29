@@ -45,7 +45,7 @@ import { createPairedRecordingController, registerPairedRecordingTool } from './
 import { dispatchPointerAction, isCoordinatePointerOp } from './pointer-actions.mjs';
 import { measureClipSelectorInPage } from './safe-scroll.mjs';
 import { applyRecordingViewportDpr } from './screencast-recorder.mjs';
-import { collectSnapshotVisibleIds, fetchPairedDownload, formatPairedSnapshot, isPageLink, readCurrentPageLink, resolvePairedDownload, resolvePairedLink, waitForPairedNavigation } from './stagehand-paired-snapshot.mjs';
+import { collectSnapshotVisibleIds, fetchPairedDownload, formatPairedSnapshot, isPageLink, resolvePairedDownload, resolvePairedLink, waitForPairedNavigation } from './stagehand-paired-snapshot.mjs';
 import { assertAllowedPage } from './session-routing.mjs';
 import { connectStagehandNative } from './stagehand-native-client.mjs';
 import { isContextNotReadyError, navigateWithHealing, STANDARD_PROBE } from './stagehand-navigation-heal.mjs';
@@ -192,7 +192,9 @@ function resolveAndInspectXPathInPage({ xpath, mode }) {
           }
         }
       }
+      const target = anyAnchor?.target || anyAnchor?.ownerDocument?.querySelector('base[target]')?.target;
       return {
+        sameTabLink: Boolean(anyAnchor?.href && !anyAnchor.hasAttribute('download') && (!target || target.toLowerCase() === '_self')),
         blankHref: blankAnchor?.href || null,
         isFileInput,
         externalProtocol,
@@ -1190,9 +1192,11 @@ export function createStagehandPairedBrowser(config, signal) {
     const batchIdentities = config.allowBatch ? Object.fromEntries(candidateEntries
       .filter(([, xpath]) => !xpath.includes('//') && !/\/iframe(?:\[|\/)/i.test(xpath))
       .map(([id, xpath]) => [id, identities?.[targetXPath(xpath)]])) : undefined;
-    const rawTelemetry = await page.evaluate(capturePageStateTelemetryInPage).catch(() => null);
-    await page.evaluate(installPagePulseInPage).catch(() => {});
-    const pulseSnap = await page.evaluate(readPagePulseInPage, pulseTransientSeq).catch(() => null);
+    const [rawTelemetry, pulseSnap] = await Promise.all([
+      page.evaluate(capturePageStateTelemetryInPage).catch(() => null),
+      page.evaluate(installPagePulseInPage).catch(() => {})
+        .then(() => page.evaluate(readPagePulseInPage, pulseTransientSeq).catch(() => null)),
+    ]);
     if (pulseSnap?.lastSeq > pulseTransientSeq) {
       pulseTransientSeq = pulseSnap.lastSeq;
     }
@@ -1207,12 +1211,12 @@ export function createStagehandPairedBrowser(config, signal) {
     const prevConsoleErrCount = seenConsoleErrorCount;
     let hasNewErrors = false;
     if (activeSession?.getDiagnostics) {
-      const diagNow = await activeSession.getDiagnostics().catch(() => null);
+      const diagNow = await activeSession.getDiagnostics({ observationOnly: true }).catch(() => null);
       if (diagNow) {
         const failedTotal = Number(diagNow.failedRequestTotal) || (Array.isArray(diagNow.failedRequests) ? diagNow.failedRequests.length : 0);
         hasNewErrors = failedTotal > prevFailedCount
-          || (Array.isArray(diagNow.pageErrors) && diagNow.pageErrors.length > prevPageErrCount)
-          || (Array.isArray(diagNow.consoleErrors) && diagNow.consoleErrors.length > prevConsoleErrCount);
+          || (diagNow.pageErrorCount ?? diagNow.pageErrors?.length) > prevPageErrCount
+          || (diagNow.consoleErrorCount ?? diagNow.consoleErrors?.length) > prevConsoleErrCount;
       }
     }
     const stateDeltaPrefix = formatStateDeltaBanner({
@@ -1468,9 +1472,10 @@ export function createStagehandPairedBrowser(config, signal) {
     }
     if (waitOnly) {
       await executeWaitCondition(page, wait);
+      const settleMs = Math.round(performance.now() - t0);
       const snap = await takeSnapshot(page);
       const sideEvents = await formatRecentSideEvents();
-      toolTimings.push({ tool: 'run', mode: 'wait', totalMs: Math.round(performance.now() - t0), snapshotMs: snap.ms });
+      toolTimings.push({ tool: 'run', mode: 'wait', settleMs, totalMs: Math.round(performance.now() - t0), snapshotMs: snap.ms });
       return text(`${budgetWarningPrefix()}${sideEvents}Wait condition satisfied.\nURL: ${snap.url}\n\n${snap.formattedTree}`);
     }
     if (history !== undefined) {
@@ -1478,6 +1483,7 @@ export function createStagehandPairedBrowser(config, signal) {
       snapshotDelta.reset();
       if (recording.isActive()) await recording.captureKeyframe(page, 'pre', { op: `history:${history}` });
       await control?.check();
+      const tNavigation = performance.now();
       dispatch.beginWrite(`history:${history}`);
       if (history === 'back') await page.evaluate(() => window.history.back());
       else if (history === 'forward') await page.evaluate(() => window.history.forward());
@@ -1485,11 +1491,15 @@ export function createStagehandPairedBrowser(config, signal) {
       await waitForAdaptiveSettle(page, { activeSession, signal, maxMs: 450, quietMs: 40 });
       const newUrl = await currentUrl(page);
       assertAllowedPage(newUrl);
+      const navigationWaitMs = Math.round(performance.now() - tNavigation);
       dispatch.confirmWrite(1, 'post_action_observation');
       let snap;
       let sideEvents;
+      let settleMs = 0;
       try {
+        const settleStart = performance.now();
         if (wait !== undefined) await executeWaitCondition(page, wait);
+        settleMs = Math.round(performance.now() - settleStart);
         if (recording.isActive()) await recording.captureKeyframe(page, 'post', { op: `history:${history}` });
         snap = await takeSnapshot(page);
         sideEvents = await formatRecentSideEvents();
@@ -1498,7 +1508,7 @@ export function createStagehandPairedBrowser(config, signal) {
         dispatch.markPostDispatchFailure(postErr?.message || 'post_action_observation_failed');
         throw new Error(`POST_ACTION_OBSERVATION_FAILED (1 actions dispatched): ${postErr?.message || postErr}`);
       }
-      toolTimings.push({ tool: 'run', mode: wait ? `history:${history}+wait` : `history:${history}`, totalMs: Math.round(performance.now() - t0), snapshotMs: snap.ms, snapshotChars: snap.formattedTree.length });
+      toolTimings.push({ tool: 'run', navigationWaitMs, settleMs, mode: wait ? `history:${history}+wait` : `history:${history}`, totalMs: Math.round(performance.now() - t0), snapshotMs: snap.ms, snapshotChars: snap.formattedTree.length });
       return text(`${budgetWarningPrefix()}${sideEvents}History ${history}${wait ? ' + wait' : ''} -> ${snap.url}\n\n${snap.formattedTree}`);
     }
     if (follow !== undefined) {
@@ -1512,21 +1522,23 @@ export function createStagehandPairedBrowser(config, signal) {
       snapshotDelta.reset();
       if (recording.isActive()) await recording.captureKeyframe(page, 'pre', { op: 'goto' });
       await control?.check();
+      const tNavigation = performance.now();
       await navigateWithHealing(page, url, {
         timeoutMs: 35_000,
         readState: () => page.evaluate(STANDARD_PROBE),
       });
-      const tNavigation = performance.now();
       signal.throwIfAborted();
       assertAllowedPage(await currentUrl(page));
       const navigationWaitMs = Math.round(performance.now() - tNavigation);
+      const settleStart = performance.now();
       if (wait !== undefined) await executeWaitCondition(page, wait);
+      const settleMs = Math.round(performance.now() - settleStart);
       if (recording.isActive()) await recording.captureKeyframe(page, 'post', { op: 'goto' });
       const snap = await takeSnapshot(page);
       const cleanNavUrl = sanitizeReplayUrl(snap.url);
       if (cleanNavUrl) await config.trace?.record('page_navigated', { url: cleanNavUrl }).catch(() => {});
       const sideEvents = await formatRecentSideEvents();
-      toolTimings.push({ tool: 'run', mode: `${follow === undefined ? 'url' : 'follow'}${wait ? '+wait' : ''}`, totalMs: Math.round(performance.now() - t0), snapshotMs: snap.ms, snapshotChars: snap.formattedTree.length, navigationWaitMs });
+      toolTimings.push({ tool: 'run', mode: `${follow === undefined ? 'url' : 'follow'}${wait ? '+wait' : ''}`, totalMs: Math.round(performance.now() - t0), snapshotMs: snap.ms, snapshotChars: snap.formattedTree.length, navigationWaitMs, settleMs });
       return text(`${budgetWarningPrefix()}${sideEvents}Navigated to ${snap.url}${wait ? ' (wait satisfied)' : ''}\n\n${snap.formattedTree}`);
     }
     const startPageUrl = await currentUrl(page);
@@ -1766,13 +1778,12 @@ export function createStagehandPairedBrowser(config, signal) {
         continue;
       }
       const target = page.deepLocator('xpath=' + xpath);
-      const expectLink = action.op === 'click' && isPageLink(link, startPageUrl)
-        && Boolean(await readCurrentPageLink(page, xpath).catch(() => null));
       const needReplayableCss = Boolean((config.trace || pointActionGuard) && ['click', 'dblclick', 'right_click', 'fill', 'select', 'press', 'upload', 'drag'].includes(action.op));
       const clickInspectRaw = action.op === 'click'
         ? await page.evaluate(resolveAndInspectXPathInPage, { xpath, mode: needReplayableCss ? 'clickProbeAndCss' : 'clickProbe' }).catch(() => null)
         : null;
       const clickProbeRaw = clickInspectRaw && Object.hasOwn(clickInspectRaw, 'probe') ? clickInspectRaw.probe : clickInspectRaw;
+      const expectLink = Boolean(clickProbeRaw?.sameTabLink && isPageLink(link, startPageUrl));
       const preFetchedCss = clickInspectRaw && Object.hasOwn(clickInspectRaw, 'stableCss') ? clickInspectRaw.stableCss : undefined;
       const blankHref = typeof clickProbeRaw === 'string' ? clickProbeRaw : (clickProbeRaw?.blankHref || null);
       if (clickProbeRaw && typeof clickProbeRaw === 'object') {
@@ -2006,6 +2017,7 @@ export function createStagehandPairedBrowser(config, signal) {
         if (checkReceipt) actionVerifications.push(checkReceipt);
       }
     }
+    const actionMs = Math.max(0, Math.round(performance.now() - t0) - navigationWaitMs);
     const hasInteractiveTrigger = executed > 0 && !navigatedMidBatch && actions.some(a =>
       ['click', 'dblclick', 'select', 'drag'].includes(a.op)
       || (a.op === 'press' && /^(?:enter|return|space| )$/i.test(String(a.key || '').trim())),
@@ -2014,22 +2026,22 @@ export function createStagehandPairedBrowser(config, signal) {
     let sideEvents;
     let settleMs = 0;
     try {
-      if (wait !== undefined) {
-        await executeWaitCondition(page, wait);
-      } else if (hasInteractiveTrigger) {
-        const settleRes = await waitForPostActionQuiescence();
-        settleMs = Number(settleRes?.waitedMs) || 0;
-      }
+      const settleStart = performance.now();
+      if (wait !== undefined) await executeWaitCondition(page, wait);
+      else if (hasInteractiveTrigger) await waitForPostActionQuiescence();
+      settleMs = Math.round(performance.now() - settleStart);
       const allowDelta = config.enableSnapshotDelta !== false && !navigatedMidBatch && !batchStoppedEarlyReason;
       snap = await takeSnapshot(page, false, null, { allowDelta });
       // 零延迟税的瞬态 Busy 自动收敛：仅当快照实测页面正显示可见 [aria-busy="true"] 或 [role="progressbar"]
       // （如乐观提交/异步加载按钮）时才短暂等待其稳定（上限 500ms）并刷新快照；常规静态页面 0ms 额外开销。
+      let snapshotMs = snap.ms;
       if (wait === undefined && hasInteractiveTrigger && snap.hasBusyIndicator) {
+        const busyStart = performance.now();
         const busyDeadline = Date.now() + 500;
         while (Date.now() < busyDeadline) {
           signal.throwIfAborted();
           await delay(85, undefined, { signal }).catch(() => {});
-          const stillBusy = await page.evaluate(() => {
+          const busyProbe = page.evaluate(() => {
             const nodes = document.querySelectorAll('[aria-busy="true"], [role="progressbar"]');
             for (const el of nodes) {
               const st = window.getComputedStyle(el);
@@ -2039,12 +2051,15 @@ export function createStagehandPairedBrowser(config, signal) {
             }
             return false;
           }).catch(() => false);
-          const diag = activeSession?.getDiagnostics ? await activeSession.getDiagnostics().catch(() => null) : null;
+          const [stillBusy, diag] = await Promise.all([busyProbe, activeSession?.getDiagnostics?.({ observationOnly: true }).catch(() => null)]);
           const inFlight = Number(diag?.networkObservation?.inFlightFetchCount || 0);
           if (!stillBusy && inFlight <= 0) break;
         }
+        settleMs += Math.round(performance.now() - busyStart);
         snap = await takeSnapshot(page);
+        snapshotMs += snap.ms;
       }
+      snap.ms = snapshotMs;
       setPostUrl(snap.url);
       sideEvents = await formatRecentSideEvents();
     } catch (postErr) {
@@ -2075,7 +2090,7 @@ export function createStagehandPairedBrowser(config, signal) {
     toolTimings.push({
       tool: 'run',
       mode: wait ? 'actions+wait' : 'actions',
-      count: executed,
+      count: executed, actionMs, settleMs,
       totalMs: Math.round(performance.now() - t0),
       snapshotMs: snap.ms,
       snapshotChars: snap.formattedTree.length,

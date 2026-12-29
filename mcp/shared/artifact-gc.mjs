@@ -168,13 +168,36 @@ export async function pruneExpiredArtifacts({
       const index = path.join(dir, 'index.jsonl');
       const info = await lstat(index).catch(() => null);
       if (info?.isFile()) {
+        const present = new Set(remaining.map(item => path.basename(item.fullPath)));
+        const workflows = new Map();
         const { entries } = await readTailJsonlEntries(index, {
           limit: 500, maxTailBytes: 4 * 1024 * 1024,
-          filter: row => row.ok !== true || row.status && row.status !== 'ok'
-            || row.completionStatus && row.completionStatus !== 'verified' || /unknown|pending/i.test(row.effect),
+          filter: row => {
+            if (row.ok !== true || row.status && row.status !== 'ok'
+                || row.completionStatus && row.completionStatus !== 'verified' || /unknown|pending|uncertain/i.test(row.effect)) return true;
+            if (row.recipeName || !/^[a-f0-9]{64}$/.test(row.workflowHash)) return false;
+            const target = row.targetApp || row.focusedApp || row.url?.origin || row.origin;
+            if (!target) return false;
+            const key = JSON.stringify([row.domain, row.tool, target, row.workflowHash]);
+            const group = workflows.get(key) ?? { runs: new Set() };
+            const name = row.traceId + '.jsonl';
+            if (!group.sample && present.has(name)) group.sample = name;
+            group.runs.add(/^browser_implicit:/.test(row.operationId) ? row.traceId : row.operationId || row.traceId);
+            workflows.set(key, group);
+            return false;
+          },
         }).catch(() => ({ entries: [] }));
-        const priority = new Set(entries.map(row => row.traceId + '.jsonl'));
-        const rank = item => Number(priority.has(path.basename(item.fullPath)));
+        const priority = new Map(entries.map(row => [row.traceId + '.jsonl',
+          /unknown|pending|uncertain/i.test(row.effect) || row.completionStatus && row.completionStatus !== 'verified' ? 3 : 1]));
+        // Reserve at most 5% within the existing hard caps, one recent sample per frequent workflow.
+        let slots = Math.min(25, Math.floor((maxFiles ?? keptCount) / 20));
+        for (const { runs, sample } of workflows.values()) {
+          if (!slots) break;
+          if (runs.size < 3 || !sample || priority.has(sample)) continue;
+          priority.set(sample, 2);
+          slots--;
+        }
+        const rank = item => priority.get(path.basename(item.fullPath)) ?? 0;
         remaining.sort((a, b) => rank(a) - rank(b));
       }
     }

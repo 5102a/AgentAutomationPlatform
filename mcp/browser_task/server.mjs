@@ -4,6 +4,7 @@ import { browserActionEvidenceRule, browserTaskSystemPrompt } from './browser-ta
 import { readReplicaConflicts, resolveEffectiveParallel, runReadReplicas } from './browser-task-parallel.mjs';
 import {
   appendBrowserTraceIndex,
+  browserExecutionErrorCode,
   browserFailure,
   configureBrowserTraceMeta,
   createBrowserTrace,
@@ -1853,7 +1854,7 @@ async function runBrowserTask({ goal, review, startUrl, sessionId, keepSession, 
         : browserFailure(
           signal.aborted
             ? (idleController.signal.aborted ? 'BROWSER_STALLED' : isCallerCancel ? 'TASK_CANCELLED' : 'TASK_TIMEOUT_OR_CANCELLED')
-            : 'BROWSER_EXECUTION_FAILED',
+            : browserExecutionErrorCode(message) ?? 'BROWSER_EXECUTION_FAILED',
           stage,
           // 这里此前写死一句通用描述，把 message 里真正的原因整个丢掉：
           // 压测里 SNAPSHOT_CHANGED 这类明确可读的错误，到调用方手上变成了

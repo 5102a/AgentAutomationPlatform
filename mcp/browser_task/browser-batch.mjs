@@ -1421,7 +1421,7 @@ function inspectOrSet({ step, probe }, pointAt) {
 const dispatchWithCursor = withActionCursor(inspectOrSet);
 
 // Only locally constructed locator failures can authorize fallback. Page text is untrusted.
-class BatchTargetError extends Error {
+class BatchStepError extends Error {
   constructor(code, message) {
     super(code + ': ' + message);
     this.code = code;
@@ -1673,7 +1673,7 @@ export async function runBrowserBatch(
           }));
           if (res?.exceptionDetails) {
             const desc = res.exceptionDetails.exception?.description || res.exceptionDetails.text || 'eval_action failed.';
-            throw new Error(`BATCH_EVAL_FAILED: ${String(desc).slice(0, 300)}`);
+            throw new BatchStepError('BATCH_EVAL_FAILED', String(desc).slice(0, 300));
           }
           rawVal = res?.result?.value;
         } else {
@@ -1700,10 +1700,10 @@ export async function runBrowserBatch(
           const result = await page.evaluate(inspectOrSet, {
             step: { op: 'click', selector: step.selector }, probe: 'tap',
           });
-          if (result.status === 'missing') throw new BatchTargetError('BATCH_TARGET_MISSING', 'No visible element matches the tap selector.');
+          if (result.status === 'missing') throw new BatchStepError('BATCH_TARGET_MISSING', 'No visible element matches the tap selector.');
           if (result.status !== 'ok' || !result.geo?.hitSelf) {
             const [code, message] = (stepErrors[result.status] ?? stepErrors.blocked).split(': ');
-            throw new BatchTargetError(code, message);
+            throw new BatchStepError(code, message);
           }
           return { x: result.geo.x, y: result.geo.y };
         } : undefined;
@@ -1996,9 +1996,9 @@ export async function runBrowserBatch(
               index += 1;
               break;
             }
-            throw new BatchTargetError('BATCH_TARGET_MISSING', 'No visible element matches the target locator on the current page. Re-inspect the page or update the selector/target before retrying.');
+            throw new BatchStepError('BATCH_TARGET_MISSING', 'No visible element matches the target locator on the current page. Re-inspect the page or update the selector/target before retrying.');
           }
-          throw new Error(`BATCH_STEP_TIMEOUT: Step ${index + 1} (${step.op}) timed out after ${step.timeoutMs}ms.`);
+          throw new BatchStepError('BATCH_STEP_TIMEOUT', `Step ${index + 1} (${step.op}) timed out after ${step.timeoutMs}ms.`);
         }
         stepSignal.throwIfAborted();
         const canDispatch = !isReadOnlyStep && !probe;
@@ -2016,10 +2016,10 @@ export async function runBrowserBatch(
                 index += 1;
                 break;
               }
-              throw new BatchTargetError('BATCH_TARGET_MISSING', 'No visible element matches the target locator on the current page. Re-inspect the page or update the selector/target before retrying.');
+              throw new BatchStepError('BATCH_TARGET_MISSING', 'No visible element matches the target locator on the current page. Re-inspect the page or update the selector/target before retrying.');
             }
             if (canDispatch && !probe) mutated = dispatchUncertain = true;
-            throw new Error(`BATCH_STEP_TIMEOUT: Step ${index + 1} (${step.op}) timed out after ${step.timeoutMs}ms.`);
+            throw new BatchStepError('BATCH_STEP_TIMEOUT', `Step ${index + 1} (${step.op}) timed out after ${step.timeoutMs}ms.`);
           }
           if (stepSignal.aborted || signal.aborted || evalErr?.name === 'TimeoutError' || evalErr?.name === 'AbortError') {
             if (canDispatch && !probe) mutated = dispatchUncertain = true;
@@ -2098,7 +2098,7 @@ export async function runBrowserBatch(
         if (result.status !== 'missing') {
           if (result.status === 'check_mismatch') {
             if (canDispatch) mutated = true;
-            throw new Error(`BATCH_VERIFY_FAILED: Checkbox/switch state remained ${String(result.checked)} instead of expected ${String(result.expected)}.`);
+            throw new BatchStepError('BATCH_VERIFY_FAILED', `Checkbox/switch state remained ${String(result.checked)} instead of expected ${String(result.expected)}.`);
           }
           if (result.status === 'ambiguous') {
             let matchCount = result.matchCount;
@@ -2127,14 +2127,14 @@ export async function runBrowserBatch(
               }
             }
             if (candidates && candidates.length > 0) {
-              throw new BatchTargetError('BATCH_TARGET_AMBIGUOUS', `${matchCount ?? candidates.length} elements match the target locator. Candidates: ${candidates.join('; ')}. Narrow the selector or add target.`);
+              throw new BatchStepError('BATCH_TARGET_AMBIGUOUS', `${matchCount ?? candidates.length} elements match the target locator. Candidates: ${candidates.join('; ')}. Narrow the selector or add target.`);
             }
           }
           if (Object.hasOwn(stepErrors, result.status)) {
             const [code, message] = stepErrors[result.status].split(': ');
-            throw new BatchTargetError(code, message);
+            throw new BatchStepError(code, message);
           }
-          throw new Error('BATCH_STEP_FAILED: Browser step failed.');
+          throw new BatchStepError('BATCH_STEP_FAILED', 'Browser step failed.');
         }
         if (fastMissingMs > 0) {
           if (!firstMissingAt) firstMissingAt = performance.now();
@@ -2145,7 +2145,7 @@ export async function runBrowserBatch(
               index += 1;
               break;
             }
-            throw new BatchTargetError('BATCH_TARGET_MISSING', 'No visible element matches the target locator on the current page. Re-inspect the page or update the selector/target before retrying.');
+            throw new BatchStepError('BATCH_TARGET_MISSING', 'No visible element matches the target locator on the current page. Re-inspect the page or update the selector/target before retrying.');
           }
         }
         probe = !isReadOnlyStep;
@@ -2181,7 +2181,9 @@ export async function runBrowserBatch(
       }).catch?.(() => {});
     }
     throw Object.assign(new Error(detail), {
-      ...(error instanceof BatchTargetError && !signal.aborted && { code: error.code }),
+      code: control?.stopSignal.aborted ? 'BROWSER_CONTROL_STOPPED'
+        : signal.aborted ? 'BATCH_TIMEOUT_OR_CANCELLED'
+        : error instanceof BatchStepError ? error.code : undefined,
       dispatchUncertain,
       batch: {
         completedSteps: index,

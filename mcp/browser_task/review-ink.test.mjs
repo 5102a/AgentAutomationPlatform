@@ -96,6 +96,26 @@ test('pick, resize a drawing, undo after scroll and redo with stable IDs', () =>
   assert.equal(run().marks[1].box.height, 100);
 });
 
+test('parent selection and undo/redo follow the bound nodes, never a replacement with the same selector', () => {
+  const { env, run, click, stroke } = fixture();
+  const child = env.document.querySelector('#buy');
+  const parent = { id: 'panel', getBoundingClientRect: () => ({ x: 0, y: 0, width: 350, height: 80 }) };
+  child.parentElement = parent;
+  run('open');
+  stroke(8, 10);
+  click('parent');
+  assert.equal(run().marks[0].selector, '#panel');
+  assert.equal(run().marks[0].box.width, 350);
+  click('undo');
+  assert.equal(run().marks[0].box.width, 20);
+  click('redo');
+  assert.equal(run().marks[0].box.width, 350);
+  child.isConnected = false;
+  env.document.querySelector = () => parent;
+  click('undo');
+  assert.equal(run().marks[0].missing, true);
+});
+
 test('multi-click drawing stays provisional until finished and supports copy and erase', () => {
   const { run, stroke, click } = fixture();
   run('open', { tool: 'polygon' });

@@ -1285,10 +1285,19 @@ const server = createServer(async (req, res) => {
     if (req.method === 'GET' && diagMatch) {
       const task = tasks.get(diagMatch[1]);
       if (!task) return reply(res, 404, { error: 'Task not found.' });
-      // 迟到应答随诊断一起上报：调用方在"超时后想重试一次"之前，先看看上一次其实有没有生效。
-      const late = drainLateReplies(task.id);
       const now = Date.now();
       pruneInFlightNetworkRequests(task.inFlightNetworkRequests, now);
+      // Frequent probes need counters only. Preserve late command receipts for the full diagnostic read.
+      if (req.headers['aap-observation-only'] === '1') {
+        const diag = task.diagnostics;
+        return reply(res, 200, {
+          networkObservation: { inFlightFetchCount: task.inFlightNetworkRequests?.size ?? 0 },
+          failedRequestTotal: diag.failedRequestTotal || diag.failedRequests?.length || 0,
+          pageErrorCount: diag.pageErrors?.length ?? 0,
+          consoleErrorCount: diag.consoleErrors?.length ?? 0,
+        });
+      }
+      const late = drainLateReplies(task.id);
       pruneRequestTimings(task.networkStats?.requestTimings, now);
       const repeatedEndpoints = [...(task.networkStats?.endpointCounts?.values() ?? [])]
         .filter(item => item.count >= 5)

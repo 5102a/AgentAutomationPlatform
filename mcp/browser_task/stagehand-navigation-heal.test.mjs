@@ -249,3 +249,16 @@ test('硬性总超时边界触发前若页面已就绪，最终探针应自愈�
   assert.equal(result.healedFromTimeout, true);
   assert.equal(calls, 1);
 });
+
+test('timed out requires fresh evidence for the requested query and fragment', async () => {
+  const url = 'https://example.test/items?q=new#results';
+  const error = new Error('waitForMainLoadState timed out');
+  const page = { goto: async () => { throw error; } };
+  const navigate = currentUrl => navigateWithHealing(page, url, {
+    readState: () => ({ currentUrl, readyState: 'complete', bodyTextLength: 100 }),
+  });
+  assert.equal((await navigate(url)).healedFromTimeout, true);
+  for (const stale of [url.replace('new', 'old'), url.replace('results', 'login'), 'chrome-error://chromewebdata/']) {
+    await assert.rejects(navigate(stale), error);
+  }
+});

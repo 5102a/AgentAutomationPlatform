@@ -50,6 +50,42 @@ test('AAP inputs are matched once, while visible human activity invalidates subs
   assert.equal(pageControl(page), undefined);
 });
 
+test('delayed CDP input matches once only during its own dispatch', async t => {
+  let now = 0;
+  const { page, fire } = fixture({ now: () => now });
+  const event = { clientX: 15, clientY: 25, pointerType: 'mouse', pointerId: 1 };
+  page.sendCDP = async (method, args) => {
+    now += 650;
+    if (method === 'Input.insertText') fire('beforeinput', { data: args.text });
+    if (args.type === 'mousePressed') fire('pointerdown', event);
+    if (args.type === 'mouseReleased') fire('pointerup', event);
+    if (args.type === 'keyDown') fire('keydown', { key: args.key });
+    if (args.type === 'keyUp') fire('keyup', { key: args.key });
+  };
+  const control = await attachControl(page, { protectedTask: true });
+  t.after(() => control.close());
+  for (const type of ['mousePressed','mouseReleased']) await page.sendCDP('Input.dispatchMouseEvent', { type, x: 15, y: 25 });
+  for (const type of ['keyDown','keyUp']) await page.sendCDP('Input.dispatchKeyEvent', { type, key: 'a' });
+  await page.sendCDP('Input.insertText', { text: 'abc' });
+  await control.check();
+  fire('pointerup', event);
+  await assert.rejects(control.check(), /TAKEOVER/);
+});
+
+test('rejected and unobserved input cannot consume a later trusted keystroke', async t => {
+  for (const rejected of [true, false]) {
+    const { page, fire } = fixture();
+    page.sendCDP = async () => { if (rejected) throw Error('rejected'); };
+    const control = await attachControl(page);
+    t.after(() => control.close());
+    const pending = page.sendCDP('Input.insertText', { text: 'abc' });
+    if (rejected) await assert.rejects(pending, /rejected/);
+    else await pending;
+    fire('beforeinput', { data: 'abc' });
+    await assert.rejects(control.check(), /TAKEOVER/);
+  }
+});
+
 test('movement threshold, drag, held keys, composition and annotation lock prevent premature resumption', async t => {
   const { page, fire, probe, document } = fixture();
   const control = await attachControl(page);

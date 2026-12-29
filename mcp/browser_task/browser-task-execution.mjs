@@ -4,7 +4,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { acquireCrossProcessLease } from '../shared/cross-process-lease.mjs';
 import { evaluatePolicyGate, resolveStateDbPath, sanitizeReplayUrl } from '../shared/state-kernel.mjs';
 import {
-  appendBrowserTraceIndex, browserFailure, createBrowserTrace, openBrowserOperation, readOperationStatus, safeTraceUrl,
+  appendBrowserTraceIndex, browserExecutionErrorCode, browserFailure, createBrowserTrace, openBrowserOperation, readOperationStatus, safeTraceUrl,
 } from './browser-task-recovery.mjs';
 import { guardBrowserTools } from './browser-task-guard.mjs';
 
@@ -385,7 +385,8 @@ export async function runCheckedBrowserTask(root, run, args, signal, status = {}
       // A resumed operation already proved non-delivery before dispatch. If the
       // new observation failed, check once more without unlocking or replaying.
       if (last?.state === 'dispatching' && operation?.statusUrl && !signal.aborted
-        && tabCleanup?.status === 'closed' && originalError?.code === 'BROWSER_EXECUTION_FAILED') {
+        && tabCleanup?.status === 'closed' && (originalError?.code === 'BROWSER_EXECUTION_FAILED'
+          || (originalError?.code && originalError.code === browserExecutionErrorCode(originalError.message)))) {
         const proof = await reconcile({ allowRelease: false });
         if (proof.state === 'applied') return reconciled();
       }

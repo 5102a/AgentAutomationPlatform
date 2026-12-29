@@ -512,3 +512,20 @@ test('trace evidence GC evicts success first but still caps unresolved failures'
   assert.equal(result.deleted, 2);
   assert.equal(path.basename(result.deletedPaths[0]), 'success.jsonl');
 });
+
+test('GC keeps one surviving frequent recipe below unresolved evidence within the file cap', async t => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'aap-gc-recipe-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const rows = Array.from({ length: 3 }, (_, i) => ({ traceId: 'sample_0' + i, ok: true,
+    workflowHash: 'a'.repeat(64), tool: 'browser_task', origin: 'https://a.test' }));
+  rows.push(...Array.from({ length: 20 }, (_, i) => ({ traceId: 'failed_' + i, ok: false })));
+  rows.push({ traceId: 'pending_0', effect: 'unknown', ok: true });
+  await writeFile(path.join(dir, 'index.jsonl'), rows.map(r => JSON.stringify(r)).join('\n'));
+  for (const row of rows) await writeFile(path.join(dir, row.traceId + '.jsonl'), 'x');
+  const targets = [{ dir, excludeNames: ['index.jsonl'], maxFiles: 20, prioritizeFailures: true }];
+  const result = await pruneExpiredArtifacts({ targets });
+  assert.equal(result.deleted, 4);
+  const files = await readdir(dir);
+  assert.deepEqual(files.filter(name => name.startsWith('sample')), ['sample_02.jsonl']);
+  assert.ok(files.includes('pending_0.jsonl'));
+});

@@ -28,7 +28,7 @@ import {
   renderCoordinateGridInPage,
   runMultiEnvFrontendAudit,
 } from './frontend-audit.mjs';
-import { appendBrowserTraceIndex, createBrowserTrace, safeTraceUrl } from './browser-task-recovery.mjs';
+import { appendBrowserTraceIndex, browserExecutionErrorCode, createBrowserTrace, safeTraceUrl } from './browser-task-recovery.mjs';
 import { acquireCrossProcessLease } from '../shared/cross-process-lease.mjs';
 import { extractTraceContextFromMeta } from '../shared/trace-engine.mjs';
 import {
@@ -675,11 +675,21 @@ export function registerDirectBrowserTools({
       }
       const elapsedMs = Math.round(performance.now() - started);
       const detail = String(error.message || error);
+      const isAuthRedirect = /AUTH_REDIRECT_REQUIRED:/i.test(detail);
+      const code = isAuthRedirect ? 'USER_ACCESS_REQUIRED'
+        : typeof error?.code === 'string' && /^[A-Z][A-Z0-9_]+$/.test(error.code) ? error.code
+        : browserExecutionErrorCode(detail);
+      const baseEffect = error.batch?.effect ?? (batchDispatched ? 'unknown' : 'not_dispatched');
+      const effect = batchDispatched && baseEffect === 'not_dispatched' ? 'unknown' : baseEffect;
+      // A lost write receipt has no authoritative failure code.
+      const failureCode = code ?? (effect === 'unknown' ? undefined : errorCode);
       const errorSummary = detail.replace(/\s+/g, ' ').trim().slice(0, 180);
       await trace?.record('task_failed', {
         tool: toolName,
         provider: selectedProviderName,
         elapsedMs,
+        errorCode: failureCode ?? errorCode,
+        ...(toolName === 'browser_batch' && { effect }),
         detail: detail.slice(0, 300),
         tabCleanup: tabCleanup?.status,
       }).catch(() => {});
@@ -692,42 +702,30 @@ export function registerDirectBrowserTools({
           elapsedMs,
           provider: selectedProviderName,
           url: safeTraceUrl(targetUrl || ''),
-          errorCode: error?.code || errorCode,
+          errorCode: failureCode ?? errorCode,
+          ...(toolName === 'browser_batch' && { effect }),
           ...(errorSummary && { errorSummary }),
         }).catch(() => {});
       }
-      const isAuthRedirect = /AUTH_REDIRECT_REQUIRED:/i.test(detail);
       const structuredErr = isAuthRedirect
         ? {
             code: 'USER_ACCESS_REQUIRED',
             stage: 'access',
             message: detail.replace(/^.*AUTH_REDIRECT_REQUIRED:\s*/i, ''),
-            effect: 'not_dispatched',
+            effect,
             recovery: {
               mode: 'human',
               action: 'Sign in to the required SSO page in the selected Chrome Profile.',
             },
           }
         : undefined;
-      const resolvedBatchErrorMeta = toolName === 'browser_batch'
-        ? (() => {
-            const baseEffect = error.batch?.effect ?? (batchDispatched ? 'unknown' : 'not_dispatched');
-            const safeEffect = batchDispatched && baseEffect === 'not_dispatched' ? 'unknown' : baseEffect;
-            return {
-              completedSteps: 0,
-              ...error.batch,
-              effect: safeEffect,
-              message: detail,
-            };
-          })()
-        : null;
       return {
         isError: true,
         content: [{ type: 'text', text: isAuthRedirect ? JSON.stringify({ error: structuredErr }) : detail }],
         structuredContent: {
           ...(trace && { traceId: trace.id }),
           ...(structuredErr ? { error: structuredErr } : {}),
-          ...(error?.code ? { code: error.code } : (isAuthRedirect ? { code: 'USER_ACCESS_REQUIRED' } : {})),
+          ...(failureCode && { code: failureCode }),
           ...(Array.isArray(error?.candidates) ? { candidates: error.candidates } : {}),
           ...(retainedSessionId ? {
             sessionId: retainedSessionId,
@@ -736,7 +734,7 @@ export function registerDirectBrowserTools({
             ...(tabCleanup?.expiresAt ? { sessionExpiresAt: new Date(tabCleanup.expiresAt).toISOString() } : {}),
           } : {}),
           ...(tabCleanup && { tabCleanup }),
-          ...(resolvedBatchErrorMeta || {}),
+          ...(toolName === 'browser_batch' && { completedSteps: 0, ...error.batch, effect, message: detail }),
         },
       };
     } finally {

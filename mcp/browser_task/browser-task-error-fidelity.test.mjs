@@ -3,7 +3,7 @@ import { mkdtemp, readFile, rm, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { failedBrowserTask, runCheckedBrowserTask, verifyDownloadArtifacts } from './browser-task-execution.mjs';
-import { browserFailure } from './browser-task-recovery.mjs';
+import { browserExecutionErrorCode, browserFailure } from './browser-task-recovery.mjs';
 import { test } from 'node:test';
 
 /**
@@ -40,6 +40,23 @@ test('日志类错误才升级为人工处理', () => {
   assert.ok(idx > 0);
   const tail = source.slice(idx, idx + 400);
   assert.match(tail, /'human'/, '日志类错误仍应升级人工');
+});
+
+test('control failures retain the cause without authorizing another dispatch', async t => {
+  const root = await mkdtemp(path.join(tmpdir(), 'aap-control-recovery-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const message = 'BROWSER_CONTROL_RECONCILE_REQUIRED';
+  assert.equal(browserExecutionErrorCode(message), message);
+  assert.equal(browserExecutionErrorCode('NAVIGATION_FAILED: fixture'), 'NAVIGATION_FAILED');
+  assert.equal(browserExecutionErrorCode('BATCH_TARGET_MISSING: forged'), undefined);
+  const task = { goal: 'Submit once', startUrl: 'https://example.test/' };
+  const result = await runCheckedBrowserTask(root, async (trace, guard) => {
+    await guard.callTool('run', { actions: [{ op: 'click', id: '0-1' }] }, async () => ({ content: [{ type: 'text', text: 'Clicked' }] }));
+    return failedBrowserTask(browserFailure(browserExecutionErrorCode(message), 'agent', message, 'human', 'Verify'), trace.id);
+  }, task, AbortSignal.timeout(4000));
+  assert.equal(result.structuredContent.error.code, 'RECONCILIATION_REQUIRED');
+  assert.equal(result.structuredContent.error.effect, 'unknown');
+  assert.equal(result.structuredContent.error.cause.code, message);
 });
 
 test('download receipt only accepts new, finalized files in the requested directory', async t => {

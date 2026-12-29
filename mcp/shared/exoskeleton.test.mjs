@@ -2608,6 +2608,25 @@ test('built-in gates distinguish observations from high-risk actions and preserv
   }
 });
 
+test('Hub reports SDK validation errors without overriding structured write outcomes', async t => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'aap-invalid-'));
+  const text = 'MCP error -32602: Input validation error: Invalid arguments for tool browser_batch: Invalid input at steps[0]';
+  const result = { isError: true, content: [{ type: 'text', text }] };
+  const hub = createAapHub({ env: { AAP_DATA_DIR: dir }, kernel: openStateKernel({ dbPath: ':memory:' }), callDownstream: async () => result });
+  t.after(async () => { await hub.close(); await rm(dir, { recursive: true, force: true }); });
+  const query = () => hub.callTool('browser_task', { goal: 'read', startUrl: 'https://fixture.test', advanced: { steps: [{ op: 'read' }] } });
+  const invalid = await query();
+  assert.equal(invalid.structuredContent.error.code, 'INVALID_PARAMS');
+  assert.equal(invalid.structuredContent.effect, 'not_dispatched');
+  assert.equal(JSON.parse(invalid.content[0].text).error.message, text);
+  result.structuredContent = { code: 'BATCH_EVAL_FAILED', effect: 'unknown', completedSteps: 1 };
+  const failed = await query();
+  assert.equal(failed.structuredContent.effect, 'unknown');
+  assert.equal(failed.structuredContent.completedSteps, 1);
+  const { entries } = await readJsonlTolerant(path.join(dir, 'traces', 'hub', 'index.jsonl'));
+  assert.deepEqual(entries.map(r => r.errorCode), ['INVALID_PARAMS', 'BATCH_EVAL_FAILED']);
+});
+
 test('resume status resolves a downstream or parent trace without mutating or guessing the operation', async t => {
   const dir = await mkdtemp(path.join(tmpdir(), 'aap-resume-'));
   const kernel = openStateKernel({ dbPath: ':memory:' });
@@ -2621,11 +2640,19 @@ test('resume status resolves a downstream or parent trace without mutating or gu
   const op = kernel.upsertOperation({ operationId: 'browser_implicit:demo', traceId, domain: 'browser', state: 'dispatching', effect: 'unknown' });
   const query = async id => (await hub.callTool('aap_resume', { op: 'status', traceId: id })).structuredContent;
   assert.deepEqual((await query(traceId)).operation, op);
+  const index = path.join(folder, 'index.jsonl');
+  const original = await readFile(index, 'utf8');
+  const padding = JSON.stringify({ traceId: 'padding_0001', note: 'x'.repeat(850) });
+  await writeFile(index, [original, original, 'broken', ...Array(5100).fill(padding)].join('\n'));
   assert.deepEqual((await query(parentTraceId)).operation, op);
+  const hubFolder = path.join(dir, 'traces', 'hub');
+  await writeFile(path.join(hubFolder, 'index.jsonl'), JSON.stringify({ traceId: 'hub_old_0001', childTraceIds: [traceId] }));
+  assert.deepEqual((await query('hub_old_0001')).operation, op);
   assert.equal((await query('../invalid')).error.code, 'INVALID_TRACE_ID');
   assert.equal((await query('hub_missing_id')).error.code, 'OPERATION_NOT_FOUND');
   kernel.upsertOperation({ operationId: 'second', traceId, domain: 'browser', state: 'unknown', effect: 'unknown' });
   assert.equal((await query(traceId)).error.code, 'AMBIGUOUS_OPERATION');
+  assert.equal((await query(parentTraceId)).error.code, 'AMBIGUOUS_OPERATION');
   assert.deepEqual(kernel.getOperation(op.operationId), op);
 });
 
@@ -2773,7 +2800,7 @@ test('Top-10 #1/#5/#8/#10: Hub direct fast-paths, shield telemetry noise filter,
     request: { url: 'https://app.test/api/orders/delete', method: 'POST', headers: { 'content-type': 'application/json' }, postData: '{"id":1}' },
   }).status, 403);
 
-  // #10 sweepStaleLedger expires overdue pending approvals & cleans >24h browser_implicit:* dispatching without touching explicit ops
+  // #10 GC expires approvals but preserves unresolved writes regardless of age or ID source
   const baseNow = Date.now();
   const expiredTicket = kernel.issueApproval({ operationId: 'op-exp-1', kind: 'dry_run_guard', actionSummary: 'old', ttlMs: 1_000 });
   const freshTicket = kernel.issueApproval({ operationId: 'op-fresh-1', kind: 'dry_run_guard', actionSummary: 'fresh', ttlMs: 3_600_000 });
@@ -2783,7 +2810,8 @@ test('Top-10 #1/#5/#8/#10: Hub direct fast-paths, shield telemetry noise filter,
   const futureNow = baseNow + 25 * 3600 * 1000;
   const drySweep = kernel.sweepStaleLedger({ dryRun: true, nowMs: futureNow });
   assert.ok(drySweep.expiredApprovals.includes(expiredTicket.approvalId));
-  assert.ok(drySweep.cleanedImplicitDispatching.includes('browser_implicit:stale001'));
+  assert.deepEqual(drySweep.cleanedImplicitDispatching, []);
+  assert.equal(drySweep.unresolvedImplicitOperations, 1);
   assert.equal(drySweep.unresolvedExplicitOperations, 1);
   assert.equal(kernel.getApproval(expiredTicket.approvalId).status, 'pending');
 
@@ -2794,8 +2822,10 @@ test('Top-10 #1/#5/#8/#10: Hub direct fast-paths, shield telemetry noise filter,
   assert.ok(kernel.getOperation('browser_implicit:stale001'), 'fresh implicit op must not be deleted yet');
 
   const after25h = kernel.sweepStaleLedger({ dryRun: false, nowMs: futureNow });
-  assert.deepEqual(after25h.cleanedImplicitDispatching, ['browser_implicit:stale001']);
-  assert.equal(kernel.getOperation('browser_implicit:stale001'), null);
+  assert.deepEqual(after25h.cleanedImplicitDispatching, []);
+  assert.equal(after25h.unresolvedImplicitOperations, 1);
+  assert.equal(kernel.getOperation('browser_implicit:stale001').effect, 'unknown');
+  assert.equal(kernel.reserveOperation({ operationId: 'browser_implicit:stale001', domain: 'browser' }).code, 'RECONCILIATION_REQUIRED');
   assert.ok(kernel.getOperation('explicit-op-1'), 'explicit user operationId must remain for human reconciliation');
   assert.equal(after25h.unresolvedExplicitOperations, 1);
 });

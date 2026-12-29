@@ -1279,36 +1279,28 @@ export function openStateKernel({ dbPath = resolveStateDbPath(), env } = {}) {
     return { action: 'allow', matchedRule: null };
   }
 
-  function sweepStaleLedger({ dryRun = false, staleDispatchMs = 24 * 3600 * 1000, nowMs = Date.now() } = {}) {
-    const cutoff = nowMs - Math.max(60_000, Number(staleDispatchMs) || 24 * 3600 * 1000);
+  function sweepStaleLedger({ dryRun = false, nowMs = Date.now() } = {}) {
     const expiredApprovalRows = db.prepare(
       "SELECT approval_id FROM approvals WHERE status = 'pending' AND expires_at <= ?",
     ).all(nowMs);
-    const staleImplicitRows = db.prepare(
-      "SELECT operation_id FROM operations WHERE operation_id LIKE 'browser_implicit:%' AND state = 'dispatching' AND updated_at < ?",
-    ).all(cutoff);
-    if (!dryRun) {
-      if (expiredApprovalRows.length > 0) {
-        db.prepare(
-          "UPDATE approvals SET status = 'expired', decision = CASE WHEN decision = '' THEN 'expired' ELSE decision END, decided_at = COALESCE(decided_at, ?) WHERE status = 'pending' AND expires_at <= ?",
-        ).run(nowMs, nowMs);
-      }
-      if (staleImplicitRows.length > 0) {
-        db.prepare(
-          "DELETE FROM operations WHERE operation_id LIKE 'browser_implicit:%' AND state = 'dispatching' AND updated_at < ?",
-        ).run(cutoff);
-      }
+    // Age cannot prove a dispatched operation had no effect.
+    if (!dryRun && expiredApprovalRows.length > 0) {
+      db.prepare(
+        "UPDATE approvals SET status = 'expired', decision = CASE WHEN decision = '' THEN 'expired' ELSE decision END, decided_at = COALESCE(decided_at, ?) WHERE status = 'pending' AND expires_at <= ?",
+      ).run(nowMs, nowMs);
     }
     const remainingPendingRow = db.prepare("SELECT COUNT(*) AS cnt FROM approvals WHERE status = 'pending'").get();
-    const unresolvedExplicitRow = db.prepare(
-      "SELECT COUNT(*) AS cnt FROM operations WHERE operation_id NOT LIKE 'browser_implicit:%' AND state IN ('dispatching', 'unknown', 'cleanup_unverified')",
-    ).get();
+    const unresolved = db.prepare(`
+      SELECT COUNT(*) AS total, COUNT(*) FILTER (WHERE operation_id GLOB 'browser_implicit:*') AS implicit
+      FROM operations WHERE state IN ('dispatching', 'unknown', 'cleanup_unverified') OR effect = 'unknown'
+    `).get();
     return {
       dryRun: Boolean(dryRun),
       expiredApprovals: expiredApprovalRows.map(r => r.approval_id),
-      cleanedImplicitDispatching: staleImplicitRows.map(r => r.operation_id),
+      cleanedImplicitDispatching: [],
+      unresolvedImplicitOperations: unresolved.implicit,
       pendingApprovalsRemaining: Number(remainingPendingRow?.cnt || 0),
-      unresolvedExplicitOperations: Number(unresolvedExplicitRow?.cnt || 0),
+      unresolvedExplicitOperations: unresolved.total - unresolved.implicit,
     };
   }
 

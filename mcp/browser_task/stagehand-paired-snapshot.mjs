@@ -305,13 +305,13 @@ export async function waitForPairedNavigation(page, previousUrl, expectLink, sig
   const readHref = () => (typeof page.evaluate === 'function'
     ? page.evaluate(() => location.href).catch(() => page.url())
     : Promise.resolve(page.url()));
-  if (expectLink) {
-    const deadline = performance.now() + 850;
-    while (await readHref() === previousUrl && performance.now() < deadline) {
-      await setTimeout(30, undefined, { signal });
-    }
+  const deadline = performance.now() + 850;
+  let current = await readHref();
+  while (expectLink && current === previousUrl && performance.now() < deadline) {
+    await setTimeout(30, undefined, { signal });
+    current = await readHref();
   }
-  const current = await readHref();
+  signal.throwIfAborted();
   if (current === previousUrl) return false;
   assertAllowedPage(current);
   if (expectLink && isPageLink(current, previousUrl) && !isHashOnlyNavigation(previousUrl, current)) {

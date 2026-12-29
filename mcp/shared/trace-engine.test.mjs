@@ -273,10 +273,20 @@ test('trace-engine P1 fixes: full redaction, focusedApp target fallback, include
     JSON.stringify({ traceId: 'cu_focus_3', tool: 'desktop_batch', ok: true, elapsedMs: 2400, steps: 4, focusedApp: 'Excel', workflowHash: 'b'.repeat(64), ts: '2026-12-06T01:02:00.000Z' }),
   ].join('\n') + '\n', 'utf8');
 
-  const deskOpt = await executeHubTraceQuery(env, { domain: 'desktop', mode: 'optimize' });
+  const optimize = () => executeHubTraceQuery(env, { domain: 'desktop', mode: 'optimize' });
+  assert.equal((await optimize()).recipeCandidates[0].readyForPromotion, false);
+  const detail = JSON.stringify({ event: 'action', action: 'hotkey', keys: ['ctrl', 'f'], ok: true });
+  await writeFile(path.join(desktopDir, 'cu_focus_3.jsonl'), detail);
+  const deskOpt = await optimize();
   assert.equal(deskOpt.recipeCandidates[0]?.target, 'Excel');
   assert.equal(deskOpt.recipeCandidates[0]?.suggestedCommand, 'aap recipe compile-from-trace cu_focus_3 --domain desktop --dry-run --json');
   assert.ok(deskOpt.recommendations.some(r => r.includes('desktop_batch') && !r.includes('L2 任务')));
+
+  await writeFile(path.join(desktopDir, 'cu_focus_3.jsonl'), detail + '\n{broken');
+  await writeFile(path.join(desktopDir, 'cu_focus_2.jsonl'), detail);
+  assert.equal((await optimize()).recipeCandidates[0].sampleTraceId, 'cu_focus_2');
+  await writeFile(path.join(desktopDir, 'cu_focus_2.jsonl'), JSON.stringify({ event: 'trace_finished' }));
+  assert.equal((await optimize()).suggestedCommands.length, 0);
 
   // Localhost candidates excluded by default, included when includeLocalhost=true
   await writeFile(path.join(browserDir, 'index.jsonl'), Array.from({ length: 12 }, (_, i) => JSON.stringify({

@@ -7,7 +7,7 @@
  * 供 mcp/hub.mjs、mcp/browser_task、mcp/computer_use、mcp/supervisor.mjs 与 src/cli 共同复用。
  */
 import { randomUUID } from 'node:crypto';
-import { open, stat } from 'node:fs/promises';
+import { open, readdir, stat } from 'node:fs/promises';
 import path from 'node:path';
 import {
   resolveBrowserTracesDir,
@@ -18,9 +18,35 @@ import {
 import { getCachedAapRuntimeVersion } from './aap-version.mjs';
 import { rotateJsonlIfOversized } from './artifact-gc.mjs';
 import { buildPulseSummary } from './pulse-contract.mjs';
-import { appendTraceEvent, appendTraceIndex, readTailJsonlEntries, readTraceEvents } from './trace-index.mjs';
+import { appendTraceEvent, appendTraceIndex, readRecipeEvidence, readTailJsonlEntries, readTraceEvents } from './trace-index.mjs';
 
 export const VALID_TRACE_ID = /^[a-zA-Z0-9_-]{8,80}$/;
+
+// Status lookup must also see cancelled RPCs and old entries outside the analytics window.
+export async function findChildTraceIds(env, parentTraceId) {
+  const ids = new Set();
+  for (const domain of ['hub', 'browser', 'desktop']) {
+    const file = await open(path.join(resolveDomainTracesDir(domain, env), 'index.jsonl'), 'r').catch(error => {
+      if (error.code !== 'ENOENT') throw error;
+    });
+    if (!file) continue;
+    try {
+      for await (const line of file.readLines()) {
+        if (!line.includes(parentTraceId)) continue;
+        let row;
+        try { row = JSON.parse(line); } catch { continue; }
+        if (domain === 'hub') {
+          if (row?.traceId === parentTraceId && Array.isArray(row.childTraceIds)) {
+            for (const id of row.childTraceIds) ids.add(id);
+          }
+        } else if (row?.parentTraceId === parentTraceId) ids.add(row.traceId);
+      }
+    } finally {
+      await file.close();
+    }
+  }
+  return [...ids].filter(id => typeof id === 'string' && id !== parentTraceId && VALID_TRACE_ID.test(id));
+}
 
 /** otp/totp 按词边界锚定：匹配 otp、x-otp、otpCode、totp、myOtp，不误伤 screenshotPath/snapshotPath/rootPath 等诊断键。 */
 const SECRET_KEY_RE = /(?:pass(?:word)?|pwd|secret|token|cookie|auth(?:orization)?|api[_-]?key|cvv|card|credential|private[_-]?key|bearer|jwt|(?:^|[^a-zA-Z])(?:totp|otp)|(?:totp|otp)(?=$|[^a-zA-Z])|(?:^|[_-])pin(?:$|[_-])|Pin(?:$|[^a-z])|^pin$|pin[_-]?code)/i;
@@ -1092,6 +1118,95 @@ function taskMetrics(items) {
   };
 }
 
+function groupRecipes(records, includeLocalhost) {
+  // 6. 自动挖掘可编译为确定性 Recipe 的高频热路径候选（涵盖 L2 探索与高频无名临时批处理，带 JIT 晋升门槛）
+  // 默认过滤本地回环临时端口（127.0.0.1 / localhost / [::1]），防止评测固件随机端口挤占真实业务配方推荐。
+  const EPHEMERAL_LOOPBACK_RE = /^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:\/|$)/i;
+  const includeLocalhostCandidates = Boolean(includeLocalhost);
+  const candidateMap = new Map();
+  for (const r of records) {
+    if (r.domain === 'hub' || r.status !== 'ok' || !r.target || hasUncertainOutcome(r) || r.recipeName) continue;
+    if (!includeLocalhostCandidates && r.domain === 'browser' && EPHEMERAL_LOOPBACK_RE.test(String(r.target))) continue;
+    const isL2Task = r.tool === 'browser_task' || r.tool === 'desktop_task';
+    const isAdHocBatch = (r.tool === 'browser_batch' || r.tool === 'desktop_batch') && !r.recipeName;
+    if (!isL2Task && !isAdHocBatch) continue;
+    const hash = /^[a-f0-9]{64}$/.test(r.workflowHash) ? r.workflowHash : null;
+    const key = JSON.stringify([r.domain, r.tool, r.target, hash]);
+    const cur = candidateMap.get(key) ?? {
+      domain: r.domain,
+      target: r.target,
+      tool: r.tool,
+      hash, runs: new Set(), okRuns: 0,
+      totalDurationMs: 0,
+      totalSteps: 0,
+      samples: [],
+    };
+    cur.samples.push(r);
+    const run = explicitOperation(r) || r.traceId;
+    if (!run || cur.runs.has(run)) continue;
+    cur.runs.add(run);
+    cur.okRuns += 1;
+    cur.totalDurationMs += r.durationMs;
+    cur.totalSteps += typeof r.steps === 'number' ? r.steps : 0;
+    candidateMap.set(key, cur);
+  }
+  return candidateMap;
+}
+
+function rankRecipeGroups(groups, { preflight, select } = {}) {
+  return [...groups.values()]
+    .filter(c => c.okRuns >= 2)
+    .map(c => {
+      const avgDurationMs = Math.round(c.totalDurationMs / c.okRuns);
+      const avgSteps = c.totalSteps > 0 ? Math.round((c.totalSteps / c.okRuns) * 10) / 10 : 0;
+      const isL2 = c.tool === 'browser_task' || c.tool === 'desktop_task';
+      // JIT 热路径晋升门槛：近窗至少成功 3 次且有明显省时/多步收益（防一次性脚本膨胀入库）
+      const eligible = Boolean(c.hash) && c.okRuns >= 3 && (isL2 || avgDurationMs >= 2000 || avgSteps >= 3);
+      const sampleTraceId = c.verifiedSample ?? c.samples[0].traceId;
+      const readyForPromotion = eligible && (!preflight || Boolean(c.verifiedSample));
+      return {
+        ...(select ? { group: c } : {}),
+        domain: c.domain,
+        tool: c.tool,
+        target: c.target,
+        okRuns: c.okRuns,
+        avgDurationMs,
+        ...(avgSteps > 0 ? { avgSteps } : {}),
+        readyForPromotion,
+        promotionHint: readyForPromotion
+          ? 'Meets JIT hot-path threshold (>=3 successful runs); promote and merge into a deterministic recipe.'
+          : eligible ? 'No verified recipe detail available. Observe only.'
+          : 'Insufficient step evidence, repetitions or expected savings. Observe only.',
+        sampleTraceId,
+        ...(readyForPromotion ? { suggestedCommand: `aap recipe compile-from-trace ${sampleTraceId} --domain ${c.domain} --dry-run --json` } : {}),
+      };
+    })
+    .sort((a, b) => Number(b.readyForPromotion) - Number(a.readyForPromotion) || b.okRuns - a.okRuns || b.avgDurationMs - a.avgDurationMs)
+    .slice(0, 5);
+}
+
+// Recheck only the top candidates against surviving details. Missing files cost no compilation budget.
+export async function analyzeStoredTraces(records, options = {}, env = process.env) {
+  const groups = groupRecipes(records, options.includeLocalhost);
+  const files = new Map();
+  for (const candidate of rankRecipeGroups(groups, { select: true })) {
+    if (!candidate.readyForPromotion) continue;
+    const { group } = candidate;
+    const dir = resolveDomainTracesDir(group.domain, env);
+    if (!files.has(dir)) files.set(dir, new Set(await readdir(dir).catch(() => [])));
+    let checked = 0;
+    for (const { traceId } of group.samples) {
+      if (!VALID_TRACE_ID.test(traceId) || !files.get(dir).has(traceId + '.jsonl')) continue;
+      if (++checked > 10) break;
+      if (await readRecipeEvidence(path.join(dir, traceId + '.jsonl'), group.domain).catch(() => null)) {
+        group.verifiedSample = traceId;
+        break;
+      }
+    }
+  }
+  return analyzeUnifiedTraces(records, { ...options, recipeGroups: groups });
+}
+
 /**
  * 跨端综合分析与优化洞察引擎（耗时归因、定位健康度、Recipe 候选、版本回归对比）。
  */
@@ -1101,6 +1216,7 @@ export function analyzeUnifiedTraces(records, {
   compareFrom,
   compareTo,
   includeLocalhost = false,
+  recipeGroups,
 } = {}) {
   const succeeded = records.filter(r => r.status === 'ok').length;
   const failed = records.filter(r => r.status === 'failed').length;
@@ -1245,61 +1361,7 @@ export function analyzeUnifiedTraces(records, {
     .sort((a, b) => b.rawCoordPct - a.rawCoordPct || b.runs - a.runs)
     .slice(0, 10);
 
-  // 6. 自动挖掘可编译为确定性 Recipe 的高频热路径候选（涵盖 L2 探索与高频无名临时批处理，带 JIT 晋升门槛）
-  // 默认过滤本地回环临时端口（127.0.0.1 / localhost / [::1]），防止评测固件随机端口挤占真实业务配方推荐。
-  const EPHEMERAL_LOOPBACK_RE = /^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:\/|$)/i;
-  const includeLocalhostCandidates = Boolean(includeLocalhost);
-  const candidateMap = new Map();
-  for (const r of records) {
-    if (r.domain === 'hub' || r.status !== 'ok' || !r.target || hasUncertainOutcome(r) || r.recipeName) continue;
-    if (!includeLocalhostCandidates && r.domain === 'browser' && EPHEMERAL_LOOPBACK_RE.test(String(r.target))) continue;
-    const isL2Task = r.tool === 'browser_task' || r.tool === 'desktop_task';
-    const isAdHocBatch = (r.tool === 'browser_batch' || r.tool === 'desktop_batch') && !r.recipeName;
-    if (!isL2Task && !isAdHocBatch) continue;
-    const hash = /^[a-f0-9]{64}$/.test(r.workflowHash) ? r.workflowHash : null;
-    const key = JSON.stringify([r.domain, r.tool, r.target, hash]);
-    const cur = candidateMap.get(key) ?? {
-      domain: r.domain,
-      target: r.target,
-      tool: r.tool,
-      hash, runs: new Set(), okRuns: 0,
-      totalDurationMs: 0,
-      totalSteps: 0,
-      sampleTraceId: r.traceId,
-    };
-    const run = explicitOperation(r) || r.traceId;
-    if (!run || cur.runs.has(run)) continue;
-    cur.runs.add(run);
-    cur.okRuns += 1;
-    cur.totalDurationMs += r.durationMs;
-    cur.totalSteps += typeof r.steps === 'number' ? r.steps : 0;
-    candidateMap.set(key, cur);
-  }
-  const recipeCandidates = [...candidateMap.values()]
-    .filter(c => c.okRuns >= 2)
-    .map(c => {
-      const avgDurationMs = Math.round(c.totalDurationMs / c.okRuns);
-      const avgSteps = c.totalSteps > 0 ? Math.round((c.totalSteps / c.okRuns) * 10) / 10 : 0;
-      const isL2 = c.tool === 'browser_task' || c.tool === 'desktop_task';
-      // JIT 热路径晋升门槛：近窗至少成功 3 次且有明显省时/多步收益（防一次性脚本膨胀入库）
-      const readyForPromotion = Boolean(c.hash) && c.okRuns >= 3 && (isL2 || avgDurationMs >= 2000 || avgSteps >= 3);
-      return {
-        domain: c.domain,
-        tool: c.tool,
-        target: c.target,
-        okRuns: c.okRuns,
-        avgDurationMs,
-        ...(avgSteps > 0 ? { avgSteps } : {}),
-        readyForPromotion,
-        promotionHint: readyForPromotion
-          ? 'Meets JIT hot-path threshold (>=3 successful runs); promote and merge into a deterministic recipe.'
-          : 'Insufficient step evidence, repetitions or expected savings. Observe only.',
-        sampleTraceId: c.sampleTraceId,
-        ...(readyForPromotion ? { suggestedCommand: `aap recipe compile-from-trace ${c.sampleTraceId} --domain ${c.domain} --dry-run --json` } : {}),
-      };
-    })
-    .sort((a, b) => Number(b.readyForPromotion) - Number(a.readyForPromotion) || b.okRuns - a.okRuns || b.avgDurationMs - a.avgDurationMs)
-    .slice(0, 5);
+  const recipeCandidates = rankRecipeGroups(recipeGroups ?? groupRecipes(records, includeLocalhost), { preflight: Boolean(recipeGroups) });
 
   // 7. 版本回归对比
   let versionComparison = null;
@@ -1487,14 +1549,14 @@ export async function executeHubTraceQuery(env = process.env, args = {}) {
         return Number.isFinite(ts) && ts >= cutoff;
       });
     }
-    return analyzeUnifiedTraces(records, {
+    return analyzeStoredTraces(records, {
       coverage,
       source: domain,
       windowDays: typeof days === 'number' && days > 0 ? days : null,
       compareFrom,
       compareTo,
       includeLocalhost: Boolean(includeLocalhost),
-    });
+    }, env);
   }
 
   const capped = Math.max(1, Math.min(200, Number(limit) || 20));

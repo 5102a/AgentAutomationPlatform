@@ -1,3 +1,4 @@
+import { closeLaunchedBrowser } from './browser-exit.mjs';
 import { applyViewport } from './mobile-device.mjs';
 import { chromium } from 'playwright-core';
 import { z } from 'zod';
@@ -153,7 +154,9 @@ server.registerTool('screenshot', {
 
 function closeBrowser() {
   return browserClosing ??= (async () => {
-    await (await launch?.catch(() => undefined))?.close();
+    const browser = await launch;
+    if (!browser) return { status: 'not-opened' };
+    return closeLaunchedBrowser({ browser });
   })();
 }
 
@@ -163,8 +166,8 @@ if (reviewConfig) {
     handle(async (page, request) => text(await isolatedReview(page, request, reviewConfig))));
 }
 server.registerTool('aap_close_browser', { inputSchema: {} }, async () => {
-  await closeBrowser();
-  return text('Browser closed.');
+  const receipt = await closeBrowser();
+  return { ...text('Browser closed.'), structuredContent: receipt };
 });
 
 function shutdown() {
