@@ -190,7 +190,33 @@ export function createFakeHelper(dir, options = {}) {
       return () => listeners.delete(listener);
     },
     async call(method, params = {}) {
-      calls.push({ method, params: deepClone(params) });
+      // 事件日志如实记录派发阶段与响应证据：成功记 response，失败记 error（含 effect / dispatched）。
+      const entry = { method, params: deepClone(params), dispatched: true };
+      calls.push(entry);
+      try {
+        const response = await helper.__dispatch(method, params);
+        if (response === undefined) {
+          entry.response = null;
+        } else {
+          try {
+            entry.response = deepClone(response);
+          } catch {
+            entry.response = response;
+          }
+        }
+        return response;
+      } catch (err) {
+        entry.response = null;
+        entry.error = {
+          code: err?.code ?? null,
+          message: String(err?.message ?? err),
+          effect: err?.effect ?? null,
+          dispatched: err?.dispatched === true,
+        };
+        throw err;
+      }
+    },
+    async __dispatch(method, params = {}) {
       if (method === 'health') {
         return {
           ok: true,
@@ -274,9 +300,9 @@ export function createFakeHelper(dir, options = {}) {
         if (unsupportedActions.includes(action)) {
           const err = new Error(`UIA pattern unsupported in synthetic helper: ${action}`);
           err.code = 'A11Y_ACTION_UNSUPPORTED';
-          // 事件日志保留失败证据，供后台零干扰审计判定是否出现静默物理回退。
-          const lastCall = calls.at(-1);
-          if (lastCall) lastCall.error = { code: err.code, message: err.message };
+          // RPC 已派发到 Helper，副作用未知：协议层如实标注，供零干扰审计按 unknown 优先判定。
+          err.effect = 'unknown';
+          err.dispatched = true;
           throw err;
         }
         if (action === 'key_down' || action === 'key_hold') {

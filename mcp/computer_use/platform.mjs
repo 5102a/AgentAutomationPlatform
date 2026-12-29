@@ -322,7 +322,17 @@ export const MACOS_PERMISSION_STATES = Object.freeze({
  * - 重连期间仍缺权限 → denied，并作废当前探针，累计重连次数；
  * - 浮层/引导能力在 macOS 恒不可用（见 getDesktopPlatformCapabilities）。
  */
+let macPermissionMachineSeq = 0;
+let macPermissionNonce = 0;
+
+function nextMacInstanceId() {
+  macPermissionMachineSeq += 1;
+  macPermissionNonce = (macPermissionNonce + 1) % 0xffffff;
+  return `${macPermissionMachineSeq.toString(36)}${macPermissionNonce.toString(36)}${Math.random().toString(36).slice(2, 10)}`;
+}
+
 export function createMacPermissionStateMachine() {
+  const instanceId = nextMacInstanceId();
   let state = MACOS_PERMISSION_STATES.UNKNOWN;
   let health = { accessibilityTrusted: false, screenRecordingGranted: false };
   let everGranted = false;
@@ -340,6 +350,7 @@ export function createMacPermissionStateMachine() {
   };
   const snapshot = () => ({
     platform: 'darwin',
+    instanceId,
     state,
     health: { ...health },
     missingPermissions: missingPermissions(),
@@ -352,24 +363,31 @@ export function createMacPermissionStateMachine() {
     events: events.map(event => ({ ...event })),
   });
 
+  const probeMatches = (probeToken, probeSequenceHint) => {
+    if (activeProbe === null) return false;
+    if (typeof probeToken !== 'string' || probeToken !== activeProbe.token) return false;
+    // 令牌与当前探针序号严格绑定：第 3 轮令牌配第 2 轮序号必须拒绝。
+    if (probeSequenceHint !== undefined && probeSequenceHint !== activeProbe.sequence) return false;
+    return true;
+  };
+
   return {
     get state() { return state; },
+    get instanceId() { return instanceId; },
     get reconnectAttempts() { return reconnectAttempts; },
     snapshot,
     /**
-     * 上报一次 health 观察。撤权之后必须携带本轮 beginReconnect() 签发的 probeToken，
-     * 否则一律拒绝（ok:false / STALE_PERMISSION_PROBE）且不产生任何状态副作用。
+     * 上报一次 health 观察。撤权之后必须携带本轮 beginReconnect() 签发的 probeToken
+     * （以及与该令牌严格绑定的 probeSequence），否则一律拒绝且不产生任何状态副作用。
      */
-    update(next = {}, { probeToken } = {}) {
+    update(next = {}, { probeToken, probeSequence: probeSequenceHint } = {}) {
       const previous = state;
       const observed = {
         accessibilityTrusted: next?.accessibilityTrusted === true,
         screenRecordingGranted: next?.screenRecordingGranted === true,
       };
       const allGranted = observed.accessibilityTrusted && observed.screenRecordingGranted;
-      const tokenMatches = typeof probeToken === 'string'
-        && activeProbe !== null
-        && probeToken === activeProbe.token;
+      const tokenMatches = probeMatches(probeToken, probeSequenceHint);
 
       if (everGranted) {
         if (!allGranted) {
@@ -390,7 +408,6 @@ export function createMacPermissionStateMachine() {
           pushEvent('health_update', { previousState: previous, ...observed, accepted: true, probeToken });
           return { ...snapshot(), ok: true };
         }
-        // 旧双真包重放 / 未 beginReconnect / 令牌不匹配：保持 revoked，零副作用。
         pushEvent('health_update', {
           previousState: previous,
           ...observed,
@@ -422,24 +439,36 @@ export function createMacPermissionStateMachine() {
       return { ...snapshot(), ok: true };
     },
     /**
-     * 发起新一轮重连并签发单调递增的探针序号与令牌；仅本轮令牌匹配的双真包可恢复 granted。
+     * 发起新一轮重连并签发单调递增的探针序号与令牌。
+     * 每次调用都签发新轮次独立令牌并立即作废旧探针（reconnecting 状态下重复调用同样签发新令牌）；
+     * 令牌编入实例级唯一 ID，杜绝跨实例重放。
      */
     beginReconnect() {
-      if (state !== MACOS_PERMISSION_STATES.REVOKED && state !== MACOS_PERMISSION_STATES.DENIED) {
+      if (state !== MACOS_PERMISSION_STATES.REVOKED
+        && state !== MACOS_PERMISSION_STATES.DENIED
+        && state !== MACOS_PERMISSION_STATES.RECONNECTING) {
         return { ok: false, code: 'RECONNECT_NOT_REQUIRED', state };
       }
+      const supersededToken = activeProbe ? activeProbe.token : null;
       reconnectAttempts += 1;
       probeSequence += 1;
-      const token = `mac-probe-${reconnectAttempts}-${probeSequence}`;
+      const token = `mac-probe-${instanceId}-${reconnectAttempts}-${probeSequence}`;
       activeProbe = { round: reconnectAttempts, token, sequence: probeSequence, issuedAt: Date.now() };
       state = MACOS_PERMISSION_STATES.RECONNECTING;
-      pushEvent('reconnect_begin', { attempt: reconnectAttempts, probeToken: token, probeSequence });
-      return {
-        ok: true,
-        state,
+      pushEvent('reconnect_begin', {
         attempt: reconnectAttempts,
         probeToken: token,
         probeSequence,
+        supersededToken,
+      });
+      return {
+        ok: true,
+        state,
+        instanceId,
+        attempt: reconnectAttempts,
+        probeToken: token,
+        probeSequence,
+        supersededToken,
         requiresFreshHealth: true,
       };
     },

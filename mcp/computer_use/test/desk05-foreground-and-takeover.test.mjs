@@ -623,3 +623,87 @@ test('W1-06 交还后未重观察：任意写动作 × 任意计划 epoch 续派
   assert.equal(machine.authorizeDispatch('click', { planEpoch: staleEpoch + 1 }).code, 'STALE_PLAN');
   assert.equal(machine.authorizeDispatch('click', { planEpoch: machine.epoch }).ok, true);
 });
+
+test('W1-06 R3 B6：按键实例 ID 含实例级唯一标识；回执严格类型校验与批内重复检测', () => {
+  const machineA = safetyGuard.createHumanTakeoverStateMachine();
+  const machineB = safetyGuard.createHumanTakeoverStateMachine();
+  for (const machine of [machineA, machineB]) {
+    assert.equal(machine.observe({ observationId: `obs-${machine === machineA ? 'a' : 'b'}`, epoch: 0, taskId: 'task-r3', tag: 'initial' }).ok, true);
+  }
+  const keyA = machineA.noteKeyDown('shift');
+  const keyB = machineB.noteKeyDown('shift');
+  assert.notEqual(keyA.instanceId, keyB.instanceId, '两个实例首键 instanceId 不得相同');
+
+  machineA.claimTakeover({ reason: 'cursor_movement', source: 'cursor' });
+  const round = machineA.snapshot().releaseRequired.round;
+
+  // 跨任务/跨实例回执重放必须被拒
+  const cross = machineA.confirmKeyRelease([{ instanceId: keyB.instanceId }], { round });
+  assert.equal(cross.ok, false);
+  assert.equal(cross.code, 'UNKNOWN_KEY_INSTANCE');
+
+  // 严格类型校验：只接受非空字符串或 { instanceId: <string> }
+  const invalidReceipts = [
+    [[{ instanceId: [keyA.instanceId] }]],
+    [[{ instanceId: 42 }]],
+    [[null]],
+    [[[keyA.instanceId]]],
+    [['']],
+    [[{}]],
+    [[{ instanceId: null }]],
+  ];
+  for (const [receipts] of invalidReceipts) {
+    const verdict = machineA.confirmKeyRelease(receipts, { round });
+    assert.equal(verdict.ok, false, `${JSON.stringify(receipts)} 必须被拒`);
+    assert.equal(verdict.code, 'KEY_RELEASE_RECEIPT_INVALID');
+    assert.equal(machineA.snapshot().releaseRequired.pending, true, '拒绝必须零副作用');
+  }
+
+  // 批内重复项必须报错且零副作用
+  const duplicated = machineA.confirmKeyRelease([keyA.instanceId, keyA.instanceId], { round });
+  assert.equal(duplicated.ok, false);
+  assert.equal(duplicated.code, 'DUPLICATE_KEY_INSTANCE');
+  assert.equal(machineA.snapshot().releaseRequired.pending, true);
+
+  const released = machineA.confirmKeyRelease([{ instanceId: keyA.instanceId }], { round });
+  assert.equal(released.ok, true);
+  assert.equal(released.pending, false);
+});
+
+test('W1-06 R3 B7：observe 先提取全部字段（含 throwing getter）再原子提交', () => {
+  const machine = safetyGuard.createHumanTakeoverStateMachine();
+  assert.equal(machine.observe({ observationId: 'obs-b7-1', epoch: 0, taskId: 'task-b7', tag: 'initial' }).ok, true);
+  machine.claimTakeover({ reason: 'cursor_movement', source: 'cursor' });
+  const handback = machine.handBack({ source: 'user' });
+  assert.equal(handback.ok, true);
+  const before = machine.snapshot();
+
+  const throwing = {
+    observationId: 'obs-b7-2',
+    epoch: machine.epoch,
+    taskId: 'task-b7',
+    handBackRound: handback.handBackRound,
+  };
+  Object.defineProperty(throwing, 'tag', {
+    enumerable: true,
+    get() { throw new Error('tag getter exploded'); },
+  });
+  const verdict = machine.observe(throwing);
+  assert.equal(verdict.ok, false);
+  assert.equal(verdict.code, 'OBSERVATION_FIELD_UNREADABLE');
+  assert.deepEqual(machine.snapshot(), before, '任何抛错必须保持全快照不变');
+  assert.equal(machine.state, 'awaiting_reobservation');
+  assert.equal(machine.authorizeDispatch('click', { planEpoch: machine.epoch }).ok, false);
+
+  // 该观察 ID 未被污染，仍可用合法对象重试
+  const retry = machine.observe({
+    observationId: 'obs-b7-2',
+    epoch: machine.epoch,
+    taskId: 'task-b7',
+    handBackRound: handback.handBackRound,
+    tag: 'after_handback',
+  });
+  assert.equal(retry.ok, true);
+  assert.equal(machine.state, 'automating');
+  assert.equal(machine.authorizeDispatch('click', { planEpoch: machine.epoch }).ok, true);
+});

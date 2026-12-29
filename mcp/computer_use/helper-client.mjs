@@ -47,13 +47,57 @@ export function resolveDispatchEffect(method, params = {}) {
 
 /**
  * 为错误补齐副作用口径；已显式标记的 effect 绝不覆写（尤其 unknown 不得降级为 not_dispatched）。
+ * method 可以是冻结的派发元数据快照（createDispatchMeta），此时不再读取调用方可能已篡改的 params。
  */
 export function applyDispatchEffect(err, method, params = {}) {
   if (err.effect === undefined || err.effect === null) {
-    err.effect = resolveDispatchEffect(method, params);
+    if (err.dispatched === true) {
+      err.effect = 'unknown';
+    } else if (method && typeof method === 'object' && method.effect) {
+      err.effect = method.effect;
+    } else {
+      err.effect = resolveDispatchEffect(method, params);
+    }
   }
   err.requiresReadback = err.effect === 'unknown';
   return err;
+}
+
+/**
+ * 派发瞬间冻结派发元数据快照：method / action / effect 在写入 stdin 前定型，
+ * 之后调用方篡改 params.action 不得让 close/abort/exit 降级为 not_dispatched。
+ */
+export function createDispatchMeta(method, params = {}) {
+  const action = params?.action === undefined || params?.action === null ? null : String(params.action);
+  return Object.freeze({
+    method,
+    action,
+    effect: resolveDispatchEffect(method, { action }),
+  });
+}
+
+/**
+ * 克隆独立错误对象：并发 _writev 共用同一底层错误（如 EPIPE）时，每个 pending 请求必须持有
+ * 自己的错误实例，避免读请求先写入 not_dispatched 污染并发写请求。
+ */
+export function cloneDispatchError(err) {
+  const cloned = err instanceof Error ? new Error(err.message) : new Error(String(err));
+  if (err?.stack) cloned.stack = err.stack;
+  for (const key of ['code', 'errno', 'syscall', 'path', 'effect', 'dispatched', 'requiresReadback']) {
+    if (err?.[key] !== undefined) cloned[key] = err[key];
+  }
+  return cloned;
+}
+
+/**
+ * 解析 Helper NDJSON 错误响应：必须保留协议层自带的 error.effect 与 error.dispatched，绝不丢弃。
+ */
+export function createHelperProtocolError(msg, dispatchMeta = null) {
+  const err = new Error(msg?.error?.message || 'Desktop helper returned an error.');
+  err.code = msg?.error?.code || 'HELPER_ERROR';
+  if (msg?.error?.effect !== undefined) err.effect = msg.error.effect;
+  if (msg?.error?.dispatched !== undefined) err.dispatched = msg.error.dispatched === true;
+  return applyDispatchEffect(err, dispatchMeta ?? msg?.method ?? 'unknown', {});
 }
 
 /**
@@ -181,9 +225,8 @@ export class HelperClient {
       if (msg.ok) {
         entry.resolve(msg.result);
       } else {
-        const err = new Error(msg.error?.message || 'Desktop helper returned an error.');
-        err.code = msg.error?.code || 'HELPER_ERROR';
-        entry.reject(err);
+        // 协议层自带的 error.effect / error.dispatched 必须保留，绝不丢弃。
+        entry.reject(createHelperProtocolError(msg, entry.dispatchMeta ?? null));
       }
     });
 
@@ -194,9 +237,10 @@ export class HelperClient {
       this.pending.clear();
       for (const entry of entries) {
         this.clearTimeout(entry.timer);
+        // 每个在途请求持有独立错误对象，并按派发瞬间冻结的元数据判定副作用口径。
         const err = new Error(`${reason}${stderrTail ? ` (${stderrTail.trim()})` : ''}`);
         err.code = 'HELPER_EXITED';
-        entry.reject(applyDispatchEffect(err, entry.method, entry.params));
+        entry.reject(applyDispatchEffect(err, entry.dispatchMeta ?? entry.method, entry.params));
       }
       if (this.child === child) {
         this.child = null;
@@ -272,7 +316,7 @@ export class HelperClient {
       // 每个在途请求单独构造错误：派发阶段失败的副作用口径必须各自保留 unknown。
       const err = new Error(`Desktop helper poisoned and restarted (${reason}).`);
       err.code = reason;
-      entry.reject(applyDispatchEffect(err, entry.method, entry.params));
+      entry.reject(applyDispatchEffect(err, entry.dispatchMeta ?? entry.method, entry.params));
     }
     void this._terminateChild(child);
   }
@@ -285,12 +329,22 @@ export class HelperClient {
       throw err;
     }
     await this.ensureStarted();
+    // ensureStarted 等待完成后再次复查取消：已取消则绝不写入。
+    if (signal?.aborted) {
+      const err = new Error('Desktop helper call aborted before dispatch.');
+      err.code = 'ABORTED';
+      applyDispatchEffect(err, method, params);
+      throw err;
+    }
     const id = randomUUID();
     const payload = JSON.stringify({ id, method, params }) + '\n';
-    const isReadOnlyMethod = ['health', 'ping', 'list_windows', 'capture', 'accessibility_tree', 'cursor_position', 'overlay_status', 'guide_status'].includes(method);
+    // 派发瞬间冻结派发元数据快照：后续调用方篡改 params.action 不得让失败口径降级。
+    const dispatchMeta = createDispatchMeta(method, params);
+    const isReadOnlyMethod = READ_ONLY_METHODS.has(method)
+      || (method === 'perform_action' && READ_ONLY_PERFORM_ACTIONS.has(dispatchMeta.action));
     const isBlockingRpc = method === 'wait_for_visual'
       || method === 'wait_for_settle'
-      || (method === 'perform_action' && ['wait_for_visual', 'wait_for_settle', 'wait', 'key_hold', 'drag', 'drag_path'].includes(params?.action));
+      || (method === 'perform_action' && ['wait_for_visual', 'wait_for_settle', 'wait', 'key_hold', 'drag', 'drag_path'].includes(dispatchMeta.action));
 
     const started = performance.now();
     try {
@@ -305,7 +359,7 @@ export class HelperClient {
           cleanup();
           const err = new Error(`Desktop helper call '${method}' aborted.`);
           err.code = 'ABORTED';
-          applyDispatchEffect(err, method, params);
+          applyDispatchEffect(err, dispatchMeta);
           if (isBlockingRpc) {
             this.poisonAndRestart('ABORTED');
           }
@@ -319,7 +373,7 @@ export class HelperClient {
           err.code = isReadOnlyMethod ? 'HELPER_TIMEOUT' : 'HELPER_TIMEOUT_AFTER_DISPATCH';
           // 派发后超时必须保留 unknown（严禁降级为 not_dispatched），并要求先读回核对。
           err.effect = isReadOnlyMethod ? 'not_dispatched' : 'unknown';
-          applyDispatchEffect(err, method, params);
+          applyDispatchEffect(err, dispatchMeta);
           reject(err);
         }, timeoutMs);
         timer.unref?.();
@@ -329,6 +383,7 @@ export class HelperClient {
           timer,
           method,
           params,
+          dispatchMeta,
           resolve: value => {
             cleanup();
             resolve(value);
@@ -339,13 +394,30 @@ export class HelperClient {
           },
         });
 
-        this.child.stdin.write(payload, err => {
-          if (err && this.pending.has(id)) {
-            this.pending.delete(id);
-            cleanup();
-            reject(applyDispatchEffect(err, method, params));
-          }
-        });
+        // 真正写入前再次复查取消；同步抛错必须立即清理 pending 并正确 reject。
+        if (signal?.aborted) {
+          this.pending.delete(id);
+          cleanup();
+          const err = new Error(`Desktop helper call '${method}' aborted before write.`);
+          err.code = 'ABORTED';
+          applyDispatchEffect(err, dispatchMeta);
+          reject(err);
+          return;
+        }
+        try {
+          this.child.stdin.write(payload, err => {
+            if (err && this.pending.has(id)) {
+              this.pending.delete(id);
+              cleanup();
+              // 并发 _writev 可能共用同一底层错误对象：必须克隆后再挂各自的 effect。
+              reject(applyDispatchEffect(cloneDispatchError(err), dispatchMeta));
+            }
+          });
+        } catch (writeErr) {
+          if (this.pending.has(id)) this.pending.delete(id);
+          cleanup();
+          reject(applyDispatchEffect(cloneDispatchError(writeErr), dispatchMeta));
+        }
       });
       const durationMs = Math.round(performance.now() - started);
       if (durationMs >= 1500) {
@@ -381,7 +453,7 @@ export class HelperClient {
       this.clearTimeout(entry.timer);
       const closeErr = new Error('Desktop helper client closed.');
       closeErr.code = 'HELPER_CLOSED';
-      entry.reject(applyDispatchEffect(closeErr, entry.method, entry.params));
+      entry.reject(applyDispatchEffect(closeErr, entry.dispatchMeta ?? entry.method, entry.params));
     }
     const child = this.child;
     this.child = null;

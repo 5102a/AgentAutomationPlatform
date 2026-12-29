@@ -186,7 +186,16 @@ export const HUMAN_TAKEOVER_RECOVERY = Object.freeze({
  * - 交还后进入 awaiting_reobservation，必须重新观察并携带新 epoch 的计划才能继续，
  *   旧计划与接管前观察的 elementId/bounds 不可直接复用。
  */
+let takeoverMachineSeq = 0;
+
+function nextTakeoverMachineId() {
+  takeoverMachineSeq += 1;
+  return `tm${takeoverMachineSeq.toString(36)}${Math.random().toString(36).slice(2, 10)}`;
+}
+
 export function createHumanTakeoverStateMachine() {
+  // 实例/会话级唯一标识：编入 instanceId，杜绝两个任务首键同为 key-0-1 + 轮次 1 的跨任务回执重放。
+  const machineId = nextTakeoverMachineId();
   let state = HUMAN_TAKEOVER_STATES.IDLE;
   let epoch = 0;
   let takeover = null;
@@ -226,6 +235,7 @@ export function createHumanTakeoverStateMachine() {
     };
   };
   const snapshot = () => ({
+    machineId,
     state,
     epoch,
     takeover: takeover ? { ...takeover } : null,
@@ -241,6 +251,7 @@ export function createHumanTakeoverStateMachine() {
   return {
     get state() { return state; },
     get epoch() { return epoch; },
+    get machineId() { return machineId; },
     get handBackRound() { return handBackRound; },
     get pressedKeys() { return [...pressedKeys.values()].map(entry => ({ ...entry })); },
     snapshot,
@@ -258,7 +269,7 @@ export function createHumanTakeoverStateMachine() {
       const name = String(key ?? '').trim();
       if (!name) return { ok: false, code: 'KEY_REQUIRED', state };
       keyInstanceSeq += 1;
-      const instance = { instanceId: `key-${epoch}-${keyInstanceSeq}`, key: name, epoch };
+      const instance = { instanceId: `${machineId}-key-${epoch}-${keyInstanceSeq}`, key: name, epoch };
       pressedKeys.set(instance.instanceId, instance);
       pushEvent('key_down', { instanceId: instance.instanceId, key: name });
       return { ok: true, state, instanceId: instance.instanceId, key: name, epoch, pressedKeys: [...pressedKeys.values()].map(entry => ({ ...entry })) };
@@ -315,12 +326,26 @@ export function createHumanTakeoverStateMachine() {
       if (round !== releaseManifest.round) {
         return { ok: false, code: 'STALE_RELEASE_ROUND', state, round, expectedRound: releaseManifest.round };
       }
-      const list = (Array.isArray(receipts) ? receipts : [receipts])
-        .map(item => (typeof item === 'string' ? item : item?.instanceId))
-        .map(item => String(item ?? '').trim())
-        .filter(Boolean);
+      // 严格逐项类型校验：只接受非空字符串或 { instanceId: <非空字符串> }，拒绝数组形态与非字符串。
+      const items = Array.isArray(receipts) ? receipts : [receipts];
+      const list = [];
+      for (const item of items) {
+        let value = null;
+        if (typeof item === 'string') {
+          value = item.trim();
+        } else if (item && typeof item === 'object' && !Array.isArray(item) && typeof item.instanceId === 'string') {
+          value = item.instanceId.trim();
+        }
+        if (!value) {
+          return { ok: false, code: 'KEY_RELEASE_RECEIPT_INVALID', state, expectedRound: releaseManifest.round };
+        }
+        list.push(value);
+      }
       if (list.length === 0) {
         return { ok: false, code: 'KEY_RELEASE_RECEIPT_REQUIRED', state, expectedRound: releaseManifest.round };
+      }
+      if (new Set(list).size !== list.length) {
+        return { ok: false, code: 'DUPLICATE_KEY_INSTANCE', state, expectedRound: releaseManifest.round };
       }
       for (const instanceId of list) {
         const entry = releaseManifest.entries.get(instanceId);
@@ -360,22 +385,36 @@ export function createHumanTakeoverStateMachine() {
       if (meta === null || meta === undefined || typeof meta !== 'object' || Array.isArray(meta)) {
         return { ok: false, code: 'OBSERVATION_INVALID', state };
       }
+      // 一次性提取全部输入字段（含可能抛错的 getter）：任何抛错都必须保持全快照不变且观察 ID 未被污染。
+      let raw;
+      try {
+        raw = {
+          observationId: meta.observationId,
+          epoch: meta.epoch,
+          taskId: meta.taskId,
+          handBackRound: meta.handBackRound,
+          tag: meta.tag,
+        };
+      } catch (err) {
+        return { ok: false, code: 'OBSERVATION_FIELD_UNREADABLE', state, reason: String(err?.message || err) };
+      }
+
       const reobserving = state === HUMAN_TAKEOVER_STATES.AWAITING_REOBSERVATION;
-      const observationId = typeof meta.observationId === 'string' ? meta.observationId.trim() : '';
+      const observationId = typeof raw.observationId === 'string' ? raw.observationId.trim() : '';
       if (reobserving && !observationId) {
         return { ok: false, code: 'OBSERVATION_ID_REQUIRED', state };
       }
       if (observationId && seenObservationIds.has(observationId)) {
         return { ok: false, code: 'OBSERVATION_REUSED', state, observationId };
       }
-      if (meta.epoch === undefined) {
+      if (raw.epoch === undefined) {
         if (reobserving) {
           return { ok: false, code: 'STALE_OBSERVATION', state, epoch, observationEpoch: null };
         }
-      } else if (!Number.isInteger(meta.epoch) || meta.epoch !== epoch) {
-        return { ok: false, code: 'STALE_OBSERVATION', state, epoch, observationEpoch: meta.epoch ?? null };
+      } else if (!Number.isInteger(raw.epoch) || raw.epoch !== epoch) {
+        return { ok: false, code: 'STALE_OBSERVATION', state, epoch, observationEpoch: raw.epoch ?? null };
       }
-      const taskId = typeof meta.taskId === 'string' ? meta.taskId.trim() : '';
+      const taskId = typeof raw.taskId === 'string' ? raw.taskId.trim() : '';
       if (reobserving && !taskId) {
         return { ok: false, code: 'OBSERVATION_TASK_REQUIRED', state };
       }
@@ -383,23 +422,30 @@ export function createHumanTakeoverStateMachine() {
         return { ok: false, code: 'OBSERVATION_TASK_MISMATCH', state, boundTaskId, taskId };
       }
       if (reobserving) {
-        if (!Number.isInteger(meta.handBackRound) || meta.handBackRound !== handBackRound) {
+        if (!Number.isInteger(raw.handBackRound) || raw.handBackRound !== handBackRound) {
           return { ok: false, code: 'OBSERVATION_NOT_AFTER_HANDBACK', state, handBackRound };
         }
-      } else if (meta.handBackRound !== undefined && meta.handBackRound !== handBackRound) {
+      } else if (raw.handBackRound !== undefined && raw.handBackRound !== handBackRound) {
         return { ok: false, code: 'OBSERVATION_NOT_AFTER_HANDBACK', state, handBackRound };
       }
 
-      // 校验全部通过后原子提交。
+      // 校验与提取全部成功后，先在内存中构造待追加事件与新状态，再原子提交。
+      const nextState = HUMAN_TAKEOVER_STATES.AUTOMATING;
+      const pendingEvent = {
+        type: 'observation',
+        at: Date.now(),
+        state: nextState,
+        epoch,
+        observationId: observationId || null,
+        tag: raw.tag ?? null,
+        reobservedAfterTakeover: reobserving,
+      };
+
       if (observationId) seenObservationIds.add(observationId);
       if (taskId && boundTaskId === null) boundTaskId = taskId;
-      state = HUMAN_TAKEOVER_STATES.AUTOMATING;
+      state = nextState;
       observedEpoch = epoch;
-      pushEvent('observation', {
-        observationId: observationId || null,
-        tag: meta.tag ?? null,
-        reobservedAfterTakeover: reobserving,
-      });
+      events.push(pendingEvent);
       return {
         ok: true,
         state,
@@ -863,9 +909,14 @@ export const DESKTOP_GROUNDING_GUARD_CODES = Object.freeze({
   SCALE_FACTOR_MISMATCH: 'SCALE_FACTOR_MISMATCH',
   DISPLAY_METRICS_INVALID: 'DISPLAY_METRICS_INVALID',
   COORDINATE_UNIT_UNKNOWN: 'COORDINATE_UNIT_UNKNOWN',
+  COORDINATE_UNIT_INVALID: 'COORDINATE_UNIT_INVALID',
+  COORDINATE_UNIT_CONFLICT: 'COORDINATE_UNIT_CONFLICT',
   AMBIGUOUS_TARGET_WINDOW: 'AMBIGUOUS_TARGET_WINDOW',
   TARGET_WINDOW_NOT_FOUND: 'TARGET_WINDOW_NOT_FOUND',
   TARGET_WINDOW_CONSTRAINT_MISMATCH: 'TARGET_WINDOW_CONSTRAINT_MISMATCH',
+  DUPLICATE_WINDOW_ID: 'DUPLICATE_WINDOW_ID',
+  WINDOW_BOUNDS_INVALID: 'WINDOW_BOUNDS_INVALID',
+  TARGET_POINT_OUT_OF_DISPLAY: 'TARGET_POINT_OUT_OF_DISPLAY',
 });
 
 export const DESKTOP_COORDINATE_UNITS = Object.freeze(['physical_px', 'logical_pt']);
@@ -901,6 +952,34 @@ function rectsIntersect(left, right) {
 }
 
 const isPositiveFinite = value => typeof value === 'number' && Number.isFinite(value) && value > 0;
+const isFiniteNumber = value => typeof value === 'number' && Number.isFinite(value);
+
+function isValidRect(rect) {
+  return Boolean(rect)
+    && isFiniteNumber(rect.x)
+    && isFiniteNumber(rect.y)
+    && isPositiveFinite(rect.width)
+    && isPositiveFinite(rect.height);
+}
+
+/**
+ * windows 列表中出现重复 windowId 时显式拒绝，严禁静默取首项。
+ */
+function findDuplicateWindowIds(windows) {
+  const seen = new Set();
+  const duplicates = new Set();
+  for (const window of windows) {
+    const id = window?.windowId;
+    if (id === undefined || id === null) continue;
+    if (seen.has(id)) duplicates.add(id);
+    seen.add(id);
+  }
+  return [...duplicates];
+}
+
+function isFinitePoint(point) {
+  return Boolean(point) && isFiniteNumber(point.x) && isFiniteNumber(point.y);
+}
 
 /**
  * 多屏作用域护栏（离线纯函数）：
@@ -909,12 +988,21 @@ const isPositiveFinite = value => typeof value === 'number' && Number.isFinite(v
  * - 多屏且未显式指定 displayId → MULTI_DISPLAY_AMBIGUOUS（fail-closed，不猜屏幕）；
  * - 支持直接传入组合校验已解析出的唯一窗口对象（window），并与显式 targetWindowId 交叉核对。
  */
-export function checkDisplayScope(snapshot, { displayId, targetWindowId, window: resolvedWindow } = {}) {
+export function checkDisplayScope(snapshot, { displayId, targetWindowId, window: resolvedWindow, point } = {}) {
   const displays = Array.isArray(snapshot?.displays) ? snapshot.displays : [];
   if (displays.length === 0) {
     return groundingFailure('DISPLAY_TOPOLOGY_UNKNOWN', 'No display topology was reported; refusing to ground coordinates.');
   }
   const windows = Array.isArray(snapshot?.windows) ? snapshot.windows : [];
+
+  const duplicateIds = findDuplicateWindowIds(windows);
+  if (duplicateIds.length > 0) {
+    return groundingFailure(
+      'DUPLICATE_WINDOW_ID',
+      `Snapshot contains duplicate window ids (${duplicateIds.join(', ')}); refusing to silently take the first match.`,
+      { duplicateWindowIds: duplicateIds },
+    );
+  }
 
   let target = null;
   if (resolvedWindow && typeof resolvedWindow === 'object') {
@@ -930,6 +1018,40 @@ export function checkDisplayScope(snapshot, { displayId, targetWindowId, window:
     target = windows.find(window => window.windowId === targetWindowId) ?? null;
     if (!target) {
       return groundingFailure('TARGET_WINDOW_NOT_FOUND', `Target window ${targetWindowId} is not present in the latest snapshot.`, { targetWindowId });
+    }
+  }
+
+  if (target && !isValidRect(target.bounds)) {
+    return groundingFailure(
+      'WINDOW_BOUNDS_INVALID',
+      `Window ${target.windowId} reported invalid bounds; refusing to ground coordinates.`,
+      { windowId: target.windowId, bounds: target.bounds ?? null },
+    );
+  }
+
+  // 窗口自述的 displayId 必须存在于实际拓扑且与所在屏幕一致（即使只有一块屏、即使调用方未显式传 displayId）。
+  if (target && target.displayId !== undefined && target.displayId !== null) {
+    const declared = displays.find(item => item.id === target.displayId);
+    if (!declared) {
+      return groundingFailure(
+        'DISPLAY_MISMATCH',
+        `Window ${target.windowId} declares display ${target.displayId}, which is not present in the latest topology.`,
+        { windowId: target.windowId, windowDisplayId: target.displayId, displayIds: displays.map(item => item.id) },
+      );
+    }
+  }
+
+  if (point !== undefined && point !== null) {
+    if (!isFinitePoint(point)) {
+      return groundingFailure('TARGET_POINT_OUT_OF_DISPLAY', 'Target point must be finite numbers.', { point });
+    }
+    const host = displays.find(display => rectsContain(display.bounds, { x: point.x, y: point.y, width: 1, height: 1 }));
+    if (!host) {
+      return groundingFailure(
+        'TARGET_POINT_OUT_OF_DISPLAY',
+        `Target point (${point.x}, ${point.y}) is outside every reported display.`,
+        { point, displayIds: displays.map(item => item.id) },
+      );
     }
   }
 
@@ -988,15 +1110,43 @@ export function checkScaleConsistency(snapshot, { displayId, coordinateUnit } = 
   }
 
   const units = [];
+  const declaredUnits = [];
   for (const display of scoped) {
-    const unit = coordinateUnit ?? display?.coordinateUnit ?? snapshot?.coordinateUnit ?? null;
-    if (!DESKTOP_COORDINATE_UNITS.includes(unit)) {
+    // 严格区分「键未提供（undefined）」与「显式非法声明」：任意来源显式给出非法值必须立刻拒绝，
+    // 不得被另一来源的合法值静默覆盖；多来源均合法但相互冲突必须显式报错并如实上报全部单位。
+    const sources = [
+      { source: 'options', value: coordinateUnit },
+      { source: 'display', value: display?.coordinateUnit },
+      { source: 'snapshot', value: snapshot?.coordinateUnit },
+    ];
+    const provided = sources.filter(entry => entry.value !== undefined);
+    const invalid = provided.find(entry => !DESKTOP_COORDINATE_UNITS.includes(entry.value));
+    if (invalid) {
+      return groundingFailure(
+        'COORDINATE_UNIT_INVALID',
+        `Display ${display.id} declares an invalid coordinate unit from ${invalid.source}; refusing to accept another source as a silent override.`,
+        { displayId: display.id, source: invalid.source, coordinateUnit: invalid.value, declaredUnits: provided.map(entry => entry.value) },
+      );
+    }
+    for (const entry of provided) {
+      if (!declaredUnits.includes(entry.value)) declaredUnits.push(entry.value);
+    }
+    const distinct = [...new Set(provided.map(entry => entry.value))];
+    if (distinct.length > 1) {
+      return groundingFailure(
+        'COORDINATE_UNIT_CONFLICT',
+        `Display ${display.id} declares conflicting coordinate units (${distinct.join(', ')}); refusing to guess.`,
+        { displayId: display.id, declaredUnits: distinct },
+      );
+    }
+    if (provided.length === 0) {
       return groundingFailure(
         'COORDINATE_UNIT_UNKNOWN',
         `Display ${display.id} does not declare an explicit coordinate unit (physical_px | logical_pt); refusing to guess.`,
-        { displayId: display.id, coordinateUnit: unit },
+        { displayId: display.id, coordinateUnit: null },
       );
     }
+    const unit = provided[0].value;
     const bounds = display?.bounds;
     if (!bounds || !isPositiveFinite(bounds.width) || !isPositiveFinite(bounds.height)) {
       return groundingFailure('DISPLAY_METRICS_INVALID', `Display ${display.id} has invalid logical bounds.`, { displayId: display.id, bounds: bounds ?? null });
@@ -1030,9 +1180,18 @@ export function checkScaleConsistency(snapshot, { displayId, coordinateUnit } = 
     units.push(unit);
   }
 
+  const distinctUnits = [...new Set(units)];
+  if (distinctUnits.length > 1) {
+    return groundingFailure(
+      'COORDINATE_UNIT_CONFLICT',
+      `Mixed coordinate units across displays (${distinctUnits.join(', ')}); refusing to silently take the first value.`,
+      { declaredUnits: distinctUnits, displayIds: scoped.map(display => display.id) },
+    );
+  }
   return {
     ok: true,
-    coordinateUnit: units[0],
+    coordinateUnit: distinctUnits[0],
+    declaredUnits,
     scaleFactors: scoped.map(display => display.scaleFactor),
   };
 }
@@ -1044,6 +1203,14 @@ export function checkScaleConsistency(snapshot, { displayId, coordinateUnit } = 
  */
 export function checkAmbiguousTargetWindow(snapshot, { targetApp, targetTitle, targetWindowId } = {}) {
   const windows = Array.isArray(snapshot?.windows) ? snapshot.windows : [];
+  const duplicateIds = findDuplicateWindowIds(windows);
+  if (duplicateIds.length > 0) {
+    return groundingFailure(
+      'DUPLICATE_WINDOW_ID',
+      `Snapshot contains duplicate window ids (${duplicateIds.join(', ')}); refusing to silently take the first match.`,
+      { duplicateWindowIds: duplicateIds },
+    );
+  }
   const allowedApps = (Array.isArray(targetApp) ? targetApp : (targetApp ? [targetApp] : []))
     .map(item => String(item ?? '').trim())
     .filter(Boolean);
@@ -1139,11 +1306,22 @@ const AUDIT_A11Y_FAILURE_CODES = new Set([
   'A11Y_ACTION_UNSUPPORTED', 'A11Y_ELEMENT_NOT_FOUND', 'UIA_PATTERN_UNAVAILABLE', 'UIA_ELEMENT_STALE',
 ]);
 const AUDIT_RAW_COORDINATE_KEYS = ['x', 'y', 'startX', 'startY', 'endX', 'endY', 'dx', 'dy'];
+// 纯后台语义白名单：只有 AX 语义动作（且带合法 elementId、无物理坐标）与纯等待属于零干扰。
+const AUDIT_PURE_SEMANTIC_ACTIONS = new Set(BACKGROUND_AX_ACTION_NAMES);
+const AUDIT_OBSERVE_ONLY_ACTIONS = new Set(['wait', 'wait_for_visual', 'wait_for_settle']);
+
+function isNumericLike(value) {
+  if (typeof value === 'number') return Number.isFinite(value);
+  if (typeof value !== 'string') return false;
+  const trimmed = value.trim();
+  if (trimmed === '') return false;
+  return Number.isFinite(Number(trimmed));
+}
 
 function hasRawCoordinates(params) {
   if (!params || typeof params !== 'object') return false;
   for (const key of AUDIT_RAW_COORDINATE_KEYS) {
-    if (typeof params[key] === 'number') return true;
+    if (isNumericLike(params[key])) return true;
   }
   return Array.isArray(params.points) && params.points.length > 0;
 }
@@ -1151,8 +1329,10 @@ function hasRawCoordinates(params) {
 /**
  * 后台零干扰离线审计：对 helper 调用日志逐条按真实 RPC 动作与派发阶段判定
  * 六类干扰（静默物理回退 / 抢焦点 / 指针扰动 / 误输入 / 剪贴板污染 / 黑框）、浮层显示与未知副作用。
- * - 携带物理坐标的 perform_action 即使同时带 elementId 也按物理 RPC 判定；
- * - 派发后超时、断连、中止或证据不足的调用必须计入 unknown_effect，严禁据此返回 ok=true。
+ * - 纯后台语义白名单：只有 ax_*（带合法 elementId 且无坐标）与纯等待算零干扰；click/type_text 等
+ *   即使带 elementId 也按真实物理 RPC 判定（数字字符串坐标同样算物理坐标）；
+ * - unknown 优先判不通过：已派发但缺响应、错误标记 effect=unknown 或 dispatched=true 的调用一律计入
+ *   unknown_effect 且 ok=false，严禁据此返回 6 项干扰全 0。
  */
 export function auditBackgroundInterference(helperCalls = [], { spawnOptions = null } = {}) {
   const counts = Object.fromEntries(BACKGROUND_INTERFERENCE_KINDS.map(kind => [kind, 0]));
@@ -1167,18 +1347,23 @@ export function auditBackgroundInterference(helperCalls = [], { spawnOptions = n
     const method = call?.method;
     const params = call?.params ?? {};
     const errorCode = String(call?.error?.code ?? call?.code ?? '').trim().toUpperCase();
+    const errorEffect = typeof (call?.error?.effect ?? call?.effect) === 'string'
+      ? String(call?.error?.effect ?? call?.effect).trim().toLowerCase()
+      : null;
+    const dispatched = call?.dispatched === true || call?.error?.dispatched === true;
+    const hasResponse = call?.response !== undefined && call?.response !== null;
     const hasError = call?.kind === 'helper_error' || Boolean(errorCode);
-    if (hasError) {
-      if (AUDIT_A11Y_FAILURE_CODES.has(errorCode)) {
-        pendingPhysicalFallback = true;
-      } else {
-        record('unknown_effect', {
-          method: method ?? null,
-          code: errorCode || null,
-          effect: call?.error?.effect ?? call?.effect ?? null,
-        });
-      }
+
+    // unknown 优先：已派发失败 / 显式 unknown / 已派发但缺响应证据。
+    if (hasError && (errorEffect === 'unknown' || dispatched)) {
+      record('unknown_effect', { method: method ?? null, code: errorCode || null, effect: errorEffect, dispatched });
+    } else if (!hasError && dispatched && !hasResponse) {
+      record('unknown_effect', { method: method ?? null, code: null, effect: null, dispatched, reason: 'missing_response' });
     }
+    if (hasError && AUDIT_A11Y_FAILURE_CODES.has(errorCode)) {
+      pendingPhysicalFallback = true;
+    }
+
     if (AUDIT_OVERLAY_METHODS.has(method)) {
       record('visible_overlay', { method });
       continue;
@@ -1192,7 +1377,11 @@ export function auditBackgroundInterference(helperCalls = [], { spawnOptions = n
     }
 
     const rawCoordinates = hasRawCoordinates(params);
-    if (evaluateBackgroundAction(action, params).ok && !rawCoordinates) continue;
+    const pureSemantic = AUDIT_PURE_SEMANTIC_ACTIONS.has(action)
+      && isA11yElementId(params.elementId)
+      && !rawCoordinates;
+    const observeOnly = AUDIT_OBSERVE_ONLY_ACTIONS.has(action) && !rawCoordinates;
+    if (pureSemantic || observeOnly) continue;
 
     const detail = { method, action, elementId: params.elementId ?? null, rawCoordinates };
     if (pendingPhysicalFallback) {
@@ -1201,9 +1390,17 @@ export function auditBackgroundInterference(helperCalls = [], { spawnOptions = n
     }
     if (AUDIT_FOCUS_ACTIONS.has(action)) record('focus_steal', detail);
     if (AUDIT_CLIPBOARD_ACTIONS.has(action)) record('clipboard_pollution', detail);
+    if (action === 'type_text') {
+      record('misinput', detail);
+      record('clipboard_pollution', { ...detail, reason: 'type_text_may_pollute_clipboard' });
+    } else if (AUDIT_KEY_ACTIONS.has(action)) {
+      record('misinput', detail);
+    }
     if (AUDIT_POINTER_ACTIONS.has(action) || rawCoordinates) record('pointer_disturbance', detail);
-    if (AUDIT_KEY_ACTIONS.has(action)
-      || (!AUDIT_FOCUS_ACTIONS.has(action) && !AUDIT_CLIPBOARD_ACTIONS.has(action) && !AUDIT_POINTER_ACTIONS.has(action))) {
+    if (!AUDIT_FOCUS_ACTIONS.has(action)
+      && !AUDIT_CLIPBOARD_ACTIONS.has(action)
+      && !AUDIT_POINTER_ACTIONS.has(action)
+      && !AUDIT_KEY_ACTIONS.has(action)) {
       record('misinput', detail);
     }
   }

@@ -562,3 +562,100 @@ test('W1-06 组合校验：显式 windowId 与 app/title/displayId 矛盾一律�
   assert.equal(ambiguous.code, 'AMBIGUOUS_TARGET_WINDOW');
   assert.equal(ambiguous.effect, 'not_dispatched');
 });
+
+test('W1-06 R3 B2：窗口声明显示器不一致、重复窗口 ID、非法矩形与越界目标坐标一律拒绝', () => {
+  const windowOn = (overrides = {}) => ({
+    windowId: 20, pid: 200, appName: 'Notes', title: 'Memo', displayId: 1,
+    bounds: { x: 100, y: 100, width: 600, height: 500 }, sensitive: false, ...overrides,
+  });
+
+  // ① 唯一显示器 id=1 且未显式传 displayId，但窗口自称在 display 2
+  const wrongDisplay = w106Snapshot({ windows: [windowOn({ displayId: 2 })], focusedWindowId: 20 });
+  const mismatch = safetyGuard.checkDisplayScope(wrongDisplay, { targetWindowId: 20 });
+  assert.equal(mismatch.ok, false);
+  assert.equal(mismatch.code, 'DISPLAY_MISMATCH');
+  assert.equal(mismatch.effect, 'not_dispatched');
+
+  // ② 重复窗口 ID 严禁静默取首项
+  const duplicated = w106Snapshot({
+    windows: [windowOn(), windowOn({ pid: 201, bounds: { x: 200, y: 200, width: 600, height: 500 } })],
+    focusedWindowId: 20,
+  });
+  assert.equal(safetyGuard.checkDisplayScope(duplicated, { targetWindowId: 20 }).code, 'DUPLICATE_WINDOW_ID');
+  assert.equal(safetyGuard.checkAmbiguousTargetWindow(duplicated, { targetApp: 'Notes' }).code, 'DUPLICATE_WINDOW_ID');
+  assert.equal(safetyGuard.checkCoordinateGrounding(duplicated, { targetApp: 'Notes' }).code, 'DUPLICATE_WINDOW_ID');
+
+  // ③ 负宽/负高/非正尺寸/非有限矩形一律拒绝
+  for (const bounds of [
+    { x: 100, y: 100, width: -600, height: 500 },
+    { x: 100, y: 100, width: 600, height: 0 },
+    { x: 100, y: 100, width: Number.NaN, height: 500 },
+    { x: 100, y: 100, width: '600', height: 500 },
+  ]) {
+    const snapshot = w106Snapshot({ windows: [windowOn({ bounds })], focusedWindowId: 20 });
+    const verdict = safetyGuard.checkDisplayScope(snapshot, { targetWindowId: 20 });
+    assert.equal(verdict.ok, false, `bounds=${JSON.stringify(bounds)} 必须拒绝`);
+    assert.equal(verdict.code, 'WINDOW_BOUNDS_INVALID');
+  }
+
+  // 目标坐标越界 / 非有限一律拒绝，界内坐标放行
+  assert.equal(
+    safetyGuard.checkDisplayScope(w106Snapshot(), { targetWindowId: 20, point: { x: 5000, y: 5000 } }).code,
+    'TARGET_POINT_OUT_OF_DISPLAY',
+  );
+  assert.equal(
+    safetyGuard.checkDisplayScope(w106Snapshot(), { targetWindowId: 20, point: { x: Number.NaN, y: 10 } }).code,
+    'TARGET_POINT_OUT_OF_DISPLAY',
+  );
+  assert.equal(safetyGuard.checkDisplayScope(w106Snapshot(), { targetWindowId: 20, point: { x: 400, y: 300 } }).ok, true);
+});
+
+test('W1-06 R3 B3：显式非法坐标单位不得被合法来源覆盖；多来源冲突必须显式报错', () => {
+  const physical = w106WindowsPhysicalSnapshot();
+
+  // 任意来源显式给出非法值（null / '' / 'unknown' 等）必须立刻拒绝，不得被其他合法来源覆盖
+  for (const bad of [null, '', 'unknown', 'px', 123]) {
+    assert.equal(
+      safetyGuard.checkScaleConsistency(physical, { coordinateUnit: bad }).code,
+      'COORDINATE_UNIT_INVALID',
+      `options.coordinateUnit=${JSON.stringify(bad)} 必须拒绝`,
+    );
+    assert.equal(
+      safetyGuard.checkScaleConsistency({ ...physical, coordinateUnit: bad }).code,
+      'COORDINATE_UNIT_INVALID',
+      `snapshot.coordinateUnit=${JSON.stringify(bad)} 必须拒绝`,
+    );
+    assert.equal(
+      safetyGuard.checkScaleConsistency({ ...physical, displays: [{ ...physical.displays[0], coordinateUnit: bad }] }).code,
+      'COORDINATE_UNIT_INVALID',
+      `display.coordinateUnit=${JSON.stringify(bad)} 必须拒绝`,
+    );
+  }
+  const mixedInvalid = safetyGuard.checkScaleConsistency({ ...physical, coordinateUnit: null }, { coordinateUnit: 'physical_px' });
+  assert.equal(mixedInvalid.ok, false);
+  assert.equal(mixedInvalid.code, 'COORDINATE_UNIT_INVALID');
+
+  // 多来源均合法但相互冲突必须显式报错并如实上报全部单位
+  const conflict = safetyGuard.checkScaleConsistency(physical, { coordinateUnit: 'logical_pt' });
+  assert.equal(conflict.ok, false);
+  assert.equal(conflict.code, 'COORDINATE_UNIT_CONFLICT');
+  assert.deepEqual([...conflict.declaredUnits].sort(), ['logical_pt', 'physical_px']);
+
+  // 逐屏混合单位同样必须显式冲突
+  const perDisplay = safetyGuard.checkScaleConsistency(w106Snapshot({
+    displays: [
+      { id: 1, isMain: true, bounds: { x: 0, y: 0, width: 1280, height: 800 }, pixelWidth: 2560, pixelHeight: 1600, scaleFactor: 2, coordinateUnit: 'logical_pt' },
+      { id: 2, isMain: false, bounds: { x: 1280, y: 0, width: 1920, height: 1080 }, pixelWidth: 1920, pixelHeight: 1080, scaleFactor: 1, coordinateUnit: 'physical_px' },
+    ],
+  }));
+  assert.equal(perDisplay.ok, false);
+  assert.equal(perDisplay.code, 'COORDINATE_UNIT_CONFLICT');
+
+  // 键未提供（undefined）仍按未声明处理，不算显式非法
+  const none = safetyGuard.checkScaleConsistency(w106Snapshot({
+    coordinateUnit: undefined,
+    displays: [{ id: 1, isMain: true, bounds: { x: 0, y: 0, width: 1280, height: 800 }, pixelWidth: 2560, pixelHeight: 1600, scaleFactor: 2 }],
+  }));
+  assert.equal(none.ok, false);
+  assert.equal(none.code, 'COORDINATE_UNIT_UNKNOWN');
+});

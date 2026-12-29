@@ -930,7 +930,11 @@ test('W1-06 后台零干扰：语义控件失败（UIA 不支持）后零物理�
   assert.equal(scenario.thrown, null);
   assert.deepEqual(scenario.performActions.map(item => item.action), ['ax_press'], '只允许一次语义尝试，不得追加物理回退');
   const audit = safetyGuard.auditBackgroundInterference(scenario.helper.calls, { spawnOptions: { windowsHide: true } });
-  assertZeroInterference(audit, 'UIA 不支持路径');
+  // unknown 优先判不通过：夹具如实记录已派发失败（effect=unknown），六类物理干扰仍必须全为 0。
+  for (const kind of SIX_ZERO_KINDS) assert.equal(audit.counts[kind], 0, `${kind} 必须为 0`);
+  assert.equal(audit.counts.visible_overlay, 0);
+  assert.equal(audit.counts.unknown_effect, 1);
+  assert.equal(audit.ok, false);
   assert.equal(scenario.helper.state.focusedWindowId, 10);
   assert.deepEqual(scenario.helper.state.cursor, { x: 111, y: 222 });
   const errors = scenario.traceEvents.filter(event => event.event === 'action_error');
@@ -1001,10 +1005,17 @@ test('W1-06 干扰审计：按真实 RPC 动作判定，派发后超时与证据
     { method: 'accessibility_tree', params: { windowId: 20 } },
     { method: 'capture', params: { windowId: 20 } },
     { method: 'perform_action', params: { action: 'ax_set_value', elementId: 'e2', text: 'abc' } },
-    { method: 'perform_action', params: { action: 'click', elementId: 'e1' } },
+    { method: 'perform_action', params: { action: 'ax_press', elementId: 'e1' } },
     { method: 'perform_action', params: { action: 'wait', ms: 10 } },
   ], { spawnOptions });
   assertZeroInterference(clean, '只读+语义白名单');
+
+  // click 即使带 elementId 也是物理指针动作（R3 B4①），不再属于零干扰白名单。
+  const elementClick = safetyGuard.auditBackgroundInterference([
+    { method: 'perform_action', params: { action: 'click', elementId: 'e1' } },
+  ], { spawnOptions });
+  assert.equal(elementClick.ok, false);
+  assert.equal(elementClick.counts.pointer_disturbance, 1);
 });
 
 test('W1-06 Helper 断连/中止：派发后失败保留 effect=unknown 并要求先读回核对（B5）', async () => {
@@ -1051,4 +1062,282 @@ test('W1-06 Helper 断连/中止：派发后失败保留 effect=unknown 并要�
   // 终止链仍必须先发 cancel 请求释放键鼠，且 spawn 恒隐藏窗口。
   assert.match(helperClientModule.HELPER_CANCEL_LINE, /"method":"cancel"/);
   assert.equal(helperClientModule.buildHelperSpawnOptions().windowsHide, true);
+});
+
+test('W1-06 R3 B1：连续 beginReconnect 每次签发新令牌并作废旧探针；token 与 probeSequence 严格绑定；跨实例不可重放', () => {
+  const machine = platformModule.createMacPermissionStateMachine();
+  machine.update({ accessibilityTrusted: true, screenRecordingGranted: true });
+  assert.equal(machine.update({ accessibilityTrusted: true, screenRecordingGranted: false }).state, 'revoked');
+
+  const r1 = machine.beginReconnect();
+  const r2 = machine.beginReconnect();
+  const r3 = machine.beginReconnect();
+  for (const r of [r1, r2, r3]) assert.equal(r.ok, true, 'reconnecting 状态再次 beginReconnect 必须签发新轮次');
+  assert.notEqual(r2.probeToken, r1.probeToken);
+  assert.notEqual(r3.probeToken, r2.probeToken);
+  assert.ok(r3.probeSequence > r2.probeSequence && r2.probeSequence > r1.probeSequence);
+
+  // 旧探针立即作废
+  const stale = machine.update({ accessibilityTrusted: true, screenRecordingGranted: true }, { probeToken: r1.probeToken, probeSequence: r1.probeSequence });
+  assert.equal(stale.ok, false);
+  assert.equal(stale.code, 'STALE_PERMISSION_PROBE');
+  assert.equal(stale.canAutomate, false);
+  assert.notEqual(stale.state, 'granted');
+
+  // token 与 probeSequence 严格绑定：第 3 轮令牌配第 2 轮序号必须拒绝
+  const mismatched = machine.update({ accessibilityTrusted: true, screenRecordingGranted: true }, { probeToken: r3.probeToken, probeSequence: r2.probeSequence });
+  assert.equal(mismatched.ok, false);
+  assert.equal(mismatched.code, 'STALE_PERMISSION_PROBE');
+  assert.equal(mismatched.canAutomate, false);
+
+  const accepted = machine.update({ accessibilityTrusted: true, screenRecordingGranted: true }, { probeToken: r3.probeToken, probeSequence: r3.probeSequence });
+  assert.equal(accepted.ok, true);
+  assert.equal(accepted.state, 'granted');
+
+  // 跨实例重放：两个实例首轮令牌不得相同
+  const a = platformModule.createMacPermissionStateMachine();
+  const b = platformModule.createMacPermissionStateMachine();
+  for (const m of [a, b]) {
+    m.update({ accessibilityTrusted: true, screenRecordingGranted: true });
+    m.update({ accessibilityTrusted: true, screenRecordingGranted: false });
+  }
+  const tokenA = a.beginReconnect().probeToken;
+  const tokenB = b.beginReconnect().probeToken;
+  assert.notEqual(tokenA, tokenB, '实例级唯一 ID 必须编入 probeToken');
+  const cross = b.update({ accessibilityTrusted: true, screenRecordingGranted: true }, { probeToken: tokenA, probeSequence: 1 });
+  assert.equal(cross.ok, false);
+  assert.equal(cross.code, 'STALE_PERMISSION_PROBE');
+  assert.equal(cross.canAutomate, false);
+  assert.equal(b.update({ accessibilityTrusted: true, screenRecordingGranted: true }, { probeToken: tokenB, probeSequence: 1 }).state, 'granted');
+});
+
+test('W1-06 R3 B4：纯后台语义白名单审计，物理输入与 unknown 优先判不通过', () => {
+  const spawnOptions = { windowsHide: true };
+  const dispatched = (action, extra = {}) => ({
+    method: 'perform_action',
+    params: { action, ...extra },
+    dispatched: true,
+    response: { ok: true },
+  });
+
+  // type_text 即使带 e1 + text 且无坐标，仍属真实物理输入/可能污染剪贴板
+  const typing = safetyGuard.auditBackgroundInterference([
+    dispatched('type_text', { elementId: 'e1', text: 'hello' }),
+  ], { spawnOptions });
+  assert.equal(typing.ok, false, 'type_text 不得被当作零干扰的纯语义请求');
+  assert.equal(typing.counts.misinput, 1);
+  assert.equal(typing.counts.clipboard_pollution, 1);
+
+  // click 带数字字符串坐标必须按物理 RPC 判定
+  const stringCoords = safetyGuard.auditBackgroundInterference([
+    dispatched('click', { elementId: 'e1', x: '55', y: '66' }),
+  ], { spawnOptions });
+  assert.equal(stringCoords.ok, false);
+  assert.equal(stringCoords.counts.pointer_disturbance, 1);
+
+  // click 仅带 elementId 仍是物理指针动作
+  const elementClick = safetyGuard.auditBackgroundInterference([dispatched('click', { elementId: 'e1' })], { spawnOptions });
+  assert.equal(elementClick.ok, false);
+  assert.equal(elementClick.counts.pointer_disturbance, 1);
+
+  // ax_press 已派发但缺响应 → unknown_effect 且不通过
+  const missingResponse = safetyGuard.auditBackgroundInterference([
+    { method: 'perform_action', params: { action: 'ax_press', elementId: 'e1' }, dispatched: true, response: null },
+  ], { spawnOptions });
+  assert.equal(missingResponse.ok, false);
+  assert.equal(missingResponse.counts.unknown_effect, 1);
+
+  // A11Y_ACTION_UNSUPPORTED 且 effect=unknown → unknown 优先判不通过
+  const unknownA11y = safetyGuard.auditBackgroundInterference([
+    {
+      method: 'perform_action',
+      params: { action: 'ax_press', elementId: 'e1' },
+      dispatched: true,
+      response: null,
+      error: { code: 'A11Y_ACTION_UNSUPPORTED', effect: 'unknown', dispatched: true },
+    },
+  ], { spawnOptions });
+  assert.equal(unknownA11y.ok, false);
+  assert.equal(unknownA11y.counts.unknown_effect, 1);
+
+  // 纯语义白名单 + 只读观察（均有响应证据）保持零干扰
+  const clean = safetyGuard.auditBackgroundInterference([
+    { method: 'list_windows', params: {}, dispatched: true, response: { windows: [] } },
+    { method: 'accessibility_tree', params: { windowId: 20 }, dispatched: true, response: { elements: [] } },
+    { method: 'capture', params: { windowId: 20 }, dispatched: true, response: { path: 'x' } },
+    dispatched('ax_press', { elementId: 'e1' }),
+    dispatched('ax_set_value', { elementId: 'e2', text: 'abc' }),
+    dispatched('wait', { ms: 10 }),
+  ], { spawnOptions });
+  assertZeroInterference(clean, '只读+纯语义白名单');
+});
+
+function createStubClient({ onWrite } = {}) {
+  const writes = [];
+  const handlers = {};
+  const client = new helperClientModule.HelperClient(
+    { command: 'synthetic-noop', args: [] },
+    { timers: { setTimeout: () => ({ unref() {} }), clearTimeout() {} } },
+  );
+  client.ensureStarted = async () => {
+    client.child = {
+      exitCode: null,
+      signalCode: null,
+      stdin: {
+        write(payload, cb) {
+          writes.push(payload);
+          return onWrite ? onWrite(payload, cb) : true;
+        },
+        on() {},
+        end() {},
+      },
+      stderr: { on() {} },
+      stdout: { on() {} },
+      on() {},
+      once(event, cb) { handlers[event] = cb; },
+      off() {},
+      kill() { handlers.exit?.(); },
+    };
+  };
+  return { client, writes };
+}
+
+test('W1-06 R3 B5①：协议层 error.effect / error.dispatched 必须保留，unknown 绝不降级', () => {
+  assert.equal(typeof helperClientModule.createHelperProtocolError, 'function');
+  const protocolErr = helperClientModule.createHelperProtocolError({
+    error: { code: 'A11Y_ACTION_UNSUPPORTED', message: 'pattern unavailable', effect: 'unknown', dispatched: true },
+  });
+  assert.equal(protocolErr.code, 'A11Y_ACTION_UNSUPPORTED');
+  assert.equal(protocolErr.effect, 'unknown');
+  assert.equal(protocolErr.dispatched, true);
+  assert.equal(protocolErr.requiresReadback, true);
+
+  const verdict = safetyGuard.classifyBackgroundHelperFailure(protocolErr, { platform: 'win32' });
+  assert.equal(verdict.effect, 'unknown', 'A11Y 失败但已派发时不得降级');
+  assert.equal(verdict.requiresReadback, true);
+
+  const noEffect = helperClientModule.createHelperProtocolError({ error: { code: 'A11Y_ACTION_UNSUPPORTED', message: 'x' } });
+  assert.equal(noEffect.effect, 'unknown', '未声明 effect 的派发阶段失败按 unknown 处理');
+  assert.equal(safetyGuard.classifyBackgroundHelperFailure(noEffect, { platform: 'win32' }).effect, 'unknown');
+});
+
+test('W1-06 R3 B5②③：并发写共享错误对象必须逐请求克隆；派发元数据冻结防篡改降级', async () => {
+  const shared = Object.assign(new Error('EPIPE'), { code: 'EPIPE' });
+  const { client } = createStubClient({ onWrite: (_payload, cb) => { setImmediate(() => cb(shared)); return true; } });
+  const [readErr, writeErr] = await Promise.all([
+    client.call('list_windows', {}).catch(err => err),
+    client.call('perform_action', { action: 'click' }).catch(err => err),
+  ]);
+  assert.notEqual(readErr, writeErr, '并发请求必须各自持有独立错误对象');
+  assert.notEqual(readErr, shared);
+  assert.notEqual(writeErr, shared);
+  assert.equal(readErr.effect, 'not_dispatched');
+  assert.equal(writeErr.effect, 'unknown');
+  assert.equal(shared.effect, undefined, '共享底层错误对象不得被污染');
+  assert.equal(shared.requiresReadback, undefined);
+
+  // 派发后篡改 params.action 不得让 close 降级为 not_dispatched
+  const params = { action: 'click' };
+  const frozen = createStubClient();
+  const pending = frozen.client.call('perform_action', params).catch(err => err);
+  await new Promise(resolve => setImmediate(resolve));
+  params.action = 'wait';
+  await frozen.client.close();
+  const closeErr = await pending;
+  assert.equal(closeErr.code, 'HELPER_CLOSED');
+  assert.equal(closeErr.effect, 'unknown', '派发元数据必须在派发瞬间冻结');
+  assert.equal(closeErr.requiresReadback, true);
+});
+
+test('W1-06 R3 B5④：ensureStarted 后再次复查取消（绝不写入）；同步 stdin.write 抛错立即清理 pending', async () => {
+  const controller = new AbortController();
+  const writes = [];
+  const cancelled = new helperClientModule.HelperClient(
+    { command: 'synthetic-noop', args: [] },
+    { timers: { setTimeout: () => ({ unref() {} }), clearTimeout() {} } },
+  );
+  cancelled.ensureStarted = async () => {
+    controller.abort();
+    cancelled.child = {
+      exitCode: null,
+      signalCode: null,
+      stdin: { write(payload) { writes.push(payload); return true; }, on() {}, end() {} },
+      on() {}, once() {}, off() {}, kill() {},
+    };
+  };
+  const abortErr = await Promise.race([
+    cancelled.call('perform_action', { action: 'click' }, { signal: controller.signal }).catch(err => err),
+    new Promise(resolve => setTimeout(() => resolve({ code: 'HANG_NO_ABORT_RECHECK' }), 500)),
+  ]);
+  assert.equal(abortErr.code, 'ABORTED');
+  assert.equal(writes.length, 0, '已取消则绝不写入');
+  assert.equal(cancelled.pending.size, 0);
+
+  const throwing = new helperClientModule.HelperClient(
+    { command: 'synthetic-noop', args: [] },
+    { timers: { setTimeout: () => ({ unref() {} }), clearTimeout() {} } },
+  );
+  throwing.ensureStarted = async () => {
+    throwing.child = {
+      exitCode: null,
+      signalCode: null,
+      stdin: {
+        write() { throw Object.assign(new Error('EPIPE sync'), { code: 'EPIPE' }); },
+        on() {},
+        end() {},
+      },
+      on() {}, once() {}, off() {}, kill() {},
+    };
+  };
+  const syncErr = await throwing.call('perform_action', { action: 'click' }).catch(err => err);
+  assert.equal(syncErr.code, 'EPIPE');
+  assert.equal(syncErr.effect, 'unknown');
+  assert.equal(throwing.pending.size, 0, '同步写失败必须立即从 pending 清理');
+});
+
+test('W1-06 R3 R4：夹具失败记录如实携带 effect/dispatched；终止链顺序 cancel → stdin.end → SIGTERM', async t => {
+  const scenario = await runHarnessScenario(t, {
+    helperOptions: { unsupportedActions: ['ax_press'] },
+    script: [
+      { name: 'click', input: { elementId: 'e1' } },
+      { name: 'finish', input: { completed: false, answer: 'ax unsupported' } },
+    ],
+    taskOptions: { background: true },
+  });
+  const failed = scenario.helper.calls.filter(call => call.error);
+  assert.ok(failed.length >= 1, '夹具必须留下失败记录');
+  for (const call of failed) {
+    assert.equal(typeof call.error.effect, 'string', '失败记录不得漏记 effect');
+    assert.equal(typeof call.error.dispatched, 'boolean', '失败记录不得漏记 dispatched');
+  }
+  const audit = safetyGuard.auditBackgroundInterference(scenario.helper.calls, { spawnOptions: { windowsHide: true } });
+  for (const kind of SIX_ZERO_KINDS) assert.equal(audit.counts[kind], 0, `${kind} 必须为 0`);
+  assert.equal(audit.counts.visible_overlay, 0);
+
+  // 独立模拟终止链：cancel → stdin.end → SIGTERM（Windows 仅 cancel + stdin.end）
+  const order = [];
+  const handlers = {};
+  const fakeChild = {
+    exitCode: null,
+    signalCode: null,
+    stdin: {
+      write(line) { order.push(`write:${String(line).includes('"method":"cancel"') ? 'cancel' : 'other'}`); return true; },
+      end() { order.push('stdin.end'); },
+      on() {},
+    },
+    once(event, cb) { handlers[event] = cb; },
+    off() {},
+    kill(signal) { order.push(`kill:${signal}`); },
+  };
+  const client = new helperClientModule.HelperClient({ command: 'synthetic-noop', args: [] });
+  const terminated = client._terminateChild(fakeChild, 10);
+  handlers.exit?.();
+  await terminated;
+  assert.equal(order[0], 'write:cancel');
+  assert.equal(order[1], 'stdin.end');
+  if (process.platform === 'win32') {
+    assert.deepEqual(order, ['write:cancel', 'stdin.end']);
+  } else {
+    assert.deepEqual(order, ['write:cancel', 'stdin.end', 'kill:SIGTERM']);
+  }
 });
