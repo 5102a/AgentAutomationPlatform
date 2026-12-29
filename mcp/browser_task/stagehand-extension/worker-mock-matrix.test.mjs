@@ -462,3 +462,59 @@ test('移除模拟：关闭任务发送 Fetch.disable，重新打开不带 mockR
   const after = h.commands.slice(before);
   assert.ok(!after.some(c => c.method === 'Fetch.fulfillRequest' || c.method === 'Fetch.continueRequest'), '移除模拟后请求应走浏览器原路径');
 });
+
+test('断连与中止恢复：延迟/挂起 Mock 在任务关闭后放行且清理归零，重开无 Mock 不再拦截', async () => {
+  // 1) 延迟路由期间关闭任务：到期后必须释放暂停的请求，不得挂死页面
+  const delayed = createHarness();
+  await delayed.boot({
+    task: 'delay-close',
+    mockRoutes: [{ urlPattern: '*/api/slow-close*', method: 'GET', status: 200, delayMs: 500, body: { source: 'mock' } }],
+  });
+  delayed.listeners.onEvent({ tabId: 31 }, 'Fetch.requestPaused', requestPaused('slow-close', 'https://x.test/api/slow-close'));
+  const delayTimer = delayed.timers.find(t => t.ms === 500);
+  assert.ok(delayTimer, 'delayMs 应排入定时器');
+  await delayed.call('close', { task: 'delay-close' });
+  assert.ok(delayed.commands.some(c => c.method === 'Fetch.disable'), '关闭任务必须发送 Fetch.disable');
+  const beforeFire = delayed.commands.length;
+  delayTimer.fn();
+  await flush(30);
+  const afterFire = delayed.commands.slice(beforeFire);
+  assert.ok(afterFire.some(c => c.method === 'Fetch.continueRequest' && c.params.requestId === 'slow-close'),
+    '任务关闭后延迟到期必须释放暂停请求');
+  assert.ok(!afterFire.some(c => c.method === 'Fetch.fulfillRequest'), '任务关闭后不得再 fulfill 旧 Mock');
+
+  // 2) 编码 handler 挂起期间宿主断连：必须 failRequest 收口，不静默走真实网络
+  const ref = {};
+  const hanging = createHarness({
+    evaluate: msg => {
+      // 模拟宿主断连：先不回复，由测试在关闭任务前通过 disconnect 路径拒绝
+      ref.pending = msg;
+    },
+  });
+  ref.api = await hanging.boot({ task: 'hang-close', mockRoutes: [{ urlPattern: '*/api/hang-close*', hasHandler: true }] });
+  hanging.listeners.onEvent({ tabId: 31 }, 'Fetch.requestPaused', requestPaused('hang-close', 'https://x.test/api/hang-close'));
+  await flush(20);
+  assert.equal(hanging.mockEvals.length, 1);
+  // 任务关闭后 resolve 迟到回复：必须放行暂停请求而不是继续应用旧 decision
+  await hanging.call('close', { task: 'hang-close' });
+  assert.ok(hanging.commands.some(c => c.method === 'Fetch.disable'));
+  const beforeLate = hanging.commands.length;
+  ref.api.resolveMockEvalReply({ evalId: ref.pending.evalId, decision: { action: 'fulfill', status: 200, body: 'late' } });
+  await flush(30);
+  const late = hanging.commands.slice(beforeLate);
+  assert.ok(late.some(c => c.method === 'Fetch.continueRequest' && c.params.requestId === 'hang-close'),
+    '迟到 reply 在任务关闭后必须释放请求');
+  assert.ok(!late.some(c => c.method === 'Fetch.fulfillRequest'), '迟到 reply 不得再注入旧 Mock 响应');
+
+  // 3) 重新打开不带 mockRoutes 的任务：不得再启用 Fetch 拦截，旧规则归零
+  const enableCount = hanging.commands.filter(c => c.method === 'Fetch.enable').length;
+  await hanging.call('open', { task: 'clean-reopen', mockRoutes: [] });
+  assert.equal(hanging.commands.filter(c => c.method === 'Fetch.enable').length, enableCount);
+  const before = hanging.commands.length;
+  hanging.listeners.onEvent({ tabId: 31 }, 'Fetch.requestPaused', requestPaused('post-clean', 'https://x.test/api/hang-close'));
+  await flush(30);
+  const post = hanging.commands.slice(before);
+  assert.ok(!post.some(c => c.method === 'Fetch.fulfillRequest' || c.method === 'Fetch.failRequest' || c.method === 'Fetch.continueRequest'),
+    '清理后旧 Mock 规则不得残留生效');
+  assert.equal(capturedFor(hanging, 'https://x.test/api/hang-close').filter(c => c.requestId === 'post-clean').length, 0);
+});

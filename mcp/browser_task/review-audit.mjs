@@ -38,6 +38,8 @@ export function reviewAudit({ op, viewport, marks = [], issues = [], audit, sele
     && (viewport.deviceScaleFactor == null || Math.abs(viewport.deviceScaleFactor - context.dpr) < 0.001)
     && context.maxTouchPoints > 0 && context.coarse && !context.hover;
   if (mobile && !context.mobileVerified) throw Error('Mobile review requires matching screen, DPR, phone UA and touch emulation');
+  context.viewportClass = context.mobileVerified ? 'mobile-emulated'
+    : mobile ? 'mobile-unverified' : (innerWidth < 1024 ? 'narrow' : 'desktop');
   const result = { context, issues: [], marks: [] };
   const unique = css => {
     if (!css) return null;
@@ -366,7 +368,9 @@ export function reviewAudit({ op, viewport, marks = [], issues = [], audit, sele
     'table-actions', 'dialog-actions', 'interaction-feedback', 'interaction-keyboard', 'form-error']);
   const subjective = new Set([...observations, 'table-headers', 'dialog-focus', 'interaction-hit']);
   function sameEnvironment(previous) {
+    if (!previous || typeof previous !== 'object') return false;
     if (previous.dpr !== context.dpr || previous.dark !== context.dark || !!previous.mobile !== mobile) return false;
+    if (previous.viewportClass !== context.viewportClass) return false;
     const beforeVisual = previous.visualViewport;
     const afterVisual = context.visualViewport;
     const close = (a, b) => Math.abs((a ?? 0) - (b ?? 0)) < 0.001;

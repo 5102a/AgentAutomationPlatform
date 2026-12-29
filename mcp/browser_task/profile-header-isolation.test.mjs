@@ -254,6 +254,7 @@ async function createWorkerProfile(t, {
     onMessage: [],
     onDebugEvent: [],
     onDetach: [],
+    onPortDisconnect: [],
   };
   let nextTabId = baseTabId;
 
@@ -354,7 +355,7 @@ async function createWorkerProfile(t, {
   const port = {
     postMessage: message => messages.push(message),
     onMessage: { addListener() {}, removeListener() {} },
-    onDisconnect: { addListener() {} },
+    onDisconnect: { addListener(fn) { listeners.onPortDisconnect.push(fn); } },
   };
 
   const source = await readFile(new URL('./stagehand-extension/worker.js', import.meta.url), 'utf8');
@@ -384,6 +385,8 @@ async function createWorkerProfile(t, {
     messages,
     state,
     emitRemoved,
+    simulateDisconnect: () => { for (const listener of listeners.onPortDisconnect) listener(); },
+    emitDetach: (tabId, reason = 'debugger_detach:target_closed') => { for (const listener of listeners.onDetach) listener({ tabId }, reason); },
     scopedRules: () => [...rules.values()].filter(rule => rule.id >= 1_000_000_000).map(plain),
     manualRule: () => {
       const rule = rules.get(200_000_000);
@@ -935,4 +938,87 @@ test('open_tab rejects non-http(s) child URLs before creating a tab or scoped ru
     assert.equal(env.scopedRules().length, 1, `open_tab(${url}) must not add a scoped rule`);
     assert.deepEqual([...env.manualRule().condition.excludedTabIds], [481], `open_tab(${url}) must not pollute manual exclusions`);
   }
+});
+
+test('worker rejects sensitive/reserved lane headers and malformed prefixes before creating a tab or scoped rule', async t => {
+  const env = await createWorkerProfile(t, {
+    provider: 'profile-a',
+    baseTabId: 600,
+    manualStore: manualProfileStorage('profile-a', 'manual-a', 'manual-a-profile', 'X-Manual-Profile', 'manual-a'),
+  });
+  const beforeTabs = [...env.liveTabs.keys()];
+  const badInputs = [
+    { laneHeaders: { Authorization: 'Bearer secret' } },
+    { laneHeaders: { Cookie: 'sid=secret' } },
+    { laneHeaders: { 'X-Api-Key': 'secret' } },
+    { laneHeaders: { Host: 'evil.test' } },
+    { laneHeaders: { 'X-Lane': 'bad\r\nvalue' } },
+    { laneHeaders: {}, laneUrlPrefixes: ['http://127.0.0.1:8080/api-a'] },
+    { laneHeaders: { 'x-lane-profile': 'lane-a' }, laneUrlPrefixes: ['ftp://127.0.0.1/api'] },
+    { laneHeaders: { 'x-lane-profile': 'lane-a' }, laneUrlPrefixes: ['http://user:secret@127.0.0.1/api'] },
+    { laneHeaders: { 'x-lane-profile': 'lane-a' }, laneUrlPrefixes: ['http://127.0.0.1/api?q=secret'] },
+    { laneHeaders: { 'x-lane-profile': 'lane-a' }, laneUrlPrefixes: [] },
+  ];
+  for (const [index, input] of badInputs.entries()) {
+    const replyId = 100 + index;
+    await env.ctx.respond(env.port, { id: replyId, task: 'bad-' + index, op: 'open', ...input });
+    const reply = env.messages.find(message => message?.type === 'reply' && message.id === replyId);
+    assert.ok(reply?.error, `open #${index} must fail closed`);
+    assert.doesNotMatch(String(reply.error), /secret/);
+  }
+  assert.deepEqual([...env.liveTabs.keys()], beforeTabs, 'rejected open must not create any tab');
+  assert.equal(env.scopedRules().length, 0, 'rejected open must not register scoped rules');
+  assert.equal(env.manualRule().condition.excludedTabIds, undefined, 'rejected open must not pollute manual exclusions');
+});
+
+test('two profiles two lanes: scoped regex never matches off-domain URLs and one-side disconnect clears its rules while the other keeps working', async t => {
+  const envA = await createWorkerProfile(t, {
+    provider: 'profile-a',
+    baseTabId: 700,
+    manualStore: manualProfileStorage('profile-a', 'manual-a', 'manual-a-profile', 'X-Manual-Profile', 'manual-a'),
+  });
+  const envB = await createWorkerProfile(t, {
+    provider: 'profile-b',
+    baseTabId: 800,
+    manualStore: manualProfileStorage('profile-b', 'manual-b', 'manual-b-profile', 'X-Manual-Profile', 'manual-b'),
+  });
+  await Promise.all([
+    envA.ctx.respond(envA.port, { id: 1, task: 'task-a', op: 'open', laneHeaders: { 'x-lane-profile': 'lane-a' }, laneUrlPrefixes: ['http://127.0.0.1:8080/api-a'] }),
+    envB.ctx.respond(envB.port, { id: 1, task: 'task-b', op: 'open', laneHeaders: { 'x-lane-profile': 'lane-b' }, laneUrlPrefixes: ['http://127.0.0.1:8080/api-b'] }),
+  ]);
+  const rulesA = envA.scopedRules();
+  const rulesB = envB.scopedRules();
+  assert.equal(rulesA.length, 1);
+  assert.equal(rulesB.length, 1);
+  const matchA = new RegExp(rulesA[0].condition.regexFilter);
+  const matchB = new RegExp(rulesB[0].condition.regexFilter);
+  // 白名单域内命中，越域/对侧泳道域/前缀碰撞域均不得命中
+  assert.equal(matchA.test('http://127.0.0.1:8080/api-a/orders'), true);
+  assert.equal(matchB.test('http://127.0.0.1:8080/api-b/orders'), true);
+  for (const url of ['http://127.0.0.1:8080/api-b/orders', 'http://127.0.0.1:8080/outside/a',
+    'http://127.0.0.1:8081/api-a/orders', 'https://127.0.0.1:8080/api-a/orders', 'http://evil.test/api-a/orders']) {
+    assert.equal(matchA.test(url), false, `profile-a scoped rule must not match ${url}`);
+  }
+  for (const url of ['http://127.0.0.1:8080/api-a/orders', 'http://127.0.0.1:8080/outside/b',
+    'http://127.0.0.1:8081/api-b/orders', 'https://127.0.0.1:8080/api-b/orders', 'http://evil.test/api-b/orders']) {
+    assert.equal(matchB.test(url), false, `profile-b scoped rule must not match ${url}`);
+  }
+  assert.equal(rulesA[0].condition.tabIds.includes(rulesB[0].condition.tabIds[0]), false, 'tab ids must not overlap across profiles');
+
+  // A 侧断连且清理首次失败：残留 scoped 规则必须由断连收口清空，B 侧规则与手动规则保持不变且可继续操作
+  envA.state.scopedRemoveFailures = 1;
+  envA.emitDetach(701);
+  assert.equal(await waitUntil(() => envA.scopedRules().length === 0), true, 'disconnected side must leave zero scoped rules');
+  assert.equal(envA.liveTabs.has(701), false, 'disconnected side tab must be closed');
+  assert.equal(envB.scopedRules().length, 1, 'other side scoped rule must remain after peer disconnect');
+  assert.deepEqual(envB.scopedRules()[0], rulesB[0]);
+  assert.equal(envB.manualRule().action.requestHeaders[0].value, 'manual-b');
+  // B 侧继续打开子标签并关闭，验证仍可正常工作
+  await envB.ctx.respond(envB.port, { id: 2, task: 'task-b', op: 'open_tab', url: 'http://127.0.0.1:8080/api-b/child' });
+  assert.equal(envB.scopedRules().length, 2, 'healthy side must keep opening child scoped rules');
+  envB.emitRemoved(802);
+  assert.equal(await waitUntil(() => envB.scopedRules().length === 1), true);
+  await envB.ctx.respond(envB.port, { id: 3, task: 'task-b', op: 'close' });
+  assert.equal(envB.scopedRules().length, 0);
+  assert.equal(await waitUntil(() => !envB.manualRule()?.condition.excludedTabIds?.length), true);
 });

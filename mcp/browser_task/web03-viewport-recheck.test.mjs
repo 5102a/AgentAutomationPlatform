@@ -722,3 +722,105 @@ test('WEB-03 viewport 9: the 16-scenario incomparable screenshot matrix reports 
   assert.equal(resolved.comparison.passed, true);
   assert.equal(resolved.comparison.comparable, true);
 });
+
+test('WEB-03 viewport 10: 9 组视口/主题/DPR/滚动位/目标身份/只截图反例全部不可比且零误判，桌面/窄屏/移动分列不混算', () => {
+  const bindOne = (env, extra = {}) => env.run({
+    op: 'bind',
+    marks: [{ id: 'm', selector: '#cta', expected: { minWidth: 100 } }],
+    ...extra,
+  });
+  const expectIncomparable = (issue, reason, label) => {
+    assert.equal(issue.status, 'needs_review', `${label}: must not be reported resolved`);
+    if (reason) assert.equal(issue.reason, reason, label);
+    assert.equal(issue.comparison.comparable, false, `${label}: comparable must be false`);
+    assert.equal(issue.comparison.passed, null, `${label}: passed must be null`);
+  };
+
+  // 1) 前后视口尺寸不一致（桌面 1440 → 1280）
+  const vp = auditEnv({ width: 1440, height: 900 });
+  const vpBase = bindOne(vp);
+  vp.page.innerWidth = 1280;
+  expectIncomparable(vp.run({ ...vpBase, op: 'verify' }).issues[0], 'context_changed', 'viewport size drift');
+
+  // 2) 前后可视视口缩放/偏移不一致
+  const zoom = auditEnv({ width: 1440, height: 900 });
+  const zoomBase = bindOne(zoom);
+  zoom.page.visualViewport = { width: 720, height: 450, scale: 2, offsetLeft: 0, offsetTop: 0 };
+  expectIncomparable(zoom.run({ ...zoomBase, op: 'verify' }).issues[0], 'context_changed', 'visual viewport drift');
+
+  // 3) 主题漂移（浅色 → 深色）
+  const theme = auditEnv({ width: 1440, height: 900, dark: false });
+  const themeBase = bindOne(theme);
+  theme.page.matchMedia = query => ({ matches: query === '(prefers-color-scheme: dark)' });
+  expectIncomparable(theme.run({ ...themeBase, op: 'verify' }).issues[0], 'context_changed', 'theme drift');
+
+  // 4) DPR 漂移（1 → 2）
+  const dpr = auditEnv({ width: 1440, height: 900, dpr: 1 });
+  const dprBase = bindOne(dpr);
+  dpr.page.devicePixelRatio = 2;
+  expectIncomparable(dpr.run({ ...dprBase, op: 'verify' }).issues[0], 'context_changed', 'DPR drift');
+
+  // 5) 滚动位漂移导致目标离开可见视口（保留 viewport 6 中「同屏可见滚动」可比的既有约定）
+  const scroll = auditEnv({ width: 1440, height: 900 });
+  const scrollBase = bindOne(scroll);
+  scroll.page.scrollY = 600;
+  scroll.setTargetRect({ x: 10, y: -560, width: 120, height: 24 });
+  scroll.setHits([]);
+  expectIncomparable(scroll.run({ ...scrollBase, op: 'verify' }).issues[0], 'target_outside_viewport', 'scroll drift offscreen');
+
+  // 6) 目标元素身份漂移（同名节点重复出现 → 歧义）
+  const identity = auditEnv({ width: 1440, height: 900 });
+  const identityBase = bindOne(identity);
+  identity.add('row-1', '确认');
+  expectIncomparable(identity.run({ ...identityBase, op: 'verify' }).issues[0], 'target_missing_hidden_or_ambiguous', 'target identity ambiguous');
+
+  // 7) 目标元素被替换/移除
+  const removed = auditEnv({ width: 1440, height: 900 });
+  const removedBase = bindOne(removed);
+  removed.rows.shift();
+  expectIncomparable(removed.run({ ...removedBase, op: 'verify' }).issues[0], 'target_missing_hidden_or_ambiguous', 'target removed');
+
+  // 8) 只截图未核终态：无客观预期的人工判断项 / 冻结截图项均不得判已修好
+  const human = auditEnv({ width: 1440, height: 900 });
+  const humanBase = human.run({ op: 'bind', marks: [{ id: 'h', selector: '#cta', label: '仅凭截图人工确认' }] });
+  const humanIssue = human.run({ ...humanBase, op: 'verify' }).issues[0];
+  assert.equal(humanIssue.judgment, 'human');
+  assert.equal(humanIssue.status, 'needs_review');
+  assert.equal(humanIssue.comparison.passed, null);
+  assert.equal(humanIssue.comparison.comparable, false);
+  const frozen = auditEnv({ width: 1440, height: 900 });
+  const frozenBase = frozen.run({
+    op: 'bind',
+    marks: [{ id: 'f', domBinding: false, box: { x: 10, y: 20, width: 120, height: 24 }, expected: { minWidth: 100 } }],
+  });
+  expectIncomparable(frozen.run({ ...frozenBase, op: 'verify' }).issues[0], 'target_missing_hidden_or_ambiguous', 'frozen screenshot-only');
+
+  // 9) 移动/桌面模式与窄屏/桌面口径不一致（不可跨口径判修好）
+  const mobile = auditEnv({ width: 390, height: 844, dpr: 3, mobile: true });
+  const viewport = { width: 390, height: 844, mobile: true, mobilePlatform: 'android', deviceScaleFactor: 3 };
+  const mobileBase = bindOne(mobile, { viewport });
+  expectIncomparable(mobile.run({ ...mobileBase, op: 'verify', viewport: { ...viewport, mobile: false } }).issues[0], 'context_changed', 'mobile mode drift');
+  const desktop = auditEnv({ width: 1440, height: 900 });
+  const desktopBase = bindOne(desktop);
+  desktop.page.innerWidth = 800;
+  desktop.page.innerHeight = 600;
+  desktop.page.visualViewport = { width: 800, height: 600, scale: 1, offsetLeft: 0, offsetTop: 0 };
+  desktop.setTargetRect({ x: 10, y: 20, width: 120, height: 24 });
+  desktop.setHits([desktop.first]);
+  const narrowed = desktop.run({ ...desktopBase, op: 'verify' }).issues[0];
+  expectIncomparable(narrowed, 'context_changed', 'desktop narrowed to narrow viewport');
+
+  // 视口分列口径：桌面 / 窄屏 / 移动模拟严格分列，不混算
+  assert.equal(auditEnv({ width: 1440, height: 900 }).run({ op: 'audit' }).context.viewportClass, 'desktop');
+  assert.equal(auditEnv({ width: 360, height: 780 }).run({ op: 'audit' }).context.viewportClass, 'narrow');
+  assert.equal(mobile.run({ op: 'audit', viewport }).context.viewportClass, 'mobile-emulated');
+  assert.equal(mobile.run({ op: 'audit', viewport }).context.mobileVerified, true);
+  assert.equal(auditEnv({ width: 1440, height: 900 }).run({ op: 'audit' }).context.mobileVerified, false);
+
+  // 正对照：同状态复验仍可 resolved
+  const control = auditEnv({ width: 1440, height: 900 });
+  const controlBase = bindOne(control);
+  const fixed = control.run({ ...controlBase, op: 'verify' }).issues[0];
+  assert.equal(fixed.status, 'resolved');
+  assert.equal(fixed.comparison.passed, true);
+});

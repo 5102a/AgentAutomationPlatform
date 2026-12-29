@@ -175,6 +175,45 @@ function classifyAttachableUrl(rawUrl) {
   return { attachable: true, reason: null };
 }
 
+const LANE_FORBIDDEN_HEADERS = new Set([
+  'host', 'content-length', 'connection', 'keep-alive', 'transfer-encoding', 'upgrade', 'te', 'trailer', 'via',
+  'expect', 'date', 'cookie', 'cookie2', 'set-cookie', 'authorization', 'proxy-authorization',
+  'origin', 'referer', 'user-agent', 'accept', 'dnt', 'x-api-key', 'api-key', 'x-auth-token',
+  'x-csrf-token', 'x-xsrf-token', 'x-http-method-override', 'x-http-method', 'x-method-override',
+  '__proto__', 'constructor', 'prototype',
+]);
+const LANE_HEADER_NAME_RE = /^[!#$%&'*+.^_`|~0-9a-z-]{1,128}$/i;
+const LANE_HEADER_VALUE_RE = /^[ -~]{0,1024}$/;
+function validateWorkerLaneInput(laneHeaders, laneUrlPrefixes) {
+  if (laneHeaders !== undefined) {
+    if (!laneHeaders || typeof laneHeaders !== 'object' || Array.isArray(laneHeaders)) {
+      throw new Error('Lane headers must be a non-empty object.');
+    }
+    const names = Object.keys(laneHeaders);
+    if (names.length === 0 || names.length > 64) throw new Error('Lane headers must be a non-empty object.');
+    for (const name of names) {
+      const value = laneHeaders[name];
+      const lower = name.toLowerCase();
+      if (!LANE_HEADER_NAME_RE.test(name) || LANE_FORBIDDEN_HEADERS.has(lower)
+          || /^(?:access-control-request-|proxy-|sec-)/i.test(name)
+          || typeof value !== 'string' || !LANE_HEADER_VALUE_RE.test(value)
+          || value.trim() !== value) {
+        throw new Error('Lane headers contain an invalid, reserved or sensitive header.');
+      }
+    }
+  }
+  if (laneUrlPrefixes !== undefined) {
+    if (!Array.isArray(laneUrlPrefixes) || laneUrlPrefixes.length < 1 || laneUrlPrefixes.length > 16) {
+      throw new Error('Invalid scoped lane URL prefixes.');
+    }
+    for (const prefix of laneUrlPrefixes) {
+      if (typeof prefix !== 'string' || !/^https?:\/\/[^/?#@\\\s]+(?:[/?#]|$)/i.test(prefix) || /[\s\\?#]/.test(prefix)) {
+        throw new Error('Invalid scoped lane URL prefixes.');
+      }
+    }
+  }
+}
+
 function normalizeUrlForTabMatch(rawUrl) {
   try {
     const u = new URL(String(rawUrl || '').trim());
@@ -1510,6 +1549,13 @@ function closeTab(task, keepOpen = false) {
           throw new Error('Could not verify lane header cleanup before keeping the task tab.');
         }
       }
+      if (Array.isArray(tab.mockRoutes) && tab.mockRoutes.length > 0) {
+        const disableIds = [...new Set([tab.id, ...tab.popups, ...(tab.attachedTabs ?? [])]
+          .filter(id => Number.isInteger(id) && id >= 0))];
+        for (const tid of disableIds) {
+          await chrome.debugger.sendCommand({ tabId: tid }, 'Fetch.disable').catch(() => {});
+        }
+      }
       await removeTaskTabs(tab);
       await forgetManagedTabs(ownedTabIds);
       if (tab.foreground && Number.isInteger(tab.previousActiveTabId) && tab.previousActiveTabId !== tab.id) {
@@ -1643,6 +1689,7 @@ function connect() {
       manualHeaderState.activeTasks = [];
       state = { message: chrome.runtime.lastError?.message || '本机 AAP 已断开。' };
       for (const task of tabs.keys()) void closeTab(task).catch(() => {});
+      void manualSyncChain.catch(() => {}).then(() => purgeResidualScopedRules()).catch(() => {});
       resolve();
       // 断连后只靠 30 秒的 alarm 重连太慢：宿主正在等的命令会挂起到超时。
       // 这里主动退避重连，把"服务端重启/扩展重载"的恢复时间从最坏 30 秒压到数百毫秒。
@@ -1848,6 +1895,10 @@ async function respond(port, { id, op, task, method, params, sessionId, keepOpen
       result = await queryBrowserTabsSnapshot();
     } else if (op === 'open') {
       if (tabs.has(task)) throw new Error('Task tab already exists');
+      validateWorkerLaneInput(laneHeaders, laneUrlPrefixes);
+      if (laneUrlPrefixes !== undefined && (!laneHeaders || Object.keys(laneHeaders).length === 0)) {
+        throw new Error('Scoped lane headers require laneHeaders.');
+      }
       const isForeground = foreground === true;
       const isAttachExisting = Boolean(attachTab && typeof attachTab === 'object');
       const tab = {
@@ -2196,8 +2247,19 @@ function reportDetached(task, reason = 'unknown') {
   const port = native;
   void closeTab(task).then(
     () => { if (native === port) send({ type: 'detached', task, reason }); },
-    () => { if (native === port) send({ type: 'detached', task, reason, cleanupUnverified: true }); },
+    () => {
+      void purgeResidualScopedRules().catch(() => {});
+      if (native === port) send({ type: 'detached', task, reason, cleanupUnverified: true });
+    },
   );
+}
+async function purgeResidualScopedRules() {
+  if (!dnr || typeof dnr.getSessionRules !== 'function' || typeof dnr.updateSessionRules !== 'function') return;
+  const rules = await dnr.getSessionRules().catch(() => []);
+  const staleRuleIds = (Array.isArray(rules) ? rules : [])
+    .filter(rule => Number.isInteger(rule?.id) && rule.id >= firstScopedRuleId)
+    .map(rule => rule.id);
+  if (staleRuleIds.length > 0) await dnr.updateSessionRules({ removeRuleIds: staleRuleIds });
 }
 
 function forgetChild(tab, sessionId) {
