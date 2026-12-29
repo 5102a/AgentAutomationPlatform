@@ -111,6 +111,50 @@ test('sanitizeTraceArgs closes pwd/otp/bearer/jwt key and url-like key leaks wit
   assert.equal(sanitizeTraceArgs({ sessionId: 'sess-123', ping: 'pong' }).ping, 'pong');
 });
 
+test('W1-02 R2: url-like keys strip query/fragment despite leading whitespace and fold non-http schemes', async () => {
+  const marker = 'w1-02-r2-marker-5d1e';
+  const safe = sanitizeTraceArgs({
+    callbackUrl: `  https://l5-private.example.test/cb?token=${marker}#frag`,
+    URL: ` \thttps://l5-private.example.test/u?code=${marker}#x`,
+    STATUSURL: `https://l5-private.example.test/s?token=${marker}`,
+    redirectUri: `file:///Users/alice/secret.txt?x=${marker}`,
+    webUrl: 'ftp://l5-private.example.test/f?pw=' + marker,
+    startUrl: `  https://l5-private.example.test/start?token=${marker}#frag`,
+    plainUrlLabel: 'not a url label',
+  });
+  assert.equal(safe.callbackUrl, 'https://l5-private.example.test/cb');
+  assert.equal(safe.URL, 'https://l5-private.example.test/u');
+  assert.equal(safe.STATUSURL, 'https://l5-private.example.test/s');
+  assert.equal(safe.redirectUri, '[invalid_url]');
+  assert.equal(safe.webUrl, '[invalid_url]');
+  assert.equal(safe.startUrl, 'https://l5-private.example.test/start');
+  assert.equal(safe.plainUrlLabel, 'not a url label');
+  assert.equal(JSON.stringify(safe).includes(marker), false);
+
+  const mod = await loadBaselineModule();
+  assert.equal(mod.summarizeTargetForReceipt(`  https://l5-private.example.test/cb?token=${marker}#frag`), 'https://l5-private.example.test/cb');
+  assert.equal(mod.summarizeTargetForReceipt(` file:///Users/alice/secret.txt?x=${marker}`), '[invalid_url]');
+});
+
+test('W1-02 R2: otp/totp secret keys are word-anchored and never redact diagnostic path keys', () => {
+  const marker = 'w1-02-r2-marker-5d1e';
+  for (const key of ['otp', 'x-otp', 'otpCode', 'totp', 'myOtp', 'OTP_CODE', 'user_totp_secret']) {
+    assert.equal(sanitizeTraceArgs({ [key]: marker })[key], '[REDACTED]', `secret key ${key} must be redacted`);
+  }
+  const diagnostic = {
+    screenshotPath: 'shots/step-0.jpg',
+    snapshotPath: 'state/aap.db',
+    rootPath: '/worktree',
+    dotPattern: 'a.b.c',
+    hotPage: 'https://l5-private.example.test/hot',
+    footPrint: 'small',
+    pilotProject: 'p-1',
+    notPaid: true,
+  };
+  const safe = sanitizeTraceArgs(diagnostic);
+  assert.deepEqual(safe, diagnostic);
+});
+
 test('state-kernel approval ledger blocks expiry, over-use, revocation, drift, self-approval, double consumption and cross-entry reuse', async t => {
   const tmp = await mkdtemp(path.join(tmpdir(), 'aap-l5-approval-'));
   t.after(() => rm(tmp, { recursive: true, force: true }));
@@ -168,6 +212,19 @@ test('state-kernel approval ledger blocks expiry, over-use, revocation, drift, s
   assert.equal(kernel.revokeApproval(revokedTicket.approvalId, { actor: 'agent', env }).code, 'APPROVAL_NOT_REVOCABLE:revoked');
   assert.equal(kernel.revokeApproval(onceTicket.approvalId, { actor: 'agent', env }).code, 'APPROVAL_ALREADY_CONSUMED');
   assert.equal(kernel.revokeApproval('apr_missing', { actor: 'agent', env }).code, 'APPROVAL_NOT_FOUND');
+  // 同毫秒签发的两张票据：最新一张必须按插入顺序（rowid）破平局。
+  const tieRealNow = Date.now;
+  let tieFirst;
+  let tieSecond;
+  try {
+    Date.now = () => 1_800_000_000_000;
+    tieFirst = kernel.issueApproval({ operationId: 'w1-02-tie', kind: 'policy_guard', actionHash: 'tie-a' });
+    tieSecond = kernel.issueApproval({ operationId: 'w1-02-tie', kind: 'policy_guard', actionHash: 'tie-b' });
+  } finally {
+    Date.now = tieRealNow;
+  }
+  assert.equal(tieFirst.createdAt, tieSecond.createdAt);
+  assert.equal(kernel.getLatestApprovalForOperation('w1-02-tie').approvalId, tieSecond.approvalId);
   const revokedGate = gate({ operationId: 'w1-02-revoked', text, approvalId: revokedTicket.approvalId });
   assert.equal(revokedGate.allowed, false);
   assert.equal(revokedGate.code, 'APPROVAL_NOT_APPROVED:revoked');

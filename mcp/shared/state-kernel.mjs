@@ -721,9 +721,10 @@ export function openStateKernel({ dbPath = resolveStateDbPath(), env } = {}) {
 
   function getLatestApprovalForOperation(operationId, kindPrefix = '') {
     if (!operationId) return null;
+    // 同毫秒签发的票据以 rowid（插入顺序）破平局，保证"最新票据"不受 SQLite 平局排序影响。
     const row = kindPrefix
-      ? db.prepare('SELECT * FROM approvals WHERE operation_id = ? AND kind LIKE ? ORDER BY created_at DESC LIMIT 1').get(operationId, `${kindPrefix}%`)
-      : db.prepare('SELECT * FROM approvals WHERE operation_id = ? ORDER BY created_at DESC LIMIT 1').get(operationId);
+      ? db.prepare('SELECT * FROM approvals WHERE operation_id = ? AND kind LIKE ? ORDER BY created_at DESC, rowid DESC LIMIT 1').get(operationId, `${kindPrefix}%`)
+      : db.prepare('SELECT * FROM approvals WHERE operation_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1').get(operationId);
     return row ? formatApproval(row) : null;
   }
 
@@ -795,7 +796,13 @@ export function openStateKernel({ dbPath = resolveStateDbPath(), env } = {}) {
       if (row.status === 'consumed') return { ok: false, code: 'APPROVAL_ALREADY_CONSUMED', approval: formatApproval(row) };
       if (row.status !== 'approved') return { ok: false, code: `APPROVAL_NOT_REVOCABLE:${row.status}`, approval: formatApproval(row) };
       const res = stmtRevokeApr.run(nowMs, approvalId);
-      if (res.changes !== 1) return { ok: false, code: 'APPROVAL_NOT_REVOCABLE:revoked', approval: formatApproval(stmtGetApr.get(approvalId)) };
+      if (res.changes !== 1) {
+        // 更新未命中时重读实际状态，按真实状态返回错误码（不假定是 revoked）。
+        const current = stmtGetApr.get(approvalId);
+        if (!current) return { ok: false, code: 'APPROVAL_NOT_FOUND' };
+        const code = current.status === 'consumed' ? 'APPROVAL_ALREADY_CONSUMED' : `APPROVAL_NOT_REVOCABLE:${current.status}`;
+        return { ok: false, code, approval: formatApproval(current) };
+      }
       return { ok: true, actor, approval: formatApproval(stmtGetApr.get(approvalId)) };
     });
   }

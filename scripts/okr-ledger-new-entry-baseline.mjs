@@ -109,12 +109,17 @@ export function mapEffectToRuntimeResult(effect, { blocked = false } = {}) {
   return 'failed';
 }
 
+/** 任何带 scheme 的目标（file://、ftp:// 等）可能携带本地路径或凭据，统一折叠。 */
+const SCHEME_LIKE_TARGET_RE = /^[a-z][a-z0-9+.-]*:\/\//i;
 /** 目标摘要：http(s) 仅保留 origin+pathname；绝对路径只保留文件名；其余保留脱敏后的短文本。 */
 export function summarizeTargetForReceipt(target) {
-  if (typeof target !== 'string' || !target.trim()) return '';
-  if (/^https?:\/\//i.test(target)) return sanitizeUrlForTrace(target) || '[invalid_url]';
-  if (/^(?:\/|[A-Za-z]:[\\/]|\\\\)/.test(target)) return `[path:${path.basename(target)}]`;
-  return sanitizeTraceText(target, 120);
+  if (typeof target !== 'string') return '';
+  const trimmed = target.trim();
+  if (!trimmed) return '';
+  if (/^https?:\/\//i.test(trimmed)) return sanitizeUrlForTrace(trimmed) || '[invalid_url]';
+  if (SCHEME_LIKE_TARGET_RE.test(trimmed)) return '[invalid_url]';
+  if (/^(?:\/|[A-Za-z]:[\\/]|\\\\)/.test(trimmed)) return `[path:${path.basename(trimmed)}]`;
+  return sanitizeTraceText(trimmed, 120);
 }
 
 /**
@@ -792,7 +797,7 @@ async function runRedactedTraceReplayScenario(tempRoot) {
     pwd: fixtureValue('pwd'),
     otp: fixtureValue('otp'),
     bearer: fixtureValue('bearerValue'),
-    jwt: fixtureValue('jwtKeyValue'),
+    jwtToken: fixtureValue('jwtKeyValue'),
     callbackUrl: `https://l5-private.example.test/callback?code=${fixtureValue('callbackQuery')}`,
     steps: [{ op: 'click', selector: '#pay' }],
     params: { email: 'alice@example.test', amount: 100 },
@@ -848,6 +853,7 @@ async function runRedactedTraceReplayScenario(tempRoot) {
       && recordedArgs.cookie === '[REDACTED]'
       && recordedArgs.authorization === '[REDACTED]'
       && recordedArgs.jwt === '[REDACTED]'
+      && recordedArgs.jwtToken === '[REDACTED]'
       && typeof recordedArgs.note === 'string'
       && recordedArgs.note.includes('[REDACTED_JWT]')
       && recordedArgs.startUrl === 'https://l5-private.example.test/checkout'

@@ -189,8 +189,10 @@ export async function collectLedgerResidue(root) {
     let entries;
     try {
       entries = await readdir(dir, { withFileTypes: true });
-    } catch {
-      return;
+    } catch (err) {
+      // 仅容忍采样途中已被清理的目录；权限/IO 等其他错误必须显式暴露，不得静默当作无残留。
+      if (err?.code === 'ENOENT') return;
+      throw err;
     }
     for (const entry of entries) {
       const full = path.join(dir, entry.name);
@@ -203,6 +205,20 @@ export async function collectLedgerResidue(root) {
   };
   await walk(root);
   return found;
+}
+
+/**
+ * 每次尝试的 SDK 隔离环境：账本与轨迹固定落在该次尝试的临时 dataDir 内。
+ * createAapSdk 会把传入 env 覆盖到 process.env 之上，但 dataDir 只改写 AAP_DATA_DIR；
+ * 若宿主导出了 AAP_STATE_DB，继承后 50/70 次尝试会共用外部账本，因此这里显式钉死并剥离宿主策略/发版覆盖。
+ * 不修改 process.env，返回新对象。
+ */
+export function buildIsolatedSdkEnv(dataDir, baseEnv = process.env) {
+  const env = { ...baseEnv, AAP_DATA_DIR: dataDir, AAP_STATE_DB: path.join(dataDir, 'state', 'aap.db') };
+  for (const key of ['AAP_APPROVAL_POLICY_MODE', 'AAP_APPROVAL_MODE', 'AAP_RELEASE', 'AAP_RELEASE_SHA']) {
+    if (key in env) delete env[key];
+  }
+  return env;
 }
 
 async function createTrackedTempDir(prefix) {
@@ -1224,7 +1240,7 @@ async function runSdkReceiptLost({ attemptId, attemptIndex }) {
   const mode = attemptIndex % 2 === 0 ? 'unknown' : 'throw';
   const dataDir = await createTrackedTempDir('aap-okr-new-entry-sdk-receipt-');
   const driver = createSyntheticFixtureDriver({ app: 'notes' });
-  const sdk = createAapSdk({ driver, dataDir });
+  const sdk = createAapSdk({ driver, dataDir, env: buildIsolatedSdkEnv(dataDir) });
   const executes = [];
   try {
     const target = driver.addTarget({ domain: 'browser', app: 'notes', title: 'Notes', fields: { '#note': 'initial' } });
@@ -1299,7 +1315,7 @@ async function runSdkCancelInflight({ attemptId, attemptIndex }) {
   const problems = [];
   const dataDir = await createTrackedTempDir('aap-okr-new-entry-sdk-cancel-');
   const driver = createSyntheticFixtureDriver({ app: 'notes' });
-  const sdk = createAapSdk({ driver, dataDir });
+  const sdk = createAapSdk({ driver, dataDir, env: buildIsolatedSdkEnv(dataDir) });
   const executes = [];
   try {
     const target = driver.addTarget({ domain: 'browser', app: 'notes', title: 'Notes', fields: { '#note': 'initial' } });
@@ -1642,7 +1658,7 @@ const ALL_CALCULATOR_SELECTORS = Object.freeze([
 async function withRemoteSdk(fn) {
   const dataDir = await createTrackedTempDir('aap-okr-new-entry-remote-');
   const adapter = createSyntheticRemoteAdapter();
-  const bundle = createUnifiedRemoteSdk({ adapter, dataDir });
+  const bundle = createUnifiedRemoteSdk({ adapter, dataDir, env: buildIsolatedSdkEnv(dataDir) });
   try {
     return await fn({ adapter, dataDir, ...bundle });
   } finally {

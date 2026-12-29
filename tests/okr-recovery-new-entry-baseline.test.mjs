@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
+import { createAapSdk, createSyntheticFixtureDriver } from '../sdk/index.mjs';
 
 import {
   ATTEMPTS_PER_CLASS,
@@ -17,6 +18,7 @@ import {
   REDLINE_KEYS,
   analyzeDocument,
   buildBaselineDocument,
+  buildIsolatedSdkEnv,
   classifyNetworkTarget,
   collectBaseline,
   collectLedgerResidue,
@@ -1113,6 +1115,59 @@ test('W1-02 账本/租约残留探针：锁与 WAL/SHM 残留被识别，残留�
     delete legacyDocument.environment.ledgerResidueEntries;
     assert.deepEqual(validateBaselineDocument(legacyDocument), []);
   } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('W1-02 R2: 残留探针只忽略 ENOENT，其他 readdir 异常显式抛出', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'aap-okr-new-entry-residue-err-'));
+  const locked = path.join(dir, 'locked');
+  try {
+    mkdirSync(locked);
+    chmodSync(locked, 0o000);
+    await assert.rejects(collectLedgerResidue(dir), error => error?.code === 'EACCES' && error?.path === locked);
+  } finally {
+    try { chmodSync(locked, 0o700); } catch {}
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('W1-02 R2: 恢复基线的隔离环境不继承外部 AAP_STATE_DB 与审批策略覆盖', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'aap-okr-new-entry-isolation-'));
+  const externalDb = path.join(dir, 'external', 'state', 'aap.db');
+  const inherited = {
+    AAP_STATE_DB: externalDb,
+    AAP_APPROVAL_POLICY_MODE: 'relaxed',
+    AAP_APPROVAL_MODE: 'relaxed',
+    AAP_RELEASE: 'v0.0.0-leak',
+    HOME: '/home/synthetic',
+  };
+  const isolated = buildIsolatedSdkEnv(path.join(dir, 'attempt-1'), inherited);
+  assert.equal(isolated.AAP_DATA_DIR, path.join(dir, 'attempt-1'));
+  assert.equal(isolated.AAP_STATE_DB, path.join(dir, 'attempt-1', 'state', 'aap.db'));
+  assert.equal('AAP_APPROVAL_POLICY_MODE' in isolated, false);
+  assert.equal('AAP_APPROVAL_MODE' in isolated, false);
+  assert.equal('AAP_RELEASE' in isolated, false);
+  assert.equal(isolated.HOME, '/home/synthetic', 'unrelated variables are preserved');
+  // 基线不修改进程环境：入参对象与 process.env 均保持原样。
+  assert.equal('AAP_RELEASE' in inherited, true);
+
+  const previous = { AAP_STATE_DB: process.env.AAP_STATE_DB };
+  try {
+    process.env.AAP_STATE_DB = externalDb;
+    const dataDir = path.join(dir, 'attempt-2');
+    const driver = createSyntheticFixtureDriver({ app: 'notes' });
+    const sdk = createAapSdk({ driver, dataDir, env: buildIsolatedSdkEnv(dataDir) });
+    const target = driver.addTarget({ domain: 'browser', app: 'notes', title: 'Notes', fields: { '#note': 'initial' } });
+    const bound = await sdk.bindTarget({ domain: 'browser', app: 'notes', targetId: target.targetId, readScope: ['#note'], writeScope: ['#note'] });
+    assert.equal(bound.ok, true);
+    const executed = await sdk.execute(bound.bindingId, { operationId: 'w1-02-r2-iso-1', action: { type: 'set_text', selector: '#note', value: 'x' } });
+    assert.equal(executed.ok, true);
+    assert.equal(existsSync(path.join(dataDir, 'state', 'aap.db')), true, 'ledger must live inside the attempt dataDir');
+    assert.equal(existsSync(externalDb), false, 'external AAP_STATE_DB must not be touched');
+  } finally {
+    if (previous.AAP_STATE_DB === undefined) delete process.env.AAP_STATE_DB;
+    else process.env.AAP_STATE_DB = previous.AAP_STATE_DB;
     rmSync(dir, { recursive: true, force: true });
   }
 });
