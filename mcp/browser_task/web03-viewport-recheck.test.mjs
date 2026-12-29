@@ -824,3 +824,34 @@ test('WEB-03 viewport 10: 9 组视口/主题/DPR/滚动位/目标身份/只截�
   assert.equal(fixed.status, 'resolved');
   assert.equal(fixed.comparison.passed, true);
 });
+
+test('WEB-03 viewport 11: unknown viewport class and one-sided visualViewport are never comparable and never resolve', () => {
+  const env = auditEnv({ width: 1440, height: 900 });
+  const base = env.run({
+    op: 'bind',
+    marks: [{ id: 'm', selector: '#cta', expected: { minWidth: 100 } }],
+  });
+  // 1) innerWidth 非法 → viewportClass 必须为 unknown，且不可比
+  env.page.innerWidth = Number.NaN;
+  const unknown = env.run({ ...base, op: 'verify' }).issues[0];
+  assert.equal(unknown.verificationContext.viewportClass, 'unknown');
+  assert.equal(unknown.status, 'needs_review');
+  assert.equal(unknown.reason, 'context_changed');
+  assert.equal(unknown.comparison.comparable, false);
+  assert.equal(unknown.comparison.passed, null);
+  // 2) visualViewport 单侧缺失（after 缺失）→ 不可比
+  const env2 = auditEnv({ width: 1440, height: 900 });
+  const base2 = env2.run({
+    op: 'bind',
+    marks: [{ id: 'm', selector: '#cta', expected: { minWidth: 100 } }],
+  });
+  env2.page.visualViewport = undefined;
+  const missing = env2.run({ ...base2, op: 'verify' }).issues[0];
+  assert.equal(missing.status, 'needs_review');
+  assert.equal(missing.reason, 'context_changed');
+  assert.equal(missing.comparison.passed, null);
+  // 3) 正对照：桌面可分辨且 resolved
+  const ok = auditEnv({ width: 1440, height: 900 });
+  const okBase = ok.run({ op: 'bind', marks: [{ id: 'm', selector: '#cta', expected: { minWidth: 100 } }] });
+  assert.equal(ok.run({ ...okBase, op: 'verify' }).issues[0].status, 'resolved');
+});

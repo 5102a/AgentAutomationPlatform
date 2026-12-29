@@ -33,9 +33,15 @@ export function normalizeLaneUrlPrefixes(value) {
   const invalid = () => new Error('Lane URL prefixes must be 1–16 absolute HTTP(S) URLs without credentials, queries or fragments.');
   if (!Array.isArray(value) || value.length < 1 || value.length > 16) throw invalid();
   const prefixes = value.map(prefix => {
-    if (typeof prefix !== 'string' || !/^https?:\/\//i.test(prefix) || /[\s\\?#]/.test(prefix)) throw invalid();
+    if (typeof prefix !== 'string' || !/^https?:\/\//i.test(prefix) || /[\s\\?#@\x00-\x1f\x7f]/.test(prefix)) throw invalid();
     const url = URL.parse(prefix);
-    if (!url || !url.hostname || url.username || url.password) throw invalid();
+    if (!url || (url.protocol !== 'http:' && url.protocol !== 'https:') || !url.hostname || url.username || url.password
+        || url.search || url.hash) throw invalid();
+    const host = url.hostname;
+    const isIpv6 = host.startsWith('[') && host.endsWith(']');
+    if (!isIpv6 && (!/^[a-z0-9.-]+$/i.test(host) || host.startsWith('.') || host.endsWith('.') || host.includes('..') || host.includes('*'))) {
+      throw invalid();
+    }
     return url.href;
   });
   const sorted = [...new Set(prefixes)].sort();

@@ -34,6 +34,7 @@ function createHarness({ evaluator = null, evaluate = null, getResponseBody = nu
     onEvent: null,
     onDetach: [],
     tabsRemoved: [],
+    tabsCreated: [],
     portMessage: [],
     portDisconnect: [],
   };
@@ -77,7 +78,7 @@ function createHarness({ evaluator = null, evaluate = null, getResponseBody = nu
 
   const chrome = {
     tabs: {
-      onCreated: event,
+      onCreated: { addListener(fn) { listeners.tabsCreated.push(fn); } },
       onRemoved: { addListener(fn) { listeners.tabsRemoved.push(fn); } },
       create: async () => ({ id: 31, windowId: 3 }),
       remove: async () => {},
@@ -136,7 +137,7 @@ function createHarness({ evaluator = null, evaluate = null, getResponseBody = nu
     setApi(value) { api = value; },
     async boot({ task = 'mock', mockRoutes = [], open = true } = {}) {
       const source = await readFile(SOURCE_URL, 'utf8');
-      api = runInNewContext(source + '\nnative = port; ({ respond, resolveMockEvalReply });', {
+      api = runInNewContext(source + '\n({ respond, resolveMockEvalReply, connect });', {
         chrome, port,
         setTimeout: (fn, ms) => { timers.push({ fn, ms }); return timers.length; },
         clearTimeout() {},
@@ -144,6 +145,8 @@ function createHarness({ evaluator = null, evaluate = null, getResponseBody = nu
         crypto: globalThis.crypto,
         setInterval: () => 0, clearInterval() {},
       });
+      api.connect();
+      await flush(5);
       if (open) {
         const result = await call('open', { task, mockRoutes });
         assert.ok(result?.targetInfo, 'open 应返回 targetInfo');
@@ -483,7 +486,7 @@ test('断连与中止恢复：延迟/挂起 Mock 在任务关闭后放行且清�
     '任务关闭后延迟到期必须释放暂停请求');
   assert.ok(!afterFire.some(c => c.method === 'Fetch.fulfillRequest'), '任务关闭后不得再 fulfill 旧 Mock');
 
-  // 2) 编码 handler 挂起期间宿主断连：必须 failRequest 收口，不静默走真实网络
+  // 2) 编码 handler 挂起期间关闭任务（模拟任务中止）：迟到回复必须释放暂停请求，不得注入旧 Mock
   const ref = {};
   const hanging = createHarness({
     evaluate: msg => {
@@ -517,4 +520,64 @@ test('断连与中止恢复：延迟/挂起 Mock 在任务关闭后放行且清�
   assert.ok(!post.some(c => c.method === 'Fetch.fulfillRequest' || c.method === 'Fetch.failRequest' || c.method === 'Fetch.continueRequest'),
     '清理后旧 Mock 规则不得残留生效');
   assert.equal(capturedFor(hanging, 'https://x.test/api/hang-close').filter(c => c.requestId === 'post-clean').length, 0);
+});
+
+test('宿主端口断连（port.onDisconnect）：挂起 mock_eval 被拒绝、暂停请求全部释放、Fetch.disable 下发且迟到回复无效', async () => {
+  const ref = {};
+  const h = createHarness({ evaluate: msg => { ref.pending = msg; } });
+  ref.api = await h.boot({ task: 'port-disc', mockRoutes: [{ urlPattern: '*/api/port-disc*', hasHandler: true }] });
+  h.listeners.onEvent({ tabId: 31 }, 'Fetch.requestPaused', requestPaused('pd-1', 'https://x.test/api/port-disc'));
+  await flush(20);
+  assert.equal(h.mockEvals.length, 1, 'Request 阶段应向宿主发 mock_eval');
+  assert.equal(h.listeners.portDisconnect.length, 1, 'worker 必须注册 port.onDisconnect');
+
+  // 真实触发断连
+  for (const fn of h.listeners.portDisconnect) fn();
+  await flush(40);
+  assert.ok(h.commands.some(c => c.method === 'Fetch.disable'),
+    '断连关闭任务必须下发 Fetch.disable');
+  assert.ok(h.commands.some(c => c.params?.requestId === 'pd-1'
+    && (c.method === 'Fetch.continueRequest' || c.method === 'Fetch.continueResponse')),
+    '断连后挂起请求必须被释放，不得挂死页面');
+  // 断连后迟到 reply 不得再触发 fulfill/fail
+  const before = h.commands.length;
+  ref.api.resolveMockEvalReply({ evalId: ref.pending.evalId, decision: { action: 'fulfill', status: 200, body: 'late' } });
+  await flush(20);
+  const late = h.commands.slice(before);
+  assert.ok(!late.some(c => c.method === 'Fetch.fulfillRequest' || c.method === 'Fetch.failRequest'),
+    '断连后的迟到 decision 不得再生效');
+});
+
+test('多标签关闭容错：某标签 Fetch.disable 抛错仍继续清理其余标签并关闭任务', async () => {
+  const h = createHarness();
+  await h.boot({
+    task: 'multi-tab',
+    mockRoutes: [{ urlPattern: '*/api/multi*', method: 'GET', status: 200, body: { mocked: true } }],
+  });
+  // 为任务挂入第二个标签（子标签）
+  h.listeners.tabsCreated.forEach(fn => fn({ id: 32, openerTabId: 31, windowId: 3 }));
+  await flush(10);
+  const originalSend = h.chrome.debugger.sendCommand;
+  const disabledTabs = [];
+  h.chrome.debugger.sendCommand = async (target, method, params) => {
+    if (method === 'Fetch.disable') {
+      disabledTabs.push(target.tabId);
+      if (target.tabId === 31) throw new Error('simulated disable failure on tab 31');
+      return {};
+    }
+    return originalSend(target, method, params);
+  };
+  // 重新注入 sendCommand 到 vm 内的 chrome 对象（同一引用）
+  await h.call('close', { task: 'multi-tab' });
+  await flush(20);
+  assert.ok(disabledTabs.includes(31) && disabledTabs.includes(32),
+    `两个标签都应尝试 Fetch.disable，实际=${JSON.stringify(disabledTabs)}`);
+  assert.equal(disabledTabs[disabledTabs.length - 1], 32, '首个标签失败后仍须继续清理后续标签');
+  // 任务已关闭：再次关闭为幂等 no-op，且不会残留规则
+  await h.call('close', { task: 'multi-tab' });
+  const before = h.commands.length;
+  h.listeners.onEvent({ tabId: 31 }, 'Fetch.requestPaused', requestPaused('after-multi', 'https://x.test/api/multi'));
+  await flush(20);
+  assert.ok(!h.commands.slice(before).some(c => c.params?.requestId === 'after-multi'),
+    '任务关闭后不得再拦截请求');
 });

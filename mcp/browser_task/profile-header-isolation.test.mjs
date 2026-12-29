@@ -346,6 +346,7 @@ async function createWorkerProfile(t, {
       onInstalled: { addListener() {} },
       onStartup: { addListener() {} },
       sendMessage: async () => {},
+      connectNative: () => port,
     },
     alarms: {
       onAlarm: { addListener() {} },
@@ -360,10 +361,12 @@ async function createWorkerProfile(t, {
 
   const source = await readFile(new URL('./stagehand-extension/worker.js', import.meta.url), 'utf8');
   const ctx = runInNewContext(
-    source + '\nnative = port; ({ respond, manualHeadersReady, reconcileExternalState });',
+    source + '\n({ respond, manualHeadersReady, reconcileExternalState, connect });',
     { chrome, port, setTimeout, clearTimeout, setImmediate, crypto: globalThis.crypto, URL },
   );
   await ctx.manualHeadersReady;
+  ctx.connect();
+  await new Promise(resolve => setImmediate(resolve));
 
   const emitRemoved = tabId => {
     liveTabs.delete(tabId);
@@ -387,6 +390,7 @@ async function createWorkerProfile(t, {
     emitRemoved,
     simulateDisconnect: () => { for (const listener of listeners.onPortDisconnect) listener(); },
     emitDetach: (tabId, reason = 'debugger_detach:target_closed') => { for (const listener of listeners.onDetach) listener({ tabId }, reason); },
+    emitDebugEvent: (source, method, params) => { for (const listener of listeners.onDebugEvent) listener(source, method, params); },
     scopedRules: () => [...rules.values()].filter(rule => rule.id >= 1_000_000_000).map(plain),
     manualRule: () => {
       const rule = rules.get(200_000_000);
@@ -996,6 +1000,7 @@ test('two profiles two lanes: scoped regex never matches off-domain URLs and one
   assert.equal(matchA.test('http://127.0.0.1:8080/api-a/orders'), true);
   assert.equal(matchB.test('http://127.0.0.1:8080/api-b/orders'), true);
   for (const url of ['http://127.0.0.1:8080/api-b/orders', 'http://127.0.0.1:8080/outside/a',
+    'http://127.0.0.1:8080/api-a-other/orders', 'http://127.0.0.1:8080/api-admin/orders',
     'http://127.0.0.1:8081/api-a/orders', 'https://127.0.0.1:8080/api-a/orders', 'http://evil.test/api-a/orders']) {
     assert.equal(matchA.test(url), false, `profile-a scoped rule must not match ${url}`);
   }
@@ -1021,4 +1026,97 @@ test('two profiles two lanes: scoped regex never matches off-domain URLs and one
   await envB.ctx.respond(envB.port, { id: 3, task: 'task-b', op: 'close' });
   assert.equal(envB.scopedRules().length, 0);
   assert.equal(await waitUntil(() => !envB.manualRule()?.condition.excludedTabIds?.length), true);
+});
+
+test('same-profile concurrent lanes: one lane detach failure never deletes the peer lane rules; disconnect closes both to zero', async t => {
+  const env = await createWorkerProfile(t, {
+    provider: 'profile-a',
+    baseTabId: 1100,
+    manualStore: manualProfileStorage('profile-a', 'manual-a', 'manual-a-profile', 'X-Manual-Profile', 'manual-a'),
+  });
+  await Promise.all([
+    env.ctx.respond(env.port, { id: 1, task: 'task-1', op: 'open', laneHeaders: { 'x-lane-profile': 'lane-1' }, laneUrlPrefixes: ['http://127.0.0.1:8080/lane-1'] }),
+    env.ctx.respond(env.port, { id: 2, task: 'task-2', op: 'open', laneHeaders: { 'x-lane-profile': 'lane-2' }, laneUrlPrefixes: ['http://127.0.0.1:8080/lane-2'] }),
+  ]);
+  const before = env.scopedRules();
+  assert.equal(before.length, 2);
+  const lane2 = before.find(rule => rule.condition.tabIds[0] === 1102);
+  assert.ok(lane2, 'task-2 must own tab 1102 rule');
+
+  // task-1 清理首次失败触发 onDetach：重试清理 task-1，但绝不误删仍活跃的 task-2
+  env.state.scopedRemoveFailures = 1;
+  env.emitDetach(1101);
+  assert.equal(await waitUntil(() => env.scopedRules().length === 1), true, 'only the detached lane rule may be removed');
+  assert.deepEqual(env.scopedRules()[0], lane2, 'healthy peer lane rule must survive detach cleanup');
+  assert.equal(env.liveTabs.has(1101), false, 'detached task tab closed');
+  assert.equal(env.liveTabs.has(1102), true, 'peer task tab still alive');
+
+  // 端口断连：等待全部 closeTab 完成后再清理残留，最终归零
+  env.simulateDisconnect();
+  assert.equal(await waitUntil(() => env.scopedRules().length === 0), true, 'disconnect must leave zero scoped rules');
+  assert.equal(env.liveTabs.size, 0, 'disconnect closes all task tabs');
+});
+
+test('worker rejects wrapper objects, case-duplicate headers, oversized headers, all sensitive headers and malformed/collision prefixes', async t => {
+  const env = await createWorkerProfile(t, { provider: 'profile-a', baseTabId: 1200 });
+  const oversized = Object.fromEntries(Array.from({ length: 8 }, (_, i) => ['x-lane-' + i, 'v'.repeat(700)]));
+  const badHeaders = [
+    new String('x-lane'),
+    ['x-lane', 'a'],
+    { 'x-lane': 'a', 'X-Lane': 'b' },
+    oversized,
+    { Authorization: 'Bearer secret' },
+    { 'Proxy-Authorization': 'Basic secret' },
+    { Cookie: 'sid=secret' },
+    { Origin: 'https://evil.test' },
+    { Referer: 'https://evil.test/' },
+    { 'Sec-Fetch-Site': 'cross-site' },
+    { 'Proxy-Connection': 'keep-alive' },
+    { 'Access-Control-Request-Headers': 'x-secret' },
+  ];
+  const badPrefixes = [
+    'http://*/api', 'http://./api', 'http://-/api', 'http://[::1/api', 'http://:8080/api',
+    'http://127.0.0.1:99999/api', 'http://127.0.0.1:abc/api', 'http://user@127.0.0.1/api',
+    'http://user%40host/api', 'http://127.0.0.1/api?q=1', 'http://127.0.0.1/api#h', 'http://127.0.0.1/a b',
+  ];
+  const inputs = [
+    ...badHeaders.map(laneHeaders => ({ laneHeaders })),
+    ...badPrefixes.map(prefix => ({ laneHeaders: { 'x-lane-profile': 'lane-a' }, laneUrlPrefixes: [prefix] })),
+  ];
+  for (const [index, input] of inputs.entries()) {
+    const replyId = 200 + index;
+    await env.ctx.respond(env.port, { id: replyId, task: 'bad2-' + index, op: 'open', ...input });
+    const reply = env.messages.find(message => message?.type === 'reply' && message.id === replyId);
+    assert.ok(reply?.error, `bad input #${index} must fail closed`);
+  }
+  assert.equal(env.scopedRules().length, 0);
+  assert.equal(env.liveTabs.size, 0);
+
+  // 裸 origin 规范化：必须带尾斜杠，不命中同前缀域名或其它端口
+  await env.ctx.respond(env.port, { id: 900, task: 'bare', op: 'open', laneHeaders: { 'x-lane-profile': 'lane-a' }, laneUrlPrefixes: ['http://127.0.0.1'] });
+  const bare = env.scopedRules();
+  assert.equal(bare.length, 1);
+  assert.equal(bare[0].condition.regexFilter, '^http://127\\.0\\.0\\.1/');
+  const matchBare = new RegExp(bare[0].condition.regexFilter);
+  assert.equal(matchBare.test('http://127.0.0.1/api'), true);
+  assert.equal(matchBare.test('http://127.0.0.1.evil.test/api'), false);
+  assert.equal(matchBare.test('http://127.0.0.1:9999/api'), false);
+  await env.ctx.respond(env.port, { id: 901, task: 'bare', op: 'close' });
+  assert.equal(env.scopedRules().length, 0);
+});
+
+test('mixed-case lane headers are redacted from Network events and never leak', async t => {
+  const env = await createWorkerProfile(t, { provider: 'profile-a', baseTabId: 1300 });
+  await env.ctx.respond(env.port, { id: 1, task: 'redact', op: 'open', laneHeaders: { 'x-lane-profile': 'lane-secret' }, laneUrlPrefixes: ['http://127.0.0.1:8080/api-a'] });
+  env.messages.length = 0;
+  // 触发 debugger onEvent（Network.requestWillBeSentExtraInfo 带混合大小写头）
+  env.emitDebugEvent({ tabId: 1301 }, 'Network.requestWillBeSentExtraInfo', {
+    headers: { 'X-Lane-Profile': 'lane-secret', 'X-Keep': '1' },
+  });
+  const event = env.messages.find(message => message?.type === 'event' && message.method === 'Network.requestWillBeSentExtraInfo');
+  assert.ok(event, 'network event must be forwarded');
+  assert.equal(event.params.headers['X-Lane-Profile'], undefined, 'mixed-case lane header must be redacted');
+  assert.equal(JSON.stringify(event.params).includes('lane-secret'), false, 'lane header value must not leak');
+  assert.equal(event.params.headers['X-Keep'], '1');
+  await env.ctx.respond(env.port, { id: 2, task: 'redact', op: 'close' });
 });

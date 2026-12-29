@@ -175,31 +175,31 @@ function classifyAttachableUrl(rawUrl) {
   return { attachable: true, reason: null };
 }
 
-const LANE_FORBIDDEN_HEADERS = new Set([
-  'host', 'content-length', 'connection', 'keep-alive', 'transfer-encoding', 'upgrade', 'te', 'trailer', 'via',
-  'expect', 'date', 'cookie', 'cookie2', 'set-cookie', 'authorization', 'proxy-authorization',
-  'origin', 'referer', 'user-agent', 'accept', 'dnt', 'x-api-key', 'api-key', 'x-auth-token',
-  'x-csrf-token', 'x-xsrf-token', 'x-http-method-override', 'x-http-method', 'x-method-override',
-  '__proto__', 'constructor', 'prototype',
-]);
-const LANE_HEADER_NAME_RE = /^[!#$%&'*+.^_`|~0-9a-z-]{1,128}$/i;
+const LANE_FORBIDDEN_HEADERS = /^(?:accept|authorization|connection|content-length|cookie2?|date|dnt|expect|host|keep-alive|origin|referer|te|trailer|transfer-encoding|upgrade|via|set-cookie|user-agent|x-api-key|api-key|x-auth-token|x-csrf-token|x-xsrf-token|x-http-method-override|x-http-method|x-method-override|__proto__|constructor|prototype)$|^(?:access-control-request-|proxy-|sec-)/i;
+const LANE_HEADER_NAME_RE = /^[!#$%&'*+.^_`|~0-9a-z-]{1,128}$/;
 const LANE_HEADER_VALUE_RE = /^[ -~]{0,1024}$/;
+const LANE_HEADERS_MAX_BYTES = 4096;
 function validateWorkerLaneInput(laneHeaders, laneUrlPrefixes) {
   if (laneHeaders !== undefined) {
-    if (!laneHeaders || typeof laneHeaders !== 'object' || Array.isArray(laneHeaders)) {
-      throw new Error('Lane headers must be a non-empty object.');
+    if (!laneHeaders || typeof laneHeaders !== 'object' || Array.isArray(laneHeaders)
+        || Object.prototype.toString.call(laneHeaders) !== '[object Object]') {
+      throw new Error('Lane headers must be a non-empty plain object.');
     }
     const names = Object.keys(laneHeaders);
-    if (names.length === 0 || names.length > 64) throw new Error('Lane headers must be a non-empty object.');
+    if (names.length === 0 || names.length > 64) throw new Error('Lane headers must be a non-empty plain object.');
+    const seen = new Set();
     for (const name of names) {
       const value = laneHeaders[name];
       const lower = name.toLowerCase();
-      if (!LANE_HEADER_NAME_RE.test(name) || LANE_FORBIDDEN_HEADERS.has(lower)
-          || /^(?:access-control-request-|proxy-|sec-)/i.test(name)
-          || typeof value !== 'string' || !LANE_HEADER_VALUE_RE.test(value)
+      if (!LANE_HEADER_NAME_RE.test(name) || name.trim() !== name || LANE_FORBIDDEN_HEADERS.test(name)
+          || seen.has(lower) || typeof value !== 'string' || !LANE_HEADER_VALUE_RE.test(value)
           || value.trim() !== value) {
-        throw new Error('Lane headers contain an invalid, reserved or sensitive header.');
+        throw new Error('Lane headers contain an invalid, reserved, duplicate or sensitive header.');
       }
+      seen.add(lower);
+    }
+    if (JSON.stringify(laneHeaders).length > LANE_HEADERS_MAX_BYTES) {
+      throw new Error('Lane headers must fit within 4096 bytes.');
     }
   }
   if (laneUrlPrefixes !== undefined) {
@@ -207,11 +207,50 @@ function validateWorkerLaneInput(laneHeaders, laneUrlPrefixes) {
       throw new Error('Invalid scoped lane URL prefixes.');
     }
     for (const prefix of laneUrlPrefixes) {
-      if (typeof prefix !== 'string' || !/^https?:\/\/[^/?#@\\\s]+(?:[/?#]|$)/i.test(prefix) || /[\s\\?#]/.test(prefix)) {
+      if (typeof prefix !== 'string' || /[\s\\?#@\x00-\x1f\x7f]/.test(prefix)
+          || !/^https?:\/\/[^/]+(?:\/.*)?$/i.test(prefix)) {
         throw new Error('Invalid scoped lane URL prefixes.');
       }
+      const authority = prefix.replace(/^https?:\/\//i, '').split('/')[0];
+      if (!authority || authority.includes('@')) throw new Error('Invalid scoped lane URL prefixes.');
+      let host = authority;
+      let port = '';
+      if (authority.startsWith('[')) {
+        const close = authority.indexOf(']');
+        if (close < 0) throw new Error('Invalid scoped lane URL prefixes.');
+        host = authority.slice(0, close + 1);
+        const rest = authority.slice(close + 1);
+        if (rest) {
+          if (!/^:\d{1,5}$/.test(rest)) throw new Error('Invalid scoped lane URL prefixes.');
+          port = rest.slice(1);
+        }
+        if (!/^\[[0-9a-f:.]+\]$/i.test(host)) throw new Error('Invalid scoped lane URL prefixes.');
+      } else {
+        const m = /^([a-z0-9.-]+)(?::(\d{1,5}))?$/i.exec(authority);
+        if (!m) throw new Error('Invalid scoped lane URL prefixes.');
+        host = m[1];
+        port = m[2] || '';
+        if (host.length > 253 || host.split('.').some(label => !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i.test(label))) {
+          throw new Error('Invalid scoped lane URL prefixes.');
+        }
+      }
+      if (port && (Number(port) < 1 || Number(port) > 65535)) throw new Error('Invalid scoped lane URL prefixes.');
     }
   }
+}
+function canonicalLanePrefix(prefix) {
+  const m = /^(https?:\/\/[^/?#]+)(.*)$/i.exec(prefix);
+  if (!m) return prefix;
+  const origin = m[1].toLowerCase().replace(/^http:\/\/([^/]+)$/i, (all, rest) => all.toLowerCase());
+  const path = m[2] || '';
+  if (!path) return origin + '/';
+  return origin + path;
+}
+function laneScopedRegex(prefix) {
+  const canonical = canonicalLanePrefix(prefix);
+  const escaped = canonical.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  // 路径前缀必须有边界：/api-a 不得命中 /api-a-other 或 /api-admin；裸 origin 已规范化为带尾斜杠。
+  return /\/$/.test(canonical) ? '^' + escaped : '^' + escaped + '(?:[/?#]|$)';
 }
 
 function normalizeUrlForTabMatch(rawUrl) {
@@ -1336,7 +1375,7 @@ function installScopedLaneHeaders(tab, tabId) {
       tabIds: [tabId],
       // An implicit resource filter omits main-frame navigation.
       excludedResourceTypes: ['websocket'],
-      regexFilter: '^' + prefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'),
+      regexFilter: laneScopedRegex(prefix),
       isUrlFilterCaseSensitive: true,
     },
   }));
@@ -1414,11 +1453,27 @@ function closeTab(task, keepOpen = false) {
       if (tab.id === undefined) return;
       if (tab.laneUrlPrefixes) {
         try {
-          const installs = await Promise.allSettled(tab.scopedInstalls.values());
-          tab.scopedInstalls.clear();
-          const removeRuleIds = installs.flatMap(item => item.status === 'fulfilled' ? item.value : []);
-          if (removeRuleIds.length) await dnr.updateSessionRules({ removeRuleIds });
+          const entries = [...tab.scopedInstalls.entries()];
+          const installs = await Promise.allSettled(entries.map(([, installation]) => installation));
+          const removeRuleIds = [];
+          for (const [idx, item] of installs.entries()) {
+            if (item.status === 'fulfilled' && Array.isArray(item.value)) {
+              removeRuleIds.push(...item.value);
+            } else if (tab.scopedInstalls.get(entries[idx][0]) === entries[idx][1]) {
+              // 安装本身失败/未完成：记录不再持有规则，直接移除映射；已注册的规则必须走删除确认。
+              tab.scopedInstalls.delete(entries[idx][0]);
+            }
+          }
+          if (removeRuleIds.length) {
+            await dnr.updateSessionRules({ removeRuleIds });
+            const confirmedIds = new Set(removeRuleIds);
+            for (const [tid, installation] of [...tab.scopedInstalls.entries()]) {
+              const idx = entries.findIndex(([key, inst]) => key === tid && inst === installation);
+              if (idx >= 0 && installs[idx].status === 'fulfilled') tab.scopedInstalls.delete(tid);
+            }
+          }
         } catch {
+          // 保留 tab.scopedInstalls 供重试/断连兜底；不得在 DNR 删除未确认前清空记录。
           await removeTaskTabs(tab);
           throw new Error('Could not verify scoped lane rule cleanup.');
         }
@@ -1688,8 +1743,11 @@ function connect() {
       clearPendingHeaderReqs('Native host disconnected.');
       manualHeaderState.activeTasks = [];
       state = { message: chrome.runtime.lastError?.message || '本机 AAP 已断开。' };
-      for (const task of tabs.keys()) void closeTab(task).catch(() => {});
-      void manualSyncChain.catch(() => {}).then(() => purgeResidualScopedRules()).catch(() => {});
+      const closingTasks = [...tabs.keys()].map(task => closeTab(task).catch(() => {}));
+      void Promise.allSettled(closingTasks)
+        .then(() => manualSyncChain.catch(() => {}))
+        .then(() => purgeResidualScopedRules())
+        .catch(() => {});
       resolve();
       // 断连后只靠 30 秒的 alarm 重连太慢：宿主正在等的命令会挂起到超时。
       // 这里主动退避重连，把"服务端重启/扩展重载"的恢复时间从最坏 30 秒压到数百毫秒。
@@ -2243,23 +2301,66 @@ async function respond(port, { id, op, task, method, params, sessionId, keepOpen
   }
 }
 
+async function purgeResidualScopedRules({ retries = 3 } = {}) {
+  if (!dnr || typeof dnr.getSessionRules !== 'function' || typeof dnr.updateSessionRules !== 'function') return true;
+  for (let attempt = 0; attempt <= retries; attempt += 1) {
+    const rules = await dnr.getSessionRules().catch(() => []);
+    const liveTabIds = new Set(collectManagedTabIds());
+    const staleRuleIds = (Array.isArray(rules) ? rules : [])
+      .filter(rule => Number.isInteger(rule?.id) && rule.id >= firstScopedRuleId)
+      .filter(rule => {
+        const ruleTabs = Array.isArray(rule.condition?.tabIds) ? rule.condition.tabIds : [];
+        return !ruleTabs.some(tid => liveTabIds.has(tid));
+      })
+      .map(rule => rule.id);
+    if (staleRuleIds.length === 0) return true;
+    try {
+      await dnr.updateSessionRules({ removeRuleIds: staleRuleIds });
+    } catch {}
+  }
+  const remaining = await dnr.getSessionRules().catch(() => []);
+  const liveTabIds = new Set(collectManagedTabIds());
+  return !(Array.isArray(remaining) ? remaining : []).some(rule => Number.isInteger(rule?.id)
+    && rule.id >= firstScopedRuleId
+    && !(Array.isArray(rule.condition?.tabIds) ? rule.condition.tabIds : []).some(tid => liveTabIds.has(tid)));
+}
+async function retryScopedInstalls(tab, { attempts = 3 } = {}) {
+  if (!tab?.scopedInstalls?.size) return true;
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
+    const entries = [...tab.scopedInstalls.entries()];
+    const installs = await Promise.allSettled(entries.map(([, installation]) => installation));
+    const removeRuleIds = installs.flatMap(item => item.status === 'fulfilled' && Array.isArray(item.value) ? item.value : []);
+    if (removeRuleIds.length === 0) {
+      for (const [tid] of entries) tab.scopedInstalls.delete(tid);
+      return true;
+    }
+    try {
+      await dnr.updateSessionRules({ removeRuleIds });
+      for (const [tid, installation] of entries) {
+        if (tab.scopedInstalls.get(tid) === installation) tab.scopedInstalls.delete(tid);
+      }
+    } catch {}
+  }
+  return tab.scopedInstalls.size === 0;
+}
 function reportDetached(task, reason = 'unknown') {
   const port = native;
-  void closeTab(task).then(
-    () => { if (native === port) send({ type: 'detached', task, reason }); },
-    () => {
-      void purgeResidualScopedRules().catch(() => {});
-      if (native === port) send({ type: 'detached', task, reason, cleanupUnverified: true });
-    },
-  );
-}
-async function purgeResidualScopedRules() {
-  if (!dnr || typeof dnr.getSessionRules !== 'function' || typeof dnr.updateSessionRules !== 'function') return;
-  const rules = await dnr.getSessionRules().catch(() => []);
-  const staleRuleIds = (Array.isArray(rules) ? rules : [])
-    .filter(rule => Number.isInteger(rule?.id) && rule.id >= firstScopedRuleId)
-    .map(rule => rule.id);
-  if (staleRuleIds.length > 0) await dnr.updateSessionRules({ removeRuleIds: staleRuleIds });
+  const tab = tabs.get(task);
+  void (async () => {
+    let cleanupVerified = true;
+    try {
+      await closeTab(task);
+    } catch {
+      const retried = await retryScopedInstalls(tab).catch(() => false);
+      const purged = await purgeResidualScopedRules().catch(() => false);
+      cleanupVerified = retried && purged;
+    }
+    if (!cleanupVerified) {
+      const purged = await purgeResidualScopedRules().catch(() => false);
+      cleanupVerified = purged && await retryScopedInstalls(tab).catch(() => false);
+    }
+    if (native === port) send({ type: 'detached', task, reason, ...(cleanupVerified ? {} : { cleanupUnverified: true }) });
+  })();
 }
 
 function forgetChild(tab, sessionId) {
@@ -2268,7 +2369,8 @@ function forgetChild(tab, sessionId) {
 }
 
 function withoutLaneHeaders(headers, laneHeaders) {
-  return Object.fromEntries(Object.entries(headers).filter(([name]) => !Object.hasOwn(laneHeaders, name.toLowerCase())));
+  const laneNames = new Set(Object.keys(laneHeaders || {}).map(name => name.toLowerCase()));
+  return Object.fromEntries(Object.entries(headers || {}).filter(([name]) => !laneNames.has(String(name).toLowerCase())));
 }
 
 chrome.debugger.onEvent.addListener(({ tabId, sessionId }, method, params) => {
@@ -2437,6 +2539,7 @@ chrome.debugger.onEvent.addListener(({ tabId, sessionId }, method, params) => {
             ...(bodyBase64 ? { body: bodyBase64 } : {}),
           });
         };
+        if (tab.closing || tabs.get(task) !== tab) { release(); return; }
         if (decision.delayMs > 0) {
           setTimeout(() => {
             if (tab.closing || tabs.get(task) !== tab) { release(); return; }
@@ -2473,6 +2576,8 @@ chrome.debugger.onEvent.addListener(({ tabId, sessionId }, method, params) => {
       }
 
       // 快路径：Request 阶段且全部候选路由均为声明式（无编码 handler），直接在扩展本地同步处理，零 IPC 往返。
+      // 关闭竞态窗口内不得再 fulfill/fail，统一释放暂停请求。
+      if (tab.closing || tabs.get(task) !== tab) { release(); break; }
       if (phase === 'request' && !phaseCandidates.some(r => r.hasHandler)) {
         const matched = phaseCandidates.find(r =>
           matchMockRouteCondition(r, reqUrl, reqMethod, rawReqHeaders, reqPostData)
@@ -2648,6 +2753,8 @@ chrome.debugger.onEvent.addListener(({ tabId, sessionId }, method, params) => {
             failHandler({ handlerError: String(error?.message || error || 'Mock evaluation failed') });
             return;
           }
+          // D-5：Response 阶段宿主评估超时/断连/异常沿用既有契约（worker-mock-release.test.mjs resp-timeout）：
+          // 放行真实响应（continueResponse），不伪造 502、不挂死页面；仅显式 handlerError/未知 decision 才 502。
           release();
         }
       })();
