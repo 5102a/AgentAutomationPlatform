@@ -193,6 +193,12 @@ export function computeExpectedOverflow(viewportWidth, popupWidthPx) {
 export function parseArgs(argv = []) {
   const options = { out: null, screenshots: null, browser: null, timeoutMs: 20000, help: false };
   const args = Array.from(argv);
+  const requireNonEmpty = (value, flag) => {
+    if (typeof value !== 'string' || value.trim() === '') throw new MatrixArgError(`${flag} 不能为空`);
+    const trimmed = value.trim();
+    if (trimmed.startsWith('-')) throw new MatrixArgError(`${flag} 不能以 - 开头（疑似漏写参数值）`);
+    return trimmed;
+  };
   for (let i = 0; i < args.length; i += 1) {
     const arg = args[i];
     if (arg === '--help' || arg === '-h') {
@@ -201,22 +207,22 @@ export function parseArgs(argv = []) {
     }
     const takeValue = () => {
       const value = args[i + 1];
-      if (value === undefined || value.startsWith('--')) throw new MatrixArgError(`选项 ${arg} 缺少参数值`);
+      if (value === undefined || value.startsWith('-')) throw new MatrixArgError(`选项 ${arg} 缺少参数值`);
       i += 1;
       return value;
     };
-    if (arg === '--out') options.out = path.resolve(takeValue());
-    else if (arg === '--screenshots') options.screenshots = path.resolve(takeValue());
-    else if (arg === '--browser') options.browser = takeValue();
+    if (arg === '--out') options.out = path.resolve(requireNonEmpty(takeValue(), '--out'));
+    else if (arg === '--screenshots') options.screenshots = path.resolve(requireNonEmpty(takeValue(), '--screenshots'));
+    else if (arg === '--browser') options.browser = requireNonEmpty(takeValue(), '--browser');
     else if (arg === '--timeout-ms') {
-      const value = Number(takeValue());
+      const value = Number(requireNonEmpty(takeValue(), '--timeout-ms'));
       if (!Number.isFinite(value) || value < 1000 || value > 120000) throw new MatrixArgError('--timeout-ms 必须在 1000..120000 之间');
       options.timeoutMs = Math.round(value);
-    } else if (arg.startsWith('--out=')) options.out = path.resolve(arg.slice('--out='.length));
-    else if (arg.startsWith('--screenshots=')) options.screenshots = path.resolve(arg.slice('--screenshots='.length));
-    else if (arg.startsWith('--browser=')) options.browser = arg.slice('--browser='.length);
+    } else if (arg.startsWith('--out=')) options.out = path.resolve(requireNonEmpty(arg.slice('--out='.length), '--out'));
+    else if (arg.startsWith('--screenshots=')) options.screenshots = path.resolve(requireNonEmpty(arg.slice('--screenshots='.length), '--screenshots'));
+    else if (arg.startsWith('--browser=')) options.browser = requireNonEmpty(arg.slice('--browser='.length), '--browser');
     else if (arg.startsWith('--timeout-ms=')) {
-      const value = Number(arg.slice('--timeout-ms='.length));
+      const value = Number(requireNonEmpty(arg.slice('--timeout-ms='.length), '--timeout-ms'));
       if (!Number.isFinite(value) || value < 1000 || value > 120000) throw new MatrixArgError('--timeout-ms 必须在 1000..120000 之间');
       options.timeoutMs = Math.round(value);
     } else {
@@ -846,10 +852,10 @@ export function summarizeCaptures(captures, popupWidthPx = 420) {
   for (const capture of list) {
     if (capture?.ok === true) succeeded += 1;
     else failed += 1;
-    if (capture?.panel in byPanel) byPanel[capture.panel] += 1;
-    if (String(capture?.width) in byWidth) byWidth[String(capture.width)] += 1;
-    if (capture?.theme in byTheme) byTheme[capture.theme] += 1;
-    if (String(capture?.round) in byRound) byRound[String(capture.round)] += 1;
+    if (Object.hasOwn(byPanel, capture?.panel)) byPanel[capture.panel] += 1;
+    if (Object.hasOwn(byWidth, String(capture?.width))) byWidth[String(capture.width)] += 1;
+    if (Object.hasOwn(byTheme, capture?.theme)) byTheme[capture.theme] += 1;
+    if (Object.hasOwn(byRound, String(capture?.round))) byRound[String(capture.round)] += 1;
     if (Number.isInteger(capture?.png?.bytes)) totalBytes += capture.png.bytes;
   }
   const comparisons = buildComparisons(list);

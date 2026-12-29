@@ -503,3 +503,166 @@ test('markdown report lists 16 KRs, 26 items and the honest disclosure', async (
   assert.match(markdown, /item 120/);
   assert.match(markdown, /0\s*\/\s*26/);
 });
+
+function forgeRealPass(state, id, overrides = {}) {
+  const items = clone(state.items);
+  const index = items.findIndex(item => item.id === id);
+  assert.notEqual(index, -1, `missing fixture item ${id}`);
+  items[index] = {
+    ...items[index],
+    status: 'passed',
+    runMode: 'real',
+    authorization: 'granted',
+    evidenceChecklist: {
+      requirement: true,
+      execution: true,
+      targetVerification: true,
+      independentReview: true,
+      evidenceReference: true,
+    },
+    firstPass: true,
+    rework: 0,
+    gaps: [],
+    ...overrides,
+  };
+  return { ...clone(state), items };
+}
+
+test('negative: 5 维证据清单逐维缺失都不得计为真实通过', async () => {
+  const { snapshot, state } = await loadFixtures();
+  const allTrue = {
+    requirement: true,
+    execution: true,
+    targetVerification: true,
+    independentReview: true,
+    evidenceReference: true,
+  };
+  for (const field of REQUIRED_EVIDENCE_FIELDS) {
+    const broken = makePassedItem(state, 'SDK-01', { evidenceChecklist: { ...allTrue, [field]: false } });
+    assert.throws(() => validateState(broken, snapshot), error => {
+      assert.match(String(error.message), new RegExp(field));
+      assert.match(String(error.message), /伪通过/);
+      return true;
+    }, `passed with ${field}=false must fail closed`);
+  }
+});
+
+test('negative: 离线/合成/未运行自述证据伪标 runMode=real 通过必须被拒绝', async () => {
+  const { snapshot, state } = await loadFixtures();
+
+  // 诚实真实通过仍被接受（防过拒）
+  assert.doesNotThrow(() => validateState(makePassedItem(state, 'SDK-01'), snapshot));
+  // 冻结状态里的离线/合成/未运行项不得因改标 runMode=real 而通过
+  for (const id of ['SDK-01', 'DESK-01', 'WEB-01']) {
+    const forged = forgeRealPass(state, id);
+    assert.throws(() => validateState(forged, snapshot), error => {
+      assert.match(String(error.message), new RegExp(id));
+      assert.match(String(error.message), /伪通过/);
+      assert.match(String(error.message), /runMode=real/);
+      return true;
+    }, `${id} 伪标 real 必须 fail-closed`);
+  }
+  // 显式自述 runMode=synthetic 的通过项同样被拒
+  const selfDeclared = makePassedItem(state, 'SDK-02', { statusDetail: '复算通过（runMode=synthetic 合成基线）' });
+  assert.throws(() => validateState(selfDeclared, snapshot), /伪通过/);
+  // 未通过项不受影响（冻结状态本就含离线/合成自述）
+  assert.doesNotThrow(() => validateState(state, snapshot));
+
+  const dir = await mkdtemp(join(tmpdir(), 'aap-acceptance-trace-'));
+  try {
+    const statePath = join(dir, 'forged-real-pass.json');
+    const outPath = join(dir, 'out-forged.json');
+    await writeFile(statePath, JSON.stringify(forgeRealPass(state, 'DESK-01')), 'utf8');
+    const result = await runCli(['--state', statePath, '--out', outPath]);
+    assert.equal(result.code, 1);
+    assert.equal(await exists(outPath), false);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+function forgeRealPassKeepingText(state, id, { clearNextStep = false } = {}) {
+  const items = clone(state.items);
+  const index = items.findIndex(item => item.id === id);
+  assert.notEqual(index, -1, `missing fixture item ${id}`);
+  items[index] = {
+    ...items[index],
+    status: 'passed',
+    runMode: 'real',
+    authorization: 'granted',
+    evidenceChecklist: {
+      requirement: true,
+      execution: true,
+      targetVerification: true,
+      independentReview: true,
+      evidenceReference: true,
+    },
+    firstPass: true,
+    rework: 0,
+  };
+  if (clearNextStep) {
+    items[index].nextStep = '无';
+    items[index].gaps = [];
+  }
+  return { ...clone(state), items };
+}
+
+test('negative: 冻结状态全部 26 项伪标 runMode=real 通过必须 26/26 被拒', async () => {
+  const { snapshot, state } = await loadFixtures();
+  assert.equal(state.items.length, 26);
+  const accepted = [];
+  for (const item of state.items) {
+    for (const clearNextStep of [false, true]) {
+      const forged = forgeRealPassKeepingText(state, item.id, { clearNextStep });
+      try {
+        validateState(forged, snapshot);
+        accepted.push(`${item.id}${clearNextStep ? '(nextStep=无)' : ''}`);
+      } catch (error) {
+        assert.match(String(error.message), /伪通过/);
+        assert.match(String(error.message), new RegExp(item.id));
+      }
+    }
+  }
+  assert.deepEqual(accepted, [], `伪标 real 放行项：${accepted.join(', ')}`);
+  // 诚实真实通过仍被接受（防过拒）
+  assert.doesNotThrow(() => validateState(makePassedItem(state, 'SDK-01'), snapshot));
+});
+
+test('negative: 对抗变体（JSON/英文/中文离线合成未运行表述）逐字段全部被拒', async () => {
+  const { snapshot, state } = await loadFixtures();
+  const variants = [
+    '{"runMode":"offline"}',
+    '{"runMode":"synthetic"}',
+    'offline-only',
+    'offline check',
+    'not run',
+    'synthetic-driver',
+    'synthetic',
+    'mock-only',
+    'pending_user',
+    '离线已本地验收待合并',
+    '合成时钟停止延迟 0ms',
+    '未运行',
+    '待真机验证',
+    '无真实运行证据',
+    '未做',
+  ];
+  const fields = ['statusDetail', 'nextStep', 'evidence', 'gaps'];
+  const accepted = [];
+  for (const text of variants) {
+    for (const field of fields) {
+      const forged = makePassedItem(state, 'SDK-01');
+      const target = forged.items.find(item => item.id === 'SDK-01');
+      if (field === 'evidence') target.evidence = [...target.evidence, text];
+      else if (field === 'gaps') target.gaps = [text];
+      else target[field] = text;
+      try {
+        validateState(forged, snapshot);
+        accepted.push(`${field}<-${text}`);
+      } catch (error) {
+        assert.match(String(error.message), /伪通过/);
+      }
+    }
+  }
+  assert.deepEqual(accepted, [], `对抗变体放行：${accepted.join(' ; ')}`);
+});

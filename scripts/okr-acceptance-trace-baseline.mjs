@@ -54,6 +54,45 @@ export const STATUS_VALUES = Object.freeze(['passed', 'not_passed']);
 export const RUN_MODE_VALUES = Object.freeze(['not_run', 'offline', 'synthetic', 'real']);
 export const AUTHORIZATION_VALUES = Object.freeze(['not_required', 'granted', 'pending']);
 
+/**
+ * 真实通过自述矛盾标记：条目声明 runMode=real 且 status=passed 时，
+ * 其 statusDetail/nextStep/evidence 不得自述为离线、合成或未运行执行（防伪标 real）。
+ */
+export const REAL_PASS_CONTRADICTION_PATTERNS = Object.freeze([
+  /runMode"?\s*[=:]\s*"?(?:offline|synthetic|not_run)/i,
+  /offline/i,
+  /synthetic/i,
+  /mock/i,
+  /not[\s_-]?run/i,
+  /pending/i,
+  /unverified/i,
+  /dry[\s_-]?run/i,
+  /离线/,
+  /合成/,
+  /模拟/,
+  /未运行/,
+  /未执行/,
+  /未跑/,
+  /未实测/,
+  /未测/,
+  /未验证/,
+  /未验/,
+  /未做/,
+  /未触/,
+  /未覆盖/,
+  /尚未/,
+  /待验证/,
+  /待授权/,
+  /待用户授权/,
+  /待真机/,
+  /待实测/,
+  /待重型/,
+  /无真机/,
+  /无真实运行/,
+  /未取得真实/,
+  /已本地验收待合并/,
+]);
+
 export const ITEM_REQUIRED_KEYS = Object.freeze([
   'id',
   'status',
@@ -672,6 +711,20 @@ export function validateState(state, snapshot) {
       if (checklistValid) {
         const missing = REQUIRED_EVIDENCE_FIELDS.filter(field => item.evidenceChecklist[field] !== true);
         if (missing.length) report(`伪通过：证据清单未完整 ${id}（缺 ${missing.join(', ')}）不得标为通过`);
+      }
+      if (runMode === 'real') {
+        const declared = [
+          ['statusDetail', item.statusDetail],
+          ['nextStep', item.nextStep],
+          ...(evidenceOk ? item.evidence.map((entry, position) => [`evidence[${position}]`, entry]) : []),
+          ...(gapsOk ? item.gaps.map((entry, position) => [`gaps[${position}]`, entry]) : []),
+        ];
+        for (const [field, text] of declared) {
+          if (!isNonEmptyString(text)) continue;
+          if (!REAL_PASS_CONTRADICTION_PATTERNS.some(pattern => pattern.test(text))) continue;
+          report(`伪通过：${id} 声明 runMode=real 但自述为离线/合成/未运行执行（${field}：${text}）不得计为真实通过`);
+          break;
+        }
       }
     }
 
