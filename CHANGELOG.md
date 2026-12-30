@@ -5,6 +5,12 @@ All notable changes to **Agent Automation Platform (AAP)** will be documented in
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.128] - 2026-12-31
+
+### Fixed
+- `aap mcp serve aap` now starts the Hub on standard input and output and shuts down when the client closes the stream.
+- On macOS, `aap doctor` now checks the active installation for executable release and debug builds of the desktop helper before checking the source tree.
+
 ## [0.1.127] - 2026-12-30
 
 ### Fixed

@@ -777,10 +777,8 @@ const isMain = Boolean(process.argv[1]) && (() => {
   const entryB = resolveCanonicalPath(fileURLToPath(import.meta.url));
   return process.platform === 'win32' ? entryA.toLowerCase() === entryB.toLowerCase() : entryA === entryB;
 })();
-if (isMain) {
-  const sendToClient = msg => {
-    process.stdout.write(`${JSON.stringify(msg)}\n`);
-  };
+export function serveHubStdio() {
+  const sendToClient = msg => { process.stdout.write(`${JSON.stringify(msg)}\n`); };
   const hub = createAapHub({ sendToClient });
   const rl = createInterface({ input: process.stdin });
   rl.on('line', line => {
@@ -797,3 +795,5 @@ if (isMain) {
   process.once('SIGTERM', () => { void shutdown().finally(() => process.exit(0)); });
   process.stdin.once('end', () => { void shutdown().finally(() => process.exit(0)); });
 }
+
+if (isMain) serveHubStdio();

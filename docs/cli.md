@@ -28,6 +28,7 @@ aap mcp serve <名称>
 - 所有注册默认经 [mcp/supervisor.mjs](../mcp/supervisor.mjs) 挂载，支持零断连热重载与坏版本自动回滚。
 - macOS 桌面权限从实际使用的 MCP 客户端发起引导并回验。操作步骤见 [macOS 桌面权限](computer-use-spec.md#macos-桌面权限)。
 
+- `aap mcp serve aap` 直接通过标准输入输出运行 Hub，客户端关闭输入流后退出。需要跨版本热重载时使用 `aap mcp config aap` 返回的 Supervisor 配置。
 - 通过 Hub 的 `aap_discover` 查询 `browser.review`，在 `browser_task` 使用 `advanced.review`。手机验收传 `advanced.viewport.mobile=true`，核对 `review.context.mobileVerified`。详见[网页走查与接管](web-review.md)。
 
 ## 2. `aap doctor` — 全链路体检、僵死锁自愈与滚动 GC
@@ -40,7 +41,7 @@ aap doctor [--fix] [--gc] [--dry-run] [--json]
 1. Node 版本（`>=22.18.0`）与独立 CLI 垫片状态；
 2. `updates/current/mcp` 固定热重载指针与 `.generation`；
 3. Chrome Native Host 固定路径与在线扩展 `/ready` 探活；
-4. Windows `aap-desktop-helper.exe` 可用性与 GitHub Releases 凭据链；
+4. Windows 和 macOS 桌面助手可用性与 GitHub Releases 凭据链。macOS 优先检查当前安装的 Computer MCP 下的 bin、Rust release 和 debug 可执行文件，再检查源码目录与应用包；
 5. 状态内核 `~/.local/share/aap/state/aap.db` 健康、表数红线（≤5 表）、Recipe JIT 生命周期新陈代谢与陈旧账本清理（`--gc` / `--fix` 自动归档沉睡配方、清理超期僵尸配方、将超时 `pending` 审批标为 `expired`，保留未决隐式和显式操作供对账，存在未决操作时体检报告警告）；
 6. 跨进程僵死锁扫描与自动回收（`--fix`）；
 7. 托管截图、成品录屏、MCP Trace 与 `index.jsonl` 配额滚动清理（`--gc` 或 `--fix`，支持 `--dry-run`）；

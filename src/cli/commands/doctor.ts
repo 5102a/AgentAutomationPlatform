@@ -1,4 +1,4 @@
-import { access, readFile } from 'node:fs/promises';
+import { access, constants, readFile, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -180,23 +180,21 @@ export async function runDoctorChecks(
   if (process.platform === 'win32' || process.platform === 'darwin') {
     const binName = process.platform === 'win32' ? 'aap-desktop-helper.exe' : 'aap-desktop-helper';
     const helperRel = join('bin', `${process.platform}-${process.arch}`, binName);
-    const candidates = [
-      join(currentMcpDir, 'computer_use', helperRel),
-      join(local.repoRoot, 'mcp', 'computer_use', helperRel),
-      ...(process.platform === 'darwin'
-        ? [
-            join(local.repoRoot, 'mcp', 'computer_use', 'helper', 'target', 'release', binName),
-            join(local.repoRoot, 'mcp', 'computer_use', 'helper', 'target', 'debug', binName),
-            join(homedir(), 'Applications', 'AAP Desktop Helper.app', 'Contents', 'MacOS', binName),
-          ]
-        : []),
-    ];
-    let foundHelper: string | null = null;
-    for (const c of candidates) {
-      if (await fileExists(c)) {
-        foundHelper = c;
-        break;
+    const candidates = [currentMcpDir, join(local.repoRoot, 'mcp')].flatMap(root => {
+      const dir = join(root, 'computer_use');
+      const paths = [join(dir, helperRel)];
+      if (process.platform === 'darwin') {
+        for (const mode of ['release', 'debug']) paths.push(join(dir, 'helper', 'target', mode, binName));
       }
+      return paths;
+    });
+    if (process.platform === 'darwin') candidates.push(join(homedir(), 'Applications', 'AAP Desktop Helper.app', 'Contents', 'MacOS', binName));
+    let foundHelper: string | undefined;
+    for (const file of candidates) {
+      if (!(await stat(file).catch(() => null))?.isFile()) continue;
+      if (!await access(file, constants.X_OK).then(() => true, () => false)) continue;
+      foundHelper = file;
+      break;
     }
     checks.push({
       id: 'desktop-helper',

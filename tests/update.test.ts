@@ -105,6 +105,27 @@ test('packBundle + verifyBundle：打包、校验并拦截篡改资产', async (
   }
 });
 
+test('Mac Doctor finds the active release and debug helpers before source fallbacks', { skip: process.platform !== 'darwin' }, async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'aap-doctor-helper-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const env = { ...process.env, AAP_DATA_DIR: dir, AAP_UPDATE_HOME: dir, AAP_REPO_ROOT: REPO_ROOT };
+  const target = join(dir, 'current', 'mcp', 'computer_use', 'helper', 'target');
+  const helper = (kind: string) => join(target, kind, 'aap-desktop-helper');
+  for (const kind of ['release', 'debug']) {
+    await mkdir(join(target, kind), { recursive: true });
+    await writeFile(helper(kind), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+  }
+  for (const kind of ['release', 'debug']) {
+    const io = capture();
+    assert.equal(await runCli(['doctor', '--json'], { env, stdout: io.stdout, stderr: io.stderr }), 0, io.err);
+    const check = JSON.parse(io.out).checks.find((item: { id: string }) => item.id === 'desktop-helper');
+    assert.equal(check.detail, helper(kind));
+    assert.equal(check.status, 'ok');
+    await rm(helper(kind));
+    if (kind === 'release') await mkdir(helper(kind));
+  }
+});
+
 test('aap doctor 巡检外骨骼状态内核、僵死锁与磁盘配额（无已退役 t3-providers 检查）', async () => {
   const workDir = await mkdtemp(join(tmpdir(), 'aap-doctor-exo-'));
   const updateHome = join(workDir, 'updates');
