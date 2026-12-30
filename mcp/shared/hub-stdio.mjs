@@ -11,7 +11,7 @@ import { resolveSharedGatewayConfig } from './gateway-auth.mjs';
 import { PROVIDER_NAME_RE, readProviderHeaderStore, summarizeHeaderStoreForMcp } from './header-profiles.mjs';
 import { normalizeRouteTemplate } from './recipe-compiler.mjs';
 import { buildGrantScopeSummary } from './state-kernel.mjs';
-import { listUnifiedTraces, VALID_TRACE_ID } from './trace-engine.mjs';
+import { findChildTraceIds, VALID_TRACE_ID } from './trace-engine.mjs';
 
 export const HUB_PROTOCOL_VERSION = '2024-11-05';
 const MAX_CHILD_STDERR_BYTES = 8 * 1024;
@@ -294,6 +294,18 @@ export function finalizeRecipeFallbackResponse({ kernel, recipeFallback, resolve
   };
 }
 
+// The MCP SDK can report -32602 as a text-only tool result instead of a JSON-RPC error.
+export function normalizeToolValidationError(res) {
+  const text = res?.content?.[0]?.text;
+  if (!res?.isError || res.structuredContent || !/^MCP error -32602: Input validation error: Invalid arguments for tool /.test(text)) return res;
+  return invalidParamsResult(text);
+}
+
+function invalidParamsResult(message) {
+  const structuredContent = { ok: false, error: { code: 'INVALID_PARAMS', message }, effect: 'not_dispatched' };
+  return { isError: true, structuredContent, content: [{ type: 'text', text: JSON.stringify(structuredContent) }] };
+}
+
 export function parseStructuredPayload(res) {
   if (res?.structuredContent && typeof res.structuredContent === 'object') {
     return res.structuredContent;
@@ -388,7 +400,9 @@ export function createStdioMcpChild(entryPath, {
       pending.delete(msg.id);
       if (p.progressToken !== undefined) pendingByProgressToken.delete(p.progressToken);
       clearTimeout(p.timer);
-      if (msg.error) p.reject(new Error(msg.error.message || JSON.stringify(msg.error)));
+      if (msg.error?.code === -32602 && p.method === 'tools/call') {
+        p.resolve(invalidParamsResult(msg.error.message || 'Invalid tool arguments.'));
+      } else if (msg.error) p.reject(new Error(msg.error.message || JSON.stringify(msg.error)));
       else p.resolve(msg.result);
     }
   });
@@ -424,7 +438,7 @@ export function createStdioMcpChild(entryPath, {
       sendRaw({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: id, reason: 'Hub timeout' } });
       reject(new Error(`Downstream MCP timeout for ${method}`));
     };
-    const entry = { resolve, reject, timer: null, progressToken, bumpOnProgress: null };
+    const entry = { method, resolve, reject, timer: null, progressToken, bumpOnProgress: null };
     const arm = ms => {
       if (entry.timer) clearTimeout(entry.timer);
       entry.timer = setTimeout(onTimeout, Math.max(100, ms));
@@ -1336,10 +1350,8 @@ export async function handleHubResumeTool({ args, kernel, env, okJson, errJson }
       if (typeof traceId !== 'string' || !VALID_TRACE_ID.test(traceId)) return errJson('INVALID_TRACE_ID', 'Invalid traceId.');
       const matches = kernel.operationsForTrace(traceId);
       if (traceId.startsWith('hub_')) {
-        // A cancelled RPC can lack a childTraceId in the Hub. The worker still records its parent.
-        for (const row of await listUnifiedTraces(env)) {
-          if (row.parentTraceId !== traceId) continue;
-          matches.push(...kernel.operationsForTrace(row.traceId));
+        for (const childId of await findChildTraceIds(env, traceId)) {
+          matches.push(...kernel.operationsForTrace(childId));
           if (matches.length > 1) break;
         }
       }

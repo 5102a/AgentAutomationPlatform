@@ -313,7 +313,8 @@ export function controlInPage({ id, expect, close, sample, hidePanel, binding })
       cancelling(value) { cancellingPress = value; },
       poll(next, inspect, hidden) {
         if (hidden) { hide(); acknowledged = seq; }
-        if (next?.moves) plannedMoves = next.moves;
+        if (next?.completed) pending = pending.filter(item => item.dispatch !== next.completed);
+        else if (next?.moves) plannedMoves = next.moves;
         else if (next) {
           plannedMoves = [];
           const at = performance.now();
@@ -322,7 +323,7 @@ export function controlInPage({ id, expect, close, sample, hidePanel, binding })
           // exact coordinate only for this dispatch, up to the next input.
           pending = pending.filter(item => !item.touch);
           if (next.events.length) pending.push({ ...next, until: next.touch ? Infinity
-            : at + (next.events.includes('pointermove') ? 2000 : 350) });
+            : at + (next.dispatch ? 12000 : next.events.includes('pointermove') ? 2000 : 350) });
         }
         const locked = document.documentElement?.getAttribute('data-aap-annotation-lock') === 'true';
         const state = {
@@ -493,18 +494,26 @@ export async function attachControl(page, { signal, trace, protectedTask = false
     cancelHeld();
     await cleanup;
   }
+  let dispatchSeq = 0;
   const guarded = async function (method, params = {}, ...rest) {
+    const mouse = method === 'Input.dispatchMouseEvent' && ['mousePressed', 'mouseReleased'].includes(params.type);
+    const key = method === 'Input.dispatchKeyEvent' && ['rawKeyDown', 'keyDown', 'keyUp'].includes(params.type);
+    const contact = method === 'Input.dispatchTouchEvent' && params.type !== 'touchMove';
+    let dispatch;
     if (method.startsWith('Input.') || method === 'DOM.setFileInputFiles') {
       if (state === 'active' && params.type === 'mouseMoved' && (pathInFlight || performance.now() < backgroundUntil)) {
         signal?.throwIfAborted();
       } else {
-        await check(expectedInput(method, params));
+        const expected = expectedInput(method, params);
+        // The native bridge can queue a press or keystroke beyond 350 ms. Retire its exact match on acknowledgement.
+        if (mouse || key || expected.events.includes('beforeinput')) {
+          dispatch = ++dispatchSeq;
+          expected.dispatch = dispatch;
+        }
+        await check(expected);
       }
     }
-    const mouse = method === 'Input.dispatchMouseEvent' && ['mousePressed', 'mouseReleased'].includes(params.type);
-    const key = method === 'Input.dispatchKeyEvent' && ['rawKeyDown', 'keyDown', 'keyUp'].includes(params.type);
-    const contact = method === 'Input.dispatchTouchEvent' && params.type !== 'touchMove';
-    if (!mouse && !key && !contact) return original.call(this, method, params, ...rest);
+    if (!contact && !dispatch) return original.call(this, method, params, ...rest);
     const { button = 'left', code, windowsVirtualKeyCode, location } = params;
     const token = contact ? 'touch' : mouse ? 'mouse:' + button : 'key:' + (code || params.key || windowsVirtualKeyCode);
     const down = contact ? params.type === 'touchStart' : params.type !== 'keyUp' && params.type !== 'mouseReleased';
@@ -513,7 +522,7 @@ export async function attachControl(page, { signal, trace, protectedTask = false
     const operation = (async () => {
       try {
         const result = await original.call(this, method, params, ...rest);
-        if (down) held.set(token, contact ? { type: 'touchCancel', touchPoints: [] } : mouse
+        if (down && (mouse || key || contact)) held.set(token, contact ? { type: 'touchCancel', touchPoints: [] } : mouse
           ? { type: 'mouseReleased', button, x: -1, y: -1, buttons: 0, clickCount: 0 }
           : { type: 'keyUp', key: params.key, code, windowsVirtualKeyCode, location });
         return result;
@@ -521,6 +530,9 @@ export async function attachControl(page, { signal, trace, protectedTask = false
         if (!down && previous) held.set(token, previous);
         throw error;
       } finally {
+        if (dispatch && !closed) await poll({ completed: dispatch }).catch(() => {
+          if (!closed && !signal?.aborted && state === 'active') transition('paused', 'input_unverified');
+        });
         if (closed || state !== 'active') cancelHeld();
       }
     })();

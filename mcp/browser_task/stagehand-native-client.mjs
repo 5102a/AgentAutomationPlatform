@@ -1,3 +1,5 @@
+import { assertAttachTabStartUrlCompatible } from './attach-tab.mjs';
+import { evaluateWhenReady, isContextNotReadyError } from './stagehand-navigation-heal.mjs';
 import { applyViewport, currentViewport } from './mobile-device.mjs';
 import { setTimeout } from 'node:timers/promises';
 import { hasAdvancedMockRoutes } from './mock-routes.mjs';
@@ -137,7 +139,12 @@ async function createTaskWithRetry(origin, headers, payload, hasPayload, signal)
         signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
       });
       const body = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(body.error || 'AAP Stagehand could not create a task.');
+      if (!response.ok) {
+        const error = new Error(body.error || 'AAP Stagehand could not create a task.');
+        const code = /^(ATTACH_TAB_[A-Z_]+|INVALID_ATTACH_TAB):/.exec(error.message)?.[1];
+        if (code) error.code = code;
+        throw error;
+      }
       return body;
     } catch (error) {
       lastError = error;
@@ -330,8 +337,11 @@ async function openFreshNativeSession(config, { signal = AbortSignal.timeout(30_
       await stage?.close().catch(() => {});
     }
   })();
-  const getDiagnostics = async () => {
-    const res = await fetch(origin + '/tasks/' + task.id + '/diagnostics', { headers, signal: AbortSignal.timeout(5000) }).catch(() => null);
+  const getDiagnostics = async ({ observationOnly = false } = {}) => {
+    const res = await fetch(origin + '/tasks/' + task.id + '/diagnostics', {
+      headers: observationOnly ? { ...headers, 'aap-observation-only': '1' } : headers,
+      signal: AbortSignal.timeout(5000),
+    }).catch(() => null);
     return res?.ok ? await res.json() : { consoleErrors: [], pageErrors: [], failedRequests: [], dialogs: [], downloads: [], capturedRequests: [] };
   };
   const listTabs = async () => {
@@ -418,6 +428,30 @@ async function openFreshNativeSession(config, { signal = AbortSignal.timeout(30_
       throw new Error(isUserOwned ? 'Stagehand did not attach to the requested existing tab.' : 'Stagehand did not receive a fresh task tab.');
     }
     activePage = pages[0];
+    if (isUserOwned) {
+      if (!task.attachedTab || (config.attachTab.tabId != null && config.attachTab.tabId !== task.attachedTab.tabId)) {
+        throw Object.assign(new Error('The attached tab identity changed.'), { code: 'ATTACH_TAB_URL_MISMATCH' });
+      }
+      // The extension enabled Runtime before Stagehand subscribed. Re-emit existing contexts without navigating.
+      signal.throwIfAborted();
+      await activePage.sendCDP('Runtime.disable');
+      await activePage.sendCDP('Runtime.enable');
+      try {
+        const url = await evaluateWhenReady(async () => {
+          const frame = activePage.mainFrameId();
+          const href = await activePage.evaluate('location.href');
+          if (!href || frame !== activePage.mainFrameId()) throw new Error('Main world not ready after frame change.');
+          return href;
+        }, { retries: 2, timeoutMs: 1500, signal });
+        signal.throwIfAborted();
+        assertAttachTabStartUrlCompatible(url, task.attachedTab.url, task.attachedTab.tabId);
+      } catch (error) {
+        if (!isContextNotReadyError(error) && !error.probeTimeout) throw error;
+        throw Object.assign(new Error('Attached tab main frame is not ready. No action was dispatched.'), {
+          code: 'ATTACH_TAB_CONTEXT_NOT_READY',
+        });
+      }
+    }
     if (config.viewport) await applyViewport(activePage, config.viewport);
     if (config.colorScheme) {
       await activePage.sendCDP('Emulation.setEmulatedMedia', {
@@ -440,7 +474,10 @@ async function openFreshNativeSession(config, { signal = AbortSignal.timeout(30_
     };
   } catch (error) {
     await finish();
-    throw new Error(String(error.message || error).replaceAll(task.key, '[redacted]').replaceAll(binding.token, '[redacted]'));
+    signal.throwIfAborted();
+    const sanitized = new Error(String(error.message || error).replaceAll(task.key, '[redacted]').replaceAll(binding.token, '[redacted]'));
+    if (typeof error.code === 'string' && /^[A-Z][A-Z0-9_]+$/.test(error.code)) sanitized.code = error.code;
+    throw sanitized;
   } finally {
     if (abort) signal.removeEventListener('abort', abort);
   }

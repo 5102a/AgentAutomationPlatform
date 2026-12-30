@@ -757,7 +757,12 @@ test('native host maintains sliding recentFailedRequests ring buffer beyond 50 a
     });
     await new Promise(r => setTimeout(r, 50));
 
-    const diagRes = await fetch(`${origin}/tasks/${taskId}/diagnostics`, { headers });
+    const endpoint = origin + '/tasks/' + taskId + '/diagnostics';
+    const counters = await (await fetch(endpoint, { headers: { ...headers, 'aap-observation-only': '1' } })).json();
+    assert.equal(counters.failedRequestTotal, 55);
+    assert.equal(counters.networkObservation.inFlightFetchCount, 0);
+    assert.equal(counters.recentFailedRequests, undefined);
+    const diagRes = await fetch(endpoint, { headers });
     const diag = await diagRes.json();
     assert.equal(diag.failedRequests.length, 50, 'legacy failedRequests caps at first 50');
     assert.equal(diag.recentFailedRequests.length, 50, 'recentFailedRequests keeps sliding 50');
@@ -788,7 +793,7 @@ test('native host maintains sliding recentFailedRequests ring buffer beyond 50 a
   }
 });
 
-test('connectStagehandNative reuses pre-warmed about:blank standby tabs cleanly and closes them on shutdown', async t => {
+test('connectStagehandNative reuses standby tabs and restores only the attached main context', async t => {
   let activeUrl = 'about:blank';
   const mockClosed = [];
   const hooks = registerHooks({
@@ -804,7 +809,9 @@ test('connectStagehandNative reuses pre-warmed about:blank standby tabs cleanly 
                 conn: { onTransportClosed() {} },
                 pages: () => [{
                   url: () => globalThis.__aapMockStandbyUrl ?? 'about:blank',
-                  sendCDP: async () => ({}),
+                  sendCDP: async method => globalThis.__aapAttachProbe?.(method),
+                  evaluate: async () => globalThis.__aapAttachProbe('evaluate'),
+                  mainFrameId: () => 'main',
                 }],
               },
             };
@@ -824,6 +831,7 @@ test('connectStagehandNative reuses pre-warmed about:blank standby tabs cleanly 
   t.after(async () => {
     delete globalThis.__aapMockStandbyUrl;
     delete globalThis.__aapMockStageClose;
+    delete globalThis.__aapAttachProbe;
     await clientMod.closeStandbyNativeTabs({ permanent: false });
     clientMod.resetStandbyNativeTabsForTest();
   });
@@ -849,7 +857,7 @@ test('connectStagehandNative reuses pre-warmed about:blank standby tabs cleanly 
     }
     if (req.url === '/ready') {
       res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ instance, mockRoutes: true }));
+      res.end(JSON.stringify({ instance, mockRoutes: true, attachExistingTab: true }));
       return;
     }
     if (req.method === 'POST' && req.url === '/tasks') {
@@ -861,7 +869,7 @@ test('connectStagehandNative reuses pre-warmed about:blank standby tabs cleanly 
       const id = `00000000-0000-4000-8000-${String(nextTaskSeq).padStart(12, '0')}`;
       const key = randomBytes(32).toString('hex');
       res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ id, key }));
+      res.end(JSON.stringify({ id, key, attachedTab: parsedBody.attachTab && { tabId: 7, url: 'https://fixture.test/' } }));
       return;
     }
     const finishMatch = req.url?.match(/^\/tasks\/([a-f0-9-]+)\/finish$/);
@@ -912,6 +920,27 @@ test('connectStagehandNative reuses pre-warmed about:blank standby tabs cleanly 
   assert.equal(sh2.page.url(), 'about:blank');
   assert.equal(shieldOpenCount, 2, 'second readonly-shield connect must immediately consume its isolated standby tab');
 
+  const attached = { ...baseCfg, attachTab: { tabId: 7 } };
+  const commands = [];
+  globalThis.__aapAttachProbe = method => {
+    commands.push(method);
+    if (method === 'evaluate') {
+      if (!commands.includes('Runtime.disable')) throw new Error('main world not ready for frame main');
+      return 'https://fixture.test/';
+    }
+  };
+  const existing = await clientMod.connectStagehandNative(attached);
+  assert.ok(commands.includes('evaluate'));
+  assert.deepEqual(commands.filter(m => m !== 'evaluate'), ['Runtime.disable', 'Runtime.enable']);
+  await existing.finish();
+  const beforeFailure = closedTasks.length;
+  globalThis.__aapAttachProbe = method => {
+    if (method === 'evaluate') throw new Error('main world not ready for frame main');
+  };
+  await assert.rejects(clientMod.connectStagehandNative(attached), { code: 'ATTACH_TAB_CONTEXT_NOT_READY' });
+  assert.equal(closedTasks.length, beforeFailure + 1);
+  globalThis.__aapAttachProbe = () => 'https://different.test/';
+  await assert.rejects(clientMod.connectStagehandNative(attached), { code: 'ATTACH_TAB_URL_MISMATCH' });
   await s1.finish(false);
   await s2.finish(false);
   await sFg.finish(false);

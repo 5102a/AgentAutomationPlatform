@@ -303,6 +303,16 @@ test('Group 2: formatPairedSnapshot survives malformed identity JSON and preserv
   assert.ok(deltaLine.length <= 950, `expected concise rule <= 950 chars, got ${deltaLine.length}`);
   assert.match(prompt, /"completed"/);
   assert.match(prompt, /blocked/);
+  for (const compact of [true, false]) {
+    const rules = browserTaskSystemPrompt({ paired: true, preflight: true, compact, toolset: 'core' });
+    assert.match(rules, /every row including the last/);
+    assert.match(rules, /never repeat a possible write/);
+    assert.match(rules, /false to true/);
+    assert.ok(rules.length < 6500);
+  }
+  const protectedPrompt = browserTaskSystemPrompt({ protectedWrite: true, preflight: true });
+  assert.match(protectedPrompt, /exactly one action/);
+  assert.doesNotMatch(protectedPrompt, /Combine up to 10/);
 });
 
 test('Group 3: web-dry-run prioritizes security routes, parses GraphQL comments/strings accurately, honors AAP headers & WS heartbeats', () => {

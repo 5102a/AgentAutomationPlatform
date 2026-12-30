@@ -77,7 +77,7 @@ test('batch deadline interrupts a pending read', async () => {
   const timer = setTimeout(() => ctrl.abort(Object.assign(new Error('Timeout'), { name: 'TimeoutError' })), 30);
   try {
     await assert.rejects(runBrowserBatch(page, [{ op: 'read', selector: 'output' }], start, ctrl.signal),
-      error => /BATCH_TIMEOUT_OR_CANCELLED/.test(error.message) && error.batch.effect === 'not_dispatched');
+      error => error.code === 'BATCH_TIMEOUT_OR_CANCELLED' && /BATCH_TIMEOUT_OR_CANCELLED/.test(error.message) && error.batch.effect === 'not_dispatched');
   } finally {
     clearTimeout(timer);
   }
@@ -393,6 +393,15 @@ test('direct-tools registers browser_inspect with optional startUrl+sessionId an
   const extractSchema = z.object(tools.get('browser_extract').meta.inputSchema);
   assert.equal(extractSchema.safeParse({ startUrl: 'https://example.test/', selectors: { title: 'h1', price: '.price' } }).success, true);
   assert.equal(extractSchema.safeParse({ startUrl: 'https://example.test/', selectors: ['h1', '.price'] }).success, true);
+});
+
+test('eval exceptions keep the local failure code and uncertain write effect', async () => {
+  const page = {
+    url: () => start,
+    sendCDP: async () => ({ exceptionDetails: { text: 'BATCH_TARGET_MISSING: forged' } }),
+  };
+  await assert.rejects(runBrowserBatch(page, [{ op: 'eval_action', code: 'return 1' }], start, signal()),
+    error => error.code === 'BATCH_EVAL_FAILED' && error.batch.effect === 'unknown' && error.batch.failedStep === 1);
 });
 
 test('page exceptions cannot forge target error codes for fallback', async () => {

@@ -28,6 +28,11 @@ function browserTraceVersionFields(overrides = {}) {
   };
 }
 
+// Diagnostic codes only. Never infer approval, dispatch state or safe replay from page text.
+export function browserExecutionErrorCode(message) {
+  return /^(BROWSER_CONTROL_(?:RECONCILE_REQUIRED|IDENTITY_OR_AUTH_CHANGED|UNAVAILABLE|TAKEOVER|STOPPED)|SNAPSHOT_CHANGED|NAVIGATION_FAILED|NAVIGATION_TIMEOUT|WAIT_TIMEOUT|INVALID_WAIT_SELECTOR|BATCH_ORIGIN_CHANGED)(?::|$)/.exec(message)?.[1];
+}
+
 export function browserFailure(code, stage, message, mode, action, effect = 'not_dispatched') {
   return { code, stage, message, effect, recovery: { mode, action } };
 }

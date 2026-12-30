@@ -364,6 +364,26 @@ function createProviderPool(providerNames = []) {
   };
 }
 
+// Tool time includes snapshots and waits. Keep overlapping measurements separate and never copy tool payloads.
+export function attemptTimings(timings) {
+  if (!timings) return {};
+  const browser = timings.browser;
+  const tools = browser?.tools ?? [];
+  const connect = browser?.connect ?? timings;
+  const sum = get => tools.reduce((total, tool) => total + (get(tool) ?? 0), 0);
+  const values = {
+    connectMs: connect.nativeConnectMs,
+    navigationMs: connect.gotoMs == null ? undefined : connect.gotoMs + sum(t => t.navigationWaitMs),
+    modelMs: timings.model?.totalMs,
+    toolsMs: browser?.toolsTotalMs,
+    snapshotMs: tools.length ? sum(t => ['snapshot', 'preflight_snapshot'].includes(t.tool) ? t.totalMs : t.snapshotMs) : timings.snapshotMs,
+    actionMs: tools.some(t => t.actionMs != null) ? sum(t => t.actionMs) : timings.batchMs,
+    settleMs: tools.some(t => t.settleMs != null) ? sum(t => t.settleMs) : timings.waitMs,
+    cleanupMs: timings.tabCleanupMs,
+  };
+  return Object.fromEntries(Object.entries(values).filter(([, value]) => Number.isFinite(value) && value >= 0));
+}
+
 async function runSingleAttempt(executor, task, fixtureServer, opts, baselineEntry, efficiencyPolicy, attemptIndex, uploadSamples, providerPool, candidate, judgeConfig) {
   const t0 = Date.now();
   const baseStartUrl = fixtureServer
@@ -482,6 +502,7 @@ async function runSingleAttempt(executor, task, fixtureServer, opts, baselineEnt
       startedAt: t0,
       ok,
       elapsedMs,
+      timings: attemptTimings(sc.timings),
       model: sc.model ?? candidate?.model ?? null,
       modelRequests: sc.modelRequests ?? null,
       browserActions: sc.browserActions ?? null,
@@ -532,6 +553,14 @@ async function runSingleAttempt(executor, task, fixtureServer, opts, baselineEnt
 }
 
 async function runTaskPassK(executor, task, fixtureServer, opts, baselineEntry, efficiencyPolicy, withSlot, uploadSamplePath, providerPool, candidate, judgeConfig, protocolSpec) {
+  const schedule = i => {
+    const queuedAt = performance.now();
+    return withSlot(async () => {
+      const queueMs = Math.round(performance.now() - queuedAt);
+      const attempt = await runSingleAttempt(executor, task, fixtureServer, opts, baselineEntry, efficiencyPolicy, i, uploadSamplePath, providerPool, candidate, judgeConfig);
+      return { ...attempt, queueMs };
+    });
+  };
   const attempts = [];
   const needSelfSerial = Boolean(task.serialSelf) || Boolean(task.parallel) || Boolean(task.foreground);
   const allowEarlyStop = opts.earlyStop !== false;
@@ -541,7 +570,7 @@ async function runTaskPassK(executor, task, fixtureServer, opts, baselineEntry, 
     let qualifiedSoFar = 0;
     let passedSoFar = 0;
     for (let i = 0; i < opts.attempts; i++) {
-      const a = await withSlot(() => runSingleAttempt(executor, task, fixtureServer, opts, baselineEntry, efficiencyPolicy, i, uploadSamplePath, providerPool, candidate, judgeConfig));
+      const a = await schedule(i);
       attempts.push(a);
       if (a.ok) passedSoFar++;
       if (a.qualified) qualifiedSoFar++;
@@ -556,7 +585,7 @@ async function runTaskPassK(executor, task, fixtureServer, opts, baselineEntry, 
     // 正式评测模式（--trials / --no-early-stop）：跑满全部 attempts 次，无截断偏差
     const batch = await Promise.all(
       Array.from({ length: opts.attempts }, (_, i) =>
-        withSlot(() => runSingleAttempt(executor, task, fixtureServer, opts, baselineEntry, efficiencyPolicy, i, uploadSamplePath, providerPool, candidate, judgeConfig))
+        schedule(i)
       )
     );
     attempts.push(...batch);
@@ -566,7 +595,7 @@ async function runTaskPassK(executor, task, fixtureServer, opts, baselineEntry, 
     const firstBatchSize = Math.min(opts.minPasses, opts.attempts);
     const firstBatch = await Promise.all(
       Array.from({ length: firstBatchSize }, (_, i) =>
-        withSlot(() => runSingleAttempt(executor, task, fixtureServer, opts, baselineEntry, efficiencyPolicy, i, uploadSamplePath, providerPool, candidate, judgeConfig))
+        schedule(i)
       )
     );
     attempts.push(...firstBatch);
@@ -578,7 +607,7 @@ async function runTaskPassK(executor, task, fixtureServer, opts, baselineEntry, 
       const doneQualified = !opts.checkBaseline || !baselineEntry || qualifiedSoFar >= opts.minPasses;
       if (doneOk && doneQualified) break;
       if (passedSoFar + remaining < opts.minPasses) break;
-      const a = await withSlot(() => runSingleAttempt(executor, task, fixtureServer, opts, baselineEntry, efficiencyPolicy, i, uploadSamplePath, providerPool, candidate, judgeConfig));
+      const a = await schedule(i);
       attempts.push(a);
       if (a.ok) passedSoFar++;
       if (a.qualified) qualifiedSoFar++;
@@ -642,6 +671,7 @@ async function runTaskPassK(executor, task, fixtureServer, opts, baselineEntry, 
     efficiency: { ...repEff, withinFloor },
     attempts: attempts.map(a => ({
       attempt: a.attempt,
+      timings: { queueMs: a.queueMs, ...a.timings },
       ok: a.ok,
       elapsedMs: a.elapsedMs,
       modelRequests: a.modelRequests,

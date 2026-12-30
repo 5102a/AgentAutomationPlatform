@@ -16,6 +16,16 @@ export async function appendTraceEvent(filePath, entry) {
   return record;
 }
 
+// Indexing and promotion must agree on which evidence is replayable.
+export async function readRecipeEvidence(file, domain) {
+  const info = await lstat(file);
+  if (!info.isFile() || info.size > 512 * 1024) return null;
+  const { events, corruptLines } = await readTraceEvents(file);
+  if (corruptLines || events.some(ev => ev.ok === false || ev.dryRun)) return null;
+  const artifact = compileRecipeArtifactFromTraceEvents(events, { domain });
+  return artifact.steps.length && artifact.skeletonHash && artifact.quality?.promotionEligible ? artifact : null;
+}
+
 /**
  * 统一跨端索引追加（Browser / Desktop 共用同一契约：ts, traceId, domain, tool, ok, elapsedMs, aapVersion...）。
  */
@@ -25,17 +35,11 @@ export async function appendTraceIndex(indexPath, { workflowGoal, ...entry }) {
     // 只从完整的小轨迹取可回放骨架。缺证仍写索引，不晋升。
     try {
       const file = path.join(path.dirname(indexPath), entry.traceId + '.jsonl');
-      const info = await lstat(file);
-      if (info.isFile() && info.size <= 512 * 1024) {
-        const { events, corruptLines } = await readTraceEvents(file);
-        if (!corruptLines && !events.some(ev => ev.ok === false || ev.dryRun)) {
-          const { steps, skeletonHash, quality } = compileRecipeArtifactFromTraceEvents(events, { domain: entry.domain });
-          if (steps.length && skeletonHash && quality?.promotionEligible) {
-            const coords = steps.map(s => [s.x, s.y, s.endX, s.endY]);
-            const workflowHash = createHash('sha256').update(JSON.stringify([skeletonHash, coords, workflowGoal ?? entry.goal])).digest('hex');
-            entry = { ...entry, workflowHash };
-          }
-        }
+      const artifact = await readRecipeEvidence(file, entry.domain);
+      if (artifact) {
+        const coords = artifact.steps.map(s => [s.x, s.y, s.endX, s.endY]);
+        const workflowHash = createHash('sha256').update(JSON.stringify([artifact.skeletonHash, coords, workflowGoal ?? entry.goal])).digest('hex');
+        entry = { ...entry, workflowHash };
       }
     } catch { /* best effort, never block the index write */ }
   }

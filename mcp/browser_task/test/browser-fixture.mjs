@@ -67,7 +67,6 @@ export async function startBrowserFixture() {
       for await (const part of req) parts.push(part);
       const body = JSON.parse(Buffer.concat(parts));
       assert.equal(body.stream, true);
-      assert.equal(body.thinking?.type, 'disabled');
       const users = body.messages.filter(message => message.role === 'user');
       const prompt = textBlocks(users[0].content);
       const input = JSON.parse(prompt.split('\n', 1)[0]);
@@ -78,10 +77,20 @@ export async function startBrowserFixture() {
         .filter(block => block.type === 'tool_result');
       const last = previous.at(-1);
       const evidence = textBlocks(last?.content);
+      // A rejected batch followed by a failed observation can trigger adaptive low thinking.
+      if (name === 'mixed' && previous.length >= 2 && body.thinking?.type === 'adaptive') {
+        assert.equal(body.output_config?.effort, 'low');
+        assert.match(textBlocks(previous[0].content), /WRITE_BATCH_REQUIRES_SINGLE_ACTION/);
+      } else {
+        assert.equal(body.thinking?.type, 'disabled');
+      }
       const modelTool = next => {
         assert.ok(body.tools?.some(item => item.name === next.name), 'Tool was not advertised: ' + next.name);
         return next;
       };
+      if (name.startsWith('lane-') && !serviceWorkerRoutes.has(name) && !route(name).ready) {
+        await once(activations, name, { signal: AbortSignal.timeout(8000) });
+      }
       let block;
       if (name === 'filter') {
         if (!last) block = modelTool(tool('run', { actions: [
@@ -118,7 +127,7 @@ export async function startBrowserFixture() {
         } else {
           assert.equal(state.writes, 1);
           assert.match(evidence, /Confirmation recorded/);
-          block = answer('confirmed', origin + '/' + name + '/commit');
+          block = answer('confirmed', name === 'mixed' ? start.href : origin + '/' + name + '/commit');
         }
       } else if (name === 'identity') {
         if (!last) {
@@ -156,6 +165,10 @@ export async function startBrowserFixture() {
         action: action ?? 'entry',
         matched: req.headers['x-aap-test-lane'] === expectedLane && req.headers['x-aap-test-keep'] === expectedKeep,
       });
+      if (['redirect', 'frame', 'resource', 'worker-script', 'worker-fetch'].every(key => state.events.some(event => event.action === key))) {
+        state.ready = true;
+        activations.emit(name);
+      }
       if (serviceWorkerRoutes.has(name)) {
         if (action === 'sw.js') {
           return res.writeHead(200, { 'content-type': 'text/javascript' }).end(`
@@ -249,7 +262,16 @@ export async function startBrowserFixture() {
         '<script>const fields=document.querySelector("#note");new MutationObserver(()=>{if(fields.hasAttribute("data-aap-action-target")){record.dataset.recordId="B";recordLabel.textContent="Record B"}}).observe(fields,{attributes:true,attributeFilter:["data-aap-action-target"]});fields.oninput=()=>fetch("/identity/commit",{method:"POST",body:record.dataset.recordId});</script>');
       return;
     }
-    const form = ['mixed', 'lost-applied', 'lost-missed'].includes(name)
+    // Keep the mixed task's receipt in the same document while the guard verifies the single POST.
+    const form = name === 'mixed' ? `<form method="post" action="/mixed/commit"><button>Confirm shipment</button></form>
+      <script>document.querySelector('form').onsubmit = async event => {
+        event.preventDefault();
+        const response = await fetch(event.currentTarget.action, { method: 'POST' });
+        if (response.ok) {
+          const receipt = new DOMParser().parseFromString(await response.text(), 'text/html');
+          document.querySelector('main').replaceChildren(receipt.querySelector('h1'));
+        }
+      };</script>` : ['lost-applied', 'lost-missed'].includes(name)
       ? '<form method="post" action="/' + name + '/commit"><button>Confirm shipment</button></form>' : '';
     const value = name === 'disagree' ? 183 + state.visits : name === 'verify' && state.visits === 3 ? 901 : 184;
     const live = name === 'simple' ? '<p id="counter">0</p><script>let n=0;setInterval(()=>counter.textContent=String(++n),8);</script>' : '';

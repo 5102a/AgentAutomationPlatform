@@ -40,6 +40,8 @@ description: 开发、优化、打包或实机回归 AAP Browser Use 与 Compute
 
 ## 验证与实机 Benchmark 命令
 
+Browser Benchmark 的 attempts[].timings 仅收录可用的毫秒数。queueMs 是等待调度槽的时间，toolsMs 包含动作、导航、稳定等待和快照等子阶段，不能相加。首试与重试分开分析。Trace 优化建议需有可编译的留存详情，只跑 dry-run 核验。
+
 ```powershell
 # 1. 快速单测与门禁（含 Supervisor 热重载、Catalog、Shared、Extension Worker）
 pnpm run test:mcp-unit
@@ -79,7 +81,8 @@ node mcp/computer_use/benchmarks/run.mjs --pass-k 3 --check-baseline
 
 ## 执行可靠性回归
 
-- 取消后用不回包和迟到进度两种下游验证一秒收尾上限，未决写入只查 `aap_resume({op:"status", traceId})`。同一写入号不能跨步骤指纹与业务目标重复绑定。
+- 取消后用不回包和迟到进度两种下游验证一秒收尾上限，未决写入只查 `aap_resume({op:"status", traceId})`。同一写入号不能跨步骤指纹与业务目标重复绑定。覆盖超过 5000 条的历史父子索引和 GC 后查账，隐式与显式未决操作都应保留。
+- 用测试页重复接管已有 Tab，核对主上下文与单次点击、原有位置与分组。检查 `ATTACH_TAB_CONTEXT_NOT_READY`、`INVALID_PARAMS`、Batch 失败码及副作用在调用回执和 Trace 中保持一致。
 - 会话恢复同时测只读同源同路径重建、不同账号拒绝和已写保护。桌面比较 `completionStatus` 与窗口实际读回，不能把模型自报当成独立验证。
 - 查看 `attemptGate` 的首试、含重试的 P95 和配置可比性，旧基线标记为 legacy。Trace 报告先看 coverage、taskMetrics 和 versionComparison.reasons。跨平台脚本用同一组离线夹具，实机依赖和结果按平台分别记录。
 

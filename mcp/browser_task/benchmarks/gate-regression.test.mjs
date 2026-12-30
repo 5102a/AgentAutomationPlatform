@@ -380,3 +380,15 @@ test('lifecycle regression health requires gates.passed to be strictly true', as
   assert.equal(ok.regressionHealth?.gatesPassed, true);
   assert.equal(ok.regressionHealth?.ok, true);
 });
+
+test('attempt timing exports only aggregate counters and omits unobserved phases', async () => {
+  const { attemptTimings } = await import('./run.mjs');
+  assert.deepEqual(attemptTimings(), {});
+  assert.deepEqual(attemptTimings({ browser: {
+    connect: { nativeConnectMs: 4, gotoMs: 6 }, toolsTotalMs: 20,
+    tools: [{ tool: 'preflight_snapshot', totalMs: 3 }, { tool: 'run', actionMs: 5, snapshotMs: 2,
+      navigationWaitMs: 1, settleMs: 9, selector: 'private' }],
+  }, model: { totalMs: 50 }, tabCleanupMs: -1 }), {
+    connectMs: 4, navigationMs: 7, modelMs: 50, toolsMs: 20, snapshotMs: 5, actionMs: 5, settleMs: 9,
+  });
+});

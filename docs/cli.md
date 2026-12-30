@@ -41,7 +41,7 @@ aap doctor [--fix] [--gc] [--dry-run] [--json]
 2. `updates/current/mcp` 固定热重载指针与 `.generation`；
 3. Chrome Native Host 固定路径与在线扩展 `/ready` 探活；
 4. Windows `aap-desktop-helper.exe` 可用性与 GitHub Releases 凭据链；
-5. 状态内核 `~/.local/share/aap/state/aap.db` 健康、表数红线（≤5 表）、Recipe JIT 生命周期新陈代谢与陈旧账本清理（`--gc` / `--fix` 自动归档沉睡配方、清理超期僵尸配方、将超时 `pending` 审批标为 `expired` 并回收 >24h 的隐式 `browser_implicit:*` dispatching 残留，保留显式业务 `operationId` 供人工对账）；
+5. 状态内核 `~/.local/share/aap/state/aap.db` 健康、表数红线（≤5 表）、Recipe JIT 生命周期新陈代谢与陈旧账本清理（`--gc` / `--fix` 自动归档沉睡配方、清理超期僵尸配方、将超时 `pending` 审批标为 `expired`，保留未决隐式和显式操作供对账，存在未决操作时体检报告警告）；
 6. 跨进程僵死锁扫描与自动回收（`--fix`）；
 7. 托管截图、成品录屏、MCP Trace 与 `index.jsonl` 配额滚动清理（`--gc` 或 `--fix`，支持 `--dry-run`）；
 8. L2 本机小模型网关可达性（非阻断；无网关时 L0/L1 确定性链路仍完整可用）。
@@ -92,6 +92,7 @@ aap trace runtime [--component <name>] [--kind <name>] [--limit N] [--json]
 ```
 
 - `list` 和 `analyze` 的 JSON 包含各域的 `coverage`。空样本的成功率为 `null`。用 `taskMetrics` 查看去除 Hub 转发重复后的每次成功调用数、模型请求、Token 和 P95。对比版本前检查 `versionComparison.comparable` 与 `reasons`，详见[指标口径](trace-diagnosis.md)。
+- Trace 分析仅为达到频次与收益门槛、且有可编译详情的工作流推荐配方。每组按新到旧检查最多 10 份留存详情，跳过缺失、损坏、失败与预演记录。推荐命令仅预演，不自动写入。容量清理在原有配额内最多为高频成功工作流优先保留 5%（上限 25 份），未确认结果优先，过期时间不变。
 - Hub 可用 `aap_resume({op:"status",traceId})` 查询浏览器、桌面或 Hub 轨迹对应的操作账本。已知操作号时优先传 `operationId`。父子关联限可读取的索引窗口，多条命中报 `AMBIGUOUS_OPERATION`。查无记录不能证明未执行。取消后下游静默时，Hub 等待一秒收尾，返回 `TASK_CANCELLED`。若效果未知，先在目标端核实，禁止自动重放。
 - 默认 `--source all` 聚合 Hub、Browser Use 与 Computer Use 全部工具的脱敏轨迹；`show` 输出耗时瀑布、关联截图、父子调用树与自动根因诊断；`analyze` 输出阶段耗时归因、定位健康度、Recipe 沉淀候选与版本回归对比；`runtime` 查看 Supervisor / Helper / CLI 更新生命周期事件。
 

@@ -14,7 +14,7 @@ childProcess.spawn = (command, args, options) => {
     ], { ...options, windowsHide: true });
   }
   const child = spawn(command, args, { ...options, windowsHide: true });
-  if (process.platform === 'win32') observeBrowserSpawn(command, args, child);
+  observeBrowserSpawn(command, args, child);
   return child;
 };
 syncBuiltinESMExports();

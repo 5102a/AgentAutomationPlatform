@@ -95,13 +95,13 @@ export async function analyzeMcpTraces(
   options: { readonly compareFrom?: string; readonly compareTo?: string; readonly includeLocalhost?: boolean; readonly env?: NodeJS.ProcessEnv } = {},
 ): Promise<TraceAnalysisReport> {
   const engine = await getEngine(options.env ?? process.env);
-  return engine.analyzeUnifiedTraces(records as unknown as readonly Record<string, unknown>[], {
+  return await engine.analyzeStoredTraces(records as unknown as readonly Record<string, unknown>[], {
     source,
     windowDays,
     ...(options.compareFrom ? { compareFrom: options.compareFrom } : {}),
     ...(options.compareTo ? { compareTo: options.compareTo } : {}),
     ...(options.includeLocalhost ? { includeLocalhost: true } : {}),
-  }) as unknown as TraceAnalysisReport;
+  }, options.env) as unknown as TraceAnalysisReport;
 }
 
 function formatTraceShowText(detail: Record<string, unknown>, showEvents: boolean): string {
@@ -313,13 +313,13 @@ export async function runTraceCommand(
       return Number.isFinite(ts) && ts >= cutoff;
     });
   }
-  const report = engine.analyzeUnifiedTraces(records as unknown as readonly Record<string, unknown>[], {
+  const report = await engine.analyzeStoredTraces(records as unknown as readonly Record<string, unknown>[], {
     source,
     windowDays,
     coverage, ...(compareFrom ? { compareFrom } : {}),
     ...(compareTo ? { compareTo } : {}),
     ...(includeLocalhost ? { includeLocalhost: true } : {}),
-  }) as unknown as TraceAnalysisReport;
+  }, ctx.env) as unknown as TraceAnalysisReport;
   const lines = [
     `Trace 分析与优化报告（来源：${report.source}${report.windowDays ? `，近 ${report.windowDays} 天` : ''}${aapVersionFilter ? `，版本 ${engine.normalizeAapVersion(aapVersionFilter)}` : ''}）`,
     `总计：${report.totalTraces} | 成功 ${report.succeeded} · 失败 ${report.failed} · 安全拦截 ${report.blocked} | 成功率 ${report.successRate == null ? '无样本' : report.successRate + '%'}`,

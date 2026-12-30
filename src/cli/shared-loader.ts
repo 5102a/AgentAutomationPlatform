@@ -52,7 +52,7 @@ export interface TraceEngineModule {
   readRuntimeEvents(env?: NodeJS.ProcessEnv, opts?: { limit?: number; component?: string; kind?: string }): Promise<{ filePath: string; total: number; events: Array<Record<string, unknown>> }>;
   listUnifiedTraces(env?: NodeJS.ProcessEnv, opts?: { source?: 'all' | 'hub' | 'browser' | 'desktop'; tool?: string; status?: 'ok' | 'failed' | 'blocked'; aapVersion?: string; operationId?: string; recipeName?: string; anomalyTag?: string; onlyFailed?: boolean; tailLimit?: number; coverage?: Record<string, unknown>[] }): Promise<Array<Record<string, unknown>>>;
   readTraceDetail(env?: NodeJS.ProcessEnv, opts?: { domain?: 'all' | 'hub' | 'browser' | 'desktop'; traceId: string; limit?: number; includeTree?: boolean }): Promise<Record<string, unknown>>;
-  analyzeUnifiedTraces(records: readonly Record<string, unknown>[], opts?: { source?: 'all' | 'hub' | 'browser' | 'desktop'; windowDays?: number | null; compareFrom?: string; compareTo?: string; includeLocalhost?: boolean; coverage?: Record<string, unknown>[] }): Record<string, unknown>;
+  analyzeStoredTraces(records: readonly Record<string, unknown>[], opts?: { source?: 'all' | 'hub' | 'browser' | 'desktop'; windowDays?: number | null; compareFrom?: string; compareTo?: string; includeLocalhost?: boolean; coverage?: Record<string, unknown>[] }, env?: NodeJS.ProcessEnv): Promise<Record<string, unknown>>;
 }
 
 export interface TraceIndexModule {
@@ -79,7 +79,7 @@ export interface StateKernelModule {
     upsertPolicyRule(input: { ruleId: string; domain?: string; matchPattern: string; action?: string; riskLevel?: string; description?: string; enabled?: boolean }): void;
     deletePolicyRule(ruleId: string): boolean;
     transitionOperation(operationId: string, update: { state?: string; effect?: string; traceId?: string }): Record<string, unknown>;
-    sweepStaleLedger?(opts?: { dryRun?: boolean; staleDispatchMs?: number; nowMs?: number }): { dryRun: boolean; expiredApprovals: string[]; cleanedImplicitDispatching: string[]; pendingApprovalsRemaining: number; unresolvedExplicitOperations: number };
+    sweepStaleLedger?(opts?: { dryRun?: boolean; nowMs?: number }): { dryRun: boolean; expiredApprovals: string[]; unresolvedImplicitOperations?: number; pendingApprovalsRemaining: number; unresolvedExplicitOperations: number };
     close(): void;
   };
   compileRecipeFromTraceEvents(events: unknown[], opts?: { domain?: string }): unknown[];

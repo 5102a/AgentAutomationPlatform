@@ -50,14 +50,12 @@ export async function waitForAdaptiveSettle(page, {
 
   while (true) {
     signal?.throwIfAborted?.();
-    const diag = activeSession?.getDiagnostics
-      ? await activeSession.getDiagnostics().catch(() => null)
-      : null;
+    const [diag, pulse] = await Promise.all([
+      activeSession?.getDiagnostics?.({ observationOnly: true }).catch(() => null),
+      page?.evaluate?.(readPagePulseInPage, 0).catch(() => null),
+    ]);
+    signal?.throwIfAborted?.();
     lastInFlight = Number(diag?.networkObservation?.inFlightFetchCount || 0);
-
-    const pulse = page?.evaluate
-      ? await page.evaluate(readPagePulseInPage, 0).catch(() => null)
-      : null;
     lastBusy = Number(pulse?.busyCount || 0);
     lastAnimations = checkAnimations ? Number(pulse?.finiteAnimations || 0) : 0;
     if (Array.isArray(pulse?.transients) && pulse.transients.length > 0) {
@@ -88,7 +86,9 @@ export async function waitForAdaptiveSettle(page, {
       };
     }
 
-    const stepMs = Math.max(1, Math.min(pollMs, Math.ceil(remaining)));
+    const quietRemaining = !pulseQuiet && !lastInFlight && !lastBusy && !lastAnimations
+      ? quietMs - (Number(pulse.quietMs) || 0) : pollMs;
+    const stepMs = Math.max(1, Math.min(pollMs, Math.ceil(remaining), Math.ceil(quietRemaining)));
     await delay(stepMs, undefined, signal ? { signal } : undefined);
   }
 }

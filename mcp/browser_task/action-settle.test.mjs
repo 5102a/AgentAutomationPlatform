@@ -192,3 +192,13 @@ test('readPagePulseInPage ignores self-injected aap-visual ripple animations', (
   const pulse = runInNewContext(`(${readPagePulseInPage.toString()})(0)`, sandbox);
   assert.equal(pulse.finiteAnimations, 1);
 });
+
+test('settle starts both observations together and respects cancellation during a probe', async () => {
+  const abort = new AbortController();
+  let pulseStarted = false;
+  const page = { async evaluate() { pulseStarted = true; abort.abort(); } };
+  let concurrent = false;
+  const activeSession = { async getDiagnostics() { await Promise.resolve(); concurrent = pulseStarted; } };
+  await assert.rejects(waitForAdaptiveSettle(page, { activeSession, signal: abort.signal }), { name: 'AbortError' });
+  assert.equal(concurrent, true);
+});

@@ -22,6 +22,7 @@ import {
   handleHubDiscoverTool,
   handleHubRecipeTool,
   handleHubResumeTool,
+  normalizeToolValidationError,
   HUB_PROTOCOL_VERSION as PROTOCOL_VERSION,
   parseStructuredPayload,
   runHubElicitationFlow,
@@ -298,7 +299,8 @@ export function createAapHub({
       ? buildDownstreamTraceMeta(ctx.hubTrace.id, ctx.traceCtx, ctx.meta)
       : ctx.meta;
     const recordRpc = async (res, err) => {
-      if (!ctx.hubTrace) return;
+      res = normalizeToolValidationError(res);
+      if (!ctx.hubTrace) return res;
       const sc = res ? parseStructuredPayload(res) : null;
       const outcome = err ? { ok: false, errorCode: err.code || 'RPC_ERROR' } : extractHubToolOutcome(res, sc);
       await ctx.hubTrace.record('downstream_rpc', {
@@ -309,13 +311,13 @@ export function createAapHub({
         ...(outcome.childTraceId ? { childTraceId: outcome.childTraceId } : {}),
         ...(outcome.errorCode ? { errorCode: outcome.errorCode } : {}),
       }).catch(() => {});
+      return res;
     };
 
     if (typeof callDownstream === 'function') {
       try {
         const res = await callDownstream(kind, toolName, args, { ...ctx, meta: downstreamMeta });
-        await recordRpc(res, null);
-        return res;
+        return await recordRpc(res);
       } catch (err) {
         await recordRpc(null, err);
         throw err;
@@ -370,8 +372,7 @@ export function createAapHub({
           if (pending) pending.cancel = reason => handle.cancelRequest(downstreamId, reason);
         },
       });
-      await recordRpc(res, null);
-      return res;
+      return await recordRpc(res);
     } catch (err) {
       await recordRpc(null, err);
       if (err.code === 'TASK_CANCELLED') {

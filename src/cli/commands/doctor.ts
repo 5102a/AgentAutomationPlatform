@@ -232,19 +232,20 @@ export async function runDoctorChecks(
       k.close();
       const pendingJit = prune.archived.length + prune.deleted.length;
       const expApr = sweep?.expiredApprovals.length ?? 0;
-      const impOps = sweep?.cleanedImplicitDispatching.length ?? 0;
+      const impOps = sweep?.unresolvedImplicitOperations ?? 0;
       const unresOps = sweep?.unresolvedExplicitOperations ?? 0;
-      const pendingLedger = expApr + impOps;
+      const pendingLedger = impOps + unresOps;
       if (applyGc && pendingJit > 0) fixed.push(`Recipe JIT 维护：归档 ${prune.archived.length} 条沉睡配方，清理 ${prune.deleted.length} 条过期僵尸配方`);
-      if (applyGc && pendingLedger > 0) fixed.push(`状态账本清理：过期审批 ${expApr} 条，回收过期隐式 dispatching 操作 ${impOps} 条`);
+      if (applyGc && expApr > 0) fixed.push(`状态账本清理：过期审批 ${expApr} 条`);
       const jitSummary = prune.totalCount === 0 ? '' : `；配方池 活跃 ${prune.activeCount}/归档 ${prune.archivedCount}/熔断 ${prune.disabledCount}${pendingJit > 0 ? (applyGc ? `（本次归档 ${prune.archived.length}、清理 ${prune.deleted.length}）` : `（待归档 ${prune.archived.length}、待清理 ${prune.deleted.length}）`) : ''}`;
-      const ledgerSummary = pendingLedger === 0 && unresOps === 0 ? '' : `；账本${pendingLedger > 0 ? `${applyGc ? '已清理' : '待清理'}过期审批 ${expApr}/隐式残留 ${impOps}` : ''}${unresOps > 0 ? `${pendingLedger > 0 ? '，' : ''}待对账显式操作 ${unresOps} 条` : ''}`;
+      const ledgerSummary = (expApr ? `；${applyGc ? '已清理' : '待清理'}过期审批 ${expApr} 条` : '')
+        + (pendingLedger ? `；待对账隐式操作 ${impOps} 条，显式操作 ${unresOps} 条` : '');
       checks.push({
         id: 'state-kernel',
-        status: h.ok && (runGc || pendingLedger === 0) ? 'ok' : 'warn',
+        status: h.ok && !pendingLedger && (applyGc || !expApr) ? 'ok' : 'warn',
         summary: h.ok ? `aap.db 健康（${h.tableCount}/${h.maxTables} 张表${h.recoveredFromCorruption ? '，已自动隔离损坏库重建' : ''}${jitSummary}${ledgerSummary}）` : `aap.db 校验异常（${h.tableCount}/${h.maxTables} 张表）`,
         detail: h.dbPath,
-        ...(!runGc && (pendingJit > 0 || pendingLedger > 0) ? { fixHint: '运行 aap doctor --gc 清理过期审批、隐式残留并执行 Recipe JIT 新陈代谢' } : {}),
+        ...(!applyGc && (pendingJit > 0 || expApr > 0) ? { fixHint: '运行 aap doctor --gc 清理过期审批并执行 Recipe JIT 新陈代谢' } : {}),
       });
     } catch (err) {
       checks.push({
