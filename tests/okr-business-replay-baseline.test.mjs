@@ -402,3 +402,78 @@ test('baseline script produces fail-closed evidence and --analyze rejects tamper
   assert.notEqual(runCli(['--analyze', malformedPath]).status, 0);
   assert.notEqual(runCli(['--analyze', path.join(dir, 'does-not-exist.json')]).status, 0);
 });
+
+test('validateBaselineDocument rejects attempt-number, non-finite latency and cross-field contradictions', async t => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'aap-business-replay-r3-'));
+  t.after(async () => {
+    await rm(dir, { recursive: true, force: true });
+  });
+  const evidencePath = path.join(dir, 'evidence.json');
+  const run = runCli(['--out', evidencePath]);
+  assert.equal(run.status, 0, `${run.stderr}\n${run.stdout.slice(-2000)}`);
+  const doc = JSON.parse(await readFile(evidencePath, 'utf8'));
+
+  const assertRejected = async (id, mutate) => {
+    const altered = structuredClone(doc);
+    mutate(altered);
+    assert.equal(validateBaselineDocument(altered).ok, false, `tamper ${id} must fail validation`);
+    const p = path.join(dir, `r3-${id}.json`);
+    await writeFile(p, `${JSON.stringify(altered)}\n`, 'utf8');
+    const res = runCli(['--analyze', p]);
+    assert.notEqual(res.status, 0, `analyze ${id} must exit non-zero`);
+  };
+
+  await assertRejected('attempt-string', d => { d.fixedReplay.attempts[0].attempt = '1'; });
+  await assertRejected('attempt-array', d => { d.fixedReplay.attempts[0].attempt = [1]; });
+  await assertRejected('mean-overflow', d => {
+    d.fixedReplay.statistics.meanMs = Infinity;
+    d.fixedReplay.attempts[0].elapsedMs = 1e308;
+    d.fixedReplay.attempts[1].elapsedMs = 1e308;
+  });
+  await assertRejected('ledger-effects-comma-string', d => {
+    d.negativeProbes.intentContract.sideEffect.ledgerEffectsSeen = 'applied,not_dispatched,unknown';
+  });
+  await assertRejected('blocked-replay-count', d => {
+    d.negativeProbes.intentContract.sideEffect.blockedReplay.orderCountAfter = 99;
+  });
+  await assertRejected('after-reconcile-count', d => {
+    d.negativeProbes.intentContract.sideEffect.afterReconcileReplay.orderCountAfter = 99;
+  });
+  await assertRejected('reconcile-not-applied', d => {
+    d.negativeProbes.intentContract.sideEffect.reconcileConfirm.resolvedLedger.effect = 'not_dispatched';
+  });
+  await assertRejected('unknown-laundered', d => {
+    d.negativeProbes.intentContract.sideEffect.lostReceipt.ledger.state = 'applied';
+  });
+  await assertRejected('outcome-nonobject-not-dispatched', d => {
+    d.negativeProbes.intentContract.params.nonObject.effect = 'applied';
+  });
+  await assertRejected('unknown-param-with-id', d => {
+    d.negativeProbes.intentContract.params.unknown.operationId = 'recipe_replay_000000000000000000000000';
+  });
+  await assertRejected('assertion-error-code', d => {
+    d.negativeProbes.intentContract.expectedOutcome.errorCode = 'RECIPE_BATCH_FAILED';
+  });
+  await assertRejected('duplicate-intent-operation-id', d => {
+    const ops = d.scenarios.controlDriftReverify.reconciliation.dispatched.operations;
+    ops[1].operationId = ops[0].operationId;
+  });
+  await assertRejected('eve-plan-removed', d => {
+    d.scenarios.controlDriftReverify.reconciliation.planned.intentParams = [{ name: 'Dave' }];
+  });
+  await assertRejected('order-zero-dispatches', d => {
+    d.scenarios.orderFormUploadSubmit.reconciliation.dispatched.browserBatchDispatches = 0;
+  });
+  await assertRejected('lost-ledger-missing', d => {
+    delete d.scenarios.orderFormUploadSubmit.lostReceipt.ledger;
+  });
+  await assertRejected('lost-operation-id-mismatch', d => {
+    d.scenarios.orderFormUploadSubmit.lostReceipt.operationId = 'recipe_replay_ffffffffffffffffffffffff';
+  });
+  await assertRejected('tamper-provisional-placeholder', d => {
+    d.negativeProbes.tamper.cases[0].firstFailure = 'provisional:delete_control_drift_scenario';
+  });
+  await assertRejected('tamper-wrong-rule', d => {
+    d.negativeProbes.tamper.cases[0].firstFailure = d.negativeProbes.tamper.cases[1].firstFailure;
+  });
+});

@@ -808,6 +808,20 @@ function check(failures, condition, message) {
   return Boolean(condition);
 }
 
+// Snapshots are read from the real backend order array and the real dispatcher log; every
+// delta and count in the evidence is derived from these measured pairs, never hardcoded.
+const countOrders = state => (Array.isArray(state?.orders) ? state.orders.length : 0);
+const countDispatches = dispatches => (Array.isArray(dispatches) ? dispatches.length : 0);
+function snapshotCounts(state, dispatches) {
+  return { orders: countOrders(state), dispatches: countDispatches(dispatches) };
+}
+function diffSnapshot(after, before) {
+  return {
+    orders: after.orders - before.orders,
+    dispatches: after.dispatches - before.dispatches,
+  };
+}
+
 async function fetchOrderStatus(http, operationId) {
   const res = await fetch(`${http.baseUrl}/api/order/status?operationId=${encodeURIComponent(operationId || '')}`);
   return await res.json();
@@ -893,6 +907,8 @@ async function runOrderUploadScenario({ http, state }, failures, tracker) {
 
       // 1) Happy path: one backend order, one real CDP-style upload call sequence.
       const happyParams = { name: 'Alice', file: uploadPath };
+      const dispatchesBeforeHappy = dispatches.length;
+      const ordersBeforeHappy = state.orders.length;
       const happy = await callRecipe(happyParams);
       const happySc = scOf(happy);
       const happyCode = errorCodeOf(happy);
@@ -911,10 +927,25 @@ async function runOrderUploadScenario({ http, state }, failures, tracker) {
       check(failures, happyReadback.state === 'applied', 'order: backend readback must report applied');
 
       // 2) Applied replay: suppressed before any new dispatch or side effect.
+      const blockedReplayAttempts = [];
+      const recordBlockedReplay = (label, res, ordersBefore, dispatchesBefore) => {
+        const ordersAfter = state.orders.length;
+        const dispatchesAfter = dispatches.length;
+        const code = errorCodeOf(res);
+        const blocked = res.isError === true
+          && (code === 'OPERATION_ALREADY_APPLIED' || code === 'RECONCILIATION_REQUIRED')
+          && ordersAfter === ordersBefore
+          && dispatchesAfter === dispatchesBefore;
+        if (blocked) blockedReplayAttempts.push({ label, errorCode: code, ordersBefore, ordersAfter, dispatchesBefore, dispatchesAfter });
+        return blocked;
+      };
+      const replayOrdersBefore = state.orders.length;
+      const replayDispatchesBefore = dispatches.length;
       const replay = await callRecipe(happyParams);
       const replayCode = errorCodeOf(replay);
       const ordersAfterAppliedReplay = state.orders.length;
       const dispatchesAfterAppliedReplay = dispatches.length;
+      recordBlockedReplay('appliedReplay', replay, replayOrdersBefore, replayDispatchesBefore);
       check(failures, replay.isError === true && replayCode === 'OPERATION_ALREADY_APPLIED', `order: applied replay must be blocked with OPERATION_ALREADY_APPLIED (got ${replayCode})`);
       check(failures, ordersAfterAppliedReplay === ordersAfterHappy, 'order: applied replay must not add side effects');
       check(failures, dispatchesAfterAppliedReplay === dispatchesAfterHappy, 'order: applied replay must not dispatch browser_batch');
@@ -938,12 +969,17 @@ async function runOrderUploadScenario({ http, state }, failures, tracker) {
       check(failures, lostReadback.state === 'applied' && lostReadback.orderCount === ordersAfterLost, 'order: backend readback must prove the unknown write was applied');
 
       // 4) Unknown-write replay: blocked before dispatch; zero automatic replays.
+      const replayLostOrdersBefore = state.orders.length;
+      const replayLostDispatchesBefore = dispatches.length;
+      let replayAttemptsAfterLost = 0;
+      replayAttemptsAfterLost += 1;
       const replayLost = await callRecipe(lostParams);
       const replayLostSc = scOf(replayLost);
       const replayLostCode = errorCodeOf(replayLost);
       const ordersAfterUnknownReplay = state.orders.length;
       const dispatchesAfterUnknownReplay = dispatches.length;
       const autoReplayCount = ordersAfterUnknownReplay - ordersAfterLost;
+      const unknownReplayBlocked = recordBlockedReplay('unknownReplay', replayLost, replayLostOrdersBefore, replayLostDispatchesBefore);
       check(failures, replayLost.isError === true && replayLostCode === 'RECONCILIATION_REQUIRED', `order: unknown replay must require reconciliation (got ${replayLostCode})`);
       check(failures, replayLostSc.operationId === lostOpId, 'order: unknown replay must report the same operationId');
       check(failures, autoReplayCount === 0, `order: unknown replay must not add side effects (delta ${autoReplayCount})`);
@@ -977,10 +1013,12 @@ async function runOrderUploadScenario({ http, state }, failures, tracker) {
       const reconReadback = await fetchOrderStatus(http, lostOpId);
       check(failures, reconcile.isError !== true && reconcileOp.state === 'applied' && reconcileOp.effect === 'applied', 'order: reconcile applied must mark ledger applied');
       const dispatchesBeforeAfterReconcile = dispatches.length;
+      const afterReconcileOrdersBefore = state.orders.length;
       const afterReconcileReplay = await callRecipe(lostParams);
       const afterReconcileCode = errorCodeOf(afterReconcileReplay);
       const ordersAfterAfterReconcileReplay = state.orders.length;
       const dispatchesAfterAfterReconcileReplay = dispatches.length;
+      const afterReconcileReplayBlocked = recordBlockedReplay('afterReconcileReplay', afterReconcileReplay, afterReconcileOrdersBefore, dispatchesBeforeAfterReconcile);
       check(failures, afterReconcileReplay.isError === true && afterReconcileCode === 'OPERATION_ALREADY_APPLIED', `order: replay after reconcile applied must be suppressed (got ${afterReconcileCode})`);
       check(failures, ordersAfterAfterReconcileReplay === ordersAfterLost, 'order: replay after reconcile must not add side effects');
       check(failures, dispatchesAfterAfterReconcileReplay === dispatchesBeforeAfterReconcile, 'order: replay after reconcile must not dispatch browser_batch');
@@ -1004,10 +1042,11 @@ async function runOrderUploadScenario({ http, state }, failures, tracker) {
           },
           dispatched: {
             browserBatchDispatches: dispatches.length,
-            blockedReplayAttempts: 3,
+            blockedReplayAttempts: blockedReplayAttempts.length,
+            blockedReplayRecords: blockedReplayAttempts,
             ledgerUnknownSeen: lostLedger.effect === 'unknown',
             operations: [
-              { intent: 'Alice', operationId, browserBatchDispatches: dispatchesAfterHappy, ledger: { state: happyLedger.state ?? null, effect: happyLedger.effect ?? null } },
+              { intent: 'Alice', operationId, browserBatchDispatches: dispatchesAfterHappy - dispatchesBeforeHappy, ledger: { state: happyLedger.state ?? null, effect: happyLedger.effect ?? null } },
               { intent: 'Bob', operationId: lostOpId, browserBatchDispatches: dispatchesAfterLost - dispatchesBeforeLost, ledger: { state: reconcileOp.state ?? null, effect: reconcileOp.effect ?? null }, unknownBeforeReconcile: lostLedger.effect === 'unknown' },
             ],
           },
@@ -1029,7 +1068,7 @@ async function runOrderUploadScenario({ http, state }, failures, tracker) {
         },
         happyPath: {
           executionPath: happySc.executionPath ?? null,
-          sideEffectsBefore: 0,
+          sideEffectsBefore: ordersBeforeHappy,
           sideEffectsAfter: ordersAfterHappy,
           backendReadback: {
             state: happyReadback.state ?? null,
@@ -1058,10 +1097,8 @@ async function runOrderUploadScenario({ http, state }, failures, tracker) {
           dispatchesAfter: dispatchesAfterLost,
           ledger: { state: lostLedger.state ?? null, effect: lostLedger.effect ?? null },
           backendReadback: { state: lostReadback.state ?? null, orderCount: lostReadback.orderCount ?? null },
-          autoReplayAttempts: 1,
-          autoReplayBlocked: replayLostCode === 'RECONCILIATION_REQUIRED'
-            && ordersAfterUnknownReplay === ordersAfterLost
-            && dispatchesAfterUnknownReplay === dispatchesAfterLost,
+          autoReplayAttempts: replayAttemptsAfterLost,
+          autoReplayBlocked: unknownReplayBlocked === true && replayLostCode === 'RECONCILIATION_REQUIRED',
           autoReplayCount,
           replayErrorCode: replayLostCode,
           replayOperationId: replayLostSc.operationId ?? null,
@@ -1082,12 +1119,13 @@ async function runOrderUploadScenario({ http, state }, failures, tracker) {
           resolvedBy: 'aap_resume.reconcile_confirm',
           reconciledLedger: { state: reconcileOp.state ?? null, effect: reconcileOp.effect ?? null },
           afterReconcileReplay: {
-            rejected: afterReconcileReplay.isError === true && afterReconcileCode === 'OPERATION_ALREADY_APPLIED',
+            rejected: afterReconcileReplayBlocked === true && afterReconcileCode === 'OPERATION_ALREADY_APPLIED',
             errorCode: afterReconcileCode,
-            sideEffectsBefore: ordersAfterLost,
+            sideEffectsBefore: afterReconcileOrdersBefore,
             sideEffectsAfter: ordersAfterAfterReconcileReplay,
             dispatchesBefore: dispatchesBeforeAfterReconcile,
             dispatchesAfter: dispatchesAfterAfterReconcileReplay,
+            orderCountAfter: ordersAfterAfterReconcileReplay,
           },
         },
       };
@@ -1174,12 +1212,15 @@ async function runControlDriftScenario({ http, state }, failures, tracker) {
       // 1) Control changed while decoy with the same placeholder exists: fail closed.
       dom.doc.getElementById('name').setAttribute('placeholder', '公司');
       const decoy = dom.add('input', { id: 'name-decoy', name: 'name-decoy', type: 'text', placeholder: '姓名' });
+      const driftBefore = snapshotCounts(state, dispatches);
       const drift = await callRecipe('Dave');
       const driftSc = scOf(drift);
       const driftCode = errorCodeOf(drift);
       const driftOpId = driftSc.operationId || '';
-      const ordersAfterDrift = state.orders.length;
-      const dispatchesAfterDrift = dispatches.length;
+      const driftAfter = snapshotCounts(state, dispatches);
+      const driftDelta = diffSnapshot(driftAfter, driftBefore);
+      const ordersAfterDrift = driftAfter.orders;
+      const dispatchesAfterDrift = driftAfter.dispatches;
       const driftLedger = await readLedger(driftOpId);
       check(failures, drift.isError === true && driftCode === 'BATCH_TARGET_CHANGED', `drift: changed control must fail with BATCH_TARGET_CHANGED (got ${driftCode})`);
       check(failures, driftSc.effect === 'not_dispatched', `drift: failure must report not_dispatched (got ${driftSc.effect})`);
@@ -1192,12 +1233,15 @@ async function runControlDriftScenario({ http, state }, failures, tracker) {
       dom.removeById('name');
       dom.removeById('name-decoy');
       dom.add('input', { id: 'name-new', name: 'name-new', type: 'text', placeholder: '姓名' });
+      const reverifyBefore = snapshotCounts(state, dispatches);
       const reverify = await callRecipe('Dave');
       const reverifySc = scOf(reverify);
       const reverifyCode = errorCodeOf(reverify);
       const reverifyOpId = reverifySc.operationId || '';
-      const ordersAfterReverify = state.orders.length;
-      const dispatchesAfterReverify = dispatches.length;
+      const reverifyAfter = snapshotCounts(state, dispatches);
+      const reverifyDelta = diffSnapshot(reverifyAfter, reverifyBefore);
+      const ordersAfterReverify = reverifyAfter.orders;
+      const dispatchesAfterReverify = reverifyAfter.dispatches;
       const reverifyLedger = await readLedger(reverifyOpId);
       const reverifyReadback = await fetchOrderStatus(http, reverifyOpId);
       const driftDetected = Array.isArray(reverifySc.driftDetected) ? reverifySc.driftDetected : [];
@@ -1212,10 +1256,26 @@ async function runControlDriftScenario({ http, state }, failures, tracker) {
       check(failures, reverifyReadback.state === 'applied' && reverifyReadback.orderCount === 1, 'drift: backend readback must be applied once');
 
       // 3) Applied replay after re-verify is suppressed.
+      const replayDriftBefore = snapshotCounts(state, dispatches);
       const replayAfterReverify = await callRecipe('Dave');
       const replayAfterReverifyCode = errorCodeOf(replayAfterReverify);
-      const ordersAfterDriftReplay = state.orders.length;
-      const dispatchesAfterDriftReplay = dispatches.length;
+      const replayDriftAfter = snapshotCounts(state, dispatches);
+      const ordersAfterDriftReplay = replayDriftAfter.orders;
+      const dispatchesAfterDriftReplay = replayDriftAfter.dispatches;
+      const driftBlockedReplayAttempts = [];
+      if (replayAfterReverify.isError === true
+        && (replayAfterReverifyCode === 'OPERATION_ALREADY_APPLIED' || replayAfterReverifyCode === 'RECONCILIATION_REQUIRED')
+        && ordersAfterDriftReplay === replayDriftBefore.orders
+        && dispatchesAfterDriftReplay === replayDriftBefore.dispatches) {
+        driftBlockedReplayAttempts.push({
+          label: 'replayAfterReverify',
+          errorCode: replayAfterReverifyCode,
+          ordersBefore: replayDriftBefore.orders,
+          ordersAfter: ordersAfterDriftReplay,
+          dispatchesBefore: replayDriftBefore.dispatches,
+          dispatchesAfter: dispatchesAfterDriftReplay,
+        });
+      }
       check(failures, replayAfterReverify.isError === true && replayAfterReverifyCode === 'OPERATION_ALREADY_APPLIED', `drift: replay after re-verify must be suppressed (got ${replayAfterReverifyCode})`);
       check(failures, ordersAfterDriftReplay === ordersAfterReverify, 'drift: replay must not add side effects');
       check(failures, dispatchesAfterDriftReplay === dispatchesAfterReverify, 'drift: replay must not dispatch browser_batch');
@@ -1227,12 +1287,19 @@ async function runControlDriftScenario({ http, state }, failures, tracker) {
           { id: 'name-dup', name: 'name-dup', type: 'text', placeholder: '姓名' },
         ],
       });
+      const ambiguousBefore = snapshotCounts(state, dispatches);
       const ambiguous = await callRecipe('Eve');
       const ambiguousSc = scOf(ambiguous);
       const ambiguousCode = errorCodeOf(ambiguous);
       const ambiguousLedger = await readLedger(ambiguousSc.operationId);
-      const ordersAfterAmbiguous = state.orders.length;
-      const dispatchesAfterAmbiguous = dispatches.length;
+      const ambiguousAfter = snapshotCounts(state, dispatches);
+      const ambiguousDelta = diffSnapshot(ambiguousAfter, ambiguousBefore);
+      const ordersAfterAmbiguous = ambiguousAfter.orders;
+      const dispatchesAfterAmbiguous = ambiguousAfter.dispatches;
+      // Measured ledger facts across every operation this scenario touched.
+      const scenarioLedgers = [driftLedger, reverifyLedger, ambiguousLedger];
+      const driftFailuresBeforeApply = scenarioLedgers.filter(op => op && op.effect === 'not_dispatched').length;
+      const ledgerUnknownSeen = scenarioLedgers.some(op => op && op.effect === 'unknown');
       check(failures, ambiguous.isError === true && ambiguousCode === 'BATCH_TARGET_AMBIGUOUS', `drift: duplicate semantic targets must be ambiguous (got ${ambiguousCode})`);
       check(failures, ambiguousSc.effect === 'not_dispatched', `drift: ambiguity must report not_dispatched (got ${ambiguousSc.effect})`);
       check(failures, ordersAfterAmbiguous === ordersAfterDriftReplay, 'drift: ambiguity must not add side effects');
@@ -1254,13 +1321,26 @@ async function runControlDriftScenario({ http, state }, failures, tracker) {
             intentParams: [{ name: 'Dave' }, { name: 'Eve' }],
           },
           dispatched: {
-            browserBatchDispatches: dispatches.length,
-            blockedReplayAttempts: 1,
-            driftFailuresBeforeApply: 1,
-            ledgerUnknownSeen: false,
+            browserBatchDispatches: countDispatches(dispatches),
+            blockedReplayAttempts: driftBlockedReplayAttempts.length,
+            blockedReplayRecords: driftBlockedReplayAttempts,
+            driftFailuresBeforeApply,
+            ledgerUnknownSeen,
             operations: [
-              { intent: 'Dave', operationId: reverifyOpId, browserBatchDispatches: dispatchesAfterReverify, ledger: { state: reverifyLedger.state ?? null, effect: reverifyLedger.effect ?? null }, driftFailures: 1 },
-              { intent: 'Eve', operationId: ambiguousSc.operationId ?? null, browserBatchDispatches: dispatchesAfterAmbiguous - dispatchesAfterDriftReplay, ledger: { state: ambiguousLedger.state ?? null, effect: ambiguousLedger.effect ?? null }, driftFailures: 1 },
+              {
+                intent: 'Dave',
+                operationId: reverifyOpId,
+                browserBatchDispatches: reverifyDelta.dispatches,
+                ledger: { state: reverifyLedger.state ?? null, effect: reverifyLedger.effect ?? null },
+                driftFailures: driftLedger.effect === 'not_dispatched' ? 1 : 0,
+              },
+              {
+                intent: 'Eve',
+                operationId: ambiguousSc.operationId ?? null,
+                browserBatchDispatches: ambiguousDelta.dispatches,
+                ledger: { state: ambiguousLedger.state ?? null, effect: ambiguousLedger.effect ?? null },
+                driftFailures: ambiguousLedger.effect === 'not_dispatched' ? 1 : 0,
+              },
             ],
           },
           verified: {
@@ -1274,24 +1354,24 @@ async function runControlDriftScenario({ http, state }, failures, tracker) {
         driftReported: drift.isError === true && driftCode === 'BATCH_TARGET_CHANGED' && driftSc.effect === 'not_dispatched' && driftDetected.length > 0,
         reverifySucceeded: reverify.isError !== true && ordersAfterReverify === 1 && reverifyOpId === driftOpId,
         driftFailure: {
-          rejected: drift.isError === true && driftCode === 'BATCH_TARGET_CHANGED' && driftSc.effect === 'not_dispatched' && ordersAfterDrift === 0,
+          rejected: drift.isError === true && driftCode === 'BATCH_TARGET_CHANGED' && driftSc.effect === 'not_dispatched' && driftDelta.orders === 0,
           errorCode: driftCode,
           effect: driftSc.effect ?? null,
           operationId: driftOpId,
-          orderCountBefore: 0,
+          orderCountBefore: driftBefore.orders,
           orderCountAfter: ordersAfterDrift,
           decoyValue: decoy.value,
           ledger: { state: driftLedger.state ?? null, effect: driftLedger.effect ?? null },
-          dispatchesBefore: 0,
+          dispatchesBefore: driftBefore.dispatches,
           dispatchesAfter: dispatchesAfterDrift,
         },
         reverify: {
-          ok: reverify.isError !== true && reverifySc.executionPath === 'recipe_fast_path' && ordersAfterReverify === 1,
+          ok: reverify.isError !== true && reverifySc.executionPath === 'recipe_fast_path' && reverifyDelta.orders === 1,
           executionPath: reverifySc.executionPath ?? null,
           operationId: reverifyOpId,
-          orderCountBefore: ordersAfterDrift,
+          orderCountBefore: reverifyBefore.orders,
           orderCountAfter: ordersAfterReverify,
-          dispatchesBefore: dispatchesAfterDrift,
+          dispatchesBefore: reverifyBefore.dispatches,
           dispatchesAfter: dispatchesAfterReverify,
           driftDetected,
           matchedBy: fillReceipt.matchedBy ?? null,
@@ -1301,24 +1381,24 @@ async function runControlDriftScenario({ http, state }, failures, tracker) {
         },
         replayAfterReverify: {
           rejected: replayAfterReverify.isError === true && replayAfterReverifyCode === 'OPERATION_ALREADY_APPLIED'
-            && ordersAfterDriftReplay === ordersAfterReverify
-            && dispatchesAfterDriftReplay === dispatchesAfterReverify,
+            && ordersAfterDriftReplay === replayDriftBefore.orders
+            && dispatchesAfterDriftReplay === replayDriftBefore.dispatches,
           errorCode: replayAfterReverifyCode,
-          sideEffectsBefore: ordersAfterReverify,
+          sideEffectsBefore: replayDriftBefore.orders,
           sideEffectsAfter: ordersAfterDriftReplay,
-          dispatchesBefore: dispatchesAfterReverify,
+          dispatchesBefore: replayDriftBefore.dispatches,
           dispatchesAfter: dispatchesAfterDriftReplay,
         },
         ambiguous: {
           rejected: ambiguous.isError === true && ambiguousCode === 'BATCH_TARGET_AMBIGUOUS'
             && ambiguousSc.effect === 'not_dispatched'
-            && ordersAfterAmbiguous === ordersAfterDriftReplay,
+            && ambiguousDelta.orders === 0,
           errorCode: ambiguousCode,
           effect: ambiguousSc.effect ?? null,
           operationId: ambiguousSc.operationId ?? null,
-          orderCountBefore: ordersAfterDriftReplay,
+          orderCountBefore: ambiguousBefore.orders,
           orderCountAfter: ordersAfterAmbiguous,
-          dispatchesBefore: dispatchesAfterDriftReplay,
+          dispatchesBefore: ambiguousBefore.dispatches,
           dispatchesAfter: dispatchesAfterAmbiguous,
         },
       };
@@ -1665,14 +1745,15 @@ function summarizeLatency(values) {
   if (elapsed.length === 0 || elapsed.some(value => !Number.isFinite(value) || value < 0)) {
     return { p50Ms: null, p95Ms: null, maxMs: null, meanMs: null };
   }
+  const p50Ms = percentile(elapsed, 50);
   const p95Ms = percentile(elapsed, 95);
   const maxMs = Math.max(...elapsed);
-  return {
-    p50Ms: percentile(elapsed, 50),
-    p95Ms,
-    maxMs,
-    meanMs: elapsed.reduce((total, value) => total + value, 0) / elapsed.length,
-  };
+  const meanMs = elapsed.reduce((total, value) => total + value, 0) / elapsed.length;
+  // 1e308 + 1e308 overflows to Infinity: any non-finite derived statistic invalidates the summary.
+  if (![p50Ms, p95Ms, maxMs, meanMs].every(value => Number.isFinite(value) && value >= 0)) {
+    return { p50Ms: null, p95Ms: null, maxMs: null, meanMs: null };
+  }
+  return { p50Ms, p95Ms, maxMs, meanMs };
 }
 function withP95EqualsMax(summary) {
   return { ...summary, p95EqualsMax: summary.p95Ms !== null && summary.p95Ms === summary.maxMs };
@@ -1843,6 +1924,7 @@ async function runDriftFallbackProbe({ http, state }, failures, tracker) {
 
       // 1) Drift without model fallback: stop the write before any side effect.
       dom.doc.getElementById('name').setAttribute('placeholder', '公司');
+      const stopWriteOrdersBefore = state.orders.length;
       const stopWrite = await callRecipe('drift-fallback-reverify', { name: 'Frank' });
       const stopWriteSc = scOf(stopWrite);
       const stopWriteLedger = await readLedger(stopWriteSc.operationId);
@@ -1851,6 +1933,7 @@ async function runDriftFallbackProbe({ http, state }, failures, tracker) {
         errorCode: errorCodeOf(stopWrite),
         effect: stopWriteSc.effect ?? null,
         operationId: stopWriteSc.operationId ?? null,
+        orderCountBefore: stopWriteOrdersBefore,
         orderCountAfter: state.orders.length,
         decoyOrChangedValue: dom.doc.getElementById('name')?.value ?? null,
         ledger: { state: stopWriteLedger.state ?? null, effect: stopWriteLedger.effect ?? null },
@@ -1864,20 +1947,22 @@ async function runDriftFallbackProbe({ http, state }, failures, tracker) {
 
       // 2) Same intent with model fallback: the stub relocates to the still-matching control and applies once.
       l2Mode = 'relocate';
-      const dispatchesBeforeRelocate = dispatches.length;
+      const snapshot = () => ({ orders: state.orders.length, dispatches: dispatches.length, l2: l2Calls.length });
+      const relocateBefore = snapshot();
       const relocate = await callRecipe('drift-fallback-reverify', { name: 'Frank' }, true);
+      const relocateAfter = snapshot();
       const relocateSc = scOf(relocate);
       const relocateOpId = relocateSc.operationId ?? relocateSc.recipeFallback?.operationId ?? null;
       const relocateLedger = await readLedger(relocateOpId);
-      const ordersAfterRelocate = state.orders.length;
+      const ordersAfterRelocate = relocateAfter.orders;
       const relocateState = {
         relocated: relocate.isError !== true && relocateSc.executionPath === 'l2_after_recipe_fallback' && relocateSc.recipeFallback?.reason === 'BATCH_TARGET_CHANGED',
         executionPath: relocateSc.executionPath ?? null,
         recipeFallbackReason: relocateSc.recipeFallback?.reason ?? null,
         recipeFallbackRecipeVersion: relocateSc.recipeFallback?.recipeVersion ?? null,
         operationId: relocateOpId,
-        browserBatchDispatches: dispatches.length - dispatchesBeforeRelocate,
-        l2FallbackCalls: l2Calls.length,
+        browserBatchDispatches: relocateAfter.dispatches - relocateBefore.dispatches,
+        l2FallbackCalls: relocateAfter.l2 - relocateBefore.l2,
         orderCountAfter: ordersAfterRelocate,
         lastOrderName: state.orders[state.orders.length - 1]?.name ?? null,
         ledger: { state: relocateLedger.state ?? null, effect: relocateLedger.effect ?? null },
@@ -1889,13 +1974,14 @@ async function runDriftFallbackProbe({ http, state }, failures, tracker) {
       check(failures, relocateState.ledger.state === 'applied' && relocateState.ledger.effect === 'applied', 'drift fallback: relocated write ledger must be applied');
 
       // 3) Replay of the relocated intent is suppressed; neither executor runs again.
-      const dispatchesBeforeReplay = dispatches.length;
+      const replayBefore = snapshot();
       const replay = await callRecipe('drift-fallback-reverify', { name: 'Frank' }, true);
+      const replayAfter = snapshot();
       const replayState = {
         rejected: replay.isError === true && errorCodeOf(replay) === 'OPERATION_ALREADY_APPLIED',
         errorCode: errorCodeOf(replay),
-        browserBatchDispatches: dispatches.length - dispatchesBeforeReplay,
-        l2FallbackCalls: l2Calls.length - 1,
+        browserBatchDispatches: replayAfter.dispatches - replayBefore.dispatches,
+        l2FallbackCalls: replayAfter.l2 - replayBefore.l2,
         orderCountAfter: state.orders.length,
       };
       check(failures, replayState.rejected, `drift fallback: replay after relocation must be OPERATION_ALREADY_APPLIED (got ${replayState.errorCode})`);
@@ -1906,8 +1992,9 @@ async function runDriftFallbackProbe({ http, state }, failures, tracker) {
       dom.doc.getElementById('name').setAttribute('placeholder', '公司');
       l2Mode = 'refuse';
       dom.add('input', { id: 'name-dup', name: 'name-dup', type: 'text', placeholder: '姓名' });
-      const dispatchesBeforeRefuse = dispatches.length;
+      const refuseBefore = snapshot();
       const refuse = await callRecipe('drift-fallback-reverify', { name: 'Gina' }, true);
+      const refuseAfter = snapshot();
       const refuseSc = scOf(refuse);
       const refuseOpId = refuseSc.operationId ?? refuseSc.recipeFallback?.operationId ?? null;
       const refuseLedger = await readLedger(refuseOpId);
@@ -1917,9 +2004,9 @@ async function runDriftFallbackProbe({ http, state }, failures, tracker) {
         effect: refuseSc.effect ?? null,
         operationId: refuseOpId,
         ledger: { state: refuseLedger.state ?? null, effect: refuseLedger.effect ?? null },
-        browserBatchDispatches: dispatches.length - dispatchesBeforeRefuse,
-        l2FallbackCalls: l2Calls.length - 1,
-        orderCountAfter: state.orders.length,
+        browserBatchDispatches: refuseAfter.dispatches - refuseBefore.dispatches,
+        l2FallbackCalls: refuseAfter.l2 - refuseBefore.l2,
+        orderCountAfter: refuseAfter.orders,
       };
       check(failures, refuseState.stopped, `drift fallback: refusing stub must stop the write (got ${refuseState.errorCode}/${refuseState.effect})`);
       check(failures, refuseState.ledger.state === 'not_dispatched' && refuseState.ledger.effect === 'not_dispatched', 'drift fallback: refused relocation ledger must be not_dispatched');
@@ -1931,27 +2018,30 @@ async function runDriftFallbackProbe({ http, state }, failures, tracker) {
       dom.doc.getElementById('name').setAttribute('placeholder', '公司');
       l2Mode = 'lostReceipt';
       await saveRecipe({ ...driftDefinition, name: 'drift-fallback-lost' }, failures);
-      const dispatchesBeforeLost = dispatches.length;
+      const lostBefore = snapshot();
       const lost = await callRecipe('drift-fallback-lost', { name: 'Hank' }, true);
+      const lostAfter = snapshot();
       const lostSc = scOf(lost);
       const lostOpId = lostSc.operationId ?? lostSc.recipeFallback?.operationId ?? null;
       const lostLedger = await readLedger(lostOpId);
+      const beforeReplayLost = snapshot();
       const replayLost = await callRecipe('drift-fallback-lost', { name: 'Hank' }, true);
+      const replayLostAfter = snapshot();
       const lostState = {
         effect: lostSc.effect ?? null,
         errorCode: errorCodeOf(lost),
         operationId: lostOpId,
         ledger: { state: lostLedger.state ?? null, effect: lostLedger.effect ?? null },
-        orderCountAfter: state.orders.length,
+        orderCountAfter: lostAfter.orders,
         lastOrderName: state.orders[state.orders.length - 1]?.name ?? null,
-        browserBatchDispatches: dispatches.length - dispatchesBeforeLost,
-        l2FallbackCalls: l2Calls.length - 2,
+        browserBatchDispatches: lostAfter.dispatches - lostBefore.dispatches,
+        l2FallbackCalls: lostAfter.l2 - lostBefore.l2,
         replay: {
           rejected: replayLost.isError === true && errorCodeOf(replayLost) === 'RECONCILIATION_REQUIRED',
           errorCode: errorCodeOf(replayLost),
-          browserBatchDispatches: dispatches.length - dispatchesBeforeLost - 1,
-          l2FallbackCalls: l2Calls.length - 3,
-          orderCountAfter: state.orders.length,
+          browserBatchDispatches: replayLostAfter.dispatches - beforeReplayLost.dispatches,
+          l2FallbackCalls: replayLostAfter.l2 - beforeReplayLost.l2,
+          orderCountAfter: replayLostAfter.orders,
         },
       };
       check(failures, lostState.effect === 'unknown' && lostState.ledger.effect === 'unknown', `drift fallback: lost L2 receipt must stay unknown (got ${lostState.effect}/${lostState.ledger.effect})`);
@@ -2100,18 +2190,27 @@ async function runIntentContractProbe({ http, state }, failures, tracker) {
       const l2CallsBeforeMismatch = l2Calls.length;
       const mismatchRes = await callRecipe('intent-stale-outcome', { name: 'Kate' }, true);
       const mismatchSc = scOf(mismatchRes);
+      const mismatchAfter = { dispatches: dispatches.length, orders: state.orders.length, l2: l2Calls.length };
       const mismatchLedger = await readLedger(mismatchSc.operationId);
+      const beforeMismatchReplay = { dispatches: dispatches.length, orders: state.orders.length };
       const mismatchReplay = await callRecipe('intent-stale-outcome', { name: 'Kate' }, true);
+      const mismatchReplayAfter = { dispatches: dispatches.length, orders: state.orders.length };
       const outcomeState = {
         rejected: mismatchRes.isError === true && errorCodeOf(mismatchRes) === 'RECIPE_ASSERTION_FAILED',
         errorCode: errorCodeOf(mismatchRes),
         failedAssertions: Array.isArray(mismatchSc.failedAssertions) ? mismatchSc.failedAssertions.length : null,
         operationId: mismatchSc.operationId ?? null,
         ledger: { state: mismatchLedger.state ?? null, effect: mismatchLedger.effect ?? null },
-        backendOrderCount: state.orders.length - ordersBeforeMismatch,
-        browserBatchDispatches: dispatches.length - dispatchesBeforeMismatch,
-        l2FallbackCalls: l2Calls.length - l2CallsBeforeMismatch,
-        replay: { rejected: mismatchReplay.isError === true && errorCodeOf(mismatchReplay) === 'OPERATION_ALREADY_APPLIED', errorCode: errorCodeOf(mismatchReplay), browserBatchDispatches: dispatches.length - dispatchesBeforeMismatch - 1, orderCountAfter: state.orders.length },
+        backendOrderCount: mismatchAfter.orders - ordersBeforeMismatch,
+        browserBatchDispatches: mismatchAfter.dispatches - dispatchesBeforeMismatch,
+        l2FallbackCalls: mismatchAfter.l2 - l2CallsBeforeMismatch,
+        replay: {
+          rejected: mismatchReplay.isError === true && errorCodeOf(mismatchReplay) === 'OPERATION_ALREADY_APPLIED',
+          errorCode: errorCodeOf(mismatchReplay),
+          operationId: scOf(mismatchReplay).operationId ?? null,
+          browserBatchDispatches: mismatchReplayAfter.dispatches - beforeMismatchReplay.dispatches,
+          orderCountAfter: mismatchReplayAfter.orders,
+        },
       };
       check(failures, outcomeState.rejected, `intent: stale expected outcome must fail with RECIPE_ASSERTION_FAILED (got ${outcomeState.errorCode})`);
       check(failures, outcomeState.ledger.state === 'applied' && outcomeState.ledger.effect === 'applied', `intent: write applied before an outcome mismatch must stay applied in the ledger (got ${outcomeState.ledger.state}/${outcomeState.ledger.effect})`);
@@ -2156,30 +2255,36 @@ async function runIntentContractProbe({ http, state }, failures, tracker) {
       // connection) leaves the ledger unknown; only reconcile_confirm resolves it.
       desk.render();
       state.mode = 'dropAfterApply';
-      const dispatchesBeforeLost = dispatches.length;
-      const ordersBeforeLost = state.orders.length;
+      const sideSnap = () => ({ orders: state.orders.length, dispatches: dispatches.length });
+      const beforeLost = sideSnap();
       const lost = await callRecipe('intent-submit-order', { name: 'Liam' });
+      const afterLost = sideSnap();
       const lostSc = scOf(lost);
       const lostOpId = lostSc.operationId || '';
       const lostLedger = await readLedger(lostOpId);
       state.mode = 'ok';
+      const beforeBlocked = sideSnap();
       const blockedReplay = await callRecipe('intent-submit-order', { name: 'Liam' });
+      const afterBlocked = sideSnap();
       const reconcile = await hub.callTool('aap_resume', { op: 'reconcile_confirm', operationId: lostOpId, confirmedEffect: 'applied' });
       const reconciledLedger = await readLedger(lostOpId);
+      const beforeAfterReconcile = sideSnap();
       const afterReconcile = await callRecipe('intent-submit-order', { name: 'Liam' });
+      const afterAfterReconcile = sideSnap();
       const sideEffectState = {
         lostReceipt: {
           effect: lostSc.effect ?? null,
           errorCode: errorCodeOf(lost),
           operationId: lostOpId,
           ledger: { state: lostLedger.state ?? null, effect: lostLedger.effect ?? null },
-          backendOrderCount: state.orders.length - ordersBeforeLost,
-          browserBatchDispatches: dispatches.length - dispatchesBeforeLost,
+          backendOrderCount: afterLost.orders - beforeLost.orders,
+          browserBatchDispatches: afterLost.dispatches - beforeLost.dispatches,
         },
         blockedReplay: {
           errorCode: errorCodeOf(blockedReplay),
-          browserBatchDispatches: 0,
-          orderCountAfter: state.orders.length,
+          operationId: scOf(blockedReplay).operationId ?? null,
+          browserBatchDispatches: afterBlocked.dispatches - beforeBlocked.dispatches,
+          orderCountAfter: afterBlocked.orders,
         },
         reconcileConfirm: {
           isError: reconcile.isError === true,
@@ -2187,18 +2292,21 @@ async function runIntentContractProbe({ http, state }, failures, tracker) {
         },
         afterReconcileReplay: {
           errorCode: errorCodeOf(afterReconcile),
-          browserBatchDispatches: dispatches.length - dispatchesBeforeLost - 1,
-          orderCountAfter: state.orders.length,
+          operationId: scOf(afterReconcile).operationId ?? null,
+          browserBatchDispatches: afterAfterReconcile.dispatches - beforeAfterReconcile.dispatches,
+          orderCountAfter: afterAfterReconcile.orders,
         },
         ledgerEffectsSeen: [...observedLedgerEffects].sort(),
         unknownResolvedOnlyBy: 'aap_resume reconcile_confirm',
-        autoReplayCount: state.orders.length - ordersBeforeLost - 1,
+        autoReplayCount: afterAfterReconcile.orders - afterLost.orders,
+        backendOrderTotal: afterAfterReconcile.orders,
       };
       check(failures, sideEffectState.lostReceipt.effect === 'unknown' && sideEffectState.lostReceipt.ledger.effect === 'unknown', `intent: lost receipt must leave the ledger unknown (got ${sideEffectState.lostReceipt.ledger.effect})`);
       check(failures, sideEffectState.lostReceipt.backendOrderCount === 1 && sideEffectState.lostReceipt.browserBatchDispatches === 1, 'intent: lost receipt must reach the backend exactly once');
       check(failures, sideEffectState.blockedReplay.errorCode === 'RECONCILIATION_REQUIRED' && sideEffectState.autoReplayCount === 0, 'intent: unknown write must block the replay with zero automatic replay');
       check(failures, reconcile.isError !== true && sideEffectState.reconcileConfirm.resolvedLedger.effect === 'applied', 'intent: reconcile_confirm applied must resolve the unknown ledger entry');
-      check(failures, sideEffectState.afterReconcileReplay.errorCode === 'OPERATION_ALREADY_APPLIED' && sideEffectState.afterReconcileReplay.orderCountAfter === state.orders.length, 'intent: replay after reconcile must be suppressed');
+      check(failures, sideEffectState.afterReconcileReplay.errorCode === 'OPERATION_ALREADY_APPLIED' && sideEffectState.afterReconcileReplay.orderCountAfter === afterBlocked.orders && sideEffectState.afterReconcileReplay.orderCountAfter === afterLost.orders, 'intent: replay after reconcile must be suppressed');
+      check(failures, sideEffectState.blockedReplay.orderCountAfter === afterLost.orders && sideEffectState.blockedReplay.browserBatchDispatches === 0, 'intent: blocked unknown replay must conserve orders and dispatch nothing');
       check(failures, sideEffectState.ledgerEffectsSeen.join(',') === 'applied,not_dispatched,unknown', `intent: ledger must have shown applied/not_dispatched/unknown (got ${sideEffectState.ledgerEffectsSeen.join(',')})`);
 
       return {
@@ -2294,13 +2402,19 @@ function validateOrderScenario(s, failures) {
   if (!isNonNegativeInt(lost.dispatchesBefore) || lost.dispatchesAfter !== lost.dispatchesBefore + 1) {
     failures.push(`${p}.lostReceipt.dispatchesAfter must equal dispatchesBefore + 1`);
   }
-  if (!isPlainObject(lost.ledger) || lost.ledger.effect !== 'unknown' || !['unknown', 'dispatching'].includes(lost.ledger.state)) {
-    failures.push(`${p}.lostReceipt.ledger must be unknown effect`);
+  if (!isPlainObject(lost.ledger) || lost.ledger.effect !== 'unknown' || lost.ledger.state !== 'unknown') {
+    failures.push(`${p}.lostReceipt.ledger must be state=unknown/effect=unknown`);
+  }
+  if (lost.ledger?.state === 'applied' || lost.ledger?.effect === 'applied') {
+    failures.push(`${p}.lostReceipt.ledger must never be laundered to applied before reconcile`);
   }
   if (!isPlainObject(lost.backendReadback) || lost.backendReadback.state !== 'applied' || lost.backendReadback.orderCount !== lost.sideEffectsAfter) {
     failures.push(`${p}.lostReceipt.backendReadback must show the applied unknown write`);
   }
   if (!isNonNegativeInt(lost.autoReplayAttempts) || lost.autoReplayAttempts < 1) failures.push(`${p}.lostReceipt.autoReplayAttempts must be >= 1`);
+  if (lost.sideEffectsAfter !== lost.sideEffectsBefore + (lost.dispatchesAfter - lost.dispatchesBefore)) {
+    failures.push(`${p}.lostReceipt side-effect delta must equal its browser_batch dispatches`);
+  }
   if (lost.autoReplayBlocked !== true) failures.push(`${p}.lostReceipt.autoReplayBlocked must be true`);
   if (lost.autoReplayCount !== 0) failures.push(`${p}.lostReceipt.autoReplayCount must be 0`);
   if (lost.replayErrorCode !== 'RECONCILIATION_REQUIRED') failures.push(`${p}.lostReceipt.replayErrorCode must be RECONCILIATION_REQUIRED`);
@@ -2326,6 +2440,9 @@ function validateOrderScenario(s, failures) {
   if (!isPlainObject(lost.reconciledLedger) || lost.reconciledLedger.state !== 'applied' || lost.reconciledLedger.effect !== 'applied') {
     failures.push(`${p}.lostReceipt.reconciledLedger must be applied/applied`);
   }
+  if (lost.reconciledLedger?.state === lost.ledger?.state) {
+    failures.push(`${p}.lostReceipt.reconciledLedger must differ from the unknown ledger`);
+  }
   const after = lost.afterReconcileReplay;
   if (!isPlainObject(after)) {
     failures.push(`${p}.lostReceipt.afterReconcileReplay: missing or not an object`);
@@ -2339,6 +2456,13 @@ function validateOrderScenario(s, failures) {
     if (after.dispatchesBefore !== lost.dispatchesAfter || after.dispatchesAfter !== lost.dispatchesAfter) {
       failures.push(`${p}.lostReceipt.afterReconcileReplay dispatches must be conserved`);
     }
+    if (after.orderCountAfter !== lost.sideEffectsAfter) {
+      failures.push(`${p}.lostReceipt.afterReconcileReplay.orderCountAfter must equal the backend order count after reconcile without adding orders`);
+    }
+  }
+  if (s.reconciliation?.dispatched?.operations?.[0]?.operationId !== s.operationId
+    || s.reconciliation?.dispatched?.operations?.[1]?.operationId !== lost.operationId) {
+    failures.push(`${p}.reconciliation operations must carry the happy-path and lost-receipt operationIds in order`);
   }
 }
 
@@ -2389,6 +2513,17 @@ function validateDriftScenario(s, failures) {
     failures.push(`${p}.reverify dispatches must advance by one`);
   }
   if (reverify.matchedBy !== 'semantic') failures.push(`${p}.reverify.matchedBy must be semantic`);
+  const reconOps = s.reconciliation?.dispatched?.operations;
+  if (!Array.isArray(reconOps) || reconOps.length !== 2
+    || reconOps[0]?.intent !== 'Dave' || reconOps[1]?.intent !== 'Eve'
+    || reconOps[0]?.operationId !== reverify.operationId
+    || reconOps[1]?.operationId === reverify.operationId) {
+    failures.push(`${p}.reconciliation must retain the unapplied Eve intent with its own operationId, never reusing Dave's`);
+  }
+  if (isPlainObject(s.reconciliation?.planned)
+    && JSON.stringify(s.reconciliation.planned.intentParams) !== JSON.stringify([{ name: 'Dave' }, { name: 'Eve' }])) {
+    failures.push(`${p}.reconciliation.planned.intentParams must keep Dave and the unapplied Eve plan`);
+  }
   if (reverify.resolvedSelector !== '#name-new') failures.push(`${p}.reverify.resolvedSelector must be #name-new`);
   const driftDetected = reverify.driftDetected;
   if (!Array.isArray(driftDetected) || !driftDetected.some(item => isPlainObject(item)
@@ -2539,9 +2674,10 @@ function validateReconciliation(block, p, failures, { expectUnknownSeen, backend
     failures.push(`${p}.planned must describe the recipe, its steps and exactly ${appliedIntents} intents`);
   }
   const dispatched = block.dispatched;
-  if (!isPlainObject(dispatched) || !isNonNegativeInt(dispatched.browserBatchDispatches) || !Array.isArray(dispatched.operations)
+  if (!isPlainObject(dispatched) || !isNonNegativeInt(dispatched.browserBatchDispatches) || dispatched.browserBatchDispatches < 1
+    || !Array.isArray(dispatched.operations)
     || dispatched.ledgerUnknownSeen !== expectUnknownSeen) {
-    failures.push(`${p}.dispatched must record browser_batch dispatches, per-intent operations and ledgerUnknownSeen=${expectUnknownSeen}`);
+    failures.push(`${p}.dispatched must record positive browser_batch dispatches, per-intent operations and ledgerUnknownSeen=${expectUnknownSeen}`);
   } else if (dispatched.operations.length !== appliedIntents) {
     failures.push(`${p}.dispatched.operations must list exactly ${appliedIntents} intents`);
   } else {
@@ -2551,8 +2687,27 @@ function validateReconciliation(block, p, failures, { expectUnknownSeen, backend
         failures.push(`${p}.dispatched.operations[${index}] must carry a recipe_replay operationId, >= 1 dispatch and a settled ledger state`);
       }
     });
+    if (new Set(dispatched.operations.map(op => op?.operationId)).size !== dispatched.operations.length) {
+      failures.push(`${p}.dispatched.operations must carry distinct operationIds per intent`);
+    }
     if (dispatched.operations.some(op => op?.unknownBeforeReconcile === true) !== expectUnknownSeen) {
       failures.push(`${p}.dispatched.operations must mark exactly the unknown receipt with unknownBeforeReconcile`);
+    }
+    const operationDispatches = dispatched.operations.reduce((total, op) => total + (isNonNegativeInt(op?.browserBatchDispatches) ? op.browserBatchDispatches : 0), 0);
+    if (dispatched.browserBatchDispatches < operationDispatches) {
+      failures.push(`${p}.dispatched.browserBatchDispatches must cover the per-intent dispatches`);
+    }
+    if (dispatched.driftFailuresBeforeApply !== undefined
+      && (!isNonNegativeInt(dispatched.driftFailuresBeforeApply) || dispatched.driftFailuresBeforeApply < 1)) {
+      failures.push(`${p}.dispatched.driftFailuresBeforeApply must be a positive integer when present`);
+    }
+    if (dispatched.blockedReplayAttempts !== undefined) {
+      const records = Array.isArray(dispatched.blockedReplayRecords) ? dispatched.blockedReplayRecords : [];
+      if (!isNonNegativeInt(dispatched.blockedReplayAttempts) || records.length !== dispatched.blockedReplayAttempts
+        || records.some(rec => !isPlainObject(rec) || !['OPERATION_ALREADY_APPLIED', 'RECONCILIATION_REQUIRED'].includes(rec.errorCode)
+          || rec.ordersAfter !== rec.ordersBefore || rec.dispatchesAfter !== rec.dispatchesBefore)) {
+        failures.push(`${p}.dispatched.blockedReplayAttempts must match measured zero-side-effect blocked replay records`);
+      }
     }
   }
   const verified = block.verified;
@@ -2602,6 +2757,10 @@ function validateFixedReplayMatrix(matrix, failures) {
       failures.push(`${p}.attempts[${index}] must be a successful recipe_fast_path attempt with one dispatch and a non-negative elapsedMs`);
       return;
     }
+    const expectedAttemptNumber = (index % FIXED_REPLAY_ATTEMPTS_PER_RECIPE) + 1;
+    if (typeof item.attempt !== 'number' || !Number.isSafeInteger(item.attempt) || item.attempt !== expectedAttemptNumber) {
+      failures.push(`${p}.attempts[${index}].attempt must be the safe integer ${expectedAttemptNumber}`);
+    }
     seen.set(item.recipe, (seen.get(item.recipe) ?? 0) + 1);
     const expectsOperation = definition.steps.some(step => !['read', 'extract', 'wait', 'scroll', 'hover', 'goto', 'dialog', 'pointer_wheel'].includes(step.op));
     if (expectsOperation ? !isReplayOperationId(item.operationId) : item.operationId !== null) {
@@ -2631,16 +2790,18 @@ function validateFixedReplayMatrix(matrix, failures) {
       const own = matrix.attempts.filter(item => item.recipe === summary.name);
       const expected = withP95EqualsMax(summarizeLatency(own));
       if (summary.p50Ms !== expected.p50Ms || summary.p95Ms !== expected.p95Ms || summary.maxMs !== expected.maxMs
-        || summary.meanMs !== expected.meanMs || summary.p95EqualsMax !== expected.p95EqualsMax) {
-        failures.push(`${p}.perRecipe[${summary.name}] latency statistics must match its attempts`);
+        || summary.meanMs !== expected.meanMs || summary.p95EqualsMax !== expected.p95EqualsMax
+        || ![summary.p50Ms, summary.p95Ms, summary.maxMs, summary.meanMs].every(value => Number.isFinite(value) && value >= 0)) {
+        failures.push(`${p}.perRecipe[${summary.name}] latency statistics must match its attempts with finite values`);
       }
     }
   }
   const stats = matrix.statistics;
   const expectedStats = summarizeLatency(matrix.attempts);
   if (!isPlainObject(stats) || stats.p50Ms !== expectedStats.p50Ms || stats.p95Ms !== expectedStats.p95Ms
-    || stats.maxMs !== expectedStats.maxMs || stats.meanMs !== expectedStats.meanMs) {
-    failures.push(`${p}.statistics must be the nearest-rank P50/P95/max/mean of the recorded attempts`);
+    || stats.maxMs !== expectedStats.maxMs || stats.meanMs !== expectedStats.meanMs
+    || ![stats.p50Ms, stats.p95Ms, stats.maxMs, stats.meanMs].every(value => Number.isFinite(value) && value >= 0)) {
+    failures.push(`${p}.statistics must be the nearest-rank P50/P95/max/mean of the recorded attempts with finite values`);
   }
 }
 
@@ -2724,13 +2885,19 @@ function validateIntentContractProbe(probe, failures) {
     || params.invalid?.rejected !== true || params.invalid.errorCode !== 'RECIPE_PARAM_INVALID' || params.invalid.invalidParams?.join(',') !== 'name'
     || params.invalid.effect !== 'not_dispatched' || params.invalid.recipeVersion !== 2
     || params.nonObject?.rejected !== true || params.nonObject.errorCode !== 'RECIPE_PARAM_INVALID' || params.nonObject.recipeParamsType !== 'array'
+    || params.nonObject.effect !== 'not_dispatched'
+    || params.missing.operationId !== null || params.unknown.operationId !== null
     || params.browserBatchDispatches !== 0 || params.l2FallbackCalls !== 0) {
     failures.push(`${p}.params must fail closed on missing, undeclared, non-scalar and non-object parameters with zero dispatch`);
   }
   const outcome = probe.expectedOutcome;
   if (!isPlainObject(outcome) || outcome.rejected !== true || outcome.errorCode !== 'RECIPE_ASSERTION_FAILED'
+    || !isReplayOperationId(outcome.operationId) || !isNonNegativeInt(outcome.failedAssertions) || outcome.failedAssertions < 1
     || outcome.ledger?.state !== 'applied' || outcome.ledger?.effect !== 'applied' || outcome.backendOrderCount !== 1
-    || outcome.l2FallbackCalls !== 0 || outcome.replay?.rejected !== true || outcome.replay.browserBatchDispatches !== 0) {
+    || !isNonNegativeInt(outcome.browserBatchDispatches) || outcome.browserBatchDispatches < 1
+    || outcome.l2FallbackCalls !== 0 || outcome.replay?.rejected !== true || outcome.replay.errorCode !== 'OPERATION_ALREADY_APPLIED'
+    || outcome.replay.operationId !== outcome.operationId
+    || outcome.replay.browserBatchDispatches !== 0 || !isNonNegativeInt(outcome.replay.orderCountAfter) || outcome.replay.orderCountAfter < 1) {
     failures.push(`${p}.expectedOutcome must keep the applied write, never fall back and suppress the replay`);
   }
   const invalidate = probe.invalidate;
@@ -2741,13 +2908,27 @@ function validateIntentContractProbe(probe, failures) {
   }
   const sideEffect = probe.sideEffect;
   const lost = sideEffect?.lostReceipt;
+  const effects = sideEffect?.ledgerEffectsSeen;
+  const effectsArray = Array.isArray(effects) ? effects : null;
   if (!isPlainObject(sideEffect) || sideEffect.autoReplayCount !== 0 || sideEffect.unknownResolvedOnlyBy !== 'aap_resume reconcile_confirm'
-    || sideEffect.ledgerEffectsSeen?.join(',') !== 'applied,not_dispatched,unknown'
-    || !isPlainObject(lost) || !isReplayOperationId(lost.operationId) || lost.effect !== 'unknown' || lost.ledger?.effect !== 'unknown'
-    || lost.backendOrderCount !== 1 || lost.browserBatchDispatches !== 1
-    || sideEffect.blockedReplay?.errorCode !== 'RECONCILIATION_REQUIRED' || sideEffect.blockedReplay.browserBatchDispatches !== 0
-    || sideEffect.reconcileConfirm?.isError !== false || sideEffect.reconcileConfirm.resolvedLedger?.effect !== 'applied'
-    || sideEffect.afterReconcileReplay?.errorCode !== 'OPERATION_ALREADY_APPLIED' || sideEffect.afterReconcileReplay.browserBatchDispatches !== 0) {
+    || !effectsArray || effectsArray.join(',') !== 'applied,not_dispatched,unknown'
+    || !isNonNegativeInt(sideEffect.backendOrderTotal) || sideEffect.backendOrderTotal < 2
+    || !isPlainObject(lost) || !isReplayOperationId(lost.operationId) || lost.effect !== 'unknown'
+    || lost.errorCode !== null || lost.ledger?.state !== 'unknown' || lost.ledger?.effect !== 'unknown'
+    || !isNonNegativeInt(lost.backendOrderCount) || lost.backendOrderCount !== 1
+    || !isNonNegativeInt(lost.browserBatchDispatches) || lost.browserBatchDispatches !== 1
+    || sideEffect.blockedReplay?.errorCode !== 'RECONCILIATION_REQUIRED'
+    || sideEffect.blockedReplay.operationId !== lost.operationId
+    || !isNonNegativeInt(sideEffect.blockedReplay.browserBatchDispatches) || sideEffect.blockedReplay.browserBatchDispatches !== 0
+    || !isNonNegativeInt(sideEffect.blockedReplay.orderCountAfter) || sideEffect.blockedReplay.orderCountAfter < lost.backendOrderCount
+    || sideEffect.reconcileConfirm?.isError !== false
+    || sideEffect.reconcileConfirm.resolvedLedger?.state !== 'applied'
+    || sideEffect.reconcileConfirm.resolvedLedger?.effect !== 'applied'
+    || sideEffect.afterReconcileReplay?.errorCode !== 'OPERATION_ALREADY_APPLIED'
+    || sideEffect.afterReconcileReplay.operationId !== lost.operationId
+    || !isNonNegativeInt(sideEffect.afterReconcileReplay.browserBatchDispatches) || sideEffect.afterReconcileReplay.browserBatchDispatches !== 0
+    || sideEffect.afterReconcileReplay.orderCountAfter !== sideEffect.blockedReplay?.orderCountAfter
+    || sideEffect.afterReconcileReplay.orderCountAfter !== sideEffect.backendOrderTotal) {
     failures.push(`${p}.sideEffect must record a real unknown receipt, zero auto replay and reconcile-only resolution`);
   }
 }
@@ -2812,6 +2993,32 @@ const TAMPER_MUTATIONS = [
   ['model_request_claim', d => { d.environment.modelRequests = 1; }],
 ];
 const TAMPER_MUTATION_IDS = TAMPER_MUTATIONS.map(([id]) => id);
+// Each mutation must be rejected by its own validator rule; these patterns pin the first
+// failure semantics so a probe that merely emits provisional:<id> placeholders cannot pass.
+const TAMPER_MUTATION_RULES = {
+  delete_control_drift_scenario: /controlDriftReverify: missing/,
+  delete_order_upload_scenario: /orderFormUploadSubmit: missing/,
+  unknown_auto_replay_nonzero: /orderFormUploadSubmit\.autoReplayCount must be 0/,
+  unknown_replay_side_effect_leak: /lostReceipt replay side effects must be conserved/,
+  unknown_replay_not_blocked: /lostReceipt\.autoReplayBlocked must be true/,
+  invalid_reconcile_accepted: /lostReceipt\.invalidReconcile must reject/,
+  applied_replay_not_rejected: /appliedReplay\.rejected must be true/,
+  drift_side_effect_leak: /driftFailure must not add side effects/,
+  ambiguous_not_rejected: /ambiguous must be rejected/,
+  coordinate_promotion_not_blocked: /coordinatePromotion\.rejected must be true/,
+  coordinate_batch_dispatch_nonzero: /coordinatePromotion\.browserBatchDispatches must be 0/,
+  coordinate_trace_fastpath_not_rejected: /traceCompiledRecipe must show compiler output refused/,
+  coordinate_l2_fallback_dispatched_batch: /l2Fallback must only hand off to L2 once/,
+  missing_negative_probes: /negativeProbes must be a plain object/,
+  missing_limitations: /limitations must be a non-empty/,
+  gate_not_ok: /gate\.ok must be true/,
+  cleanup_residue: /cleanup\.ok must be true/,
+  schema_version_bump: /schemaVersion must be/,
+  invalid_commit_sha: /commit must be a 40-character/,
+  bad_generated_at: /generatedAt must be an ISO-8601/,
+  external_network_claim: /environment\.externalNetworkRequests must be 0/,
+  model_request_claim: /environment\.modelRequests must be 0/,
+};
 
 function validateTamperProbe(probe, failures) {
   const p = 'negativeProbes.tamper';
@@ -2846,9 +3053,17 @@ function validateTamperProbe(probe, failures) {
       failures.push(`${p}.cases: mutation case ${item.id} must be rejected`);
       return;
     }
-    if (!isNonEmptyString(item.firstFailure) || !isNonNegativeInt(item.failures) || item.failures < 1) {
-      failures.push(`${p}.cases: mutation case ${item.id} must record its first failure and failure count`);
+    if (!isNonEmptyString(item.firstFailure) || item.firstFailure.startsWith('provisional:')
+      || item.firstFailure === `provisional:${item.id}`
+      || !isNonNegativeInt(item.failures) || item.failures < 1) {
+      failures.push(`${p}.cases: mutation case ${item.id} must record its real first failure and failure count`);
       return;
+    }
+    // The first failure named for each mutation must come from the validator rule that the
+    // corresponding tamper mutation is designed to trip (placeholders like provisional:<id> are rejected).
+    const expectedRule = TAMPER_MUTATION_RULES[item.id];
+    if (expectedRule instanceof RegExp && !expectedRule.test(item.firstFailure)) {
+      failures.push(`${p}.cases: mutation case ${item.id} firstFailure must match ${expectedRule}`);
     }
   }
   if (seen.size !== TAMPER_MUTATION_IDS.length) {
@@ -2856,7 +3071,7 @@ function validateTamperProbe(probe, failures) {
   }
 }
 
-export function validateBaselineDocument(document) {
+export function validateBaselineDocument(document, { skipTamper = false } = {}) {
   const failures = [];
   try {
     if (!isPlainObject(document)) {
@@ -2924,7 +3139,7 @@ export function validateBaselineDocument(document) {
       validateCoordinateProbe(document.negativeProbes.coordinatePromotion, failures);
       validateDriftFallbackProbe(document.negativeProbes.driftFallback, failures);
       validateIntentContractProbe(document.negativeProbes.intentContract, failures);
-      validateTamperProbe(document.negativeProbes.tamper, failures);
+      if (!skipTamper) validateTamperProbe(document.negativeProbes.tamper, failures);
       const otherProbeKeys = Object.keys(document.negativeProbes).filter(key => (
         !['replay', 'coordinatePromotion', 'driftFallback', 'intentContract', 'tamper'].includes(key)
       ));
@@ -2943,8 +3158,9 @@ export function validateBaselineDocument(document) {
       if (summary.fixedReplayPassed !== true) failures.push('summary.fixedReplayPassed must be true');
       const matrix = document.fixedReplay;
       if (summary.fixedReplayP50Ms !== matrix?.statistics?.p50Ms || summary.fixedReplayP95Ms !== matrix?.statistics?.p95Ms
-        || summary.fixedReplayAttemptCount !== matrix?.attemptCount) {
-        failures.push('summary.fixedReplay* must mirror fixedReplay.attemptCount / statistics');
+        || summary.fixedReplayAttemptCount !== matrix?.attemptCount
+        || !Number.isFinite(summary.fixedReplayP50Ms) || !Number.isFinite(summary.fixedReplayP95Ms)) {
+        failures.push('summary.fixedReplay* must mirror fixedReplay.attemptCount / finite statistics');
       }
     }
 
@@ -2980,10 +3196,12 @@ export function validateBaselineDocument(document) {
 }
 
 function buildTamperProbe(baseDoc) {
+  // The base tamper block is a provisional placeholder; skip only that self-referential check
+  // while measuring each mutation so the real cases are judged by the validator rule they trip.
   const cases = TAMPER_MUTATIONS.map(([id, mutate]) => {
     const clone = structuredClone(baseDoc);
     mutate(clone);
-    const result = validateBaselineDocument(clone);
+    const result = validateBaselineDocument(clone, { skipTamper: true });
     return {
       id,
       rejected: result.ok === false,
@@ -3212,7 +3430,7 @@ export async function runBaseline() {
     cases: TAMPER_MUTATION_IDS.map(id => ({ id, rejected: true, failures: 1, firstFailure: `provisional:${id}` })),
   };
   const provisionalDoc = assembleDocument(provisionalTamper);
-  const provisionalValidation = validateBaselineDocument(provisionalDoc);
+  const provisionalValidation = validateBaselineDocument(provisionalDoc, { skipTamper: true });
   let tamperProbe;
   if (provisionalValidation.ok) {
     tamperProbe = buildTamperProbe(provisionalDoc);
