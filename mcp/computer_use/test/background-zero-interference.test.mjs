@@ -1052,31 +1052,38 @@ test('W1-06 Helper 断连/中止：派发后失败保留 effect=unknown 并要�
   assert.equal(helperClientModule.resolveDispatchEffect('capture'), 'not_dispatched');
   assert.equal(helperClientModule.resolveDispatchEffect('perform_action', { action: 'click' }), 'unknown');
 
-  const makeEntry = (method, params, sink) => ({
-    timer: { unref() {} },
-    resolve() {},
-    reject: err => sink.push(err),
-    method,
-    params,
-  });
+  // R8 B：真实在途请求（stub child 永不响应）按派发瞬间冻结的元数据结算；
+  // 公开 pending 只提供只读视图，外部 set/clear/delete/伪造 resolve 100% 无法影响真实挂起请求。
+  const closing = createStubClient();
+  const dispatchedPending = closing.client.call('perform_action', { action: 'click' }).catch(err => err);
+  const readonlyPending = closing.client.call('list_windows', {}).catch(err => err);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(closing.client.pending.size, 2);
+  assert.equal(closing.client.getPendingCount(), 2);
+  assert.equal(typeof closing.client.pending.set, 'undefined', '公开视图不得暴露 set');
+  assert.equal(typeof closing.client.pending.clear, 'undefined', '公开视图不得暴露 clear');
+  assert.equal(typeof closing.client.pending.delete, 'undefined', '公开视图不得暴露 delete');
+  for (const entry of closing.client.pending.values()) {
+    assert.equal(typeof entry.resolve, 'undefined', '公开视图不得暴露 resolve');
+    assert.equal(typeof entry.reject, 'undefined', '公开视图不得暴露 reject');
+  }
+  await closing.client.close();
+  const [dispatchedErr, readonlyErr] = await Promise.all([dispatchedPending, readonlyPending]);
+  assert.equal(dispatchedErr.code, 'HELPER_CLOSED');
+  assert.equal(dispatchedErr.effect, 'unknown', '已派发请求关闭时必须保留 unknown');
+  assert.equal(dispatchedErr.requiresReadback, true);
+  assert.equal(readonlyErr.code, 'HELPER_CLOSED');
+  assert.equal(readonlyErr.effect, 'not_dispatched');
+  assert.equal(closing.client.pending.size, 0);
 
-  const closeRejects = [];
-  const closing = new helperClientModule.HelperClient({ command: 'synthetic-noop', args: [] });
-  closing.pending.set('req-dispatched', makeEntry('perform_action', { action: 'click' }, closeRejects));
-  closing.pending.set('req-readonly', makeEntry('list_windows', {}, closeRejects));
-  await closing.close();
-  assert.equal(closeRejects.length, 2);
-  assert.equal(closeRejects[0].effect, 'unknown', '已派发请求关闭时必须保留 unknown');
-  assert.equal(closeRejects[0].requiresReadback, true);
-  assert.equal(closeRejects[1].effect, 'not_dispatched');
-
-  const poisonRejects = [];
-  const poisoned = new helperClientModule.HelperClient({ command: 'synthetic-noop', args: [] });
-  poisoned.pending.set('req-poison', makeEntry('perform_action', { action: 'type_text' }, poisonRejects));
-  poisoned.poisonAndRestart('ABORTED');
-  assert.equal(poisonRejects.length, 1);
-  assert.equal(poisonRejects[0].effect, 'unknown');
-  assert.equal(poisonRejects[0].requiresReadback, true);
+  const poisoned = createStubClient();
+  const poisonPending = poisoned.client.call('perform_action', { action: 'type_text' }).catch(err => err);
+  await new Promise(resolve => setImmediate(resolve));
+  poisoned.client.poisonAndRestart('ABORTED');
+  const poisonErr = await poisonPending;
+  assert.equal(poisonErr.effect, 'unknown');
+  assert.equal(poisonErr.requiresReadback, true);
+  assert.equal(poisoned.client.pending.size, 0);
 
   // 已显式标记 unknown 的错误严禁被降级为 not_dispatched（即使方法本身只读）。
   const explicitUnknown = helperClientModule.applyDispatchEffect(
@@ -1778,8 +1785,16 @@ test('W1-06 R6 P1 B5-B：封死 _frozen 外部注入与 pending 篡改；并发�
   // 外部篡改 pending 条目 params 不应影响重试负载
   const pendingEntry = [...client.pending.values()][0];
   assert.ok(pendingEntry, '首帧必须进入 pending');
-  pendingEntry.params = { action: 'click' };
-  pendingEntry.method = 'perform_action';
+  assert.equal(pendingEntry.method, 'perform_action');
+  assert.equal(pendingEntry.params.action, 'wait');
+  // R8 B：公开视图只读且不含 resolve/reject/set/clear/delete；任何篡改尝试都不得影响真实在途请求。
+  assert.throws(() => { pendingEntry.params = { action: 'click' }; }, TypeError);
+  assert.throws(() => { pendingEntry.method = 'list_windows'; }, TypeError);
+  assert.equal(typeof pendingEntry.resolve, 'undefined');
+  assert.equal(typeof client.pending.set, 'undefined');
+  assert.equal(typeof client.pending.clear, 'undefined');
+  assert.equal(typeof client.pending.delete, 'undefined');
+  assert.equal(client.pending.size, 1, '篡改尝试后真实在途请求仍在');
   timerCallbacks[0]();
   for (let i = 0; i < 10 && writes.length < 3; i += 1) await new Promise(r => setTimeout(r, 5));
   const rpcWrites = writes.map(w => JSON.parse(w)).filter(msg => msg.id !== '__cancel__');
@@ -2074,4 +2089,152 @@ test('W1-06 R7 P1-1/P1-2/P1-3/P2-2/P2-3：单次自有快照三处一致、私�
   const inherited = Object.create({ accessibilityTrusted: true, screenRecordingGranted: true });
   const inheritedVerdict = never.update(inherited);
   assert.equal(inheritedVerdict.canAutomate, false, '原型继承的双真字段不得生效');
+});
+
+test('W1-06 R8 A：任意深度 / 自引用 / 异常 error 层统一单读快照，三处 100% 收敛 unknown', () => {
+  const spawnOptions = { windowsHide: true };
+  const AX = { code: 'A11Y_ELEMENT_NOT_FOUND', effect: 'not_dispatched', dispatched: false };
+  const E0 = { code: 'A11Y_ELEMENT_NOT_FOUND', effect: 'not_dispatched', dispatched: false };
+  const callParams = { action: 'ax_press', elementId: 'e1' };
+
+  // 1) 三层嵌套：最深层 effect=unknown + dispatched=true 必须让三处全部 unknown
+  const deep = { method: 'perform_action', params: callParams, ...AX, error: { ...E0, error: { effect: 'unknown', dispatched: true } } };
+  assert.equal(safetyGuard.auditBackgroundInterference([deep], { spawnOptions }).ok, false, '三层链审计必须 ok=false');
+  assert.equal(safetyGuard.auditBackgroundInterference([deep], { spawnOptions }).counts.unknown_effect, 1);
+  assert.equal(helperClientModule.createHelperProtocolError(deep).effect, 'unknown');
+  assert.equal(helperClientModule.createHelperProtocolError(deep).requiresReadback, true);
+  assert.equal(safetyGuard.classifyBackgroundHelperFailure(deep, { platform: 'win32' }).effect, 'unknown');
+
+  // 2) 自引用环 r.error = r：绝不重复读取、绝不栈溢出，三处 unknown
+  const cyclic = { method: 'perform_action', params: callParams, ...AX };
+  cyclic.error = cyclic;
+  assert.equal(safetyGuard.auditBackgroundInterference([cyclic], { spawnOptions }).counts.unknown_effect, 1);
+  assert.equal(helperClientModule.createHelperProtocolError(cyclic).effect, 'unknown');
+  assert.equal(safetyGuard.classifyBackgroundHelperFailure(cyclic, { platform: 'win32' }).effect, 'unknown');
+
+  // 3) 自有 error 为非对象（'boom'）或 getter 抛错：一律 unknown
+  const stringError = { method: 'perform_action', params: callParams, ...AX, error: 'boom' };
+  assert.equal(safetyGuard.auditBackgroundInterference([stringError], { spawnOptions }).counts.unknown_effect, 1);
+  assert.equal(helperClientModule.createHelperProtocolError(stringError).effect, 'unknown');
+  assert.equal(safetyGuard.classifyBackgroundHelperFailure(stringError, { platform: 'win32' }).effect, 'unknown');
+  const throwingError = { method: 'perform_action', params: callParams, ...AX };
+  Object.defineProperty(throwingError, 'error', { enumerable: true, get() { throw new Error('error getter exploded'); } });
+  assert.equal(safetyGuard.auditBackgroundInterference([throwingError], { spawnOptions }).counts.unknown_effect, 1);
+  assert.equal(helperClientModule.createHelperProtocolError(throwingError).effect, 'unknown');
+  assert.equal(safetyGuard.classifyBackgroundHelperFailure(throwingError, { platform: 'win32' }).effect, 'unknown');
+
+  // 4) 超深链：截断并保守 unknown（不无限递归）
+  let node = { effect: 'not_dispatched', dispatched: false };
+  const root = node;
+  for (let i = 0; i < 40; i += 1) { node.error = { effect: 'not_dispatched', dispatched: false }; node = node.error; }
+  const deepChain = safetyGuard.snapshotFailureChain(root);
+  assert.equal(deepChain.truncated, true, '超深链必须截断');
+  assert.equal(deepChain.effect, 'unknown');
+
+  // 5) message 单读一次：绝不读取原生 Error.stack 触发二次 message getter
+  let messageReads = 0;
+  const hostile = new Error('boom');
+  Object.defineProperty(hostile, 'message', { enumerable: true, configurable: true, get() { messageReads += 1; return 'hostile message'; } });
+  const cloned = helperClientModule.cloneDispatchError(hostile);
+  assert.equal(cloned.message, 'hostile message');
+  assert.equal(messageReads, 1, 'message 只读一次（不得经 stack 二次读取）');
+  const protocol = helperClientModule.createHelperProtocolError({ error: hostile });
+  assert.equal(protocol.message, 'hostile message');
+  assert.equal(messageReads, 2, '协议错误只再读一次 message');
+});
+
+test('W1-06 R8 F/G/H：显式 effect:null 保守、探针字段不可绕过、审计 method 漏检回归与非字符串 action 拒绝', async () => {
+  const spawnOptions = { windowsHide: true };
+
+  // F：显式 { effect: null } / { effect: undefined } 绝不得提示未派发可重跑
+  for (const opts of [{ effect: null }, { effect: undefined }, { effect: 'not_dispatched', dispatched: null }]) {
+    const err = safetyGuard.createBackgroundForegroundRequiredError('click', '', opts);
+    assert.equal(err.effect, 'unknown', JSON.stringify(opts));
+    assert.equal(err.requiresReadback, true);
+    assert.doesNotMatch(err.message, /No action was dispatched/);
+    assert.doesNotMatch(err.message, /Rerun desktop_task/);
+  }
+  assert.equal(safetyGuard.createBackgroundForegroundRequiredError('click').effect, 'not_dispatched', '完全未传 effect 才默认 not_dispatched');
+
+  // H1：method getter 抛错必须计入违例（绝不误放行）
+  const throwingMethod = { params: { action: 'ax_press', elementId: 'e1' } };
+  Object.defineProperty(throwingMethod, 'method', { enumerable: true, get() { throw new Error('method getter exploded'); } });
+  const throwingAudit = safetyGuard.auditBackgroundInterference([throwingMethod], { spawnOptions });
+  assert.equal(throwingAudit.ok, false, 'method 不可读必须 ok=false');
+  assert.equal(throwingAudit.counts.unknown_effect, 1);
+
+  // H1：原型继承 method 仍须走保守违例检测（pointer_disturbance 不得被跳过）
+  const inheritedCall = Object.create({ method: 'perform_action' });
+  inheritedCall.params = { action: 'click' };
+  inheritedCall.dispatched = true;
+  const inheritedAudit = safetyGuard.auditBackgroundInterference([inheritedCall], { spawnOptions });
+  assert.equal(inheritedAudit.ok, false);
+  assert.equal(inheritedAudit.counts.pointer_disturbance, 1, '继承 method 的扰动动作必须被审计');
+
+  // H2：perform_action 非字符串 action（含 { toString: null }）结构化拒绝，0 帧写出
+  const frames = [];
+  const client = new helperClientModule.HelperClient(
+    { command: 'synthetic-noop', args: [] },
+    { timers: { setTimeout: () => ({ unref() {} }), clearTimeout() {} } },
+  );
+  client.ensureStarted = async () => {
+    client.child = {
+      exitCode: null, signalCode: null,
+      stdin: { write(line) { frames.push(line); return true; }, on() {}, end() {} },
+      on() {}, once() {}, off() {}, kill() {},
+    };
+  };
+  const invalid = await client.call('perform_action', { action: { toString: null } }).catch(err => err);
+  assert.equal(invalid.code, 'HELPER_INVALID_PARAMS');
+  assert.equal(invalid.effect, 'not_dispatched');
+  assert.equal(invalid.dispatched, false);
+  assert.equal(invalid.requiresReadback, false);
+  assert.equal(frames.length, 0, '非法 action 绝不得写入任何帧');
+
+  // H3：只读方法两次超时统一 not_dispatched / requiresReadback=false
+  const timers = [];
+  const readOnly = new helperClientModule.HelperClient(
+    { command: 'synthetic-noop', args: [] },
+    { timers: { setTimeout(fn) { timers.push(fn); return { unref() {} }; }, clearTimeout() {} } },
+  );
+  readOnly.ensureStarted = async () => {
+    readOnly.child = {
+      exitCode: null, signalCode: null,
+      stdin: { write() { return true; }, on() {}, end() {} },
+      on() {}, once() {}, off() {}, kill() {},
+    };
+  };
+  const healthPending = readOnly.call('health', {}, { timeoutMs: 10 }).catch(err => err);
+  await new Promise(resolve => setImmediate(resolve));
+  timers[0]();
+  for (let i = 0; i < 10 && timers.length < 2; i += 1) await new Promise(r => setTimeout(r, 5));
+  assert.equal(timers.length, 2, '只读方法首次超时后应重试一次');
+  timers[timers.length - 1]();
+  const healthErr = await healthPending;
+  assert.equal(healthErr.code, 'HELPER_TIMEOUT');
+  assert.equal(healthErr.effect, 'not_dispatched', '只读超时不得产生写入副作用口径');
+  assert.equal(healthErr.requiresReadback, false);
+
+  // G：payload 携带自有 { probeToken: undefined } / 原型继承 probeToken + probeSequence 绝不得绕过重连校验
+  const machine = platformModule.createMacPermissionStateMachine();
+  machine.update({ accessibilityTrusted: true, screenRecordingGranted: true });
+  machine.update({ accessibilityTrusted: true, screenRecordingGranted: false });
+  const round = machine.beginReconnect();
+  assert.equal(machine.state, 'reconnecting');
+  const ownUndefined = machine.update({ accessibilityTrusted: true, screenRecordingGranted: true, probeToken: undefined });
+  assert.equal(ownUndefined.ok, false, '自有 undefined probeToken 必须按严格探针校验拒绝');
+  assert.equal(ownUndefined.canAutomate, false);
+  const inherited = Object.create({ probeToken: round.probeToken });
+  inherited.accessibilityTrusted = true;
+  inherited.screenRecordingGranted = true;
+  inherited.probeSequence = round.probeSequence;
+  const inheritedVerdict = machine.update(inherited);
+  assert.equal(inheritedVerdict.ok, false, '原型继承 probeToken 必须拒绝（令牌必须自有）');
+  assert.equal(inheritedVerdict.canAutomate, false);
+  const accepted = machine.update(
+    { accessibilityTrusted: true, screenRecordingGranted: true },
+    { probeToken: round.probeToken, probeSequence: round.probeSequence },
+  );
+  assert.equal(accepted.ok, true, '自有当前令牌 + 匹配序号仍必须放行');
+  assert.equal(accepted.state, 'granted');
 });

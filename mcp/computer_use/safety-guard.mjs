@@ -193,21 +193,55 @@ function nextTakeoverMachineId() {
   return `tm${takeoverMachineSeq.toString(36)}${Math.random().toString(36).slice(2, 10)}`;
 }
 
-function deepCloneSnapshotValue(value, seen = new WeakMap()) {
-  if (value === null || value === undefined || typeof value !== 'object') return value;
-  if (seen.has(value)) return seen.get(value);
-  if (Array.isArray(value)) {
-    const out = [];
-    seen.set(value, out);
-    for (const item of value) out.push(deepCloneSnapshotValue(item, seen));
+const ACCESSOR_PLACEHOLDER = '[accessor]';
+const CIRCULAR_PLACEHOLDER = '[circular]';
+const UNREADABLE_PLACEHOLDER = '[unreadable]';
+
+/**
+ * R8 E：安全纯数据深拷贝（入口立即快照，快照期绝不调用外部 getter）：
+ * - 仅用 Object.getOwnPropertyDescriptor 复制纯数据自有属性；accessor 一律占位字符串（绝不执行 getter）；
+ * - 循环引用安全断开为占位字符串；任何抛错一律降级为占位字符串，绝不外泄异常；
+ * - 不调用 toString / valueOf / Symbol.toPrimitive，绝不触发外部重入状态机。
+ */
+export function safeDataClone(value, seen = new WeakSet()) {
+  if (value === null || value === undefined) return value;
+  const type = typeof value;
+  if (type === 'string' || type === 'number' || type === 'boolean' || type === 'bigint') return value;
+  if (type === 'symbol') return String(value);
+  if (type === 'function') return '[function]';
+  if (seen.has(value)) return CIRCULAR_PLACEHOLDER;
+  seen.add(value);
+  try {
+    if (Array.isArray(value)) {
+      const out = [];
+      const length = Number.isInteger(value.length) && value.length >= 0 ? value.length : 0;
+      for (let index = 0; index < length; index += 1) {
+        let desc;
+        try { desc = Object.getOwnPropertyDescriptor(value, String(index)); } catch { out.push(UNREADABLE_PLACEHOLDER); continue; }
+        if (!desc) { out.push(undefined); continue; }
+        out.push(Object.prototype.hasOwnProperty.call(desc, 'value')
+          ? safeDataClone(desc.value, seen)
+          : ACCESSOR_PLACEHOLDER);
+      }
+      return out;
+    }
+    const out = {};
+    let keys;
+    try { keys = Object.getOwnPropertyNames(value); } catch { return UNREADABLE_PLACEHOLDER; }
+    for (const key of keys) {
+      let desc;
+      try { desc = Object.getOwnPropertyDescriptor(value, key); } catch { out[key] = UNREADABLE_PLACEHOLDER; continue; }
+      if (!desc) continue;
+      out[key] = Object.prototype.hasOwnProperty.call(desc, 'value')
+        ? safeDataClone(desc.value, seen)
+        : ACCESSOR_PLACEHOLDER;
+    }
     return out;
+  } catch {
+    return UNREADABLE_PLACEHOLDER;
+  } finally {
+    seen.delete(value);
   }
-  const out = {};
-  seen.set(value, out);
-  for (const key of Object.keys(value)) {
-    out[key] = deepCloneSnapshotValue(value[key], seen);
-  }
-  return out;
 }
 
 export function createHumanTakeoverStateMachine() {
@@ -221,6 +255,10 @@ export function createHumanTakeoverStateMachine() {
   let takeoverRound = 0;
   let handBackRound = 0;
   let boundTaskId = null;
+  // R8 D：严格递增的内部变更序号；任何状态变更（按下/抬起/接管/回执/交还/观察）均自增，
+  // 供 noteKeyUp 等入口在参数字符串强转后校验「同轮零重入」。
+  let keyMutationSeq = 0;
+  const bumpKeyMutation = () => { keyMutationSeq += 1; };
   const pressedKeys = new Map();
   const seenObservationIds = new Set();
   let releaseManifest = null;
@@ -258,15 +296,15 @@ export function createHumanTakeoverStateMachine() {
     machineId,
     state,
     epoch,
-    takeover: takeover ? { ...takeover } : null,
+    takeover: takeover ? safeDataClone(takeover) : null,
     takeoverRound,
     handBackRound,
     boundTaskId,
     requiresReobservationToResume: state === HUMAN_TAKEOVER_STATES.HUMAN_TAKEOVER
       || state === HUMAN_TAKEOVER_STATES.AWAITING_REOBSERVATION,
     releaseRequired: releaseRequired(),
-    // 递归深拷贝 events（含对象型 tag/reason/detail 与嵌套数组/对象）防止外部改写内部事件快照。
-    events: events.map(event => deepCloneSnapshotValue(event)),
+    // R8 E：纯数据深拷贝 events（绝不执行外部 getter）防止外部改写内部事件快照。
+    events: events.map(event => safeDataClone(event)),
   });
 
   return {
@@ -291,6 +329,7 @@ export function createHumanTakeoverStateMachine() {
       const beforeEpoch = epoch;
       const beforeRound = takeoverRound;
       const beforeState = state;
+      const beforeKeyMutationSeq = keyMutationSeq;
       let name;
       try {
         name = String(key ?? '').trim();
@@ -300,7 +339,8 @@ export function createHumanTakeoverStateMachine() {
         return { ok: false, code: 'KEY_UNREADABLE', state, reason };
       }
       if (!name) return { ok: false, code: 'KEY_REQUIRED', state };
-      if (state !== beforeState || epoch !== beforeEpoch || takeoverRound !== beforeRound
+      if (keyMutationSeq !== beforeKeyMutationSeq
+        || state !== beforeState || epoch !== beforeEpoch || takeoverRound !== beforeRound
         || state === HUMAN_TAKEOVER_STATES.HUMAN_TAKEOVER
         || state === HUMAN_TAKEOVER_STATES.AWAITING_REOBSERVATION) {
         if (state === HUMAN_TAKEOVER_STATES.HUMAN_TAKEOVER) {
@@ -315,6 +355,7 @@ export function createHumanTakeoverStateMachine() {
       const instance = { instanceId: `${machineId}-key-${epoch}-${keyInstanceSeq}`, key: name, epoch };
       pressedKeys.set(instance.instanceId, instance);
       pushEvent('key_down', { instanceId: instance.instanceId, key: name });
+      bumpKeyMutation();
       return { ok: true, state, instanceId: instance.instanceId, key: name, epoch, pressedKeys: [...pressedKeys.values()].map(entry => ({ ...entry })) };
     },
     /**
@@ -328,6 +369,9 @@ export function createHumanTakeoverStateMachine() {
       const beforeEpoch = epoch;
       const beforeRound = takeoverRound;
       const beforeState = state;
+      // R8 D：同轮 toString 内先 noteKeyUp 再 noteKeyDown('shift') 必须被 keyMutationSeq 变化捕获，
+      // 绝不误删新按键实例。
+      const beforeKeyMutationSeq = keyMutationSeq;
       let wanted;
       try {
         wanted = String(keyOrInstanceId ?? '').trim();
@@ -336,7 +380,8 @@ export function createHumanTakeoverStateMachine() {
         try { reason = String(err?.message || err); } catch { reason = 'unreadable_key'; }
         return { ok: false, code: 'KEY_UNREADABLE', state, reason };
       }
-      if (state !== beforeState || epoch !== beforeEpoch || takeoverRound !== beforeRound
+      if (keyMutationSeq !== beforeKeyMutationSeq
+        || state !== beforeState || epoch !== beforeEpoch || takeoverRound !== beforeRound
         || state === HUMAN_TAKEOVER_STATES.HUMAN_TAKEOVER
         || state === HUMAN_TAKEOVER_STATES.AWAITING_REOBSERVATION) {
         if (state === HUMAN_TAKEOVER_STATES.HUMAN_TAKEOVER) {
@@ -357,6 +402,7 @@ export function createHumanTakeoverStateMachine() {
       if (!instanceId) return { ok: false, code: 'KEY_NOT_PRESSED', state };
       pressedKeys.delete(instanceId);
       pushEvent('key_up', { instanceId, key: wanted });
+      bumpKeyMutation();
       return { ok: true, state, instanceId, pressedKeys: [...pressedKeys.values()].map(entry => ({ ...entry })) };
     },
     /**
@@ -391,6 +437,7 @@ export function createHumanTakeoverStateMachine() {
       const beforeState = state;
       const beforeRound = releaseManifest.round;
       const beforeManifest = releaseManifest;
+      const beforeKeyMutationSeq = keyMutationSeq;
       // 单次读取自有 round（含抛错 getter 与已撤销 Proxy 捕获；拒绝原型继承 round）。
       let round;
       let roundUnreadable = false;
@@ -416,6 +463,10 @@ export function createHumanTakeoverStateMachine() {
       try {
         const rawCount = Array.isArray(receipts) ? receipts.length : 1;
         for (let index = 0; index < rawCount; index += 1) {
+          // R8 D：仅接受自有索引元素；稀疏数组原型继承（Array(1) + setPrototypeOf([id])）一律拒绝。
+          if (Array.isArray(receipts) && !Object.hasOwn(receipts, index)) {
+            return { ok: false, code: 'KEY_RELEASE_RECEIPT_INVALID', state, expectedRound: beforeRound, reason: 'inherited_index' };
+          }
           const item = Array.isArray(receipts) ? receipts[index] : receipts;
           let value = null;
           if (typeof item === 'string') {
@@ -460,7 +511,8 @@ export function createHumanTakeoverStateMachine() {
         return { ok: false, code: 'DUPLICATE_KEY_INSTANCE', state, expectedRound: beforeRound };
       }
       // 真正清键前再次核对：任何重入切轮/状态变化都必须立即中止拒绝（绝不误清轮 2 按键）。
-      if (state !== beforeState || state !== HUMAN_TAKEOVER_STATES.HUMAN_TAKEOVER
+      if (keyMutationSeq !== beforeKeyMutationSeq
+        || state !== beforeState || state !== HUMAN_TAKEOVER_STATES.HUMAN_TAKEOVER
         || epoch !== beforeEpoch || releaseManifest !== beforeManifest
         || releaseManifest.round !== beforeRound) {
         return { ok: false, code: 'KEY_RELEASE_INTERRUPTED', state, epoch, expectedRound: beforeRound };
@@ -475,7 +527,8 @@ export function createHumanTakeoverStateMachine() {
         }
       }
       // 清键前最终复核（防前面校验期间任何重入）。
-      if (state !== beforeState || state !== HUMAN_TAKEOVER_STATES.HUMAN_TAKEOVER
+      if (keyMutationSeq !== beforeKeyMutationSeq
+        || state !== beforeState || state !== HUMAN_TAKEOVER_STATES.HUMAN_TAKEOVER
         || epoch !== beforeEpoch || releaseManifest !== beforeManifest
         || releaseManifest.round !== beforeRound) {
         return { ok: false, code: 'KEY_RELEASE_INTERRUPTED', state, epoch, expectedRound: beforeRound };
@@ -488,6 +541,7 @@ export function createHumanTakeoverStateMachine() {
         released.push(instanceId);
       }
       pushEvent('key_release_confirmed', { round, instanceIds: released });
+      bumpKeyMutation();
       const pendingKeys = pendingFromManifest();
       return {
         ok: true,
@@ -581,7 +635,8 @@ export function createHumanTakeoverStateMachine() {
         state: nextState,
         epoch,
         observationId: observationId || null,
-        tag: raw.tag ?? null,
+        // R8 E：入口即纯数据深拷贝 tag（绝不执行 getter），提交后外部改写原对象不污染内部事件。
+        tag: safeDataClone(raw.tag ?? null),
         reobservedAfterTakeover: reobserving,
       };
 
@@ -590,6 +645,7 @@ export function createHumanTakeoverStateMachine() {
       state = nextState;
       observedEpoch = epoch;
       events.push(pendingEvent);
+      bumpKeyMutation();
       return {
         ok: true,
         state,
@@ -617,7 +673,22 @@ export function createHumanTakeoverStateMachine() {
       }
       return { ok: true, state, epoch, action };
     },
-    claimTakeover({ reason = 'human_takeover', source = 'helper_event', detail = null } = {}) {
+    claimTakeover(options = undefined) {
+      // R8 E：在修改任何内部状态之前，先对外部传入的 reason / source / detail 做纯数据快照
+      // （只读自有数据属性，绝不执行 getter），takeover 与 events 各自持有独立深拷贝。
+      const opts = options === null || options === undefined ? {} : options;
+      const reasonSlot = readOwnPropertySlot(opts, 'reason');
+      const sourceSlot = readOwnPropertySlot(opts, 'source');
+      const detailSlot = readOwnPropertySlot(opts, 'detail');
+      const reason = reasonSlot.state === 'value' && reasonSlot.value !== undefined
+        ? safeDataClone(reasonSlot.value)
+        : 'human_takeover';
+      const source = sourceSlot.state === 'value' && sourceSlot.value !== undefined
+        ? safeDataClone(sourceSlot.value)
+        : 'helper_event';
+      const detail = detailSlot.state === 'value' && detailSlot.value !== undefined
+        ? safeDataClone(detailSlot.value)
+        : null;
       if (state === HUMAN_TAKEOVER_STATES.HUMAN_TAKEOVER) return snapshot();
       epoch += 1;
       takeoverRound += 1;
@@ -629,7 +700,8 @@ export function createHumanTakeoverStateMachine() {
         entries: new Map([...pressedKeys.values()].map(entry => [entry.instanceId, { ...entry, released: false }])),
         cancelRequested: false,
       };
-      pushEvent('human_takeover', { reason, source, round: takeoverRound });
+      pushEvent('human_takeover', { reason: safeDataClone(reason), source: safeDataClone(source), round: takeoverRound });
+      bumpKeyMutation();
       if (releaseManifest.entries.size > 0) {
         pushEvent('key_release_required', {
           round: takeoverRound,
@@ -638,7 +710,13 @@ export function createHumanTakeoverStateMachine() {
       }
       return snapshot();
     },
-    handBack({ source = 'user' } = {}) {
+    handBack(options = undefined) {
+      // R8 E：入口立即纯数据快照 source（绝不执行 getter）。
+      const opts = options === null || options === undefined ? {} : options;
+      const sourceSlot = readOwnPropertySlot(opts, 'source');
+      const source = sourceSlot.state === 'value' && sourceSlot.value !== undefined
+        ? safeDataClone(sourceSlot.value)
+        : 'user';
       if (state !== HUMAN_TAKEOVER_STATES.HUMAN_TAKEOVER) {
         return { ok: false, code: 'NOT_IN_HUMAN_TAKEOVER', state };
       }
@@ -649,6 +727,7 @@ export function createHumanTakeoverStateMachine() {
       handBackRound += 1;
       state = HUMAN_TAKEOVER_STATES.AWAITING_REOBSERVATION;
       pushEvent('hand_back', { source, handBackRound });
+      bumpKeyMutation();
       return { ok: true, state, epoch, requiresReobservation: true, handBackRound };
     },
   };
@@ -975,18 +1054,27 @@ export function evaluateBackgroundHelperCall(method, params = {}) {
   return evaluateBackgroundAction(action, params);
 }
 
-export function createBackgroundForegroundRequiredError(action, detail = '', { reason, category = 'foreground_only', effect, dispatched } = {}) {
+export function createBackgroundForegroundRequiredError(action, detail = '', options = undefined) {
   const act = String(action ?? 'desktop_action');
   const why = detail || BACKGROUND_FOREGROUND_ONLY_ACTIONS[act]?.reason || 'foreground-only desktop capability';
-  // 入参已显式携带 unknown、矛盾 effect（如 dispatched）或已派发时一律 unknown，
-  // 与 helper-client.mjs 口径一致，绝不硬编码降级为 not_dispatched。
-  let resolvedEffect = 'not_dispatched';
-  const effectAbsent = effect === undefined || effect === null;
-  const effectPureNotDispatched = typeof effect === 'string' && effect === 'not_dispatched';
-  const dispatchedPureFalseOrAbsent = dispatched === undefined || dispatched === false;
-  if ((!effectAbsent && !effectPureNotDispatched) || !dispatchedPureFalseOrAbsent) {
-    resolvedEffect = 'unknown';
-  }
+  // R8 F：只有调用方完全未传 effect 键时才默认 not_dispatched；
+  // 只要显式携带 effect（哪怕 null / undefined / 非 'not_dispatched'）或 dispatched 无法证伪，一律 unknown。
+  const opts = options === null || options === undefined ? {} : options;
+  const effectSlot = readOwnPropertySlot(opts, 'effect');
+  const dispatchedSlot = readOwnPropertySlot(opts, 'dispatched');
+  const reasonSlot = readOwnPropertySlot(opts, 'reason');
+  const categorySlot = readOwnPropertySlot(opts, 'category');
+  const effectExplicit = effectSlot.state !== 'absent';
+  const effectPureNotDispatched = effectSlot.state === 'value' && effectSlot.value === 'not_dispatched';
+  const dispatchedPureFalseOrAbsent = dispatchedSlot.state === 'absent'
+    || (dispatchedSlot.state === 'value' && dispatchedSlot.value === false);
+  const resolvedEffect = (effectExplicit && !effectPureNotDispatched) || !dispatchedPureFalseOrAbsent
+    ? 'unknown'
+    : 'not_dispatched';
+  const reason = reasonSlot.state === 'value' ? reasonSlot.value : undefined;
+  const category = categorySlot.state === 'value' && categorySlot.value
+    ? categorySlot.value
+    : 'foreground_only';
   const message = resolvedEffect === 'unknown'
     ? `${BACKGROUND_FOREGROUND_REQUIRED_CODE}: ${act} cannot run in strict background mode (${why}). Side effects are unknown; read back the target to verify its state before deciding whether to retry.`
     : backgroundMessage(act, why);
@@ -1172,41 +1260,104 @@ export function resolveConservativeFailureEffect(outerRecord = {}, innerRecord =
   return resolveConservativeFailureState(outer, inner);
 }
 
+export const MAX_FAILURE_CHAIN_DEPTH = 8;
+
+function unreadableFailureLayer() {
+  return {
+    ...failureLayer(true),
+    unreadable: true,
+    codePresent: true,
+    effectPresent: true,
+    dispatchedPresent: true,
+    required: true,
+  };
+}
+
 /**
- * 从错误对象（可能任意伪造）单次快照并归一化判定：外层与嵌套自有 error 双层统一保守。
- * 嵌套 error 只读取一次描述符；任一层抛错、非法类型、非白名单 code 或矛盾值一律 unknown。
+ * 唯一共享链式快照（审计 / classify / helper-client 协议·写错·克隆三处共用）：
+ * - 沿自有 `error` 逐层单读（readOwnPropertySlot），覆盖任意深度嵌套；
+ * - WeakSet 防自引用环、MAX_FAILURE_CHAIN_DEPTH 防超深，任一即追加不可读层；
+ * - 自有 error getter 抛错、或自有 error 存在但非 null/undefined 且非对象（如 'boom'）一律不可读；
+ * - message 逐层只读一次描述符，绝不读取原生 Error.stack（避免二次触发 message getter）。
+ */
+export function snapshotFailureChain(root) {
+  const layers = [];
+  const messages = [];
+  const seen = new WeakSet();
+  let hasErrorField = false;
+  let truncated = false;
+  const isObjectLike = value => value !== null && (typeof value === 'object' || typeof value === 'function');
+  if (!isObjectLike(root)) {
+    return { layers: [failureLayer(false)], hasNested: false, hasErrorField: false, truncated: false, message: '', code: null, effect: 'unknown', requiresReadback: true };
+  }
+  let node = root;
+  for (let depth = 0; ; depth += 1) {
+    if (depth >= MAX_FAILURE_CHAIN_DEPTH || seen.has(node)) {
+      truncated = true;
+      layers.push(unreadableFailureLayer());
+      break;
+    }
+    seen.add(node);
+    const layer = depth === 0 ? readFailureSnapshot(node) : { ...readFailureSnapshot(node), required: true };
+    const messageSlot = readOwnPropertySlot(node, 'message');
+    if (messageSlot.state === 'value' && typeof messageSlot.value === 'string') messages.push({ depth, text: messageSlot.value });
+    const errorSlot = readOwnPropertySlot(node, 'error');
+    if (errorSlot.state === 'thrown') {
+      hasErrorField = true;
+      layers.push(layer, unreadableFailureLayer());
+      break;
+    }
+    if (errorSlot.state === 'absent' || errorSlot.value === null || errorSlot.value === undefined) {
+      layers.push(layer);
+      break;
+    }
+    hasErrorField = true;
+    if (!isObjectLike(errorSlot.value)) {
+      layers.push(layer, unreadableFailureLayer());
+      break;
+    }
+    layers.push(layer);
+    node = errorSlot.value;
+  }
+  const verdict = resolveConservativeFailureLayers(layers);
+  let code = null;
+  for (let index = layers.length - 1; index >= 0; index -= 1) {
+    const candidate = layers[index].code;
+    if (typeof candidate === 'string' && candidate) { code = candidate; break; }
+  }
+  const message = (messages.find(entry => entry.depth > 0 && entry.text.trim().length > 0)
+    ?? messages.find(entry => entry.text.trim().length > 0))?.text ?? '';
+  return {
+    layers,
+    hasNested: layers.length > 1,
+    hasErrorField,
+    truncated,
+    message,
+    code,
+    effect: verdict.effect,
+    requiresReadback: verdict.requiresReadback,
+  };
+}
+
+/**
+ * 从错误对象（可能任意伪造）单次快照并归一化判定：沿自有 error 任意深度统一保守。
+ * 任一层抛错、非法类型、非白名单 code 或矛盾值一律 unknown。
  */
 export function evaluateFailureRecord(record) {
-  const outer = readFailureSnapshot(record);
-  const nestedSlot = readOwnPropertySlot(record, 'error');
-  const hasNestedField = nestedSlot.state === 'thrown'
-    || (nestedSlot.state === 'value' && nestedSlot.value !== undefined && nestedSlot.value !== null);
-  let hasNested = false;
-  let inner = outer;
-  if (nestedSlot.state === 'thrown') {
-    hasNested = true;
-    inner = { ...failureLayer(true), unreadable: true, codePresent: true, effectPresent: true, dispatchedPresent: true };
-  } else if (nestedSlot.state === 'value' && nestedSlot.value !== null && nestedSlot.value !== undefined) {
-    hasNested = true;
-    if (typeof nestedSlot.value === 'object' || typeof nestedSlot.value === 'function') {
-      inner = readFailureSnapshot(nestedSlot.value);
-    } else {
-      inner = { ...failureLayer(true), unreadable: true, codePresent: true, effectPresent: true, dispatchedPresent: true };
-    }
-  }
-  if (hasNested) inner = { ...inner, required: true };
-  const layers = hasNested ? [outer, inner] : [outer];
-  const verdict = resolveConservativeFailureLayers(layers);
-  const code = inner.code ?? outer.code ?? null;
+  const chain = snapshotFailureChain(record);
+  const layers = chain.layers;
+  const outer = layers[0];
+  const inner = layers[layers.length - 1];
   return {
     outer,
     inner,
     layers,
-    hasNested,
-    hasErrorField: hasNestedField,
-    effect: verdict.effect,
-    requiresReadback: verdict.requiresReadback,
-    code,
+    hasNested: chain.hasNested,
+    hasErrorField: chain.hasErrorField,
+    truncated: chain.truncated,
+    effect: chain.effect,
+    requiresReadback: chain.requiresReadback,
+    code: chain.code,
   };
 }
 
@@ -1261,8 +1412,42 @@ export const DESKTOP_GROUNDING_GUARD_CODES = Object.freeze({
 
 export const DESKTOP_COORDINATE_UNITS = Object.freeze(['physical_px', 'logical_pt']);
 
+/**
+ * R8 C4：错误返回前的安全序列化清洗（100% 可 JSON.stringify，绝不抛 TypeError）：
+ * BigInt → 安全字符串描述、Symbol → 安全字符串、函数/accessor → 占位、循环引用断开；
+ * 只读自有数据属性，绝不执行外部 getter。
+ */
+export function sanitizeForJson(value, seen = new WeakSet()) {
+  if (value === null || value === undefined) return value;
+  const type = typeof value;
+  if (type === 'bigint') return `${value.toString()}n`;
+  if (type === 'symbol') {
+    try { return value.toString(); } catch { return '[symbol]'; }
+  }
+  if (type === 'function') return '[function]';
+  if (type !== 'object') return value;
+  if (seen.has(value)) return '[circular]';
+  seen.add(value);
+  try {
+    if (Array.isArray(value)) return value.map(item => sanitizeForJson(item, seen));
+    const out = {};
+    for (const key of Object.getOwnPropertyNames(value)) {
+      const desc = Object.getOwnPropertyDescriptor(value, key);
+      if (!desc) continue;
+      out[key] = Object.prototype.hasOwnProperty.call(desc, 'value')
+        ? sanitizeForJson(desc.value, seen)
+        : '[accessor]';
+    }
+    return out;
+  } catch {
+    return '[unreadable]';
+  } finally {
+    seen.delete(value);
+  }
+}
+
 function groundingFailure(code, message, extra = {}) {
-  return {
+  return sanitizeForJson({
     ok: false,
     code,
     message,
@@ -1272,7 +1457,7 @@ function groundingFailure(code, message, extra = {}) {
       action: 'Re-observe the desktop topology and re-run with an unambiguous target (explicit windowId / displayId / coordinateUnit).',
     },
     ...extra,
-  };
+  });
 }
 
 function rectsContain(outer, inner) {
@@ -1382,6 +1567,7 @@ function snapshotDisplayTopology(snapshot) {
   }
   const displays = [];
   const seen = new Set();
+  const seenDisplayRefs = new Set();
   const duplicates = [];
   const invalid = [];
   for (let index = 0; index < rawDisplays.length; index += 1) {
@@ -1397,6 +1583,20 @@ function snapshotDisplayTopology(snapshot) {
       invalid.push(null);
       continue;
     }
+    // R8 C2：同一屏对象引用重复出现（即使 id getter 每次递增）立即结构化拒绝，
+    // 保证每个屏对象只被读取一次。
+    if (seenDisplayRefs.has(item)) {
+      return {
+        ok: false,
+        displays: [],
+        failure: groundingFailure(
+          'DUPLICATE_DISPLAY_ID',
+          'Snapshot reuses the same display object reference more than once; refusing to read a display twice.',
+          { reason: 'duplicate_display_reference' },
+        ),
+      };
+    }
+    seenDisplayRefs.add(item);
     const idField = readDisplayField(item, 'id');
     const rawId = idField.value;
     const idThrown = idField.thrown;
@@ -1510,10 +1710,11 @@ export function checkDisplayScope(snapshot, options = {}) {
   const pointSlot = readOptionSlot(opts, 'point');
   for (const slot of [displayIdSlot, targetWindowIdSlot, resolvedWindowSlot, pointSlot]) {
     if (slot.state === 'thrown') {
-      return groundingFailure('DISPLAY_METRICS_INVALID', 'Options could not be read safely.', { reason: 'unreadable_options' });
+      // R8 C3：两入口统一 INVALID_TARGET_OPTIONS（不再与 DISPLAY_METRICS_INVALID 分裂）。
+      return invalidOptionsFailure('unreadable_options');
     }
     if (slot.state === 'inherited') {
-      return groundingFailure('INVALID_TARGET_OPTIONS', 'Options must provide own properties only.', { reason: 'inherited_option' });
+      return invalidOptionsFailure('inherited_option');
     }
   }
   const rawDisplayId = displayIdSlot.state === 'value' ? displayIdSlot.value : undefined;
@@ -1547,9 +1748,9 @@ export function checkDisplayScope(snapshot, options = {}) {
   }
   const topology = snapshotDisplayTopology(snapshot);
   if (!topology.ok) return topology.failure;
-  const windowsSlot = readOptionSlot(snapshot, 'windows');
-  const windows = windowsSlot.state === 'value' && Array.isArray(windowsSlot.value) ? windowsSlot.value : [];
-  return evaluateDisplayScope(topology.displays, windows, { displayId, targetWindowId, resolvedWindow, point });
+  const windowList = snapshotWindowList(snapshot);
+  if (!windowList.ok) return windowList.failure;
+  return evaluateDisplayScope(topology.displays, windowList.windows, { displayId, targetWindowId, resolvedWindow, point });
 }
 
 function evaluateDisplayScope(displays, windows, { displayId, targetWindowId, resolvedWindow, point }) {
@@ -1855,8 +2056,40 @@ function evaluateScaleConsistency(displays, snapshotUnit, { displayId, coordinat
  * - 未给 windowId 时按 app/title 匹配，多候选必须拒绝并列出候选窗口；
  * - 显式 windowId 与同时传入的 app/title 约束矛盾时一律 TARGET_WINDOW_CONSTRAINT_MISMATCH。
  */
+/**
+ * R8 C1：windows 单次快照——只读一次自有 `windows` 并立即快照全部窗口项（纯数据深拷贝，
+ * 绝不执行 getter）；getter 抛错一律结构化拒绝 INVALID_TARGET_OPTIONS，绝不外泄异常。
+ * 组合入口与独立入口共用同一份快照，杜绝「首读双窗、次读单窗」漏报 AMBIGUOUS_TARGET_WINDOW。
+ */
+function snapshotWindowList(snapshot) {
+  const slot = readOwnPropertySlot(snapshot, 'windows');
+  if (slot.state === 'thrown') {
+    return { ok: false, windows: [], failure: invalidOptionsFailure('unreadable_windows') };
+  }
+  const raw = slot.state === 'value' && Array.isArray(slot.value) ? slot.value : [];
+  const windows = [];
+  for (let index = 0; index < raw.length; index += 1) {
+    const itemSlot = readOwnPropertySlot(raw, String(index));
+    if (itemSlot.state === 'thrown') {
+      return { ok: false, windows: [], failure: invalidOptionsFailure('unreadable_window_entry') };
+    }
+    const item = itemSlot.state === 'value' ? itemSlot.value : undefined;
+    if (item === null || item === undefined || (typeof item !== 'object' && typeof item !== 'function')) {
+      windows.push(null);
+      continue;
+    }
+    windows.push(safeDataClone(item));
+  }
+  return { ok: true, windows, failure: null };
+}
+
 export function checkAmbiguousTargetWindow(snapshot, { targetApp, targetTitle, targetWindowId } = {}) {
-  const windows = Array.isArray(snapshot?.windows) ? snapshot.windows : [];
+  const list = snapshotWindowList(snapshot);
+  if (!list.ok) return list.failure;
+  return resolveAmbiguousTargetWindow(list.windows, { targetApp, targetTitle, targetWindowId });
+}
+
+function resolveAmbiguousTargetWindow(windows, { targetApp, targetTitle, targetWindowId } = {}) {
   const duplicateIds = findDuplicateWindowIds(windows);
   if (duplicateIds.length > 0) {
     return groundingFailure(
@@ -1932,7 +2165,8 @@ export function checkCoordinateGrounding(snapshot, options = {}) {
   const optionSlots = [displayIdSlot, targetWindowIdSlot, targetAppSlot, targetTitleSlot, coordinateUnitSlot, pointSlot];
   for (const slot of optionSlots) {
     if (slot.state === 'thrown') {
-      return groundingFailure('DISPLAY_METRICS_INVALID', 'Options could not be read safely.', { reason: 'unreadable_options' });
+      // R8 C3：两入口统一 INVALID_TARGET_OPTIONS（不再与 DISPLAY_METRICS_INVALID 分裂）。
+      return invalidOptionsFailure('unreadable_options');
     }
     if (slot.state === 'inherited') {
       return invalidOptionsFailure('inherited_option');
@@ -1965,14 +2199,16 @@ export function checkCoordinateGrounding(snapshot, options = {}) {
   const topology = snapshotDisplayTopology(snapshot);
   if (!topology.ok) return topology.failure;
   const displays = topology.displays;
-  const windowsSlot = readOptionSlot(snapshot, 'windows');
-  const windows = windowsSlot.state === 'value' && Array.isArray(windowsSlot.value) ? windowsSlot.value : [];
+  // R8 C1：windows 只读一次并立即快照；组合入口与歧义解析共用同一份快照。
+  const windowList = snapshotWindowList(snapshot);
+  if (!windowList.ok) return windowList.failure;
+  const windows = windowList.windows;
   const snapshotUnitSlot = readOptionSlot(snapshot, 'coordinateUnit');
   if (snapshotUnitSlot.state === 'thrown') {
     return groundingFailure('COORDINATE_UNIT_INVALID', 'Snapshot coordinate unit could not be read safely.', { reason: 'unreadable_coordinate_unit' });
   }
   const snapshotUnit = optionValue(snapshotUnitSlot);
-  const ambiguity = checkAmbiguousTargetWindow(snapshot, { targetApp, targetTitle, targetWindowId });
+  const ambiguity = resolveAmbiguousTargetWindow(windows, { targetApp, targetTitle, targetWindowId });
   if (!ambiguity.ok) return ambiguity;
   // 先校验全拓扑显示指标/DPI 合法性，再判屏作用域匹配，确保非法指标优先报 DISPLAY_METRICS_INVALID。
   const preScale = evaluateScaleConsistency(displays, snapshotUnit, { coordinateUnit });
@@ -2054,7 +2290,18 @@ export function auditBackgroundInterference(helperCalls = [], { spawnOptions = n
 
   for (const call of Array.isArray(helperCalls) ? helperCalls : []) {
     const methodSlot = readOwnPropertySlot(call, 'method');
-    const method = optionValue(methodSlot);
+    // 违例/黑名单检测必须覆盖可观测属性：自有 method 缺失时仍读原型继承值；
+    // 白名单放行才要求严格自有属性。method getter 抛错一律计违例（绝不误放行）。
+    let method = optionValue(methodSlot);
+    let methodUnreadable = methodSlot.state === 'thrown';
+    if (methodSlot.state === 'absent') {
+      try {
+        const observable = call === null || call === undefined ? undefined : call.method;
+        if (observable !== undefined) method = observable;
+      } catch {
+        methodUnreadable = true;
+      }
+    }
     const paramsSlot = readOwnPropertySlot(call, 'params');
     const params = optionValue(paramsSlot) ?? {};
     const kindSlot = readOwnPropertySlot(call, 'kind');
@@ -2067,7 +2314,7 @@ export function auditBackgroundInterference(helperCalls = [], { spawnOptions = n
     const errorCode = typeof evaluated.code === 'string' ? evaluated.code : '';
     const effectLayer = evaluated.hasNested ? evaluated.inner : evaluated.outer;
     const errorEffect = typeof effectLayer.effect === 'string' ? effectLayer.effect : null;
-    const dispatched = evaluated.outer.dispatched === true || evaluated.inner.dispatched === true;
+    const dispatched = evaluated.layers.some(layer => layer.dispatched === true);
     const hasError = kind === 'helper_error' || Boolean(errorCode)
       || evaluated.hasErrorField
       || evaluated.layers.some(layer => layer.unreadable === true || layer.codePresent || layer.effectPresent)
@@ -2076,7 +2323,9 @@ export function auditBackgroundInterference(helperCalls = [], { spawnOptions = n
     // unknown 优先：只有所有层均明确 not_dispatched、dispatched === false 且 code 属纯派发前白名单才放行；
     // 其余一律保守计入 unknown_effect 且 ok=false。
     const provenNotDispatched = hasError && evaluated.effect === 'not_dispatched';
-    if (hasError && !provenNotDispatched) {
+    if (methodUnreadable) {
+      record('unknown_effect', { method: null, code: errorCode || null, effect: errorEffect, dispatched, reason: 'unreadable_method' });
+    } else if (hasError && !provenNotDispatched) {
       record('unknown_effect', { method: method ?? null, code: errorCode || null, effect: errorEffect, dispatched });
     } else if (!hasError && dispatched && !hasResponse) {
       record('unknown_effect', { method: method ?? null, code: null, effect: null, dispatched, reason: 'missing_response' });

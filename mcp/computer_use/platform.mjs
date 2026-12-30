@@ -322,6 +322,20 @@ export const MACOS_PERMISSION_STATES = Object.freeze({
  * - 重连期间仍缺权限 → denied，并作废当前探针，累计重连次数；
  * - 浮层/引导能力在 macOS 恒不可用（见 getDesktopPlatformCapabilities）。
  */
+// R8 G：可观测字段探测（自有或原型继承）；Proxy 抛错一律保守视为「携带」。
+function hasField(obj, key) {
+  if (obj === null || obj === undefined || (typeof obj !== 'object' && typeof obj !== 'function')) return false;
+  try {
+    return key in obj;
+  } catch {
+    return true;
+  }
+}
+
+function carriesProbeField(obj) {
+  return hasField(obj, 'probeToken') || hasField(obj, 'probeSequence');
+}
+
 let macPermissionMachineSeq = 0;
 let macPermissionNonce = 0;
 
@@ -415,6 +429,7 @@ export function createMacPermissionStateMachine() {
       let probeToken;
       let explicitToken = false;
       let probeSequenceHint;
+      let sequenceCarried = false;
       try {
         const accSlot = next === null || next === undefined ? { state: 'absent' } : readOwnField(next, 'accessibilityTrusted');
         const scrSlot = next === null || next === undefined ? { state: 'absent' } : readOwnField(next, 'screenRecordingGranted');
@@ -425,13 +440,29 @@ export function createMacPermissionStateMachine() {
         const opts = options === null || options === undefined ? {} : options;
         const tokenSlot = readOwnField(opts, 'probeToken');
         if (tokenSlot.state === 'thrown') throw new Error('unreadable probeToken');
-        if (tokenSlot.state === 'value' && tokenSlot.value !== undefined) {
-          explicitToken = true;
-          probeToken = tokenSlot.value;
-        }
         const seqSlot = readOwnField(opts, 'probeSequence');
         if (seqSlot.state === 'thrown') throw new Error('unreadable probeSequence');
-        probeSequenceHint = seqSlot.state === 'value' ? seqSlot.value : undefined;
+        const payloadTokenSlot = readOwnField(next, 'probeToken');
+        const payloadSeqSlot = readOwnField(next, 'probeSequence');
+        if (payloadTokenSlot.state === 'thrown' || payloadSeqSlot.state === 'thrown') throw new Error('unreadable probe field');
+        // R8 G：只要 payload 或 options 携带任一重连探针字段（自有或原型继承，含 { probeToken: undefined }），
+        // 一律按严格重连探针校验，绝不降级为普通无令牌观察放行 granted。
+        explicitToken = tokenSlot.state !== 'absent'
+          || seqSlot.state !== 'absent'
+          || payloadTokenSlot.state !== 'absent'
+          || payloadSeqSlot.state !== 'absent'
+          || carriesProbeField(opts)
+          || carriesProbeField(next);
+        probeToken = tokenSlot.state === 'value'
+          ? tokenSlot.value
+          : (payloadTokenSlot.state === 'value' ? payloadTokenSlot.value : undefined);
+        probeSequenceHint = seqSlot.state === 'value'
+          ? seqSlot.value
+          : (payloadSeqSlot.state === 'value' ? payloadSeqSlot.value : undefined);
+        sequenceCarried = seqSlot.state !== 'absent'
+          || payloadSeqSlot.state !== 'absent'
+          || hasField(opts, 'probeSequence')
+          || hasField(next, 'probeSequence');
       } catch (err) {
         let reason = 'unreadable_health';
         try { reason = String(err?.message || err); } catch { reason = 'unreadable_health'; }
@@ -439,7 +470,13 @@ export function createMacPermissionStateMachine() {
       }
       const allGranted = observed.accessibilityTrusted && observed.screenRecordingGranted;
       // 显式携带的令牌（含 null/空串/false/非字符串/继承缺失）必须活跃且为当前探针；否则一律视为陈旧探针拒绝。
-      const tokenValid = explicitToken && probeMatches(probeToken, probeSequenceHint);
+      // R8 G：携带任一探针字段即严格校验——必须自有非空字符串匹配当前令牌，且携带序号时序号必须匹配。
+      const tokenValid = explicitToken
+        && activeProbe !== null
+        && typeof probeToken === 'string'
+        && probeToken.trim().length > 0
+        && probeMatches(probeToken, probeSequenceHint)
+        && (!sequenceCarried || probeSequenceHint === activeProbe.sequence);
       const staleExplicitToken = explicitToken && !tokenValid;
       const rejectStale = () => {
         pushEvent('health_update', {

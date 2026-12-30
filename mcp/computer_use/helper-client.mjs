@@ -10,6 +10,7 @@ import {
   readOwnPropertySlot,
   resolveConservativeFailureEffect,
   resolveConservativeFailureLayers,
+  snapshotFailureChain,
 } from './safety-guard.mjs';
 
 function readBinaryStamp(command) {
@@ -62,18 +63,23 @@ function readOwnValue(obj, key) {
  * R7：直接复用 safety-guard.mjs 的唯一真相源单次自有属性快照与保守判定（零双读、零原型回退）。
  */
 export function applyDispatchEffect(err, method, params = {}) {
-  const snapshot = readFailureSnapshot(err);
-  if (!snapshot.effectPresent) {
-    if (snapshot.dispatched === true || snapshot.unreadable === true) {
-      err.effect = 'unknown';
-    } else if (method && typeof method === 'object' && method.effect) {
-      err.effect = method.effect;
-    } else {
-      err.effect = resolveDispatchEffect(method, params);
-    }
+  // R8 A：沿自有 error 任意深度单读链式快照；任一层抛错/非对象/环/矛盾一律 unknown。
+  const chain = snapshotFailureChain(err);
+  const root = chain.layers[0];
+  const nestedEvidence = chain.layers.slice(1).some(layer => layer.codePresent
+    || layer.effectPresent
+    || layer.dispatchedPresent
+    || layer.unreadable === true);
+  const anyDispatched = chain.layers.some(layer => layer.dispatched === true);
+  const anyUnreadable = chain.layers.some(layer => layer.unreadable === true) || chain.truncated;
+  if (root.effectPresent || nestedEvidence) {
+    err.effect = resolveConservativeFailureLayers(chain.layers).effect;
+  } else if (anyDispatched || anyUnreadable) {
+    err.effect = 'unknown';
+  } else if (method && typeof method === 'object' && method.effect) {
+    err.effect = method.effect;
   } else {
-    const verdict = resolveConservativeFailureLayers([snapshot]);
-    err.effect = verdict.effect;
+    err.effect = resolveDispatchEffect(method, params);
   }
   err.requiresReadback = err.effect === 'unknown';
   return err;
@@ -84,7 +90,9 @@ export function applyDispatchEffect(err, method, params = {}) {
  * 之后调用方篡改 params.action 不得让 close/abort/exit 降级为 not_dispatched。
  */
 export function createDispatchMeta(method, params = {}) {
-  const action = params?.action === undefined || params?.action === null ? null : String(params.action);
+  // R8 H2：绝不调用非字符串 action 的 toString（{ toString: null } 会抛裸 TypeError）。
+  const raw = params?.action;
+  const action = typeof raw === 'string' ? raw : null;
   return Object.freeze({
     method,
     action,
@@ -97,31 +105,33 @@ export function createDispatchMeta(method, params = {}) {
  * 自己的错误实例，避免读请求先写入 not_dispatched 污染并发写请求。
  */
 export function cloneDispatchError(err) {
-  // 严禁双读字段：逐字段基于单次自有属性描述符快照构造纯对象错误（getter 抛错不向外泄露）。
-  const messageSlot = readOwnPropertySlot(err, 'message');
-  const message = messageSlot.state === 'value' && typeof messageSlot.value === 'string' && messageSlot.value.trim()
-    ? messageSlot.value
-    : 'Desktop helper call failed.';
+  // 严禁双读字段：逐字段基于单次自有属性描述符快照构造纯对象错误（getter 抛错不向外泄露）；
+  // 绝不读取原生 Error.stack（可能二次触发 message getter）。
+  const chain = snapshotFailureChain(err);
+  const message = chain.message.trim() ? chain.message : 'Desktop helper call failed.';
   const cloned = new Error(message);
-  const stackSlot = readOwnPropertySlot(err, 'stack');
-  if (stackSlot.state === 'value' && typeof stackSlot.value === 'string') cloned.stack = stackSlot.value;
-  for (const key of ['code', 'errno', 'syscall', 'path', 'effect', 'dispatched', 'requiresReadback']) {
+  // code / effect / dispatched 一律取自链式快照根层（单读一次，绝不二次读取可变 getter）。
+  const root = chain.layers[0];
+  if (typeof root.code === 'string' && root.code) cloned.code = root.code;
+  else if (root.codePresent) cloned.code = 'HELPER_ERROR';
+  if (root.effectPresent && typeof root.effect === 'string') cloned.effect = root.effect;
+  if (root.dispatchedPresent && typeof root.dispatched === 'boolean') cloned.dispatched = root.dispatched;
+  for (const key of ['errno', 'syscall', 'path', 'requiresReadback']) {
     const slot = readOwnPropertySlot(err, key);
-    if (slot.state === 'thrown') {
-      if (key === 'code' || key === 'effect') cloned[key] = key === 'code' ? 'HELPER_ERROR' : 'unknown';
-      continue;
+    if (slot.state !== 'value' || slot.value === undefined) continue;
+    if (key === 'requiresReadback') {
+      if (typeof slot.value === 'boolean') cloned.requiresReadback = slot.value;
+    } else if (typeof slot.value === 'string' || typeof slot.value === 'number') {
+      cloned[key] = slot.value;
     }
-    if (slot.state === 'value' && slot.value !== undefined) {
-      if (key === 'code' || key === 'errno' || key === 'syscall' || key === 'path') {
-        if (typeof slot.value === 'string' || typeof slot.value === 'number') cloned[key] = slot.value;
-      } else if (key === 'effect') {
-        if (typeof slot.value === 'string') cloned[key] = slot.value;
-      } else if (key === 'dispatched') {
-        if (typeof slot.value === 'boolean') cloned[key] = slot.value;
-      } else if (typeof slot.value === 'boolean') {
-        cloned[key] = slot.value;
-      }
-    }
+  }
+  // R8 A：链上任一层不可读 / 自引用环 / 超深 / 已派发矛盾一律保守 unknown（写错克隆与协议/审计同口径）。
+  const hostile = chain.truncated
+    || chain.layers.some(layer => layer.unreadable === true || layer.dispatched === true)
+    || chain.hasNested;
+  if (hostile) {
+    cloned.effect = 'unknown';
+    cloned.requiresReadback = true;
   }
   return cloned;
 }
@@ -131,46 +141,20 @@ export function cloneDispatchError(err) {
  * R7：基于 safety-guard.mjs 共享单次快照与唯一保守判定，逐层独立校验（外层/内层/第三层任一层矛盾或非法一律 unknown）。
  */
 export function createHelperProtocolError(msg, dispatchMeta = null) {
-  const errorSlot = readOwnPropertySlot(msg, 'error');
-  const errorObj = errorSlot.state === 'value' ? errorSlot.value : undefined;
-  const outer = readFailureSnapshot(msg);
-  const inner = readFailureSnapshot(errorObj);
-  const nestedSlot = readOwnPropertySlot(errorObj, 'error');
-  const nestedObj = nestedSlot.state === 'value' ? nestedSlot.value : undefined;
-  const hasThird = nestedSlot.state === 'thrown'
-    || (nestedObj !== null && nestedObj !== undefined && (typeof nestedObj === 'object' || typeof nestedObj === 'function'));
-  const third = hasThird
-    ? (nestedSlot.state === 'thrown'
-      ? { ...inner, present: true, unreadable: true, codePresent: true, effectPresent: true, dispatchedPresent: true }
-      : readFailureSnapshot(nestedObj))
-    : null;
-  const messageSlot = readOwnPropertySlot(errorObj, 'message');
-  const rawMessage = messageSlot.state === 'value' && typeof messageSlot.value === 'string' ? messageSlot.value : '';
-  const message = rawMessage.trim() ? rawMessage : 'Desktop helper returned an error.';
+  // R8 A：唯一共享链式快照（任意深度 / 自引用环 / 非对象 error / 抛错 getter 统一保守 unknown）。
+  const chain = snapshotFailureChain(msg);
+  const message = chain.message.trim() ? chain.message : 'Desktop helper returned an error.';
   const err = new Error(message);
-  // 协议层错误不携带自定义 error 嵌套字段，避免 classify 再次把 err 自身误读为双层矛盾。
-  const rawCode = (third && third.code !== null ? third.code : (inner.code !== null ? inner.code : outer.code));
-  err.code = typeof rawCode === 'string' && rawCode.trim().length > 0 ? rawCode.trim() : 'HELPER_ERROR';
-  const anyTrue = outer.dispatched === true || inner.dispatched === true || (third && third.dispatched === true);
-  const anyFalse = outer.dispatched === false || inner.dispatched === false || (third && third.dispatched === false);
+  err.code = typeof chain.code === 'string' && chain.code.trim().length > 0 ? chain.code.trim() : 'HELPER_ERROR';
+  const anyTrue = chain.layers.some(layer => layer.dispatched === true);
+  const anyFalse = chain.layers.some(layer => layer.dispatched === false);
   const rawDispatched = anyTrue ? true : (anyFalse ? false : undefined);
   if (rawDispatched !== undefined) err.dispatched = rawDispatched;
-
-  const layers = [];
-  const outerHasEvidence = outer.unreadable === true || outer.codePresent || outer.effectPresent || outer.dispatchedPresent;
-  if (outerHasEvidence) layers.push(outer);
-  if (errorSlot.state === 'thrown' || (errorSlot.state === 'value' && errorObj !== null && errorObj !== undefined)) {
-    layers.push({ ...inner, required: true });
-  }
-  if (third) layers.push({ ...third, required: true });
-  const verdict = layers.length > 0
-    ? resolveConservativeFailureLayers(layers)
-    : { effect: 'unknown', requiresReadback: true };
-  err.effect = verdict.effect;
-  err.requiresReadback = verdict.effect === 'unknown';
-  if (err.dispatched === true) err.effect = 'unknown';
-  if (err.effect === 'not_dispatched' && err.dispatched !== false) err.effect = 'unknown';
-  err.requiresReadback = err.effect === 'unknown';
+  let effect = chain.layers.length > 0 ? chain.effect : 'unknown';
+  if (err.dispatched === true) effect = 'unknown';
+  if (effect === 'not_dispatched' && err.dispatched !== false) effect = 'unknown';
+  err.effect = effect;
+  err.requiresReadback = effect === 'unknown';
   return applyDispatchEffect(err, dispatchMeta ?? readOwnValue(msg, 'method') ?? 'unknown', {});
 }
 
@@ -181,6 +165,13 @@ export function createHelperProtocolError(msg, dispatchMeta = null) {
  */
 const CLIENT_PENDING = new WeakMap();
 const ENTRY_META = new WeakMap();
+
+// R8 B：内部唯一访问入口；外部无法枚举、替换、清空或伪造真实在途请求。
+function pendingMapOf(client) {
+  const map = CLIENT_PENDING.get(client);
+  if (!map) throw new Error('HelperClient pending table is unavailable.');
+  return map;
+}
 
 /**
  * 管理常驻 Desktop Helper 子进程（NDJSON over stdio）。
@@ -209,8 +200,36 @@ export class HelperClient {
     this._startPromise = null;
   }
 
+  /**
+   * R8 B：真实在途请求表 100% 私有（CLIENT_PENDING WeakMap）。
+   * 公开 `pending` 只提供只读视图（size / has / keys / values / entries / get），
+   * 每次返回冻结浅拷贝且不含 resolve/reject/timer 句柄：
+   * 外部 set / clear / delete / 伪造 resolve 绝不能影响真实挂起请求与 close() 结算。
+   */
   get pending() {
-    return CLIENT_PENDING.get(this);
+    const map = CLIENT_PENDING.get(this);
+    const view = entry => {
+      if (!entry) return undefined;
+      const meta = ENTRY_META.get(entry);
+      return Object.freeze({
+        method: meta?.method ?? null,
+        params: meta?.params ?? null,
+        hasTimer: Boolean(entry.timer),
+      });
+    };
+    return Object.freeze({
+      get size() { return map.size; },
+      has: id => map.has(id),
+      get: id => view(map.get(id)),
+      keys: () => [...map.keys()],
+      values: () => [...map.values()].map(view),
+      entries: () => [...map.entries()].map(([id, entry]) => [id, view(entry)]),
+      forEach: fn => { for (const [id, entry] of [...map.entries()]) fn(view(entry), id); },
+    });
+  }
+
+  getPendingCount() {
+    return CLIENT_PENDING.get(this).size;
   }
 
   onEvent(listener) {
@@ -306,9 +325,10 @@ export class HelperClient {
         }
         return;
       }
-      const entry = this.pending.get(msg.id);
+      const map = pendingMapOf(this);
+      const entry = map.get(msg.id);
       if (!entry) return;
-      this.pending.delete(msg.id);
+      map.delete(msg.id);
       this.clearTimeout(entry.timer);
       if (msg.ok) {
         entry.resolve(msg.result);
@@ -330,8 +350,9 @@ export class HelperClient {
     const failAll = reason => {
       // 已被 poisonAndRestart 摘除的旧子进程异步退出时，绝不误伤新启动子进程的 pending 请求
       if (this.child !== child) return;
-      const entries = [...this.pending.values()];
-      this.pending.clear();
+      const map = pendingMapOf(this);
+      const entries = [...map.values()];
+      map.clear();
       for (const entry of entries) {
         this.clearTimeout(entry.timer);
         // 每个在途请求持有独立错误对象，并按派发瞬间冻结的元数据判定副作用口径。
@@ -361,7 +382,7 @@ export class HelperClient {
           kind: 'helper_exited',
           code,
           signal,
-          pendingCount: this.pending.size,
+          pendingCount: pendingMapOf(this).size,
           stderrTail: stderrTail.trim().slice(-240),
         }, { persistRuntime: true });
       }
@@ -377,7 +398,7 @@ export class HelperClient {
     }
     if (this._isChildAlive(this.child)) {
       // 空闲时检查 Helper 二进制是否已重编/更新，若是则先等待旧进程退出/强杀再拉起新版，避免双实例抢占全局热键
-      if (this.pending.size === 0 && this.binaryStamp) {
+      if (pendingMapOf(this).size === 0 && this.binaryStamp) {
         const latestStamp = readBinaryStamp(this.launchSpec.command);
         if (latestStamp && latestStamp !== this.binaryStamp) {
           this.emitDiagnostic({ kind: 'helper_binary_reloaded', command: this.launchSpec.command }, { persistRuntime: true });
@@ -402,7 +423,7 @@ export class HelperClient {
   }
 
   poisonAndRestart(reason = 'HELPER_TIMEOUT', { triggeringId = null } = {}) {
-    const map = this.pending;
+    const map = pendingMapOf(this);
     this.emitDiagnostic({ kind: 'helper_restarted', reason, pendingCount: map.size }, { persistRuntime: true });
     const child = this.child;
     this.child = null;
@@ -437,7 +458,7 @@ export class HelperClient {
 
   async close() {
     this.closed = true;
-    const map = this.pending;
+    const map = pendingMapOf(this);
     const entries = [...map.values()];
     map.clear();
     for (const entry of entries) {
@@ -455,16 +476,16 @@ export class HelperClient {
   }
 }
 
+// R8 B：彻底删除「无 ENTRY_META 时回退读取公开字段」逻辑；缺失元数据一律按 unknown 保守结算。
+const UNKNOWN_ENTRY_META = Object.freeze({
+  method: undefined,
+  params: Object.freeze({}),
+  dispatchMeta: null,
+  generation: null,
+});
+
 function getEntryMeta(entry) {
-  const meta = ENTRY_META.get(entry);
-  if (meta) return meta;
-  // 兼容测试直接注入的合成 pending 条目（真实请求始终持有冻结 ENTRY_META）。
-  return {
-    method: entry?.method,
-    params: entry?.params ?? {},
-    dispatchMeta: entry?.dispatchMeta ?? null,
-    generation: null,
-  };
+  return ENTRY_META.get(entry) ?? UNKNOWN_ENTRY_META;
 }
 
 async function dispatchRpc(client, method, params = {}, { timeoutMs, signal, retried = false, frozen = null } = {}) {
@@ -523,6 +544,16 @@ async function dispatchRpc(client, method, params = {}, { timeoutMs, signal, ret
     }
     dispatchMeta = createDispatchMeta(method, frozenParams);
   }
+  // R8 H2：perform_action 的 action 必须是非空字符串；非字符串（含 { toString: null }）一律结构化拒绝，
+  // 绝不调用其 toString 外泄裸 TypeError，且 0 帧写出（可证明未派发）。
+  if (method === 'perform_action' && typeof frozenParams?.action !== 'string') {
+    const err = new Error("Desktop helper params for 'perform_action' must provide a string action.");
+    err.code = 'HELPER_INVALID_PARAMS';
+    err.effect = 'not_dispatched';
+    err.dispatched = false;
+    err.requiresReadback = false;
+    throw err;
+  }
   const payloadLine = `{"id":${JSON.stringify(id)},"method":${JSON.stringify(method)},"params":${paramsJson}}`;
   const payload = payloadLine + '\n';
   const effectiveMethod = dispatchMeta.method;
@@ -537,7 +568,7 @@ async function dispatchRpc(client, method, params = {}, { timeoutMs, signal, ret
   let triggeringGeneration = null;
   try {
     const res = await new Promise((resolve, reject) => {
-      const map = client.pending;
+      const map = pendingMapOf(client);
       const cleanup = () => {
         client.clearTimeout(timer);
         signal?.removeEventListener('abort', onAbort);
@@ -560,9 +591,17 @@ async function dispatchRpc(client, method, params = {}, { timeoutMs, signal, ret
         cleanup();
         const err = new Error(`Desktop helper call '${method}' timed out after ${timeoutMs}ms.`);
         err.code = isReadOnlyMethod ? 'HELPER_TIMEOUT' : 'HELPER_TIMEOUT_AFTER_DISPATCH';
-        // 派发后超时必须保留 unknown（严禁降级为 not_dispatched），并要求先读回核对。
-        err.effect = isReadOnlyMethod ? 'not_dispatched' : 'unknown';
-        applyDispatchEffect(err, dispatchMeta, {});
+        if (isReadOnlyMethod) {
+          // R8 H3：只读方法不产生写入副作用，两次超时统一 not_dispatched / requiresReadback=false
+          // （不再经保守白名单判定把 HELPER_TIMEOUT 误升为 unknown）。
+          err.effect = 'not_dispatched';
+          err.dispatched = false;
+          err.requiresReadback = false;
+        } else {
+          // 派发后超时必须保留 unknown（严禁降级为 not_dispatched），并要求先读回核对。
+          err.effect = 'unknown';
+          applyDispatchEffect(err, dispatchMeta, {});
+        }
         triggeredTimeout = true;
         triggeringGeneration = client._childGeneration;
         reject(err);

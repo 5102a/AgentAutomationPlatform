@@ -884,7 +884,11 @@ test('W1-06 R6 P1 B2-B：组合入口单次快照非枚举 point/displayId，抛
   Object.defineProperty(throwingPoint, 'point', { enumerable: true, get() { throw new Error('point getter exploded'); } });
   const throwingPointVerdict = safetyGuard.checkCoordinateGrounding(dual, throwingPoint);
   assert.equal(throwingPointVerdict.ok, false);
-  assert.equal(throwingPointVerdict.code, 'DISPLAY_METRICS_INVALID');
+  // R8 C3：抛错 point 在两入口统一 INVALID_TARGET_OPTIONS（不再与 DISPLAY_METRICS_INVALID 分裂）。
+  assert.equal(throwingPointVerdict.code, 'INVALID_TARGET_OPTIONS');
+  const throwingPointScope = safetyGuard.checkDisplayScope(dual, throwingPoint);
+  assert.equal(throwingPointScope.ok, false);
+  assert.equal(throwingPointScope.code, throwingPointVerdict.code, '两入口抛错 point 口径必须一致');
 
   const throwingX = { targetWindowId: 20, targetApp: 'Notes', displayId: 1, point: {} };
   Object.defineProperty(throwingX.point, 'x', { enumerable: true, get() { throw new Error('x getter exploded'); } });
@@ -984,5 +988,76 @@ test('W1-06 R7 P1-4：继承越界 point 两入口口径一致、display.id 单�
       assert.equal(verdict.code, 'DUPLICATE_DISPLAY_ID');
       assert.doesNotThrow(() => JSON.stringify(verdict), `${label} 失败返回必须 100% 可 JSON 序列化`);
     }
+  }
+});
+
+test('W1-06 R8 C：windows 单次快照、displays 引用去重、point 错码统一与 BigInt 安全序列化', () => {
+  const dual = w106Snapshot({
+    displays: [
+      { id: 1, isMain: true, bounds: { x: 0, y: 0, width: 1280, height: 800 }, pixelWidth: 2560, pixelHeight: 1600, scaleFactor: 2 },
+      { id: 2, isMain: false, bounds: { x: 1280, y: 0, width: 1920, height: 1080 }, pixelWidth: 1920, pixelHeight: 1080, scaleFactor: 1 },
+    ],
+  });
+
+  // 1) windows getter 首读双窗、次读单窗：组合入口只读一次，必须报 AMBIGUOUS_TARGET_WINDOW
+  let windowReads = 0;
+  const drifting = { ...dual };
+  Object.defineProperty(drifting, 'windows', {
+    enumerable: true,
+    get() {
+      windowReads += 1;
+      return windowReads === 1
+        ? [
+          { windowId: 30, pid: 300, appName: 'Notes', title: 'Memo', displayId: 1, bounds: { x: 0, y: 0, width: 400, height: 300 }, sensitive: false },
+          { windowId: 31, pid: 301, appName: 'Notes', title: 'Memo', displayId: 1, bounds: { x: 0, y: 0, width: 400, height: 300 }, sensitive: false },
+        ]
+        : [{ windowId: 30, pid: 300, appName: 'Notes', title: 'Memo', displayId: 1, bounds: { x: 0, y: 0, width: 400, height: 300 }, sensitive: false }];
+    },
+  });
+  const ambiguous = safetyGuard.checkCoordinateGrounding(drifting, { targetApp: 'Notes', targetTitle: 'Memo' });
+  assert.equal(ambiguous.ok, false);
+  assert.equal(ambiguous.code, 'AMBIGUOUS_TARGET_WINDOW', '次读单窗不得漏报歧义');
+  assert.equal(windowReads, 1, 'windows 只读一次');
+
+  // windows getter 抛错：结构化拒绝，绝不外泄异常
+  const throwingWindows = { ...dual };
+  Object.defineProperty(throwingWindows, 'windows', { enumerable: true, get() { throw new Error('windows getter exploded'); } });
+  for (const verdict of [
+    safetyGuard.checkCoordinateGrounding(throwingWindows, { targetApp: 'Notes' }),
+    safetyGuard.checkDisplayScope(throwingWindows, {}),
+    safetyGuard.checkAmbiguousTargetWindow(throwingWindows, { targetApp: 'Notes' }),
+  ]) {
+    assert.equal(verdict.ok, false);
+    assert.equal(verdict.code, 'INVALID_TARGET_OPTIONS');
+  }
+
+  // 2) displays 复用同一对象引用（id getter 每次递增）：立即拒绝，每个屏对象只读一次
+  let idReads = 0;
+  const reused = { isMain: true, bounds: { x: 0, y: 0, width: 1280, height: 800 }, pixelWidth: 2560, pixelHeight: 1600, scaleFactor: 2 };
+  Object.defineProperty(reused, 'id', { enumerable: true, get() { idReads += 1; return idReads; } });
+  const reusedSnapshot = w106Snapshot({ displays: [reused, reused] });
+  for (const run of [
+    () => safetyGuard.checkDisplayScope(reusedSnapshot, {}),
+    () => safetyGuard.checkCoordinateGrounding(reusedSnapshot, { targetApp: 'Notes' }),
+    () => safetyGuard.checkScaleConsistency(reusedSnapshot),
+  ]) {
+    idReads = 0;
+    const verdict = run();
+    assert.equal(verdict.ok, false, '重复屏引用必须拒绝');
+    assert.equal(verdict.code, 'DUPLICATE_DISPLAY_ID');
+    assert.equal(idReads, 1, '同一屏对象每次调用只读一次');
+  }
+
+  // 3) BigInt / Symbol 拒绝返回必须 100% 可 JSON.stringify
+  const bigPoint = { displayId: 1, point: { x: 1n, y: 2 } };
+  const bigDisplay = { id: 1, isMain: true, bounds: { x: 0, y: 0, width: 1280, height: 800 }, pixelWidth: 2560, pixelHeight: 1600, scaleFactor: 2, coordinateUnit: 5n };
+  for (const verdict of [
+    safetyGuard.checkDisplayScope(dual, bigPoint),
+    safetyGuard.checkCoordinateGrounding(dual, bigPoint),
+    safetyGuard.checkScaleConsistency(w106Snapshot({ displays: [bigDisplay] })),
+    safetyGuard.checkCoordinateGrounding(w106Snapshot({ displays: [bigDisplay] }), { targetApp: 'Notes' }),
+  ]) {
+    assert.equal(verdict.ok, false);
+    assert.doesNotThrow(() => JSON.stringify(verdict), '拒绝返回必须可 JSON.stringify');
   }
 });

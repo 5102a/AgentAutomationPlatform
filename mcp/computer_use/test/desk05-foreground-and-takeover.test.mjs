@@ -958,3 +958,72 @@ test('W1-06 R7 P1-5/P2-1：noteKeyUp 跨轮重入防护、confirmKeyRelease 仅�
   assert.deepEqual(second.reason.nested.deep, [1, 2, 3], '外部改写嵌套数组不得污染内部事件');
   assert.equal(second.source.tag.a, 1, '外部改写嵌套对象不得污染内部事件');
 });
+
+test('W1-06 R8 D/E：同轮 noteKeyUp 重入防护、稀疏数组原型继承清键封死、入口纯数据深拷贝', () => {
+  const machine = safetyGuard.createHumanTakeoverStateMachine();
+  assert.equal(machine.observe({ observationId: 'obs-r8', epoch: 0, taskId: 'task-r8', tag: 'initial' }).ok, true);
+
+  // D1：同轮 toString 内先 noteKeyUp 再 noteKeyDown('shift') —— 外层必须中止，绝不误删新按键实例
+  const first = machine.noteKeyDown('a');
+  assert.equal(first.ok, true);
+  const reentrant = {
+    toString() {
+      machine.noteKeyUp('a');
+      machine.noteKeyDown('shift');
+      return 'a';
+    },
+  };
+  const outer = machine.noteKeyUp(reentrant);
+  assert.equal(outer.ok, false, '同轮重入必须中止');
+  assert.equal(outer.code, 'KEY_UP_INTERRUPTED');
+  const pressed = machine.pressedKeys.map(entry => entry.key);
+  assert.deepEqual(pressed, ['shift'], '外层绝不得误删重入期间新按下的 shift');
+
+  // D2：稀疏数组原型继承清键绕过必须封死
+  const key = machine.noteKeyDown('ctrl');
+  machine.claimTakeover({ reason: 'cursor_movement', source: 'cursor' });
+  const round = machine.snapshot().releaseRequired.round;
+  const sparse = Array(1);
+  Object.setPrototypeOf(sparse, [key.instanceId]);
+  const verdict = machine.confirmKeyRelease(sparse, { round });
+  assert.equal(verdict.ok, false, '原型继承索引不得清键');
+  assert.equal(verdict.code, 'KEY_RELEASE_RECEIPT_INVALID');
+  assert.equal(machine.snapshot().releaseRequired.pending, true, '拒绝必须零污染');
+
+  // E：入口立即纯数据深拷贝；takeover 与 events 各自独立，外部改写与快照改写均不污染内部状态
+  const reason = { deep: [{ x: 1 }] };
+  const detail = { deep: [{ y: 2 }] };
+  const fresh = safetyGuard.createHumanTakeoverStateMachine();
+  fresh.observe({ observationId: 'obs-e', epoch: 0, taskId: 'task-e', tag: { deep: [{ x: 1 }] } });
+  fresh.claimTakeover({ reason, source: 'cursor', detail });
+  reason.deep[0].x = 999;
+  detail.deep[0].y = 999;
+  const snap = fresh.snapshot();
+  assert.equal(snap.takeover.reason.deep[0].x, 1, '外部改写原 reason 不得污染内部 takeover');
+  assert.equal(snap.takeover.detail.deep[0].y, 2, '外部改写原 detail 不得污染内部 takeover');
+  const takeoverEvent = snap.events.find(event => event.type === 'human_takeover');
+  assert.equal(takeoverEvent.reason.deep[0].x, 1, 'events 持有独立深拷贝');
+  snap.takeover.reason.deep[0].x = 4242;
+  const again = fresh.snapshot();
+  assert.equal(again.takeover.reason.deep[0].x, 1, '改写快照返回值不得污染内部状态');
+  assert.equal(again.events.find(event => event.type === 'human_takeover').reason.deep[0].x, 1);
+
+  // E：入口绝不执行 accessor getter（占位字符串），快照期零外部 getter 调用
+  let getterReads = 0;
+  const hostile = safetyGuard.createHumanTakeoverStateMachine();
+  hostile.observe({ observationId: 'obs-h', epoch: 0, taskId: 'task-h' });
+  const hostileReason = {};
+  Object.defineProperty(hostileReason, 'deep', { enumerable: true, get() { getterReads += 1; return [{ x: 1 }]; } });
+  hostile.claimTakeover({ reason: hostileReason, source: 'cursor' });
+  assert.equal(getterReads, 0, '入口深拷贝不得执行外部 getter');
+  assert.equal(hostile.snapshot().takeover.reason.deep, '[accessor]');
+  assert.equal(getterReads, 0, 'snapshot 不得执行外部 getter');
+
+  // E：循环引用安全断开
+  const cyclic = { name: 'loop' };
+  cyclic.self = cyclic;
+  const cyclicMachine = safetyGuard.createHumanTakeoverStateMachine();
+  cyclicMachine.observe({ observationId: 'obs-c', epoch: 0, taskId: 'task-c' });
+  assert.doesNotThrow(() => cyclicMachine.claimTakeover({ reason: cyclic, source: 'cursor' }));
+  assert.equal(cyclicMachine.snapshot().takeover.reason.self, '[circular]');
+});
