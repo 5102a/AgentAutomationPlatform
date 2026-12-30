@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -1691,29 +1692,35 @@ test('SDK-03 R2-D3: reauthorization is consumed inside the lease only after rese
   assert.equal(readback.reconciled[0].status, 'needs_reauthorization');
 
   // The fresh binding is created before any execute; the lock must NOT flip to reauthorized until a write is actually reserved inside the lease.
+  // P1-1/P2-6: zero artificial delay, true Promise.all concurrency across two
+  // distinct fresh bindings on two SDK instances sharing one dataDir.
   const freshA = await sdk.bindTarget({ domain: 'browser', app: 'd3-app', targetId: target.targetId, readScope: ['#note'], writeScope: ['#note'] });
   const freshB = await sdk2.bindTarget({ domain: 'browser', app: 'd3-app', targetId: target.targetId, readScope: ['#note'], writeScope: ['#note'] });
-  driver.holdNextAction({ delayMs: 400 });
-  const holding = driver.waitForEvent('action_holding');
-  const opA = sdk.execute(freshA.bindingId, {
-    operationId: 'd3-reauth-A',
-    action: { type: 'set_text', selector: '#note', value: 'target-value' },
-  });
-  await holding;
-  // While A is holding inside the lease, a second binding B with the same intent must not overwrite the reauthorized lock.
-  const opB = sdk2.execute(freshB.bindingId, {
-    operationId: 'd3-reauth-B',
-    action: { type: 'set_text', selector: '#note', value: 'target-value' },
-    waitTimeoutMs: 5_000,
-  });
-  const [resA, resB] = await Promise.all([opA, opB]);
-  assert.equal(resA.ok, true);
-  assert.equal(resA.state, 'applied');
+  const [resA, resB] = await Promise.all([
+    sdk.execute(freshA.bindingId, {
+      operationId: 'd3-reauth-A',
+      action: { type: 'set_text', selector: '#note', value: 'target-value' },
+      waitTimeoutMs: 5_000,
+    }),
+    sdk2.execute(freshB.bindingId, {
+      operationId: 'd3-reauth-B',
+      action: { type: 'set_text', selector: '#note', value: 'target-value' },
+      waitTimeoutMs: 5_000,
+    }),
+  ]);
+  const winners = [resA, resB].filter(r => r.ok);
+  const losers = [resA, resB].filter(r => !r.ok);
+  assert.equal(winners.length, 1, 'exactly one dual-binding reauthorized write may apply');
+  assert.equal(winners[0].state, 'applied');
+  assert.equal(losers.length, 1);
+  assert.equal(losers[0].effect, 'not_dispatched');
+  assert.equal(losers[0].error.code, 'OPERATION_ALREADY_APPLIED');
   assert.equal(base.getTargetState(target.targetId).writeCount, 1);
-  assert.equal(resB.ok, false);
-  assert.equal(resB.effect, 'not_dispatched');
-  assert.notEqual(resB.error.code, undefined);
-  assert.equal(base.getTargetState(target.targetId).writeCount, 1);
+  const loserLedger = await sdk2.readResult(losers[0].operationId);
+  assert.equal(loserLedger.operation.state, 'rejected');
+  assert.equal(loserLedger.operation.effect, 'not_dispatched');
+  assert.equal(loserLedger.operation.ledger.state, 'rejected');
+  assert.equal(loserLedger.operation.ledger.effect, 'not_dispatched');
 
   // Same new binding, two concurrent operationIds: only one may apply.
   dropNextAsUnknown = true;
@@ -1730,22 +1737,22 @@ test('SDK-03 R2-D3: reauthorization is consumed inside the lease only after rese
   assert.equal(stageRead.reconciled[0].status, 'needs_reauthorization');
   const freshD = await sdk.bindTarget({ domain: 'browser', app: 'd3-app', targetId: target.targetId, readScope: ['#note'], writeScope: ['#note'] });
   const boundD2 = await sdk2.bindTarget({ domain: 'browser', app: 'd3-app', targetId: target.targetId, readScope: ['#note'], writeScope: ['#note'] });
-  driver.holdNextAction({ delayMs: 400 });
-  const holding2 = driver.waitForEvent('action_holding');
-  const concurrentA = sdk.execute(freshD.bindingId, {
-    operationId: 'd3-samebinding-A',
-    action: { type: 'set_text', selector: '#note', value: 'second-value' },
-  });
-  await holding2;
-  const concurrentB = sdk2.execute(boundD2.bindingId, {
-    operationId: 'd3-samebinding-B',
-    action: { type: 'set_text', selector: '#note', value: 'second-value' },
-    waitTimeoutMs: 5_000,
-  });
-  const [sameA, sameB] = await Promise.all([concurrentA, concurrentB]);
-  assert.equal(sameA.ok, true);
-  assert.equal(sameB.ok, false);
-  assert.equal(sameB.effect, 'not_dispatched');
+  const [sameA, sameB] = await Promise.all([
+    sdk.execute(freshD.bindingId, {
+      operationId: 'd3-samebinding-A',
+      action: { type: 'set_text', selector: '#note', value: 'second-value' },
+      waitTimeoutMs: 5_000,
+    }),
+    sdk2.execute(boundD2.bindingId, {
+      operationId: 'd3-samebinding-B',
+      action: { type: 'set_text', selector: '#note', value: 'second-value' },
+      waitTimeoutMs: 5_000,
+    }),
+  ]);
+  assert.equal([sameA, sameB].filter(r => r.ok).length, 1);
+  assert.equal([sameA, sameB].filter(r => !r.ok).length, 1);
+  const sameLoser = [sameA, sameB].find(r => !r.ok);
+  assert.equal(sameLoser.effect, 'not_dispatched');
   assert.equal(base.getTargetState(target.targetId).writeCount, 2);
 
   // Same binding, two concurrent opIds via two SDK instances with the SAME binding: use sdk2 boundD2 twice? Binding is per-SDK so re-run with a fresh intent.
@@ -1760,23 +1767,51 @@ test('SDK-03 R2-D3: reauthorization is consumed inside the lease only after rese
     action: { type: 'read_text', selector: '#note' },
   });
   assert.equal(stage2Read.reconciled[0].status, 'needs_reauthorization');
+  // P1-1/P2-6: true zero-delay 3-way Promise.all on the SAME fresh binding
+  // (three distinct operationIds) — only one write may land.
   const freshE = await sdk.bindTarget({ domain: 'browser', app: 'd3-app', targetId: target.targetId, readScope: ['#note'], writeScope: ['#note'] });
-  driver.holdNextAction({ delayMs: 400 });
-  const holding3 = driver.waitForEvent('action_holding');
-  const pairA = sdk.execute(freshE.bindingId, {
-    operationId: 'd3-pair-A',
-    action: { type: 'set_text', selector: '#note', value: 'third-value' },
-  });
-  await holding3;
-  const pairB = sdk.execute(freshE.bindingId, {
-    operationId: 'd3-pair-B',
-    action: { type: 'set_text', selector: '#note', value: 'third-value' },
-    waitTimeoutMs: 5_000,
-  });
-  const [resPairA, resPairB] = await Promise.all([pairA, pairB]);
-  assert.equal(resPairA.ok, true);
-  assert.equal(resPairB.ok, false);
-  assert.equal(resPairB.effect, 'not_dispatched');
+  const [resPairA, resPairB, resPairC] = await Promise.all([
+    sdk.execute(freshE.bindingId, {
+      operationId: 'd3-pair-A',
+      action: { type: 'set_text', selector: '#note', value: 'third-value' },
+      waitTimeoutMs: 5_000,
+    }),
+    sdk.execute(freshE.bindingId, {
+      operationId: 'd3-pair-B',
+      action: { type: 'set_text', selector: '#note', value: 'third-value' },
+      waitTimeoutMs: 5_000,
+    }),
+    sdk.execute(freshE.bindingId, {
+      operationId: 'd3-pair-C',
+      action: { type: 'set_text', selector: '#note', value: 'third-value' },
+      waitTimeoutMs: 5_000,
+    }),
+  ]);
+  const triple = [resPairA, resPairB, resPairC];
+  assert.equal(triple.filter(r => r.ok).length, 1, 'exactly one of three concurrent ops may apply');
+  assert.equal(triple.filter(r => !r.ok).length, 2, 'the other two must be blocked');
+  for (const blocked of triple.filter(r => !r.ok)) {
+    assert.equal(blocked.effect, 'not_dispatched');
+    assert.equal(blocked.error.code, 'OPERATION_ALREADY_APPLIED');
+    assert.equal(blocked.error.corruptLock, false);
+    assert.equal(blocked.ledger.state, 'rejected');
+    assert.equal(blocked.ledger.effect, 'not_dispatched');
+    const readbackBlocked = await sdk.readResult(blocked.operationId);
+    assert.equal(readbackBlocked.operation.state, 'rejected');
+    assert.equal(readbackBlocked.operation.effect, 'not_dispatched');
+    assert.equal(readbackBlocked.operation.ledger.state, 'rejected');
+    // Replaying a blocked opId must not report a stuck dispatching row.
+    const replayBlocked = await sdk.execute(freshE.bindingId, {
+      operationId: blocked.operationId,
+      action: { type: 'set_text', selector: '#note', value: 'third-value' },
+    });
+    assert.equal(replayBlocked.ok, false);
+    assert.equal(replayBlocked.effect, 'not_dispatched');
+    const replayReadback = await sdk.readResult(blocked.operationId);
+    assert.equal(replayReadback.operation.state, 'rejected');
+    assert.equal(replayReadback.operation.ledger.state, 'rejected');
+    assert.equal(replayReadback.operation.ledger.effect, 'not_dispatched');
+  }
   assert.equal(base.getTargetState(target.targetId).writeCount, 3);
 
   // Applied operation does not leak lock state: a later fresh binding b3 can still authorize the intent.
@@ -1913,4 +1948,419 @@ test('SDK-02 R2-P3h: 3x6 entry capability matrix (SDK/CLI/MCP x observe/batch/go
   // Honest gaps: real-driver parity across CLI/MCP is not claimed as offline-covered.
   assert.ok(['partial', 'missing'].includes(cellOf('cli', 'observe').status));
   assert.ok(['partial', 'missing'].includes(cellOf('mcp', 'observe').status));
+  // P3-2: matrix evidence must cite real HUB_TOOLS names and real cancel evidence path.
+  const hubSource = readFileSync(new URL('../mcp/hub.mjs', import.meta.url), 'utf8');
+  const observeCell = cellOf('mcp', 'observe');
+  assert.ok(!observeCell.evidence.includes('desktop_windows'), 'mcp observe evidence must not name a non-HUB tool');
+  assert.ok(observeCell.evidence.includes('desktop_inspect') && observeCell.evidence.includes('aap_discover'));
+  assert.ok(cellOf('mcp', 'cancel').evidence.includes('mcp/hub.mjs'));
+  assert.ok(hubSource.includes("notifications/cancelled"));
+});
+
+// ---------------------------------------------------------------------------
+// R3 硬回归：P1-1 无人工延时真并发多写、P1-2 阻断操作账本终态、
+// P1-3/P1-4 锁文件状态证据与重授权强一致、P1-5 通配符写范围、
+// P2-1 持久单调序号、P2-2 取消回退 needs_reauthorization、P2-3 删锁前核验、
+// P2-4 unknown 优先取消、P2-5 阻断语义标注。
+// ---------------------------------------------------------------------------
+
+function writeLockPathFor(dir, identityHash, actionFingerprint) {
+  const intentKey = createHash('sha256').update(JSON.stringify({ identityHash, actionFingerprint }), 'utf8').digest('hex').slice(0, 32);
+  return { intentKey, path: join(dir, 'sdk', 'write-locks', `${intentKey}.json`) };
+}
+
+test('SDK-03 R3-P1-3/P1-4: tampered lock status evidence, enum fields and reauthorized consistency fail closed as corruptLock', async t => {
+  const fs = await import('node:fs/promises');
+  const { dir, driver, sdk } = await withSdk(t, 'aap-sdk-r3-p13-');
+  const target = driver.addTarget({ domain: 'browser', app: 'r3-app', title: 'R3', fields: { '#note': 'init' } });
+  const bound = await sdk.bindTarget({ domain: 'browser', app: 'r3-app', targetId: target.targetId, readScope: ['#note'], writeScope: ['#note'] });
+  // Derive intent key from a real applied write on a twin target with identical identity shape? Use a real unknown write instead.
+  driver.loseNextReceipt({ mode: 'unknown' });
+  const unknown = await sdk.execute(bound.bindingId, {
+    operationId: 'r3-seed-1',
+    action: { type: 'set_text', selector: '#note', value: 'v1' },
+  });
+  assert.equal(unknown.effect, 'unknown');
+  const locksDir = join(dir, 'sdk', 'write-locks');
+  const lockFiles = (await fs.readdir(locksDir)).filter(name => name.endsWith('.json'));
+  assert.equal(lockFiles.length, 1);
+  const lockPath = join(locksDir, lockFiles[0]);
+  const original = JSON.parse(readFileSync(lockPath, 'utf8'));
+  const expectCorrupt = async (mutate, label) => {
+    const tampered = { ...original };
+    mutate(tampered);
+    await fs.writeFile(lockPath, JSON.stringify(tampered), 'utf8');
+    const res = await sdk.execute(bound.bindingId, {
+      operationId: `r3-tamper-${label}`,
+      action: { type: 'set_text', selector: '#note', value: 'v1' },
+    });
+    assert.equal(res.ok, false, `tampered ${label} must block`);
+    assert.equal(res.error.code, 'RECONCILIATION_REQUIRED', `tampered ${label} must reconcile`);
+    assert.equal(res.error.corruptLock, true, `tampered ${label} must be corruptLock`);
+    assert.equal(res.effect, 'not_dispatched');
+    assert.equal(driver.getTargetState(target.targetId).writeCount, 1);
+  };
+  await expectCorrupt(doc => { doc.status = 'needs_reauthorization'; }, 'forged-needs-reauth-no-evidence');
+  await expectCorrupt(doc => { doc.status = 'needs_reauthorization'; doc.resolution = { decision: 'applied' }; doc.reauthorizationSeq = 5; }, 'forged-needs-reauth-wrong-decision');
+  await expectCorrupt(doc => { doc.status = 'needs_reauthorization'; doc.resolution = { decision: 'not_dispatched' }; doc.reauthorizationSeq = 0; }, 'forged-needs-reauth-zero-seq');
+  await expectCorrupt(doc => { doc.status = 'reconciled_applied'; doc.resolution = { decision: 'not_dispatched' }; }, 'forged-reconciled-wrong-decision');
+  await expectCorrupt(doc => { doc.domain = 'mars'; }, 'invalid-domain');
+  await expectCorrupt(doc => { doc.action = { ...doc.action, type: 'toString' }; }, 'proto-action-type');
+  await expectCorrupt(doc => { doc.approvalScope = { ...doc.approvalScope, domain: 'desktop' }; }, 'scope-domain-mismatch');
+  await expectCorrupt(doc => { doc.createdAt = -1; }, 'negative-createdAt');
+  await expectCorrupt(doc => { delete doc.updatedAt; }, 'missing-updatedAt');
+  await expectCorrupt(doc => {
+    doc.status = 'reauthorized';
+    doc.reauthorizedFrom = original.bindingId;
+    doc.reauthorizedBindingId = 'bind_fresh';
+    doc.reauthorizedOperationId = 'r3-op-x';
+    doc.reauthorizedBy = { bindingId: 'bind_other', operationId: 'r3-op-x', executorId: 'sdk_x', bindingSeq: 9, at: Date.now() };
+  }, 'reauthorized-binding-mismatch');
+  await expectCorrupt(doc => {
+    doc.status = 'reauthorized';
+    doc.reauthorizedFrom = original.bindingId;
+    doc.reauthorizedBindingId = 'bind_fresh';
+    doc.reauthorizedOperationId = 'r3-op-x';
+    doc.reauthorizedBy = { bindingId: 'bind_fresh', operationId: 'r3-op-y', executorId: 'sdk_x', bindingSeq: 9, at: Date.now() };
+  }, 'reauthorized-operation-mismatch');
+  await expectCorrupt(doc => {
+    doc.status = 'reauthorized';
+    doc.reauthorizedFrom = '';
+    doc.reauthorizedBindingId = 'bind_fresh';
+    doc.reauthorizedOperationId = 'r3-op-x';
+    doc.reauthorizedBy = { bindingId: 'bind_fresh', operationId: 'r3-op-x', executorId: 'sdk_x', bindingSeq: 9, at: Date.now() };
+  }, 'reauthorized-empty-from');
+  // P3-1: non-plain corrupt document (JSON array) must not leak through writeLock.
+  await fs.writeFile(lockPath, '[]', 'utf8');
+  const arrRes = await sdk.execute(bound.bindingId, {
+    operationId: 'r3-tamper-array',
+    action: { type: 'set_text', selector: '#note', value: 'v1' },
+  });
+  assert.equal(arrRes.ok, false);
+  assert.equal(arrRes.error.code, 'RECONCILIATION_REQUIRED');
+  assert.equal(arrRes.error.corruptLock, true);
+  assert.equal(arrRes.writeLock, undefined);
+  await fs.rm(lockPath, { force: true });
+});
+
+test('SDK-03 R3-P1-5: wildcard writeScope ["*"] authorizes the write lock end to end (unknown -> readback -> reauth)', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'aap-sdk-r3-p15-'));
+  const base = createSyntheticFixtureDriver();
+  let dropNextAsUnknown = true;
+  const driver = {
+    name: 'wildcard-driver',
+    synthetic: true,
+    capabilities: () => base.capabilities(),
+    getDevice: () => base.getDevice(),
+    listTargets: args => base.listTargets(args),
+    inspectTarget: args => base.inspectTarget(args),
+    events: () => base.events(),
+    performAction: async args => {
+      if (dropNextAsUnknown && args.action.type !== 'read_text') {
+        dropNextAsUnknown = false;
+        return { ok: false, effect: 'unknown', error: { code: 'EFFECT_UNKNOWN', message: 'Receipt lost.' } };
+      }
+      return await base.performAction(args);
+    },
+  };
+  const sdk = createAapSdk({ driver, dataDir: dir });
+  t.after(async () => {
+    await sdk.close().catch(() => {});
+    await rm(dir, { recursive: true, force: true });
+  });
+  const target = base.addTarget({ domain: 'browser', app: 'wild-app', title: 'Wild', fields: { '#note': 'original' } });
+  const bound = await sdk.bindTarget({ domain: 'browser', app: 'wild-app', targetId: target.targetId, readScope: ['*'], writeScope: ['*'] });
+  const unknown = await sdk.execute(bound.bindingId, {
+    operationId: 'wild-1',
+    action: { type: 'set_text', selector: '#note', value: 'wild-value' },
+  });
+  assert.equal(unknown.effect, 'unknown');
+  const readback = await sdk.execute(bound.bindingId, {
+    operationId: 'wild-read',
+    action: { type: 'read_text', selector: '#note' },
+  });
+  assert.equal(readback.reconciled[0].status, 'needs_reauthorization');
+  const fresh = await sdk.bindTarget({ domain: 'browser', app: 'wild-app', targetId: target.targetId, readScope: ['*'], writeScope: ['*'] });
+  const applied = await sdk.execute(fresh.bindingId, {
+    operationId: 'wild-2',
+    action: { type: 'set_text', selector: '#note', value: 'wild-value' },
+  });
+  assert.equal(applied.ok, true, `wildcard reauth must not fail as invalid_approvalScope: ${JSON.stringify(applied.error)}`);
+  assert.equal(applied.state, 'applied');
+  assert.equal(base.getTargetState(target.targetId).fields['#note'], 'wild-value');
+  assert.equal(base.getTargetState(target.targetId).writeCount, 1);
+});
+
+test('SDK-03 R3-P2-2/P2-3: cancelled reauthorized write restores needs_reauthorization and never deletes a corrupt lock', async t => {
+  const fs = await import('node:fs/promises');
+  const dir = await mkdtemp(join(tmpdir(), 'aap-sdk-r3-p22-'));
+  const base = createSyntheticFixtureDriver();
+  let dropNextAsUnknown = true;
+  const driver = {
+    name: 'cancel-reauth-driver',
+    synthetic: true,
+    capabilities: () => base.capabilities(),
+    getDevice: () => base.getDevice(),
+    listTargets: args => base.listTargets(args),
+    inspectTarget: args => base.inspectTarget(args),
+    events: () => base.events(),
+    holdNextAction: args => base.holdNextAction(args),
+    waitForEvent: (type, opts) => base.waitForEvent(type, opts),
+    performAction: async args => {
+      if (dropNextAsUnknown && args.action.type !== 'read_text') {
+        dropNextAsUnknown = false;
+        return { ok: false, effect: 'unknown', error: { code: 'EFFECT_UNKNOWN', message: 'Receipt lost.' } };
+      }
+      return await base.performAction(args);
+    },
+  };
+  const sdk = createAapSdk({ driver, dataDir: dir });
+  t.after(async () => {
+    await sdk.close().catch(() => {});
+    await rm(dir, { recursive: true, force: true });
+  });
+  const target = base.addTarget({ domain: 'browser', app: 'p22-app', title: 'P22', fields: { '#note': 'original' } });
+  const bound = await sdk.bindTarget({ domain: 'browser', app: 'p22-app', targetId: target.targetId, readScope: ['#note'], writeScope: ['#note'] });
+  await sdk.execute(bound.bindingId, {
+    operationId: 'p22-unknown-1',
+    action: { type: 'set_text', selector: '#note', value: 'v1' },
+  });
+  const readback = await sdk.execute(bound.bindingId, {
+    operationId: 'p22-read-1',
+    action: { type: 'read_text', selector: '#note' },
+  });
+  assert.equal(readback.reconciled[0].status, 'needs_reauthorization');
+  const fresh = await sdk.bindTarget({ domain: 'browser', app: 'p22-app', targetId: target.targetId, readScope: ['#note'], writeScope: ['#note'] });
+  driver.holdNextAction({ delayMs: 5_000, when: 'before_write' });
+  const holding = driver.waitForEvent('action_holding');
+  const pending = sdk.execute(fresh.bindingId, {
+    operationId: 'p22-reauth-1',
+    action: { type: 'set_text', selector: '#note', value: 'v1' },
+  });
+  await holding;
+  await sdk.cancel({ operationId: 'p22-reauth-1' });
+  const cancelled = await pending;
+  assert.equal(cancelled.ok, false);
+  assert.equal(cancelled.error.code, 'TASK_CANCELLED');
+  assert.equal(cancelled.effect, 'not_dispatched');
+  const locksDir = join(dir, 'sdk', 'write-locks');
+  const lockFiles = (await fs.readdir(locksDir).catch(() => [])).filter(name => name.endsWith('.json'));
+  assert.equal(lockFiles.length, 1, 'cancelled reauthorized write must keep a lock');
+  const lockDoc = JSON.parse(readFileSync(join(locksDir, lockFiles[0]), 'utf8'));
+  assert.equal(lockDoc.status, 'needs_reauthorization');
+  assert.equal(lockDoc.resolution.decision, 'not_dispatched');
+  assert.ok(Number.isSafeInteger(lockDoc.reauthorizationSeq) && lockDoc.reauthorizationSeq > 0);
+  assert.equal(lockDoc.reauthorizedBy, undefined);
+  assert.equal(base.getTargetState(target.targetId).writeCount, 0);
+
+  // P2-3: a lock corrupted mid-write must not be silently deleted on success.
+  driver.holdNextAction({ delayMs: 5_000, when: 'before_write' });
+  const holding2 = driver.waitForEvent('action_holding');
+  const fresh2 = await sdk.bindTarget({ domain: 'browser', app: 'p22-app', targetId: target.targetId, readScope: ['#note'], writeScope: ['#note'] });
+  const pending2 = sdk.execute(fresh2.bindingId, {
+    operationId: 'p22-reauth-2',
+    action: { type: 'set_text', selector: '#note', value: 'v1' },
+  });
+  await holding2;
+  // Corrupt the lock file while the write is held inside the lease.
+  const lockPath2 = join(locksDir, lockFiles[0]);
+  await fs.writeFile(lockPath2, '{broken-json', 'utf8');
+  await sdk.cancel({ operationId: 'p22-reauth-2' });
+  const res2 = await pending2;
+  assert.equal(res2.ok, false);
+  assert.equal(await fs.readFile(lockPath2, 'utf8'), '{broken-json', 'corrupt lock evidence must be preserved');
+});
+
+test('SDK-04 R3-P2-4: mixed TASK_CANCELLED + effect unknown keeps unknown state, unconfirmed and unresolved lock', async t => {
+  const fs = await import('node:fs/promises');
+  const dir = await mkdtemp(join(tmpdir(), 'aap-sdk-r3-p24-'));
+  const base = createSyntheticFixtureDriver();
+  const driver = {
+    name: 'mixed-error-driver',
+    synthetic: true,
+    capabilities: () => base.capabilities(),
+    getDevice: () => base.getDevice(),
+    listTargets: args => base.listTargets(args),
+    inspectTarget: args => base.inspectTarget(args),
+    events: () => base.events(),
+    performAction: async args => {
+      if (args.action.type !== 'read_text') {
+        return { ok: false, effect: 'unknown', error: { code: 'TASK_CANCELLED', message: 'Cancelled after partial write.' } };
+      }
+      return await base.performAction(args);
+    },
+  };
+  const sdk = createAapSdk({ driver, dataDir: dir });
+  t.after(async () => {
+    await sdk.close().catch(() => {});
+    await rm(dir, { recursive: true, force: true });
+  });
+  const target = base.addTarget({ domain: 'browser', app: 'p24-app', title: 'P24', fields: { '#note': 'original' } });
+  const bound = await sdk.bindTarget({ domain: 'browser', app: 'p24-app', targetId: target.targetId, readScope: ['#note'], writeScope: ['#note'] });
+  const res = await sdk.execute(bound.bindingId, {
+    operationId: 'p24-1',
+    action: { type: 'set_text', selector: '#note', value: 'v1' },
+  });
+  assert.equal(res.ok, false);
+  assert.equal(res.state, 'unknown');
+  assert.equal(res.effect, 'unknown');
+  assert.equal(res.unconfirmed, true);
+  const locksDir = join(dir, 'sdk', 'write-locks');
+  const lockFiles = (await fs.readdir(locksDir).catch(() => [])).filter(name => name.endsWith('.json'));
+  assert.equal(lockFiles.length, 1);
+  assert.equal(JSON.parse(readFileSync(join(locksDir, lockFiles[0]), 'utf8')).status, 'unresolved');
+});
+
+test('SDK-03 R3-P2-1: binding/reauthorization sequences come from SQLite kv_meta and stay monotonic across instances', async t => {
+  const fs = await import('node:fs/promises');
+  const dir = await mkdtemp(join(tmpdir(), 'aap-sdk-r3-p21-'));
+  const driver = createSyntheticFixtureDriver();
+  let dropNextAsUnknown = true;
+  const basePerform = driver.performAction;
+  const proxyDriver = {
+    name: 'p21-driver',
+    synthetic: true,
+    capabilities: () => driver.capabilities(),
+    getDevice: () => driver.getDevice(),
+    listTargets: args => driver.listTargets(args),
+    inspectTarget: args => driver.inspectTarget(args),
+    events: () => driver.events(),
+    addTarget: args => driver.addTarget(args),
+    getTargetState: id => driver.getTargetState(id),
+    performAction: async args => {
+      if (dropNextAsUnknown && args.action.type !== 'read_text') {
+        dropNextAsUnknown = false;
+        return { ok: false, effect: 'unknown', error: { code: 'EFFECT_UNKNOWN', message: 'Receipt lost before write.' } };
+      }
+      return await basePerform(args);
+    },
+  };
+  const sdk = createAapSdk({ driver: proxyDriver, dataDir: dir });
+  t.after(async () => {
+    await sdk.close().catch(() => {});
+    await rm(dir, { recursive: true, force: true });
+  });
+  const target = driver.addTarget({ domain: 'browser', app: 'p21-app', title: 'P21', fields: { '#note': 'original' } });
+  const bound = await sdk.bindTarget({ domain: 'browser', app: 'p21-app', targetId: target.targetId, readScope: ['#note'], writeScope: ['#note'] });
+  await sdk.execute(bound.bindingId, {
+    operationId: 'p21-1',
+    action: { type: 'set_text', selector: '#note', value: 'v1' },
+  });
+  await sdk.execute(bound.bindingId, {
+    operationId: 'p21-read',
+    action: { type: 'read_text', selector: '#note' },
+  });
+  const locksDir = join(dir, 'sdk', 'write-locks');
+  const lockFiles = (await fs.readdir(locksDir)).filter(name => name.endsWith('.json'));
+  const lock = JSON.parse(readFileSync(join(locksDir, lockFiles[0]), 'utf8'));
+  assert.ok(Number.isSafeInteger(lock.reauthorizationSeq) && lock.reauthorizationSeq > 0);
+  // A second instance binding after the lock must sort strictly after reauthorizationSeq.
+  const sdk2 = createAapSdk({ driver, dataDir: dir });
+  t.after(async () => { await sdk2.close().catch(() => {}); });
+  const fresh = await sdk2.bindTarget({ domain: 'browser', app: 'p21-app', targetId: target.targetId, readScope: ['#note'], writeScope: ['#note'] });
+  const applied = await sdk2.execute(fresh.bindingId, {
+    operationId: 'p21-2',
+    action: { type: 'set_text', selector: '#note', value: 'v1' },
+  });
+  assert.equal(applied.ok, true, `second-instance reauth must succeed: ${JSON.stringify(applied.error)}`);
+  // Verify counter persisted in kv_meta (no new table/column).
+  const { DatabaseSync } = await import('node:sqlite');
+  const db = new DatabaseSync(join(dir, 'state', 'aap.db'));
+  const row = db.prepare('SELECT value_json FROM kv_meta WHERE key = ?').get('sdk_monotonic_seq');
+  db.close();
+  assert.ok(row, 'kv_meta must hold sdk_monotonic_seq');
+  assert.ok(JSON.parse(row.value_json) >= lock.reauthorizationSeq + 1);
+});
+
+test('SDK-03 R3-P2-5: reauthorized_by_other is RECONCILIATION_REQUIRED/rejected and healthy reconciled_applied sets corruptLock false', async t => {
+  const { dir, driver, sdk } = await withSdk(t, 'aap-sdk-r3-p25-');
+  const target = driver.addTarget({ domain: 'browser', app: 'p25-app', title: 'P25', fields: { '#note': 'original' } });
+  const bound = await sdk.bindTarget({ domain: 'browser', app: 'p25-app', targetId: target.targetId, readScope: ['#note'], writeScope: ['#note'] });
+  driver.loseNextReceipt({ mode: 'unknown' });
+  await sdk.execute(bound.bindingId, {
+    operationId: 'p25-1',
+    action: { type: 'set_text', selector: '#note', value: 'v1' },
+  });
+  // Confirmed applied -> reconciled_applied lock.
+  const readback = await sdk.execute(bound.bindingId, {
+    operationId: 'p25-read',
+    action: { type: 'read_text', selector: '#note' },
+  });
+  assert.equal(readback.reconciled[0].status, 'reconciled_applied');
+  const fresh = await sdk.bindTarget({ domain: 'browser', app: 'p25-app', targetId: target.targetId, readScope: ['#note'], writeScope: ['#note'] });
+  const blocked = await sdk.execute(fresh.bindingId, {
+    operationId: 'p25-2',
+    action: { type: 'set_text', selector: '#note', value: 'v1' },
+  });
+  assert.equal(blocked.ok, false);
+  assert.equal(blocked.error.code, 'OPERATION_ALREADY_APPLIED');
+  assert.equal(blocked.error.corruptLock, false);
+  assert.equal(blocked.state, 'applied');
+  assert.equal(blocked.unconfirmed, false);
+
+});
+
+test('SDK-03 R3-P2-5: reauthorized_by_other is RECONCILIATION_REQUIRED with state rejected (never OPERATION_ALREADY_APPLIED)', async t => {
+  const fs = await import('node:fs/promises');
+  const dir = await mkdtemp(join(tmpdir(), 'aap-sdk-r3-p25b-'));
+  const base = createSyntheticFixtureDriver();
+  let dropNextAsUnknown = true;
+  const driver = {
+    name: 'p25b-driver',
+    synthetic: true,
+    capabilities: () => base.capabilities(),
+    getDevice: () => base.getDevice(),
+    listTargets: args => base.listTargets(args),
+    inspectTarget: args => base.inspectTarget(args),
+    events: () => base.events(),
+    performAction: async args => {
+      if (dropNextAsUnknown && args.action.type !== 'read_text') {
+        dropNextAsUnknown = false;
+        return { ok: false, effect: 'unknown', error: { code: 'EFFECT_UNKNOWN', message: 'Receipt lost before write.' } };
+      }
+      return await base.performAction(args);
+    },
+  };
+  const sdk = createAapSdk({ driver, dataDir: dir });
+  t.after(async () => {
+    await sdk.close().catch(() => {});
+    await rm(dir, { recursive: true, force: true });
+  });
+  const target = base.addTarget({ domain: 'browser', app: 'p25b-app', title: 'P25b', fields: { '#note': 'original' } });
+  const bound = await sdk.bindTarget({ domain: 'browser', app: 'p25b-app', targetId: target.targetId, readScope: ['#note'], writeScope: ['#note'] });
+  await sdk.execute(bound.bindingId, {
+    operationId: 'p25b-1',
+    action: { type: 'set_text', selector: '#note', value: 'v1' },
+  });
+  const b2Read = await sdk.execute(bound.bindingId, {
+    operationId: 'p25b-read',
+    action: { type: 'read_text', selector: '#note' },
+  });
+  assert.equal(b2Read.reconciled[0].status, 'needs_reauthorization');
+  const locksDir = join(dir, 'sdk', 'write-locks');
+  const lockFiles = (await fs.readdir(locksDir)).filter(name => name.endsWith('.json'));
+  assert.equal(lockFiles.length, 1);
+  const lockPath = join(locksDir, lockFiles[0]);
+  const lock = JSON.parse(readFileSync(lockPath, 'utf8'));
+  const forgedReauth = {
+    ...lock,
+    status: 'reauthorized',
+    reauthorizedFrom: lock.bindingId,
+    reauthorizedBindingId: 'bind_someone_else',
+    reauthorizedOperationId: 'p25b-other-op',
+    reauthorizedBy: { bindingId: 'bind_someone_else', operationId: 'p25b-other-op', executorId: 'sdk_other', bindingSeq: lock.reauthorizationSeq + 1, at: Date.now() },
+    updatedAt: Date.now(),
+  };
+  await fs.writeFile(lockPath, JSON.stringify(forgedReauth), 'utf8');
+  const fresh = await sdk.bindTarget({ domain: 'browser', app: 'p25b-app', targetId: target.targetId, readScope: ['#note'], writeScope: ['#note'] });
+  const otherRes = await sdk.execute(fresh.bindingId, {
+    operationId: 'p25b-2',
+    action: { type: 'set_text', selector: '#note', value: 'v1' },
+  });
+  assert.equal(otherRes.ok, false);
+  assert.equal(otherRes.error.code, 'RECONCILIATION_REQUIRED');
+  assert.equal(otherRes.state, 'rejected');
+  assert.notEqual(otherRes.error.code, 'OPERATION_ALREADY_APPLIED');
+  assert.equal(otherRes.effect, 'not_dispatched');
+  assert.equal(base.getTargetState(target.targetId).writeCount, 0);
 });
