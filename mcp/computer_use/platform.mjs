@@ -380,17 +380,45 @@ export function createMacPermissionStateMachine() {
      * 上报一次 health 观察。撤权之后必须携带本轮 beginReconnect() 签发的 probeToken
      * （以及与该令牌严格绑定的 probeSequence），否则一律拒绝且不产生任何状态副作用。
      */
-    update(next = {}, { probeToken, probeSequence: probeSequenceHint } = {}) {
+    update(next = {}, options = {}) {
       const previous = state;
-      const observed = {
-        accessibilityTrusted: next?.accessibilityTrusted === true,
-        screenRecordingGranted: next?.screenRecordingGranted === true,
-      };
+      // 单次读取 health 字段并捕获抛错 getter（已撤销 Proxy / 抛错 getter 一律结构化错误、零副作用）。
+      let observed;
+      let probeToken;
+      let probeSequenceHint;
+      try {
+        const accessibilityTrusted = next === null || next === undefined ? false : next.accessibilityTrusted === true;
+        const screenRecordingGranted = next === null || next === undefined ? false : next.screenRecordingGranted === true;
+        observed = { accessibilityTrusted, screenRecordingGranted };
+        const opts = options === null || options === undefined ? {} : options;
+        probeToken = opts.probeToken;
+        probeSequenceHint = opts.probeSequence;
+      } catch (err) {
+        let reason = 'unreadable_health';
+        try { reason = String(err?.message || err); } catch { reason = 'unreadable_health'; }
+        return { ok: false, code: 'PERMISSION_HEALTH_UNREADABLE', state, reason };
+      }
       const allGranted = observed.accessibilityTrusted && observed.screenRecordingGranted;
       const tokenMatches = probeMatches(probeToken, probeSequenceHint);
 
       if (everGranted) {
-        // 已处于 granted 状态收到连续双真 health 探针：正常保持 granted，不报 STALE_PERMISSION_PROBE。
+        // 已处于 granted 时收到连续双真 health 探针：正常保持 granted，不报 STALE_PERMISSION_PROBE。
+        if (state === MACOS_PERMISSION_STATES.GRANTED && allGranted) {
+          health = observed;
+          pushEvent('health_update', { previousState: previous, ...observed, accepted: true });
+          return { ...snapshot(), ok: true };
+        }
+        // 已处于 granted 状态时，携带 probeToken 的失败包视为旧轮次/不匹配探针失败：
+        // 直接忽略报错，不得把 granted 误退回 revoked；无令牌的健康检查仍按真实撤权处理。
+        if (state === MACOS_PERMISSION_STATES.GRANTED && !allGranted && probeToken !== undefined) {
+          pushEvent('health_update', {
+            previousState: previous,
+            ...observed,
+            accepted: false,
+            reason: 'STALE_PERMISSION_PROBE',
+          });
+          return { ...snapshot(), ok: false, code: 'STALE_PERMISSION_PROBE' };
+        }
         if (state === MACOS_PERMISSION_STATES.GRANTED && allGranted) {
           health = observed;
           pushEvent('health_update', { previousState: previous, ...observed, accepted: true });
@@ -450,6 +478,8 @@ export function createMacPermissionStateMachine() {
         activeProbe = null;
       } else {
         state = MACOS_PERMISSION_STATES.DENIED;
+        // 从未授权过时重连失败必须清空 activeProbe，防同 token 后续恢复。
+        if (previous === MACOS_PERMISSION_STATES.RECONNECTING) activeProbe = null;
       }
       pushEvent('health_update', { previousState: previous, ...observed, accepted: true });
       return { ...snapshot(), ok: true };

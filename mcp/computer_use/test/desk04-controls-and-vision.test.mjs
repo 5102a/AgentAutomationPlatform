@@ -835,3 +835,83 @@ test('W1-06 R5 P1 B2-B + P2：非枚举 point 透传、半开区间点边界、�
   assert.equal(combinedBad.ok, false);
   assert.equal(combinedBad.code, 'DISPLAY_METRICS_INVALID');
 });
+
+test('W1-06 R6 P1 B2-B：组合入口单次快照非枚举 point/displayId，抛错 getter 与 { toString: null } 结构化拒绝', () => {
+  const dual = w106Snapshot({
+    displays: [
+      { id: 1, isMain: true, bounds: { x: 0, y: 0, width: 1280, height: 800 }, pixelWidth: 2560, pixelHeight: 1600, scaleFactor: 2 },
+      { id: 2, isMain: false, bounds: { x: 1280, y: 0, width: 1920, height: 1080 }, pixelWidth: 1920, pixelHeight: 1080, scaleFactor: 1 },
+    ],
+    windows: [
+      { windowId: 20, pid: 200, appName: 'Notes', title: 'Memo', displayId: 1, bounds: { x: 100, y: 100, width: 600, height: 500 }, sensitive: false },
+    ],
+    focusedWindowId: 20,
+  });
+
+  // 非枚举 displayId 与 point 必须被单次捕获并透传
+  const opts = { targetWindowId: 20, targetApp: 'Notes' };
+  Object.defineProperty(opts, 'displayId', { enumerable: false, value: 2 });
+  Object.defineProperty(opts, 'point', { enumerable: false, value: { x: 100, y: 100 } });
+  const nonEnum = safetyGuard.checkCoordinateGrounding(dual, opts);
+  assert.equal(nonEnum.ok, false, '非枚举 displayId=2 与 point 落在屏 2 之外必须拒绝');
+  assert.equal(nonEnum.code, 'TARGET_POINT_OUT_OF_DISPLAY');
+  const hiddenDisplayOnly = { targetWindowId: 20, targetApp: 'Notes' };
+  Object.defineProperty(hiddenDisplayOnly, 'displayId', { enumerable: false, value: 2 });
+  const hiddenDisplayVerdict = safetyGuard.checkCoordinateGrounding(dual, hiddenDisplayOnly);
+  assert.equal(hiddenDisplayVerdict.ok, false, '非枚举 displayId=2 与窗口所在屏 1 矛盾必须拒绝');
+  assert.equal(hiddenDisplayVerdict.code, 'DISPLAY_MISMATCH');
+
+  // 双读 getter：options.point 与 point.x 均只读一次且取首次值
+  let pointReads = 0;
+  let xReads = 0;
+  const point = {};
+  Object.defineProperty(point, 'x', { enumerable: true, get() { xReads += 1; return xReads === 1 ? 1500 : 999999; } });
+  Object.defineProperty(point, 'y', { enumerable: true, value: 300 });
+  const getterOpts = { targetWindowId: 20, targetApp: 'Notes', displayId: 1 };
+  Object.defineProperty(getterOpts, 'point', {
+    enumerable: true,
+    get() { pointReads += 1; return pointReads === 1 ? point : { x: 999999, y: 999999 }; },
+  });
+  // displayId=1 但首帧 point.x=1500（落在屏 2）→ 拒绝；若非单次快照可能被二次读覆盖
+  const getterVerdict = safetyGuard.checkCoordinateGrounding(dual, getterOpts);
+  assert.equal(getterVerdict.ok, false);
+  assert.equal(getterVerdict.code, 'TARGET_POINT_OUT_OF_DISPLAY');
+  assert.equal(pointReads, 1, 'options.point 只读一次');
+  assert.equal(xReads, 1, 'point.x 只读一次');
+
+  // 抛错 getter 必须结构化拒绝而非抛未捕获异常
+  const throwingPoint = { targetWindowId: 20, targetApp: 'Notes', displayId: 1 };
+  Object.defineProperty(throwingPoint, 'point', { enumerable: true, get() { throw new Error('point getter exploded'); } });
+  const throwingPointVerdict = safetyGuard.checkCoordinateGrounding(dual, throwingPoint);
+  assert.equal(throwingPointVerdict.ok, false);
+  assert.equal(throwingPointVerdict.code, 'DISPLAY_METRICS_INVALID');
+
+  const throwingX = { targetWindowId: 20, targetApp: 'Notes', displayId: 1, point: {} };
+  Object.defineProperty(throwingX.point, 'x', { enumerable: true, get() { throw new Error('x getter exploded'); } });
+  const throwingXVerdict = safetyGuard.checkDisplayScope(dual, throwingX);
+  assert.equal(throwingXVerdict.ok, false);
+  assert.equal(throwingXVerdict.code, 'TARGET_POINT_OUT_OF_DISPLAY');
+
+  const throwingDisplay = { targetWindowId: 20, targetApp: 'Notes' };
+  Object.defineProperty(throwingDisplay, 'displayId', { enumerable: true, get() { throw new Error('displayId getter exploded'); } });
+  const throwingDisplayVerdict = safetyGuard.checkCoordinateGrounding(dual, throwingDisplay);
+  assert.equal(throwingDisplayVerdict.ok, false);
+
+  // display.id 抛错 getter / { toString: null } / Object.create(null) 结构化拒绝
+  const throwingIdDisplay = { isMain: true, bounds: { x: 0, y: 0, width: 1280, height: 800 }, pixelWidth: 2560, pixelHeight: 1600, scaleFactor: 2 };
+  Object.defineProperty(throwingIdDisplay, 'id', { enumerable: true, get() { throw new Error('id getter exploded'); } });
+  const nullProtoDisplay = Object.create(null);
+  nullProtoDisplay.id = { toString: null };
+  nullProtoDisplay.bounds = { x: 0, y: 0, width: 1280, height: 800 };
+  for (const badDisplay of [throwingIdDisplay, nullProtoDisplay]) {
+    const snap = w106Snapshot({ displays: [badDisplay] });
+    for (const verdict of [
+      safetyGuard.checkDisplayScope(snap, {}),
+      safetyGuard.checkScaleConsistency(snap),
+      safetyGuard.checkCoordinateGrounding(snap, { targetApp: 'Notes' }),
+    ]) {
+      assert.equal(verdict.ok, false, '畸形 display 必须结构化拒绝');
+      assert.equal(verdict.code, 'DUPLICATE_DISPLAY_ID');
+    }
+  }
+});

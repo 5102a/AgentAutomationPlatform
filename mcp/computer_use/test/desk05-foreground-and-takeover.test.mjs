@@ -782,3 +782,108 @@ test('W1-06 R5 P1 B7：observe 读取 tag getter 期间重入 claimTakeover 必�
   assert.equal(retry.ok, true);
   assert.equal(machine.state, 'automating');
 });
+
+test('W1-06 R6 P1 按键释放/按下跨轮重入防护与 P2 加固（events 深拷贝/round getter/撤销 Proxy/handBack releaseRequired）', () => {
+  const machine = safetyGuard.createHumanTakeoverStateMachine();
+  assert.equal(machine.observe({ observationId: 'obs-r6-1', epoch: 0, taskId: 'task-r6', tag: 'initial' }).ok, true);
+  const key1 = machine.noteKeyDown('shift');
+  const key2 = machine.noteKeyDown('w');
+  assert.equal(key1.ok, true);
+  assert.equal(key2.ok, true);
+
+  // noteKeyDown：key.toString() 内重入 claimTakeover() 后不得写入 pressedKeys
+  let reenteredKey = false;
+  const hostileKey = {};
+  Object.defineProperty(hostileKey, 'toString', {
+    get() {
+      if (!reenteredKey) {
+        reenteredKey = true;
+        machine.claimTakeover({ reason: 'cursor_movement', source: 'cursor' });
+      }
+      return () => 'ctrl';
+    },
+  });
+  const keyDownVerdict = machine.noteKeyDown(hostileKey);
+  assert.equal(keyDownVerdict.ok, false);
+  assert.equal(keyDownVerdict.code, 'HUMAN_TAKEOVER_ACTIVE');
+  assert.equal(machine.state, 'human_takeover');
+  assert.equal(machine.snapshot().releaseRequired.keys.length, 2, '重入后不得写入新按键');
+
+  // 建档：当前进入第 1 轮接管，含 key1/key2
+  const round1 = machine.snapshot().releaseRequired.round;
+
+  // confirmKeyRelease：回执项 released getter 内完成「释放全部→交还→重观察→再接管」切到新一轮，
+  // 外层必须立即中止（KEY_RELEASE_INTERRUPTED），绝不误清轮 2 按键
+  const hostileReceipt = { instanceId: key1.instanceId };
+  let round2 = null;
+  let key3 = null;
+  let proxyHandback = null;
+  Object.defineProperty(hostileReceipt, 'released', {
+    enumerable: true,
+    get() {
+      machine.confirmKeyRelease([key1.instanceId, key2.instanceId], { round: round1 });
+      proxyHandback = machine.handBack({ source: 'user' });
+      machine.observe({
+        observationId: 'obs-r6-proxy',
+        epoch: machine.epoch,
+        taskId: 'task-r6',
+        handBackRound: proxyHandback.handBackRound,
+        tag: 'proxy_reobs',
+      });
+      key3 = machine.noteKeyDown('ctrl');
+      machine.claimTakeover({ reason: 'cursor_movement', source: 'cursor' });
+      round2 = machine.snapshot().releaseRequired.round;
+      return true;
+    },
+  });
+  const interrupted = machine.confirmKeyRelease([hostileReceipt], { round: round1 });
+  assert.equal(interrupted.ok, false);
+  assert.equal(interrupted.code, 'KEY_RELEASE_INTERRUPTED');
+  assert.equal(machine.state, 'human_takeover');
+  assert.equal(interrupted.state, 'human_takeover');
+  assert.equal(machine.snapshot().releaseRequired.pending, true, '轮 2 按键待释放态必须零破坏');
+  assert.ok(key3 && key3.ok && key3.instanceId);
+  assert.ok(round2 > round1);
+  assert.ok(proxyHandback && proxyHandback.ok);
+
+  // 回执项 keys getter 抛错必须结构化拒绝且零污染
+  const throwingKeys = { instanceId: key3.instanceId };
+  Object.defineProperty(throwingKeys, 'keys', { enumerable: true, get() { throw new Error('keys getter exploded'); } });
+  const beforeSnapshot = machine.snapshot();
+  const kv = machine.confirmKeyRelease([throwingKeys], { round: round2 });
+  assert.equal(kv.ok, false);
+  assert.equal(kv.code, 'KEY_RELEASE_RECEIPT_INVALID');
+  assert.deepEqual(machine.snapshot(), beforeSnapshot, '抛错必须零污染');
+
+  // round getter 抛错捕获
+  const optionsThrow = {};
+  Object.defineProperty(optionsThrow, 'round', { enumerable: true, get() { throw new Error('round getter exploded'); } });
+  const rv = machine.confirmKeyRelease([key3.instanceId], optionsThrow);
+  assert.equal(rv.ok, false);
+  assert.equal(rv.code, 'RELEASE_ROUND_REQUIRED');
+  assert.deepEqual(machine.snapshot(), beforeSnapshot);
+
+  // 已撤销 Proxy 回执抛错捕获
+  const { proxy: revokedProxy, revoke } = Proxy.revocable([key3.instanceId], {});
+  revoke();
+  const pv = machine.confirmKeyRelease(revokedProxy, { round: round2 });
+  assert.equal(pv.ok, false);
+  assert.equal(pv.code, 'KEY_RELEASE_RECEIPT_INVALID');
+  assert.deepEqual(machine.snapshot(), beforeSnapshot);
+
+  // snapshot().events 深拷贝 instanceIds 防外部改写
+  const snap = machine.snapshot();
+  const releaseEvent = snap.events.find(event => Array.isArray(event.instanceIds));
+  assert.ok(releaseEvent, '必须存在带 instanceIds 的事件');
+  const originalLen = releaseEvent.instanceIds.length;
+  releaseEvent.instanceIds.push('tampered');
+  const snap2 = machine.snapshot();
+  const releaseEvent2 = snap2.events.find(event => Array.isArray(event.instanceIds));
+  assert.equal(releaseEvent2.instanceIds.length, originalLen, '外部改写 events.instanceIds 不得污染内部快照');
+
+  // createBackgroundForegroundRequiredError 对 effect='dispatched', dispatched:false 走 unknown 文案
+  const dispatchedErr = safetyGuard.createBackgroundForegroundRequiredError('click', '', { effect: 'dispatched', dispatched: false });
+  assert.equal(dispatchedErr.effect, 'unknown');
+  assert.equal(dispatchedErr.requiresReadback, true);
+  assert.match(dispatchedErr.message, /Side effects are unknown/);
+});

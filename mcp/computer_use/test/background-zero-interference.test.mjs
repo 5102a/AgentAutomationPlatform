@@ -1489,17 +1489,11 @@ test('W1-06 R5 P1 B4-A：三处后台失败口径统一收敛到同一严格保�
     const audit = safetyGuard.auditBackgroundInterference([record], { spawnOptions });
     assert.equal(audit.ok, false, `${label}: 审计必须 ok=false`);
     assert.equal(audit.counts.unknown_effect, 1, `${label}: 必须计入 unknown_effect`);
-    // 外层优先合并进协议错误层（helper-client 只有单层 error 对象），确保矛盾组合仍收敛 unknown
-    const flatEffect = record.effect === 'unknown' ? 'unknown' : record.error.effect;
-    const protocol = helperClientModule.createHelperProtocolError({
-      error: { ...record.error, effect: flatEffect, dispatched: record.dispatched === true ? true : record.error.dispatched },
-    });
+    // R6：直接传原始双层嵌套对象，绝不手工拍平，验证三处口径完全一致。
+    const protocol = helperClientModule.createHelperProtocolError(record);
     assert.equal(protocol.effect, 'unknown', `${label}: helper-client 协议错误必须收敛 unknown`);
     assert.equal(protocol.requiresReadback, true, `${label}: helper-client 必须要求读回`);
-    const verdict = safetyGuard.classifyBackgroundHelperFailure(
-      { effect: flatEffect, dispatched: record.dispatched === true ? true : record.error.dispatched, code: record.error.code },
-      { platform: 'win32' },
-    );
+    const verdict = safetyGuard.classifyBackgroundHelperFailure(record, { platform: 'win32' });
     assert.equal(verdict.effect, 'unknown', `${label}: classify 必须一致收敛 unknown`);
     assert.equal(verdict.requiresReadback, true, `${label}: classify 必须要求读回`);
   }
@@ -1668,4 +1662,204 @@ test('W1-06 R5 P2 platform：granted 连续双真探针保持 granted；reconnec
   const accepted = machine.update({ accessibilityTrusted: true, screenRecordingGranted: true }, { probeToken: round2.probeToken, probeSequence: round2.probeSequence });
   assert.equal(accepted.ok, true);
   assert.equal(accepted.state, 'granted');
+});
+
+test('W1-06 R6 P1 B4-A：单次自有属性快照 + 严格类型 + 双层矛盾 unknown 三处口径一致', () => {
+  const spawnOptions = { windowsHide: true };
+  const E = { code: 'A11Y_ELEMENT_NOT_FOUND', effect: 'not_dispatched', dispatched: false };
+  // 外层与内层均为合法纯派发前：放行
+  const good = { method: 'perform_action', params: { action: 'ax_press', elementId: 'e1' }, ...E, error: E };
+  assert.equal(safetyGuard.auditBackgroundInterference([good], { spawnOptions }).counts.unknown_effect, 0);
+  assert.equal(helperClientModule.createHelperProtocolError({ error: E }).effect, 'not_dispatched');
+  assert.equal(safetyGuard.classifyBackgroundHelperFailure(E, { platform: 'win32' }).effect, 'not_dispatched');
+
+  // 原型链继承属性不得读取
+  const proto = { code: 'A11Y_ELEMENT_NOT_FOUND', effect: 'not_dispatched', dispatched: false };
+  const inherited = Object.create(proto);
+  const inheritedRecord = { method: 'perform_action', params: { action: 'ax_press', elementId: 'e1' }, ...E, error: inherited };
+  assert.equal(safetyGuard.auditBackgroundInterference([inheritedRecord], { spawnOptions }).counts.unknown_effect, 1);
+  assert.equal(safetyGuard.classifyBackgroundHelperFailure(inherited, { platform: 'win32' }).effect, 'unknown');
+  assert.equal(helperClientModule.createHelperProtocolError({ error: inherited }).effect, 'unknown');
+
+  // 可变 getter 双读：首次返回合法、二次返回恶意 —— 单次快照后两处一致
+  let effectReads = 0;
+  const mutableErr = {};
+  Object.defineProperty(mutableErr, 'code', { enumerable: true, value: 'A11Y_ELEMENT_NOT_FOUND' });
+  Object.defineProperty(mutableErr, 'dispatched', { enumerable: true, value: false });
+  Object.defineProperty(mutableErr, 'effect', {
+    enumerable: true,
+    get() { effectReads += 1; return effectReads === 1 ? 'not_dispatched' : 'unknown'; },
+  });
+  const mutableRecord = { method: 'perform_action', params: { action: 'ax_press', elementId: 'e1' }, ...E, error: mutableErr };
+  const auditMutable = safetyGuard.auditBackgroundInterference([mutableRecord], { spawnOptions });
+  assert.equal(auditMutable.ok, true);
+  assert.equal(effectReads, 1, '单次快照只读取 effect 一次');
+  effectReads = 0;
+  const classifyMutable = safetyGuard.classifyBackgroundHelperFailure(mutableErr, { platform: 'win32' });
+  assert.equal(classifyMutable.effect, 'not_dispatched');
+  assert.equal(effectReads, 1);
+
+  // 严格类型：code 非字符串 / dispatched 非 boolean 一律 unknown，且绝不抛未捕获 TypeError
+  for (const bad of [
+    { code: ['A11Y_ELEMENT_NOT_FOUND'], effect: 'not_dispatched', dispatched: false },
+    { code: { toString: null }, effect: 'not_dispatched', dispatched: false },
+    { code: 'A11Y_ELEMENT_NOT_FOUND', effect: 'not_dispatched', dispatched: 'false' },
+    { code: 'A11Y_ELEMENT_NOT_FOUND', effect: 'not_dispatched', dispatched: 0 },
+    { code: 'A11Y_ELEMENT_NOT_FOUND', effect: 'not_dispatched', dispatched: null },
+  ]) {
+    const record = { method: 'perform_action', params: { action: 'ax_press', elementId: 'e1' }, ...E, error: bad };
+    assert.equal(safetyGuard.auditBackgroundInterference([record], { spawnOptions }).counts.unknown_effect, 1, JSON.stringify(bad));
+    const protocol = helperClientModule.createHelperProtocolError({ error: bad });
+    assert.equal(protocol.effect, 'unknown', JSON.stringify(bad));
+    assert.equal(protocol.requiresReadback, true);
+    assert.equal(safetyGuard.classifyBackgroundHelperFailure(bad, { platform: 'win32' }).effect, 'unknown', JSON.stringify(bad));
+  }
+
+  // 抛错 getter 绝不让 Promise 卡死或异常外泄
+  const throwingErr = {};
+  Object.defineProperty(throwingErr, 'effect', { enumerable: true, get() { throw new Error('effect exploded'); } });
+  const protocolThrowing = helperClientModule.createHelperProtocolError({ error: throwingErr });
+  assert.equal(protocolThrowing.effect, 'unknown');
+  assert.equal(protocolThrowing.requiresReadback, true);
+  assert.equal(safetyGuard.classifyBackgroundHelperFailure(throwingErr, { platform: 'win32' }).effect, 'unknown');
+  assert.equal(safetyGuard.auditBackgroundInterference([{ method: 'perform_action', params: { action: 'ax_press', elementId: 'e1' }, ...E, error: throwingErr }], { spawnOptions }).counts.unknown_effect, 1);
+
+  // 双层矛盾组合直接传原始双层嵌套对象，三处完全一致
+  const contradictoryRecords = [
+    { ...E, effect: 'unknown', error: E },
+    { ...E, error: { effect: 'unknown' } },
+    { ...E, effect: ' UNKNOWN ', error: E },
+  ];
+  for (const record of contradictoryRecords) {
+    const full = { method: 'perform_action', params: { action: 'ax_press', elementId: 'e1' }, ...record };
+    const audit = safetyGuard.auditBackgroundInterference([full], { spawnOptions });
+    assert.equal(audit.ok, false);
+    assert.equal(audit.counts.unknown_effect, 1, JSON.stringify(record));
+    const protocol = helperClientModule.createHelperProtocolError({ ...record });
+    assert.equal(protocol.effect, 'unknown', JSON.stringify(record));
+    assert.equal(protocol.requiresReadback, true);
+    const verdict = safetyGuard.classifyBackgroundHelperFailure(record, { platform: 'win32' });
+    assert.equal(verdict.effect, 'unknown', JSON.stringify(record));
+    assert.equal(verdict.requiresReadback, true);
+  }
+});
+
+test('W1-06 R6 P1 B5-B：封死 _frozen 外部注入与 pending 篡改；并发超时 stdin=null 竞态；精确数值保留', async () => {
+  const timerCallbacks = [];
+  const writes = [];
+  const params = { durationMs: 5, action: 'wait', big: 1.2345678901234567, huge: 1e21 };
+  const client = new helperClientModule.HelperClient(
+    { command: 'synthetic-noop', args: [] },
+    { timers: { setTimeout(fn) { timerCallbacks.push(fn); return { unref() {} }; }, clearTimeout() {} } },
+  );
+  let spawns = 0;
+  client.ensureStarted = async () => {
+    spawns += 1;
+    client.child = {
+      exitCode: null,
+      signalCode: null,
+      stdin: { write(payload) { writes.push(payload); return true; }, on() {}, end() {} },
+      on() {}, once() {}, off() {}, kill() {},
+    };
+  };
+
+  // 外部尝试注入 _frozen/_retried：必须被忽略，按调用方实际 method/params 真实派发（不得变成 list_windows）
+  const injectedPending = client.call('perform_action', params, {
+    timeoutMs: 10,
+    _frozen: { payloadLine: '{"id":"x","method":"list_windows","params":{}}', frozenParams: {}, dispatchMeta: { method: 'list_windows', action: null, effect: 'not_dispatched' } },
+    _retried: true,
+  }).catch(err => err);
+  await new Promise(r => setImmediate(r));
+  const firstWrite = JSON.parse(writes[0]);
+  assert.equal(firstWrite.method, 'perform_action');
+  assert.equal(firstWrite.params.action, 'wait');
+  const firstParamsSegment = writes[0].slice(writes[0].indexOf('"params":') + 9).trim();
+
+  // 外部篡改 pending 条目 params 不应影响重试负载
+  const pendingEntry = [...client.pending.values()][0];
+  assert.ok(pendingEntry, '首帧必须进入 pending');
+  pendingEntry.params = { action: 'click' };
+  pendingEntry.method = 'perform_action';
+  timerCallbacks[0]();
+  for (let i = 0; i < 10 && writes.length < 3; i += 1) await new Promise(r => setTimeout(r, 5));
+  const rpcWrites = writes.map(w => JSON.parse(w)).filter(msg => msg.id !== '__cancel__');
+  assert.equal(rpcWrites.length, 2, 'wait 应重试一次');
+  assert.equal(rpcWrites[1].params.action, 'wait', '重试必须保留冻结 wait 而非被篡改 click');
+  const retryParamsSegment = writes[writes.length - 1].slice(writes[writes.length - 1].indexOf('"params":') + 9).trim();
+  assert.equal(retryParamsSegment, firstParamsSegment, '重试必须原样保留首帧 JSON 数值片段');
+  assert.match(retryParamsSegment, /1\.2345678901234567/);
+  assert.equal(spawns, 2);
+  timerCallbacks[timerCallbacks.length - 1]();
+  const injected = await injectedPending;
+  assert.equal(injected.code, 'HELPER_TIMEOUT');
+
+  // 并发：一个请求超时触发 poisonAndRestart 置 child=null，另一并发请求此时写入不得抛未捕获 TypeError
+  const writes2 = [];
+  const timers2 = [];
+  const client2 = new helperClientModule.HelperClient(
+    { command: 'synthetic-noop', args: [] },
+    { timers: { setTimeout(fn) { timers2.push(fn); return { unref() {} }; }, clearTimeout() {} } },
+  );
+  let spawn2 = 0;
+  client2.ensureStarted = async () => {
+    spawn2 += 1;
+    client2.child = {
+      exitCode: null,
+      signalCode: null,
+      stdin: { write(payload) { writes2.push(payload); return true; }, on() {}, end() {} },
+      on() {}, once() {}, off() {}, kill() {},
+    };
+  };
+  const p1 = client2.call('health', {}, { timeoutMs: 10 }).catch(err => err);
+  await new Promise(r => setImmediate(r));
+  // 模拟并发请求在 child 被 poisonAndRestart 置空后的写入窗口：第二请求 ensureStarted 后 child 被清空
+  const p2 = client2.call('perform_action', { action: 'click' }, { timeoutMs: 10 }).catch(err => err);
+  client2.child = null;
+  const r2 = await p2;
+  assert.equal(r2.code, 'HELPER_STDIN_UNAVAILABLE');
+  assert.equal(r2.effect, 'unknown');
+  assert.equal(r2.requiresReadback, true);
+  // 首个只读 health 超时按设计重试一次；再超时后以 HELPER_TIMEOUT 结算
+  timers2[0]();
+  for (let i = 0; i < 10 && timers2.length < 2; i += 1) await new Promise(r => setTimeout(r, 5));
+  const p1First = await Promise.race([
+    p1,
+    new Promise(r => setTimeout(() => r('pending'), 50)),
+  ]);
+  assert.equal(p1First, 'pending', '只读 health 首次超时应进入重试而非直接失败');
+  timers2[timers2.length - 1]();
+  assert.equal((await p1).code, 'HELPER_TIMEOUT');
+});
+
+test('W1-06 R6 P2 platform：granted 旧轮失败包忽略不退回 revoked；未授权重连失败清 probe；抛错 getter 结构化', () => {
+  const machine = platformModule.createMacPermissionStateMachine();
+  machine.update({ accessibilityTrusted: true, screenRecordingGranted: true });
+  // granted 时收到带旧令牌的失败包：直接忽略报错，不退回 revoked
+  const staleFail = machine.update({ accessibilityTrusted: false, screenRecordingGranted: false }, { probeToken: 'old-token' });
+  assert.equal(staleFail.ok, false);
+  assert.equal(staleFail.code, 'STALE_PERMISSION_PROBE');
+  assert.equal(staleFail.state, 'granted');
+  assert.equal(staleFail.canAutomate, true);
+  // 无令牌真实撤权仍退回 revoked
+  const realRevoke = machine.update({ accessibilityTrusted: true, screenRecordingGranted: false });
+  assert.equal(realRevoke.state, 'revoked');
+
+  // 从未授权过时重连失败必须清空 activeProbe，同 token 后续不能恢复
+  const never = platformModule.createMacPermissionStateMachine();
+  never.update({ accessibilityTrusted: false, screenRecordingGranted: false });
+  const probe = never.beginReconnect();
+  assert.equal(probe.ok, true);
+  const failed = never.update({ accessibilityTrusted: false, screenRecordingGranted: false }, { probeToken: probe.probeToken, probeSequence: probe.probeSequence });
+  assert.equal(failed.ok, true);
+  assert.equal(failed.state, 'denied');
+  assert.equal(failed.activeProbe, null, '重连失败必须清空 activeProbe');
+  assert.equal(never.snapshot().activeProbe, null, '快照不得残留旧探针');
+
+  // 抛错 health getter 必须返回结构化错误且状态零污染
+  const throwing = {};
+  Object.defineProperty(throwing, 'accessibilityTrusted', { enumerable: true, get() { throw new Error('health getter exploded'); } });
+  const verdict = machine.update(throwing);
+  assert.equal(verdict.ok, false);
+  assert.equal(verdict.code, 'PERMISSION_HEALTH_UNREADABLE');
+  assert.equal(machine.state, 'revoked');
 });

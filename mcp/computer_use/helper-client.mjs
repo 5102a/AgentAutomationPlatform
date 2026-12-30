@@ -4,7 +4,6 @@ import { statSync } from 'node:fs';
 import { isAbsolute } from 'node:path';
 import readline from 'node:readline';
 import { appendRuntimeEvent } from '../shared/trace-engine.mjs';
-import { resolveConservativeFailureEffect } from './safety-guard.mjs';
 
 function readBinaryStamp(command) {
   if (typeof command !== 'string' || !isAbsolute(command)) return null;
@@ -46,13 +45,70 @@ export function resolveDispatchEffect(method, params = {}) {
   return 'unknown';
 }
 
+const NOT_DISPATCHED_CODES = new Set([
+  'A11Y_ELEMENT_NOT_FOUND',
+  'UIA_PATTERN_UNAVAILABLE',
+  'UIA_ELEMENT_STALE',
+  'UIPI_BLOCKED',
+  'UIPI_ELEVATED_WINDOW',
+]);
+
+function targetErrorFields(err) {
+  if (err === null || err === undefined || (typeof err !== 'object' && typeof err !== 'function')) {
+    return { code: null, effect: null, dispatched: undefined, unreadable: false, hasAny: false };
+  }
+  const readOwn = key => {
+    try {
+      return Object.hasOwn(err, key) ? { has: true, value: err[key] } : { has: false, value: undefined };
+    } catch {
+      return { has: true, value: undefined, thrown: true };
+    }
+  };
+  const codeSlot = readOwn('code');
+  const effectSlot = readOwn('effect');
+  const dispatchedSlot = readOwn('dispatched');
+  let code = null;
+  let effect = null;
+  let dispatched;
+  let unreadable = Boolean(codeSlot.thrown || effectSlot.thrown || dispatchedSlot.thrown);
+  if (codeSlot.has && codeSlot.value !== undefined && codeSlot.value !== null) {
+    if (typeof codeSlot.value === 'string') code = codeSlot.value.trim().toUpperCase();
+    else unreadable = true;
+  }
+  if (effectSlot.has && effectSlot.value !== undefined && effectSlot.value !== null) {
+    if (typeof effectSlot.value === 'string') effect = effectSlot.value;
+    else unreadable = true;
+  }
+  if (dispatchedSlot.has && dispatchedSlot.value !== undefined && dispatchedSlot.value !== null) {
+    if (typeof dispatchedSlot.value === 'boolean') dispatched = dispatchedSlot.value;
+    else unreadable = true;
+  }
+  const hasAny = codeSlot.has || effectSlot.has || dispatchedSlot.has;
+  return { code, effect, dispatched, unreadable, hasAny };
+}
+
+function isUnknownLike(effect) {
+  return typeof effect === 'string' && effect.trim().toLowerCase() === 'unknown';
+}
+
+function layerProvenNotDispatched(layer, code) {
+  return layer.unreadable !== true
+    && layer.effect === 'not_dispatched'
+    && layer.dispatched === false
+    && typeof code === 'string'
+    && NOT_DISPATCHED_CODES.has(code);
+}
+
 /**
  * 为错误补齐副作用口径；已显式标记的 effect 绝不覆写（尤其 unknown 不得降级为 not_dispatched）。
  * method 可以是冻结的派发元数据快照（createDispatchMeta），此时不再读取调用方可能已篡改的 params。
+ * R6：显式 effect 通过单次自有属性快照 + 严格类型（dispatched 必须 boolean、code 必须 string、
+ * 精简保守判定）归一化；矛盾层 unknown 永远保守优先。
  */
 export function applyDispatchEffect(err, method, params = {}) {
-  if (err.effect === undefined || err.effect === null) {
-    if (err.dispatched === true) {
+  const fields = targetErrorFields(err);
+  if (fields.effect === null) {
+    if (fields.dispatched === true) {
       err.effect = 'unknown';
     } else if (method && typeof method === 'object' && method.effect) {
       err.effect = method.effect;
@@ -60,13 +116,12 @@ export function applyDispatchEffect(err, method, params = {}) {
       err.effect = resolveDispatchEffect(method, params);
     }
   } else {
-    // 显式 effect 必须经统一保守判定：空白/大小写变体、空串、未知值、未证明派发前（缺 dispatched
-    // 或 code 不在纯派发前白名单）一律收敛为 unknown，requiresReadback=true。
-    const verdict = resolveConservativeFailureEffect(
-      { effect: err.effect, dispatched: err.dispatched, code: err.code },
-      { effect: err.effect, dispatched: err.dispatched, code: err.code },
-    );
-    err.effect = verdict.effect;
+    const proven = fields.unreadable !== true
+      && fields.effect === 'not_dispatched'
+      && fields.dispatched === false
+      && typeof fields.code === 'string'
+      && NOT_DISPATCHED_CODES.has(fields.code);
+    err.effect = proven ? 'not_dispatched' : 'unknown';
   }
   err.requiresReadback = err.effect === 'unknown';
   return err;
@@ -102,17 +157,73 @@ export function cloneDispatchError(err) {
  * 解析 Helper NDJSON 错误响应：必须保留协议层自带的 error.effect 与 error.dispatched，绝不丢弃。
  */
 export function createHelperProtocolError(msg, dispatchMeta = null) {
-  const err = new Error(msg?.error?.message || 'Desktop helper returned an error.');
-  err.code = msg?.error?.code || 'HELPER_ERROR';
-  const rawEffect = msg?.error?.effect;
-  if (msg?.error?.dispatched !== undefined) err.dispatched = msg.error.dispatched === true;
-  if (rawEffect !== undefined && rawEffect !== null) {
-    // 协议层显式 effect：由 applyDispatchEffect 统一保守判定，仅 code 属纯派发前白名单、
-    // effect 精确为 not_dispatched 且 dispatched===false 才保留，其余一律 unknown。
-    err.effect = rawEffect;
+  const readOwnSafe = (obj, key) => {
+    try {
+      return obj !== null && obj !== undefined && (typeof obj === 'object' || typeof obj === 'function') && Object.hasOwn(obj, key)
+        ? obj[key]
+        : undefined;
+    } catch {
+      return undefined;
+    }
+  };
+  const errorObj = readOwnSafe(msg, 'error');
+  const outer = targetErrorFields(msg);
+  const inner = targetErrorFields(errorObj);
+  const nestedObj = readOwnSafe(errorObj, 'error');
+  const third = targetErrorFields(nestedObj);
+  const hasThird = nestedObj !== null && nestedObj !== undefined && (typeof nestedObj === 'object' || typeof nestedObj === 'function');
+  const message = (() => {
+    try {
+      if (errorObj && typeof errorObj === 'object' && Object.hasOwn(errorObj, 'message') && typeof errorObj.message === 'string') {
+        return errorObj.message;
+      }
+    } catch {}
+    return 'Desktop helper returned an error.';
+  })();
+  const err = new Error(message);
+  const rawCode = (hasThird && third.code !== null ? third.code : (inner.code !== null ? inner.code : outer.code));
+  err.code = typeof rawCode === 'string' && rawCode.length > 0 ? rawCode : 'HELPER_ERROR';
+  const anyTrue = outer.dispatched === true || inner.dispatched === true || third.dispatched === true;
+  const anyFalse = outer.dispatched === false || inner.dispatched === false || third.dispatched === false;
+  const rawDispatched = anyTrue ? true : (anyFalse ? false : undefined);
+  if (rawDispatched !== undefined) err.dispatched = rawDispatched;
+
+  const layers = [];
+  // 外层仅当其自身携带 code/effect/dispatched 时参与双层一致性判定（常规协议包外层无这些字段）。
+  if (outer.hasAny) layers.push(outer);
+  if (inner.hasAny || errorObj !== undefined || true) layers.push(inner);
+  if (hasThird) layers.push(third);
+
+  const explicitEffect = layers.some(layer => layer.effect !== null);
+  const unreadable = layers.some(layer => layer.unreadable === true);
+  const unknownLike = layers.some(layer => isUnknownLike(layer.effect));
+  const codeForWhitelist = typeof rawCode === 'string' ? rawCode.trim().toUpperCase() : null;
+
+  if (unknownLike || unreadable) {
+    err.effect = 'unknown';
+  } else if (explicitEffect) {
+    const proven = layers.every(layer => layerProvenNotDispatched(layer, codeForWhitelist));
+    err.effect = proven ? 'not_dispatched' : 'unknown';
   }
   if (err.dispatched === true) err.effect = 'unknown';
+  if (err.effect === 'not_dispatched' && err.dispatched !== false) err.effect = 'unknown';
   return applyDispatchEffect(err, dispatchMeta ?? msg?.method ?? 'unknown', {});
+}
+
+/**
+ * 模块私有重试冻结快照表：外部无法枚举或注入。
+ * 值形如 { paramsJson, frozenParams, dispatchMeta }，全程 Object.freeze。
+ */
+const FROZEN_RETRIES = new WeakMap();
+
+function createRetryToken({ paramsJson, frozenParams, dispatchMeta }) {
+  const token = Object.freeze({});
+  FROZEN_RETRIES.set(token, Object.freeze({
+    paramsJson,
+    frozenParams: Object.freeze(dispatchMeta ? frozenParams : {}),
+    dispatchMeta,
+  }));
+  return token;
 }
 
 /**
@@ -241,7 +352,16 @@ export class HelperClient {
         entry.resolve(msg.result);
       } else {
         // 协议层自带的 error.effect / error.dispatched 必须保留，绝不丢弃。
-        entry.reject(createHelperProtocolError(msg, entry.dispatchMeta ?? null));
+        // 任何畸形 error 字段（如 { toString: null } / 抛错 getter）都不得抛未捕获异常卡死 Promise。
+        try {
+          entry.reject(createHelperProtocolError(msg, entry.dispatchMeta ?? null));
+        } catch {
+          const fallback = new Error('Desktop helper returned an unreadable error.');
+          fallback.code = 'HELPER_ERROR';
+          fallback.effect = 'unknown';
+          fallback.requiresReadback = true;
+          entry.reject(fallback);
+        }
       }
     });
 
@@ -336,11 +456,22 @@ export class HelperClient {
     void this._terminateChild(child);
   }
 
-  async call(method, params = {}, { timeoutMs = this.requestTimeoutMs, signal, _retried = false, _frozen = null } = {}) {
+  /**
+   * 发起一次 RPC。外部 options 中的 _frozen / _retried 一律不接受：
+   * 重试冻结快照只能通过模块私有 WeakMap 令牌在内部传递，封死外部注入。
+   */
+  async call(method, params = {}, { timeoutMs = this.requestTimeoutMs, signal, _retryToken = null } = {}) {
+    const frozenSnapshot = _retryToken !== null && typeof _retryToken === 'object'
+      ? FROZEN_RETRIES.get(_retryToken) ?? null
+      : null;
+    return this._callInternal(method, params, { timeoutMs, signal, retried: frozenSnapshot !== null, frozen: frozenSnapshot });
+  }
+
+  async _callInternal(method, params = {}, { timeoutMs, signal, retried = false, frozen = null } = {}) {
     if (signal?.aborted) {
       const err = new Error('Desktop helper call aborted.');
       err.code = 'ABORTED';
-      applyDispatchEffect(err, _frozen?.dispatchMeta ?? method, _frozen?.dispatchMeta ? undefined : params);
+      applyDispatchEffect(err, frozen?.dispatchMeta ?? method, frozen?.dispatchMeta ? undefined : params);
       throw err;
     }
     await this.ensureStarted();
@@ -348,32 +479,37 @@ export class HelperClient {
     if (signal?.aborted) {
       const err = new Error('Desktop helper call aborted before dispatch.');
       err.code = 'ABORTED';
-      applyDispatchEffect(err, _frozen?.dispatchMeta ?? method, _frozen?.dispatchMeta ? undefined : params);
+      applyDispatchEffect(err, frozen?.dispatchMeta ?? method, frozen?.dispatchMeta ? undefined : params);
       throw err;
     }
     const id = randomUUID();
-    // 首帧序列化后立即冻结纯数据负载与派发元数据；超时重试必须复用该冻结快照，
-    // 严禁重新读取调用方原可变 params 对象（防止首帧 wait 在重试时被篡改为 click 绕过守卫）。
-    let payloadLine;
+    // 首帧仅序列化一次并冻结原始 paramsJson 字符串（保留精确 JSON 数值）与派发元数据；
+    // 超时重试复用私有冻结快照，绝不重新读取调用方可变 params。
+    let paramsJson;
     let frozenParams;
     let dispatchMeta;
-    if (_frozen && typeof _frozen.payloadLine === 'string' && _frozen.dispatchMeta) {
-      const frozenLine = _frozen.payloadLine;
-      const frozenMsg = JSON.parse(frozenLine);
-      frozenParams = _frozen.frozenParams ?? frozenMsg?.params ?? {};
-      payloadLine = JSON.stringify({ id, method: frozenMsg?.method ?? method, params: frozenParams });
-      dispatchMeta = _frozen.dispatchMeta;
+    if (frozen !== null) {
+      paramsJson = frozen.paramsJson;
+      frozenParams = frozen.frozenParams;
+      dispatchMeta = frozen.dispatchMeta;
     } else {
-      payloadLine = JSON.stringify({ id, method, params });
+      let serialized;
+      try {
+        serialized = JSON.stringify(params);
+      } catch {
+        serialized = '{}';
+      }
+      paramsJson = typeof serialized === 'string' ? serialized : '{}';
       // 派发元数据必须取自序列化后的纯数据对象：杜绝双读 getter / { toJSON, toString }
       // 导致「线缆写 click、元数据标 wait/not_dispatched」的错配。
       try {
-        frozenParams = JSON.parse(payloadLine)?.params ?? {};
+        frozenParams = JSON.parse(paramsJson) ?? {};
       } catch {
         frozenParams = {};
       }
       dispatchMeta = createDispatchMeta(method, frozenParams);
     }
+    const payloadLine = `{"id":${JSON.stringify(id)},"method":${JSON.stringify(method)},"params":${paramsJson}}`;
     const payload = payloadLine + '\n';
     const effectiveMethod = dispatchMeta.method;
     const wireParams = frozenParams;
@@ -442,7 +578,17 @@ export class HelperClient {
           return;
         }
         try {
-          this.child.stdin.write(payload, err => {
+          // 并发请求在超时重启后 child/stdin 可能已置空：不得抛未捕获 TypeError 卡死 Promise。
+          const stdin = this.child?.stdin;
+          if (!stdin || typeof stdin.write !== 'function') {
+            this.pending.delete(id);
+            cleanup();
+            const err = new Error(`Desktop helper stdin is unavailable for '${method}' (restarting).`);
+            err.code = 'HELPER_STDIN_UNAVAILABLE';
+            reject(applyDispatchEffect(err, dispatchMeta));
+            return;
+          }
+          stdin.write(payload, err => {
             if (err && this.pending.has(id)) {
               this.pending.delete(id);
               cleanup();
@@ -474,12 +620,21 @@ export class HelperClient {
       }
       if (err?.code === 'HELPER_TIMEOUT' || err?.code === 'HELPER_TIMEOUT_AFTER_DISPATCH') {
         this.poisonAndRestart(err.code);
-        if (isReadOnlyMethod && !_retried && !signal?.aborted) {
-          return await this.call(effectiveMethod, wireParams, {
+        if (isReadOnlyMethod && !retried && !signal?.aborted && frozen === null) {
+          const token = createRetryToken({ paramsJson, frozenParams, dispatchMeta });
+          return await this._callInternal(effectiveMethod, {}, {
             timeoutMs,
             signal,
-            _retried: true,
-            _frozen: { payloadLine, frozenParams, dispatchMeta },
+            retried: true,
+            frozen: FROZEN_RETRIES.get(token),
+          });
+        }
+        if (isReadOnlyMethod && !retried && !signal?.aborted && frozen !== null) {
+          return await this._callInternal(effectiveMethod, {}, {
+            timeoutMs,
+            signal,
+            retried: true,
+            frozen,
           });
         }
       }
