@@ -234,5 +234,6 @@ export async function install(servers, client, env = process.env) {
 
 export async function serve(server) {
   ensureSupported(server);
-  await import(pathToFileURL(server.entry).href);
+  const entry = await import(pathToFileURL(server.entry).href);
+  if (server.entry === join(root, 'hub.mjs')) entry.serveHubStdio();
 }

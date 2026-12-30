@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import { strict as assert } from 'node:assert';
 import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { mkdir, mkdtemp, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -124,6 +125,31 @@ function createJsonRpcClient(child) {
     },
   };
 }
+
+test('aap mcp serve aap answers stdio requests and exits on EOF', { timeout: 15000 }, async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'aap-serve-'));
+  const cli = fileURLToPath(new URL('../src/cli/index.ts', import.meta.url));
+  const child = spawn(process.execPath, [cli, 'mcp', 'serve', 'aap'], {
+    windowsHide: true,
+    env: { ...process.env, AAP_MCP_ROOT: dirname(SUPERVISOR_PATH), AAP_DATA_DIR: dir },
+  });
+  const closed = once(child, 'close');
+  t.after(async () => {
+    if (child.exitCode === null && !child.signalCode) child.kill();
+    await closed;
+    await rm(dir, { recursive: true, force: true });
+  });
+  const rpc = createJsonRpcClient(child);
+  const hello = await Promise.race([
+    rpc.request('initialize', { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'test', version: '1' } }),
+    closed.then(() => assert.fail('Hub exited before initialization')),
+  ]);
+  assert.equal(hello.serverInfo.name, 'aap_exoskeleton');
+  rpc.notify('notifications/initialized');
+  assert.ok((await rpc.request('tools/list', {})).tools.some(tool => tool.name === 'browser_task'));
+  child.stdin.end();
+  assert.equal((await closed)[0], 0);
+});
 
 test('MCP Supervisor：不断开 stdio 连接自动热切新版代码、推送 tools/list_changed 且保护在途请求', async () => {
   const workDir = await mkdtemp(join(tmpdir(), 'aap-mcp-supervisor-'));

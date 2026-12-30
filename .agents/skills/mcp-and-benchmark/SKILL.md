@@ -40,6 +40,8 @@ description: 开发、优化、打包或实机回归 AAP Browser Use 与 Compute
 
 ## 验证与实机 Benchmark 命令
 
+改动 Hub 入口时，分别验证 `aap mcp serve aap` 与 Supervisor 能初始化、列出工具并在输入关闭后退出。macOS 安装后核对 `aap doctor --json` 的桌面助手路径。
+
 Browser Benchmark 的 attempts[].timings 仅收录可用的毫秒数。queueMs 是等待调度槽的时间，toolsMs 包含动作、导航、稳定等待和快照等子阶段，不能相加。首试与重试分开分析。Trace 优化建议需有可编译的留存详情，只跑 dry-run 核验。
 
 ```powershell

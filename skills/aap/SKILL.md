@@ -55,7 +55,7 @@ Web 走查用 `aap_discover(topic="browser.review")`。Hub `browser_task` 传 `a
 
 ## 三、极简本机运维 CLI（始终优先加 `--json`）
 
-- **MCP 接入管理**：`aap mcp list --json` / `aap mcp install aap --client all` / `aap mcp install --all --client all`。
+- **MCP 接入**：`aap mcp serve aap`（stdio） / `aap mcp list --json` / `aap mcp install aap --client all` / `aap mcp install --all --client all`。
 - **全链路体检与零运维清理**：`aap doctor --fix --gc --json`（巡检 `state/aap.db`、清过期审批、留未决操作、回收僵死锁、按配额滚动清理旧截图/录屏/Trace，并重载在线 Chrome 扩展）。
 - **不断线热更新与回滚**：`aap update --client all --json`（本地开发热切用 `--source local --only mcp,extension,native-host`），新版本异常时 `supervisor.mjs` 自动回切上一稳定版，也可手工 `aap update rollback`。按 `activeUpdate.sources` 核对局部组件来源。中断后先核对状态，下次更新或回滚会恢复未提交切换。外部注册失败需另行对账。
 - **单条失败细分**：保留错误码，只用人工脱敏摘要跑 `aap trace suggest --sample <file> --json`，默认离线。仅当 `reason=unresolved`、区分遮挡和数据不符会改变核查步骤、无矛盾或缺证且明确获准外发该样本时，加 `--mode prepare`。有 `request` 才按原参数调用 System One `choose_one` 一次，将原请求和实际回执 `{request,reply}` 存私有文件，原样本加 `--mode replay --receipt <file>` 离线复核。有授权回调时可用 `--mode system-one`，勿重复提交。禁传历史轨迹，超时或缺账先停下核账，建议仅供人工复核。
