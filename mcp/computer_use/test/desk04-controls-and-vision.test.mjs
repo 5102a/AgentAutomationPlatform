@@ -915,3 +915,74 @@ test('W1-06 R6 P1 B2-B：组合入口单次快照非枚举 point/displayId，抛
     }
   }
 });
+
+test('W1-06 R7 P1-4：继承越界 point 两入口口径一致、display.id 单次快照、非法 id 失败返回可 JSON 序列化', () => {
+  const dual = w106Snapshot({
+    displays: [
+      { id: 1, isMain: true, bounds: { x: 0, y: 0, width: 1280, height: 800 }, pixelWidth: 2560, pixelHeight: 1600, scaleFactor: 2 },
+      { id: 2, isMain: false, bounds: { x: 1280, y: 0, width: 1920, height: 1080 }, pixelWidth: 1920, pixelHeight: 1080, scaleFactor: 1 },
+    ],
+  });
+
+  // 1) 原型链继承的越界 point：独立入口与组合入口必须一致拒绝（绝不允许一拒一放）
+  const inheritedPoint = Object.create({ point: { x: 99999, y: 99999 } });
+  inheritedPoint.displayId = 1;
+  const scopeInherited = safetyGuard.checkDisplayScope(dual, inheritedPoint);
+  const combinedInherited = safetyGuard.checkCoordinateGrounding(dual, inheritedPoint);
+  assert.equal(scopeInherited.ok, false, '独立入口必须拒绝继承 point');
+  assert.equal(combinedInherited.ok, false, '组合入口必须拒绝继承 point');
+  assert.equal(scopeInherited.code, 'INVALID_TARGET_OPTIONS');
+  assert.equal(scopeInherited.code, combinedInherited.code, '两入口口径必须一致');
+
+  // 2) point.x 原型继承：两入口同样一致拒绝
+  const protoX = Object.create({ x: 99999 });
+  protoX.y = 300;
+  const protoXOptions = { displayId: 1, point: protoX };
+  const scopeProtoX = safetyGuard.checkDisplayScope(dual, protoXOptions);
+  const combinedProtoX = safetyGuard.checkCoordinateGrounding(dual, protoXOptions);
+  assert.equal(scopeProtoX.ok, false, '独立入口必须拒绝继承 point.x');
+  assert.equal(combinedProtoX.ok, false, '组合入口必须拒绝继承 point.x');
+  assert.equal(scopeProtoX.code, combinedProtoX.code, '继承 point.x 两入口口径必须一致');
+  assert.equal(scopeProtoX.code, 'INVALID_TARGET_OPTIONS');
+
+  // 3) 非枚举越界 point 与抛错 getter：组合入口结构化拒绝，不抛未捕获异常
+  const nonEnum = { displayId: 1, targetWindowId: 20, targetApp: 'Notes' };
+  Object.defineProperty(nonEnum, 'point', { enumerable: false, value: { x: 99999, y: 99999 } });
+  assert.equal(safetyGuard.checkCoordinateGrounding(dual, nonEnum).code, 'TARGET_POINT_OUT_OF_DISPLAY');
+  const throwing = { displayId: 1, targetWindowId: 20, targetApp: 'Notes' };
+  Object.defineProperty(throwing, 'point', { enumerable: true, get() { throw new Error('point getter exploded'); } });
+  assert.equal(safetyGuard.checkCoordinateGrounding(dual, throwing).ok, false);
+
+  // 4) display.id 入口单次快照：getter 漂移不得被二次读取
+  let idReads = 0;
+  const drift = { isMain: true, bounds: { x: 0, y: 0, width: 1280, height: 800 }, pixelWidth: 2560, pixelHeight: 1600, scaleFactor: 2 };
+  Object.defineProperty(drift, 'id', { enumerable: true, get() { idReads += 1; return idReads === 1 ? 1 : 2; } });
+  const driftSnapshot = w106Snapshot({
+    displays: [drift, { id: 2, isMain: false, bounds: { x: 1280, y: 0, width: 1920, height: 1080 }, pixelWidth: 1920, pixelHeight: 1080, scaleFactor: 1 }],
+  });
+  const driftVerdict = safetyGuard.checkDisplayScope(driftSnapshot, { displayId: 1 });
+  assert.equal(idReads, 1, 'display.id 每入口只读一次');
+  assert.equal(driftVerdict.ok, true);
+  assert.equal(driftVerdict.displayId, 1, '必须采用首读快照值');
+
+  // 5) 非法 display.id：Symbol / BigInt / 无原型对象 / NaN / 空串 三入口结构化拒绝且失败返回可 JSON 序列化
+  for (const [label, badId] of [
+    ['symbol', Symbol('disp')],
+    ['bigint', 10n],
+    ['nullproto', Object.create(null)],
+    ['nan', Number.NaN],
+    ['blank', '   '],
+  ]) {
+    const bad = { id: badId, isMain: true, bounds: { x: 0, y: 0, width: 1280, height: 800 }, pixelWidth: 2560, pixelHeight: 1600, scaleFactor: 2 };
+    const snap = w106Snapshot({ displays: [bad] });
+    for (const verdict of [
+      safetyGuard.checkDisplayScope(snap, {}),
+      safetyGuard.checkScaleConsistency(snap),
+      safetyGuard.checkCoordinateGrounding(snap, { targetApp: 'Notes' }),
+    ]) {
+      assert.equal(verdict.ok, false, `${label} 必须结构化拒绝`);
+      assert.equal(verdict.code, 'DUPLICATE_DISPLAY_ID');
+      assert.doesNotThrow(() => JSON.stringify(verdict), `${label} 失败返回必须 100% 可 JSON 序列化`);
+    }
+  }
+});

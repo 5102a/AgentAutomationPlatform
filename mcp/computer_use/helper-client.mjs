@@ -4,6 +4,13 @@ import { statSync } from 'node:fs';
 import { isAbsolute } from 'node:path';
 import readline from 'node:readline';
 import { appendRuntimeEvent } from '../shared/trace-engine.mjs';
+import {
+  BACKGROUND_NOT_DISPATCHED_CODES,
+  readFailureSnapshot,
+  readOwnPropertySlot,
+  resolveConservativeFailureEffect,
+  resolveConservativeFailureLayers,
+} from './safety-guard.mjs';
 
 function readBinaryStamp(command) {
   if (typeof command !== 'string' || !isAbsolute(command)) return null;
@@ -45,70 +52,19 @@ export function resolveDispatchEffect(method, params = {}) {
   return 'unknown';
 }
 
-const NOT_DISPATCHED_CODES = new Set([
-  'A11Y_ELEMENT_NOT_FOUND',
-  'UIA_PATTERN_UNAVAILABLE',
-  'UIA_ELEMENT_STALE',
-  'UIPI_BLOCKED',
-  'UIPI_ELEVATED_WINDOW',
-]);
-
-function targetErrorFields(err) {
-  if (err === null || err === undefined || (typeof err !== 'object' && typeof err !== 'function')) {
-    return { code: null, effect: null, dispatched: undefined, unreadable: false, hasAny: false };
-  }
-  const readOwn = key => {
-    try {
-      return Object.hasOwn(err, key) ? { has: true, value: err[key] } : { has: false, value: undefined };
-    } catch {
-      return { has: true, value: undefined, thrown: true };
-    }
-  };
-  const codeSlot = readOwn('code');
-  const effectSlot = readOwn('effect');
-  const dispatchedSlot = readOwn('dispatched');
-  let code = null;
-  let effect = null;
-  let dispatched;
-  let unreadable = Boolean(codeSlot.thrown || effectSlot.thrown || dispatchedSlot.thrown);
-  if (codeSlot.has && codeSlot.value !== undefined && codeSlot.value !== null) {
-    if (typeof codeSlot.value === 'string') code = codeSlot.value.trim().toUpperCase();
-    else unreadable = true;
-  }
-  if (effectSlot.has && effectSlot.value !== undefined && effectSlot.value !== null) {
-    if (typeof effectSlot.value === 'string') effect = effectSlot.value;
-    else unreadable = true;
-  }
-  if (dispatchedSlot.has && dispatchedSlot.value !== undefined && dispatchedSlot.value !== null) {
-    if (typeof dispatchedSlot.value === 'boolean') dispatched = dispatchedSlot.value;
-    else unreadable = true;
-  }
-  const hasAny = codeSlot.has || effectSlot.has || dispatchedSlot.has;
-  return { code, effect, dispatched, unreadable, hasAny };
-}
-
-function isUnknownLike(effect) {
-  return typeof effect === 'string' && effect.trim().toLowerCase() === 'unknown';
-}
-
-function layerProvenNotDispatched(layer, code) {
-  return layer.unreadable !== true
-    && layer.effect === 'not_dispatched'
-    && layer.dispatched === false
-    && typeof code === 'string'
-    && NOT_DISPATCHED_CODES.has(code);
+function readOwnValue(obj, key) {
+  const slot = readOwnPropertySlot(obj, key);
+  return slot.state === 'value' ? slot.value : undefined;
 }
 
 /**
  * 为错误补齐副作用口径；已显式标记的 effect 绝不覆写（尤其 unknown 不得降级为 not_dispatched）。
- * method 可以是冻结的派发元数据快照（createDispatchMeta），此时不再读取调用方可能已篡改的 params。
- * R6：显式 effect 通过单次自有属性快照 + 严格类型（dispatched 必须 boolean、code 必须 string、
- * 精简保守判定）归一化；矛盾层 unknown 永远保守优先。
+ * R7：直接复用 safety-guard.mjs 的唯一真相源单次自有属性快照与保守判定（零双读、零原型回退）。
  */
 export function applyDispatchEffect(err, method, params = {}) {
-  const fields = targetErrorFields(err);
-  if (fields.effect === null) {
-    if (fields.dispatched === true) {
+  const snapshot = readFailureSnapshot(err);
+  if (!snapshot.effectPresent) {
+    if (snapshot.dispatched === true || snapshot.unreadable === true) {
       err.effect = 'unknown';
     } else if (method && typeof method === 'object' && method.effect) {
       err.effect = method.effect;
@@ -116,12 +72,8 @@ export function applyDispatchEffect(err, method, params = {}) {
       err.effect = resolveDispatchEffect(method, params);
     }
   } else {
-    const proven = fields.unreadable !== true
-      && fields.effect === 'not_dispatched'
-      && fields.dispatched === false
-      && typeof fields.code === 'string'
-      && NOT_DISPATCHED_CODES.has(fields.code);
-    err.effect = proven ? 'not_dispatched' : 'unknown';
+    const verdict = resolveConservativeFailureLayers([snapshot]);
+    err.effect = verdict.effect;
   }
   err.requiresReadback = err.effect === 'unknown';
   return err;
@@ -145,86 +97,90 @@ export function createDispatchMeta(method, params = {}) {
  * 自己的错误实例，避免读请求先写入 not_dispatched 污染并发写请求。
  */
 export function cloneDispatchError(err) {
-  const cloned = err instanceof Error ? new Error(err.message) : new Error(String(err));
-  if (err?.stack) cloned.stack = err.stack;
+  // 严禁双读字段：逐字段基于单次自有属性描述符快照构造纯对象错误（getter 抛错不向外泄露）。
+  const messageSlot = readOwnPropertySlot(err, 'message');
+  const message = messageSlot.state === 'value' && typeof messageSlot.value === 'string' && messageSlot.value.trim()
+    ? messageSlot.value
+    : 'Desktop helper call failed.';
+  const cloned = new Error(message);
+  const stackSlot = readOwnPropertySlot(err, 'stack');
+  if (stackSlot.state === 'value' && typeof stackSlot.value === 'string') cloned.stack = stackSlot.value;
   for (const key of ['code', 'errno', 'syscall', 'path', 'effect', 'dispatched', 'requiresReadback']) {
-    if (err?.[key] !== undefined) cloned[key] = err[key];
+    const slot = readOwnPropertySlot(err, key);
+    if (slot.state === 'thrown') {
+      if (key === 'code' || key === 'effect') cloned[key] = key === 'code' ? 'HELPER_ERROR' : 'unknown';
+      continue;
+    }
+    if (slot.state === 'value' && slot.value !== undefined) {
+      if (key === 'code' || key === 'errno' || key === 'syscall' || key === 'path') {
+        if (typeof slot.value === 'string' || typeof slot.value === 'number') cloned[key] = slot.value;
+      } else if (key === 'effect') {
+        if (typeof slot.value === 'string') cloned[key] = slot.value;
+      } else if (key === 'dispatched') {
+        if (typeof slot.value === 'boolean') cloned[key] = slot.value;
+      } else if (typeof slot.value === 'boolean') {
+        cloned[key] = slot.value;
+      }
+    }
   }
   return cloned;
 }
 
 /**
  * 解析 Helper NDJSON 错误响应：必须保留协议层自带的 error.effect 与 error.dispatched，绝不丢弃。
+ * R7：基于 safety-guard.mjs 共享单次快照与唯一保守判定，逐层独立校验（外层/内层/第三层任一层矛盾或非法一律 unknown）。
  */
 export function createHelperProtocolError(msg, dispatchMeta = null) {
-  const readOwnSafe = (obj, key) => {
-    try {
-      return obj !== null && obj !== undefined && (typeof obj === 'object' || typeof obj === 'function') && Object.hasOwn(obj, key)
-        ? obj[key]
-        : undefined;
-    } catch {
-      return undefined;
-    }
-  };
-  const errorObj = readOwnSafe(msg, 'error');
-  const outer = targetErrorFields(msg);
-  const inner = targetErrorFields(errorObj);
-  const nestedObj = readOwnSafe(errorObj, 'error');
-  const third = targetErrorFields(nestedObj);
-  const hasThird = nestedObj !== null && nestedObj !== undefined && (typeof nestedObj === 'object' || typeof nestedObj === 'function');
-  const message = (() => {
-    try {
-      if (errorObj && typeof errorObj === 'object' && Object.hasOwn(errorObj, 'message') && typeof errorObj.message === 'string') {
-        return errorObj.message;
-      }
-    } catch {}
-    return 'Desktop helper returned an error.';
-  })();
+  const errorSlot = readOwnPropertySlot(msg, 'error');
+  const errorObj = errorSlot.state === 'value' ? errorSlot.value : undefined;
+  const outer = readFailureSnapshot(msg);
+  const inner = readFailureSnapshot(errorObj);
+  const nestedSlot = readOwnPropertySlot(errorObj, 'error');
+  const nestedObj = nestedSlot.state === 'value' ? nestedSlot.value : undefined;
+  const hasThird = nestedSlot.state === 'thrown'
+    || (nestedObj !== null && nestedObj !== undefined && (typeof nestedObj === 'object' || typeof nestedObj === 'function'));
+  const third = hasThird
+    ? (nestedSlot.state === 'thrown'
+      ? { ...inner, present: true, unreadable: true, codePresent: true, effectPresent: true, dispatchedPresent: true }
+      : readFailureSnapshot(nestedObj))
+    : null;
+  const messageSlot = readOwnPropertySlot(errorObj, 'message');
+  const rawMessage = messageSlot.state === 'value' && typeof messageSlot.value === 'string' ? messageSlot.value : '';
+  const message = rawMessage.trim() ? rawMessage : 'Desktop helper returned an error.';
   const err = new Error(message);
-  const rawCode = (hasThird && third.code !== null ? third.code : (inner.code !== null ? inner.code : outer.code));
-  err.code = typeof rawCode === 'string' && rawCode.length > 0 ? rawCode : 'HELPER_ERROR';
-  const anyTrue = outer.dispatched === true || inner.dispatched === true || third.dispatched === true;
-  const anyFalse = outer.dispatched === false || inner.dispatched === false || third.dispatched === false;
+  // 协议层错误不携带自定义 error 嵌套字段，避免 classify 再次把 err 自身误读为双层矛盾。
+  const rawCode = (third && third.code !== null ? third.code : (inner.code !== null ? inner.code : outer.code));
+  err.code = typeof rawCode === 'string' && rawCode.trim().length > 0 ? rawCode.trim() : 'HELPER_ERROR';
+  const anyTrue = outer.dispatched === true || inner.dispatched === true || (third && third.dispatched === true);
+  const anyFalse = outer.dispatched === false || inner.dispatched === false || (third && third.dispatched === false);
   const rawDispatched = anyTrue ? true : (anyFalse ? false : undefined);
   if (rawDispatched !== undefined) err.dispatched = rawDispatched;
 
   const layers = [];
-  // 外层仅当其自身携带 code/effect/dispatched 时参与双层一致性判定（常规协议包外层无这些字段）。
-  if (outer.hasAny) layers.push(outer);
-  if (inner.hasAny || errorObj !== undefined || true) layers.push(inner);
-  if (hasThird) layers.push(third);
-
-  const explicitEffect = layers.some(layer => layer.effect !== null);
-  const unreadable = layers.some(layer => layer.unreadable === true);
-  const unknownLike = layers.some(layer => isUnknownLike(layer.effect));
-  const codeForWhitelist = typeof rawCode === 'string' ? rawCode.trim().toUpperCase() : null;
-
-  if (unknownLike || unreadable) {
-    err.effect = 'unknown';
-  } else if (explicitEffect) {
-    const proven = layers.every(layer => layerProvenNotDispatched(layer, codeForWhitelist));
-    err.effect = proven ? 'not_dispatched' : 'unknown';
+  const outerHasEvidence = outer.unreadable === true || outer.codePresent || outer.effectPresent || outer.dispatchedPresent;
+  if (outerHasEvidence) layers.push(outer);
+  if (errorSlot.state === 'thrown' || (errorSlot.state === 'value' && errorObj !== null && errorObj !== undefined)) {
+    layers.push({ ...inner, required: true });
   }
+  if (third) layers.push({ ...third, required: true });
+  const verdict = layers.length > 0
+    ? resolveConservativeFailureLayers(layers)
+    : { effect: 'unknown', requiresReadback: true };
+  err.effect = verdict.effect;
+  err.requiresReadback = verdict.effect === 'unknown';
   if (err.dispatched === true) err.effect = 'unknown';
   if (err.effect === 'not_dispatched' && err.dispatched !== false) err.effect = 'unknown';
-  return applyDispatchEffect(err, dispatchMeta ?? msg?.method ?? 'unknown', {});
+  err.requiresReadback = err.effect === 'unknown';
+  return applyDispatchEffect(err, dispatchMeta ?? readOwnValue(msg, 'method') ?? 'unknown', {});
 }
 
 /**
- * 模块私有重试冻结快照表：外部无法枚举或注入。
- * 值形如 { paramsJson, frozenParams, dispatchMeta }，全程 Object.freeze。
+ * 模块私有状态表：外部无法枚举、替换或篡改内部 pending 与派发元数据。
+ * - CLIENT_PENDING: client -> Map<id, entry>
+ * - ENTRY_META: entry -> 冻结的 { paramsJson, frozenParams, dispatchMeta, method, generation }
  */
-const FROZEN_RETRIES = new WeakMap();
-
-function createRetryToken({ paramsJson, frozenParams, dispatchMeta }) {
-  const token = Object.freeze({});
-  FROZEN_RETRIES.set(token, Object.freeze({
-    paramsJson,
-    frozenParams: Object.freeze(dispatchMeta ? frozenParams : {}),
-    dispatchMeta,
-  }));
-  return token;
-}
+const CLIENT_PENDING = new WeakMap();
+const ENTRY_META = new WeakMap();
 
 /**
  * 管理常驻 Desktop Helper 子进程（NDJSON over stdio）。
@@ -245,11 +201,16 @@ export class HelperClient {
     this.child = null;
     this.rl = null;
     this.binaryStamp = null;
-    this.pending = new Map();
+    CLIENT_PENDING.set(this, new Map());
+    this._childGeneration = 0;
     this.eventListeners = new Set();
     this.diagnosticListeners = new Set();
     this.closed = false;
     this._startPromise = null;
+  }
+
+  get pending() {
+    return CLIENT_PENDING.get(this);
   }
 
   onEvent(listener) {
@@ -320,6 +281,7 @@ export class HelperClient {
   _spawnChild() {
     this.binaryStamp = readBinaryStamp(this.launchSpec.command);
     const child = spawn(this.launchSpec.command, this.launchSpec.args, buildHelperSpawnOptions());
+    this._childGeneration += 1;
     this.child = child;
 
     let stderrTail = '';
@@ -354,7 +316,7 @@ export class HelperClient {
         // 协议层自带的 error.effect / error.dispatched 必须保留，绝不丢弃。
         // 任何畸形 error 字段（如 { toString: null } / 抛错 getter）都不得抛未捕获异常卡死 Promise。
         try {
-          entry.reject(createHelperProtocolError(msg, entry.dispatchMeta ?? null));
+          entry.reject(createHelperProtocolError(msg, getEntryMeta(entry).dispatchMeta ?? null));
         } catch {
           const fallback = new Error('Desktop helper returned an unreadable error.');
           fallback.code = 'HELPER_ERROR';
@@ -375,7 +337,8 @@ export class HelperClient {
         // 每个在途请求持有独立错误对象，并按派发瞬间冻结的元数据判定副作用口径。
         const err = new Error(`${reason}${stderrTail ? ` (${stderrTail.trim()})` : ''}`);
         err.code = 'HELPER_EXITED';
-        entry.reject(applyDispatchEffect(err, entry.dispatchMeta ?? entry.method, entry.params));
+        const meta = getEntryMeta(entry);
+        entry.reject(applyDispatchEffect(err, meta.dispatchMeta ?? meta.method, meta.dispatchMeta ? undefined : meta.params));
       }
       if (this.child === child) {
         this.child = null;
@@ -438,224 +401,271 @@ export class HelperClient {
     this._spawnChild();
   }
 
-  poisonAndRestart(reason = 'HELPER_TIMEOUT') {
-    this.emitDiagnostic({ kind: 'helper_restarted', reason, pendingCount: this.pending.size }, { persistRuntime: true });
+  poisonAndRestart(reason = 'HELPER_TIMEOUT', { triggeringId = null } = {}) {
+    const map = this.pending;
+    this.emitDiagnostic({ kind: 'helper_restarted', reason, pendingCount: map.size }, { persistRuntime: true });
     const child = this.child;
     this.child = null;
     this.rl?.close();
     this.rl = null;
-    const entries = [...this.pending.values()];
-    this.pending.clear();
-    for (const entry of entries) {
+    const entries = [...map.entries()];
+    map.clear();
+    for (const [entryId, entry] of entries) {
       this.clearTimeout(entry.timer);
-      // 每个在途请求单独构造错误：派发阶段失败的副作用口径必须各自保留 unknown。
-      const err = new Error(`Desktop helper poisoned and restarted (${reason}).`);
-      err.code = reason;
-      entry.reject(applyDispatchEffect(err, entry.dispatchMeta ?? entry.method, entry.params));
+      const meta = getEntryMeta(entry);
+      // 同伴请求绝不复用 HELPER_TIMEOUT 错误码，避免在 catch 中连锁毒杀新一代连接。
+      const isPeer = triggeringId !== null && entryId !== triggeringId;
+      const err = new Error(isPeer
+        ? `Desktop helper restarted by peer request (${reason}); this request was aborted.`
+        : `Desktop helper poisoned and restarted (${reason}).`);
+      err.code = isPeer ? 'HELPER_RESTARTED_ABORTED' : reason;
+      if (isPeer) err.causedByPeerRestart = true;
+      entry.reject(applyDispatchEffect(err, meta.dispatchMeta ?? meta.method, meta.dispatchMeta ? undefined : meta.params));
     }
     void this._terminateChild(child);
   }
 
   /**
-   * 发起一次 RPC。外部 options 中的 _frozen / _retried 一律不接受：
-   * 重试冻结快照只能通过模块私有 WeakMap 令牌在内部传递，封死外部注入。
+   * 发起一次 RPC。外部 options 中的 _frozen / _retried / _retryToken 一律不接受：
+   * 内部发送与一次性重试冻结快照封装在模块闭包 dispatchRpc 中，外部不可见、不可伪造。
    */
-  async call(method, params = {}, { timeoutMs = this.requestTimeoutMs, signal, _retryToken = null } = {}) {
-    const frozenSnapshot = _retryToken !== null && typeof _retryToken === 'object'
-      ? FROZEN_RETRIES.get(_retryToken) ?? null
-      : null;
-    return this._callInternal(method, params, { timeoutMs, signal, retried: frozenSnapshot !== null, frozen: frozenSnapshot });
-  }
-
-  async _callInternal(method, params = {}, { timeoutMs, signal, retried = false, frozen = null } = {}) {
-    if (signal?.aborted) {
-      const err = new Error('Desktop helper call aborted.');
-      err.code = 'ABORTED';
-      applyDispatchEffect(err, frozen?.dispatchMeta ?? method, frozen?.dispatchMeta ? undefined : params);
-      throw err;
-    }
-    await this.ensureStarted();
-    // ensureStarted 等待完成后再次复查取消：已取消则绝不写入。
-    if (signal?.aborted) {
-      const err = new Error('Desktop helper call aborted before dispatch.');
-      err.code = 'ABORTED';
-      applyDispatchEffect(err, frozen?.dispatchMeta ?? method, frozen?.dispatchMeta ? undefined : params);
-      throw err;
-    }
-    const id = randomUUID();
-    // 首帧仅序列化一次并冻结原始 paramsJson 字符串（保留精确 JSON 数值）与派发元数据；
-    // 超时重试复用私有冻结快照，绝不重新读取调用方可变 params。
-    let paramsJson;
-    let frozenParams;
-    let dispatchMeta;
-    if (frozen !== null) {
-      paramsJson = frozen.paramsJson;
-      frozenParams = frozen.frozenParams;
-      dispatchMeta = frozen.dispatchMeta;
-    } else {
-      let serialized;
-      try {
-        serialized = JSON.stringify(params);
-      } catch {
-        serialized = '{}';
-      }
-      paramsJson = typeof serialized === 'string' ? serialized : '{}';
-      // 派发元数据必须取自序列化后的纯数据对象：杜绝双读 getter / { toJSON, toString }
-      // 导致「线缆写 click、元数据标 wait/not_dispatched」的错配。
-      try {
-        frozenParams = JSON.parse(paramsJson) ?? {};
-      } catch {
-        frozenParams = {};
-      }
-      dispatchMeta = createDispatchMeta(method, frozenParams);
-    }
-    const payloadLine = `{"id":${JSON.stringify(id)},"method":${JSON.stringify(method)},"params":${paramsJson}}`;
-    const payload = payloadLine + '\n';
-    const effectiveMethod = dispatchMeta.method;
-    const wireParams = frozenParams;
-    const isReadOnlyMethod = READ_ONLY_METHODS.has(method)
-      || (method === 'perform_action' && READ_ONLY_PERFORM_ACTIONS.has(dispatchMeta.action));
-    const isBlockingRpc = method === 'wait_for_visual'
-      || method === 'wait_for_settle'
-      || (method === 'perform_action' && ['wait_for_visual', 'wait_for_settle', 'wait', 'key_hold', 'drag', 'drag_path'].includes(dispatchMeta.action));
-
-    const started = performance.now();
-    try {
-      const res = await new Promise((resolve, reject) => {
-        const cleanup = () => {
-          this.clearTimeout(timer);
-          signal?.removeEventListener('abort', onAbort);
-        };
-        const onAbort = () => {
-          if (!this.pending.has(id)) return;
-          this.pending.delete(id);
-          cleanup();
-          const err = new Error(`Desktop helper call '${method}' aborted.`);
-          err.code = 'ABORTED';
-          applyDispatchEffect(err, dispatchMeta);
-          if (isBlockingRpc) {
-            this.poisonAndRestart('ABORTED');
-          }
-          reject(err);
-        };
-        const timer = this.setTimeout(() => {
-          if (!this.pending.has(id)) return;
-          this.pending.delete(id);
-          cleanup();
-          const err = new Error(`Desktop helper call '${method}' timed out after ${timeoutMs}ms.`);
-          err.code = isReadOnlyMethod ? 'HELPER_TIMEOUT' : 'HELPER_TIMEOUT_AFTER_DISPATCH';
-          // 派发后超时必须保留 unknown（严禁降级为 not_dispatched），并要求先读回核对。
-          err.effect = isReadOnlyMethod ? 'not_dispatched' : 'unknown';
-          applyDispatchEffect(err, dispatchMeta);
-          reject(err);
-        }, timeoutMs);
-        timer.unref?.();
-
-        signal?.addEventListener('abort', onAbort, { once: true });
-        this.pending.set(id, {
-          timer,
-          method: effectiveMethod,
-          params: frozenParams,
-          dispatchMeta,
-          resolve: value => {
-            cleanup();
-            resolve(value);
-          },
-          reject: err => {
-            cleanup();
-            reject(err);
-          },
-        });
-
-        // 真正写入前再次复查取消；同步抛错必须立即清理 pending 并正确 reject。
-        if (signal?.aborted) {
-          this.pending.delete(id);
-          cleanup();
-          const err = new Error(`Desktop helper call '${method}' aborted before write.`);
-          err.code = 'ABORTED';
-          applyDispatchEffect(err, dispatchMeta);
-          reject(err);
-          return;
-        }
-        try {
-          // 并发请求在超时重启后 child/stdin 可能已置空：不得抛未捕获 TypeError 卡死 Promise。
-          const stdin = this.child?.stdin;
-          if (!stdin || typeof stdin.write !== 'function') {
-            this.pending.delete(id);
-            cleanup();
-            const err = new Error(`Desktop helper stdin is unavailable for '${method}' (restarting).`);
-            err.code = 'HELPER_STDIN_UNAVAILABLE';
-            reject(applyDispatchEffect(err, dispatchMeta));
-            return;
-          }
-          stdin.write(payload, err => {
-            if (err && this.pending.has(id)) {
-              this.pending.delete(id);
-              cleanup();
-              // 并发 _writev 可能共用同一底层错误对象：必须克隆后再挂各自的 effect。
-              reject(applyDispatchEffect(cloneDispatchError(err), dispatchMeta));
-            }
-          });
-        } catch (writeErr) {
-          if (this.pending.has(id)) this.pending.delete(id);
-          cleanup();
-          reject(applyDispatchEffect(cloneDispatchError(writeErr), dispatchMeta));
-        }
-      });
-      const durationMs = Math.round(performance.now() - started);
-      if (durationMs >= 1500) {
-        this.emitDiagnostic({ kind: 'helper_slow_rpc', method, durationMs });
-      }
-      return res;
-    } catch (err) {
-      const durationMs = Math.round(performance.now() - started);
-      if (err?.code !== 'ABORTED') {
-        this.emitDiagnostic({
-          kind: 'helper_rpc_error',
-          method,
-          code: err?.code || 'HELPER_ERROR',
-          message: String(err?.message || err).slice(0, 200),
-          durationMs,
-        });
-      }
-      if (err?.code === 'HELPER_TIMEOUT' || err?.code === 'HELPER_TIMEOUT_AFTER_DISPATCH') {
-        this.poisonAndRestart(err.code);
-        if (isReadOnlyMethod && !retried && !signal?.aborted && frozen === null) {
-          const token = createRetryToken({ paramsJson, frozenParams, dispatchMeta });
-          return await this._callInternal(effectiveMethod, {}, {
-            timeoutMs,
-            signal,
-            retried: true,
-            frozen: FROZEN_RETRIES.get(token),
-          });
-        }
-        if (isReadOnlyMethod && !retried && !signal?.aborted && frozen !== null) {
-          return await this._callInternal(effectiveMethod, {}, {
-            timeoutMs,
-            signal,
-            retried: true,
-            frozen,
-          });
-        }
-      }
-      throw err;
-    }
+  async call(method, params = {}, options = {}) {
+    const timeoutMs = options?.timeoutMs ?? this.requestTimeoutMs;
+    const signal = options?.signal;
+    return dispatchRpc(this, method, params, { timeoutMs, signal, retried: false, frozen: null });
   }
 
   async close() {
     this.closed = true;
-    const entries = [...this.pending.values()];
-    this.pending.clear();
+    const map = this.pending;
+    const entries = [...map.values()];
+    map.clear();
     for (const entry of entries) {
       this.clearTimeout(entry.timer);
       const closeErr = new Error('Desktop helper client closed.');
       closeErr.code = 'HELPER_CLOSED';
-      entry.reject(applyDispatchEffect(closeErr, entry.dispatchMeta ?? entry.method, entry.params));
+      const meta = getEntryMeta(entry);
+      entry.reject(applyDispatchEffect(closeErr, meta.dispatchMeta ?? meta.method, meta.dispatchMeta ? undefined : meta.params));
     }
     const child = this.child;
     this.child = null;
     this.rl?.close();
     this.rl = null;
     await this._terminateChild(child);
+  }
+}
+
+function getEntryMeta(entry) {
+  const meta = ENTRY_META.get(entry);
+  if (meta) return meta;
+  // 兼容测试直接注入的合成 pending 条目（真实请求始终持有冻结 ENTRY_META）。
+  return {
+    method: entry?.method,
+    params: entry?.params ?? {},
+    dispatchMeta: entry?.dispatchMeta ?? null,
+    generation: null,
+  };
+}
+
+async function dispatchRpc(client, method, params = {}, { timeoutMs, signal, retried = false, frozen = null } = {}) {
+  if (signal?.aborted) {
+    const err = new Error('Desktop helper call aborted.');
+    err.code = 'ABORTED';
+    applyDispatchEffect(err, frozen?.dispatchMeta ?? method, frozen?.dispatchMeta ? undefined : params);
+    throw err;
+  }
+  await client.ensureStarted();
+  // ensureStarted 等待完成后再次复查取消：已取消则绝不写入。
+  if (signal?.aborted) {
+    const err = new Error('Desktop helper call aborted before dispatch.');
+    err.code = 'ABORTED';
+    applyDispatchEffect(err, frozen?.dispatchMeta ?? method, frozen?.dispatchMeta ? undefined : params);
+    throw err;
+  }
+  const id = randomUUID();
+  // 首帧仅序列化一次并冻结原始 paramsJson 字符串（保留精确 JSON 数值）与派发元数据；
+  // 超时重试复用私有冻结快照，绝不重新读取调用方可变 params。
+  let paramsJson;
+  let frozenParams;
+  let dispatchMeta;
+  if (frozen !== null) {
+    paramsJson = frozen.paramsJson;
+    frozenParams = frozen.frozenParams;
+    dispatchMeta = frozen.dispatchMeta;
+  } else {
+    let serialized;
+    try {
+      serialized = JSON.stringify(params);
+    } catch {
+      // R7 P1-3：序列化失败必须结构化拒绝，绝不回退发送 {} 扩大动作范围。
+      const err = new Error(`Desktop helper params for '${method}' could not be serialized.`);
+      err.code = 'HELPER_SERIALIZATION_FAILED';
+      err.effect = 'not_dispatched';
+      err.dispatched = false;
+      err.requiresReadback = false;
+      throw err;
+    }
+    if (typeof serialized !== 'string') {
+      const err = new Error(`Desktop helper params for '${method}' produced no JSON payload.`);
+      err.code = 'HELPER_SERIALIZATION_FAILED';
+      err.effect = 'not_dispatched';
+      err.dispatched = false;
+      err.requiresReadback = false;
+      throw err;
+    }
+    paramsJson = serialized;
+    // 派发元数据必须取自序列化后的纯数据对象：杜绝双读 getter / { toJSON, toString }
+    // 导致「线缆写 click、元数据标 wait/not_dispatched」的错配。
+    try {
+      frozenParams = JSON.parse(paramsJson) ?? {};
+    } catch {
+      frozenParams = {};
+    }
+    dispatchMeta = createDispatchMeta(method, frozenParams);
+  }
+  const payloadLine = `{"id":${JSON.stringify(id)},"method":${JSON.stringify(method)},"params":${paramsJson}}`;
+  const payload = payloadLine + '\n';
+  const effectiveMethod = dispatchMeta.method;
+  const isReadOnlyMethod = READ_ONLY_METHODS.has(method)
+    || (method === 'perform_action' && READ_ONLY_PERFORM_ACTIONS.has(dispatchMeta.action));
+  const isBlockingRpc = method === 'wait_for_visual'
+    || method === 'wait_for_settle'
+    || (method === 'perform_action' && ['wait_for_visual', 'wait_for_settle', 'wait', 'key_hold', 'drag', 'drag_path'].includes(dispatchMeta.action));
+
+  const started = performance.now();
+  let triggeredTimeout = false;
+  let triggeringGeneration = null;
+  try {
+    const res = await new Promise((resolve, reject) => {
+      const map = client.pending;
+      const cleanup = () => {
+        client.clearTimeout(timer);
+        signal?.removeEventListener('abort', onAbort);
+      };
+      const onAbort = () => {
+        if (!map.has(id)) return;
+        map.delete(id);
+        cleanup();
+        const err = new Error(`Desktop helper call '${method}' aborted.`);
+        err.code = 'ABORTED';
+        applyDispatchEffect(err, dispatchMeta, {});
+        if (isBlockingRpc) {
+          client.poisonAndRestart('ABORTED', { triggeringId: id });
+        }
+        reject(err);
+      };
+      const timer = client.setTimeout(() => {
+        if (!map.has(id)) return;
+        map.delete(id);
+        cleanup();
+        const err = new Error(`Desktop helper call '${method}' timed out after ${timeoutMs}ms.`);
+        err.code = isReadOnlyMethod ? 'HELPER_TIMEOUT' : 'HELPER_TIMEOUT_AFTER_DISPATCH';
+        // 派发后超时必须保留 unknown（严禁降级为 not_dispatched），并要求先读回核对。
+        err.effect = isReadOnlyMethod ? 'not_dispatched' : 'unknown';
+        applyDispatchEffect(err, dispatchMeta, {});
+        triggeredTimeout = true;
+        triggeringGeneration = client._childGeneration;
+        reject(err);
+      }, timeoutMs);
+      timer.unref?.();
+
+      signal?.addEventListener('abort', onAbort, { once: true });
+      const entry = {
+        timer,
+        resolve: value => {
+          cleanup();
+          resolve(value);
+        },
+        reject: err => {
+          cleanup();
+          reject(err);
+        },
+      };
+      ENTRY_META.set(entry, Object.freeze({
+        method: effectiveMethod,
+        params: frozenParams,
+        dispatchMeta,
+        generation: client._childGeneration,
+      }));
+      map.set(id, entry);
+
+      // 真正写入前再次复查取消；同步抛错必须立即清理 pending 并正确 reject。
+      if (signal?.aborted) {
+        map.delete(id);
+        cleanup();
+        const err = new Error(`Desktop helper call '${method}' aborted before write.`);
+        err.code = 'ABORTED';
+        applyDispatchEffect(err, dispatchMeta, {});
+        reject(err);
+        return;
+      }
+      try {
+        // 并发请求在超时重启后 child/stdin 可能已置空或不可写：结构化拒绝，绝不抛未捕获 TypeError。
+        const child = client.child;
+        const stdin = child?.stdin;
+        if (!stdin || typeof stdin.write !== 'function' || stdin.destroyed
+          || stdin.writable === false || stdin.writableEnded) {
+          map.delete(id);
+          cleanup();
+          // 写入前已校验：0 帧写出，副作用可证明为零。不得再经 applyDispatchEffect——
+          // 该错误码非 Helper 协议白名单码，保守判定会把它误降级为 unknown。
+          const err = new Error(`Desktop helper stdin is unavailable for '${method}'.`);
+          err.code = 'HELPER_STDIN_UNAVAILABLE';
+          err.effect = 'not_dispatched';
+          err.dispatched = false;
+          err.requiresReadback = false;
+          reject(err);
+          return;
+        }
+        stdin.write(payload, err => {
+          if (!err || !map.has(id)) return;
+          map.delete(id);
+          cleanup();
+          try {
+            // 并发 _writev 可能共用同一底层错误对象：必须克隆后再挂各自的 effect。
+            reject(applyDispatchEffect(cloneDispatchError(err), dispatchMeta, {}));
+          } catch (cloneErr) {
+            const fallback = new Error('Desktop helper write failed with an unreadable error.');
+            fallback.code = 'HELPER_ERROR';
+            fallback.effect = 'unknown';
+            fallback.requiresReadback = true;
+            reject(cloneErr instanceof Error ? cloneErr : fallback);
+          }
+        });
+      } catch (writeErr) {
+        if (map.has(id)) map.delete(id);
+        cleanup();
+        reject(applyDispatchEffect(cloneDispatchError(writeErr), dispatchMeta, {}));
+      }
+    });
+    const durationMs = Math.round(performance.now() - started);
+    if (durationMs >= 1500) {
+      client.emitDiagnostic({ kind: 'helper_slow_rpc', method, durationMs });
+    }
+    return res;
+  } catch (err) {
+    const durationMs = Math.round(performance.now() - started);
+    if (err?.code !== 'ABORTED') {
+      client.emitDiagnostic({
+        kind: 'helper_rpc_error',
+        method,
+        code: err?.code || 'HELPER_ERROR',
+        message: String(err?.message || err).slice(0, 200),
+        durationMs,
+      });
+    }
+    if (triggeredTimeout && client._childGeneration === triggeringGeneration) {
+      client.poisonAndRestart(err.code, { triggeringId: id });
+      if (isReadOnlyMethod && !retried && !signal?.aborted) {
+        const retryFrozen = frozen ?? Object.freeze({ paramsJson, frozenParams: Object.freeze(frozenParams ?? {}), dispatchMeta });
+        return await dispatchRpc(client, effectiveMethod, {}, {
+          timeoutMs,
+          signal,
+          retried: true,
+          frozen: retryFrozen,
+        });
+      }
+    }
+    throw err;
   }
 }

@@ -1816,9 +1816,11 @@ test('W1-06 R6 P1 B5-B：封死 _frozen 外部注入与 pending 篡改；并发�
   const p2 = client2.call('perform_action', { action: 'click' }, { timeoutMs: 10 }).catch(err => err);
   client2.child = null;
   const r2 = await p2;
+  // R7 P1-2：写入前校验不可写 → 0 帧写出，可证明未派发（不再经保守判定降级为 unknown）
   assert.equal(r2.code, 'HELPER_STDIN_UNAVAILABLE');
-  assert.equal(r2.effect, 'unknown');
-  assert.equal(r2.requiresReadback, true);
+  assert.equal(r2.effect, 'not_dispatched');
+  assert.equal(r2.dispatched, false);
+  assert.equal(r2.requiresReadback, false);
   // 首个只读 health 超时按设计重试一次；再超时后以 HELPER_TIMEOUT 结算
   timers2[0]();
   for (let i = 0; i < 10 && timers2.length < 2; i += 1) await new Promise(r => setTimeout(r, 5));
@@ -1862,4 +1864,214 @@ test('W1-06 R6 P2 platform：granted 旧轮失败包忽略不退回 revoked；�
   assert.equal(verdict.ok, false);
   assert.equal(verdict.code, 'PERMISSION_HEALTH_UNREADABLE');
   assert.equal(machine.state, 'revoked');
+});
+
+test('W1-06 R7 P1-1/P1-2/P1-3/P2-2/P2-3：单次自有快照三处一致、私有重试通道、序列化失败拒绝、空文案回退、旧令牌永久作废', async () => {
+  const spawnOptions = { windowsHide: true };
+  const E = { code: 'A11Y_ELEMENT_NOT_FOUND', effect: 'not_dispatched', dispatched: false };
+
+  // P1-1：顶层 error 只读一次；三处口径一致且无原型回退
+  const makeRecord = () => {
+    let reads = 0;
+    const call = {
+      method: 'perform_action',
+      params: { action: 'ax_press', elementId: 'e1' },
+      ...E,
+      get error() { reads += 1; return reads === 1 ? { ...E, effect: 'unknown', dispatched: true } : E; },
+    };
+    return { call, reads: () => reads };
+  };
+  const a = makeRecord();
+  assert.equal(safetyGuard.auditBackgroundInterference([a.call], { spawnOptions }).ok, false);
+  assert.equal(a.reads(), 1, '顶层 error 只读一次');
+  assert.equal(safetyGuard.classifyBackgroundHelperFailure(makeRecord().call, { platform: 'win32' }).effect, 'unknown');
+  assert.equal(helperClientModule.createHelperProtocolError(makeRecord().call).effect, 'unknown');
+
+  // 单参 classify 检查嵌套 error；双层矛盾与 null code 三处一致 unknown
+  for (const [outer, inner] of [
+    [{ code: 'HELPER_TIMEOUT_AFTER_DISPATCH', effect: 'not_dispatched', dispatched: false }, E],
+    [{ ...E }, { code: null, effect: 'not_dispatched', dispatched: false }],
+  ]) {
+    const record = { method: 'perform_action', params: { action: 'ax_press', elementId: 'e1' }, ...outer, error: inner };
+    assert.equal(safetyGuard.auditBackgroundInterference([record], { spawnOptions }).counts.unknown_effect, 1, JSON.stringify([outer, inner]));
+    assert.equal(safetyGuard.classifyBackgroundHelperFailure(record, { platform: 'win32' }).effect, 'unknown');
+    assert.equal(helperClientModule.createHelperProtocolError(record).effect, 'unknown');
+  }
+
+  // 仅带 effect=' UNKNOWN ' 的失败信号必须计入 unknown_effect
+  const spaced = safetyGuard.auditBackgroundInterference([
+    { method: 'perform_action', params: { action: 'ax_press', elementId: 'e1' }, error: { effect: ' UNKNOWN ' } },
+  ], { spawnOptions });
+  assert.equal(spaced.ok, false);
+  assert.equal(spaced.counts.unknown_effect, 1);
+
+  // 嵌套 code getter 删除自有 dispatched 后不得回退到原型继承 false
+  const proto = { dispatched: false };
+  const driftErr = Object.create(proto);
+  Object.defineProperty(driftErr, 'code', { enumerable: true, get() { delete driftErr.dispatched; return 'A11Y_ELEMENT_NOT_FOUND'; } });
+  Object.defineProperty(driftErr, 'dispatched', { enumerable: true, configurable: true, value: false });
+  Object.defineProperty(driftErr, 'effect', { enumerable: true, value: 'not_dispatched' });
+  assert.equal(safetyGuard.classifyBackgroundHelperFailure({ error: driftErr }, { platform: 'win32' }).effect, 'unknown');
+  assert.equal(helperClientModule.createHelperProtocolError({ error: driftErr }).effect, 'unknown');
+
+  // 异步 write 回调中 err.code getter 抛错不得外泄未捕获异常，必须结算 Promise
+  const uncaught = [];
+  const onUncaught = err => uncaught.push(err);
+  process.on('uncaughtException', onUncaught);
+  try {
+    const writeClient = new helperClientModule.HelperClient(
+      { command: 'synthetic-noop', args: [] },
+      { timers: { setTimeout: () => ({ unref() {} }), clearTimeout() {} } },
+    );
+    writeClient.ensureStarted = async () => {
+      writeClient.child = {
+        exitCode: null, signalCode: null,
+        stdin: {
+          write(_p, cb) {
+            const hostile = new Error('boom');
+            Object.defineProperty(hostile, 'code', { enumerable: true, get() { throw new Error('code getter exploded'); } });
+            setImmediate(() => cb(hostile));
+            return true;
+          },
+          on() {}, end() {},
+        },
+        on() {}, once() {}, off() {}, kill() {},
+      };
+    };
+    const settled = await Promise.race([
+      writeClient.call('perform_action', { action: 'click' }).catch(err => err),
+      new Promise(resolve => setTimeout(() => resolve({ code: 'HUNG' }), 200)),
+    ]);
+    assert.notEqual(settled.code, 'HUNG', 'Promise 必须结算');
+    assert.equal(settled.effect, 'unknown');
+    assert.equal(uncaught.length, 0, 'write 回调不得抛出未捕获异常');
+    assert.equal(writeClient.pending.size, 0);
+  } finally {
+    process.off('uncaughtException', onUncaught);
+  }
+
+  // P1-2：无公开 _callInternal；并发超时同伴标记 causedByPeerRestart 且不连锁重启新一代
+  assert.equal(typeof helperClientModule.HelperClient.prototype._callInternal, 'undefined', '内部发送入口必须私有');
+  const timers = [];
+  const frames = [];
+  const restarts = [];
+  const client = new helperClientModule.HelperClient(
+    { command: 'synthetic-noop', args: [] },
+    { timers: { setTimeout(fn) { timers.push(fn); return { unref() {} }; }, clearTimeout() {} } },
+  );
+  let generation = 0;
+  client.emitDiagnostic = d => { if (d.kind === 'helper_restarted') restarts.push(generation); };
+  client.ensureStarted = async () => {
+    // 子进程仍存活时短接：并发请求共用同一代，仅在 poisonAndRestart 清空 child 后重启才递增。
+    if (client.child) return;
+    generation += 1;
+    const g = generation;
+    let done;
+    client.child = {
+      g, exitCode: null, signalCode: null, kill() {}, once(k, f) { if (k === 'exit') done = f; },
+      stdin: {
+        end() { queueMicrotask(() => done?.()); },
+        write(line) { const msg = JSON.parse(line); if (msg.id !== '__cancel__') frames.push([g, msg.method, msg.params]); return true; },
+      },
+      on() {}, off() {},
+    };
+  };
+  // 只读方法超时后按设计会重试一次（R6 用例已覆盖）；此处超时后立即置 aborted 抑制重试，
+  // 否则重试注册的新定时器永不触发，测试将在事件循环耗尽后挂起。
+  const healthAbort = new AbortController();
+  const peerHealth = client.call('health', {}, { timeoutMs: 10, signal: healthAbort.signal }).catch(err => err);
+  const peerWrite = client.call('perform_action', { action: 'click' }, { timeoutMs: 10 }).catch(err => err);
+  await new Promise(resolve => setImmediate(resolve));
+  // 只触发 health 的超时定时器（第一个注册）
+  timers[0]();
+  healthAbort.abort();
+  const healthErr = await peerHealth;
+  const writeErr = await peerWrite;
+  assert.equal(healthErr.code, 'HELPER_TIMEOUT');
+  assert.equal(writeErr.code, 'HELPER_RESTARTED_ABORTED');
+  assert.equal(writeErr.causedByPeerRestart, true);
+  assert.equal(writeErr.effect, 'unknown');
+  assert.equal(writeErr.requiresReadback, true);
+  assert.deepEqual(restarts, [1], '只毒杀第 1 代，绝不连锁重启新一代');
+  assert.deepEqual(frames.filter(f => f[1] === 'perform_action'), [[1, 'perform_action', { action: 'click' }]], '同伴写请求不重发');
+  await client.close();
+
+  // 标记不可写但带 write 的假流：结构化 HELPER_STDIN_UNAVAILABLE，绝不尝试写入
+  const notWritable = new helperClientModule.HelperClient(
+    { command: 'synthetic-noop', args: [] },
+    { timers: { setTimeout: () => ({ unref() {} }), clearTimeout() {} } },
+  );
+  let attempted = 0;
+  notWritable.ensureStarted = async () => {
+    notWritable.child = {
+      exitCode: null, signalCode: null,
+      stdin: { writable: false, destroyed: false, writableEnded: false, write() { attempted += 1; return true; }, on() {}, end() {} },
+      on() {}, once() {}, off() {}, kill() {},
+    };
+  };
+  const unavailable = await notWritable.call('perform_action', { action: 'click' }).catch(err => err);
+  assert.equal(unavailable.code, 'HELPER_STDIN_UNAVAILABLE');
+  assert.equal(unavailable.effect, 'not_dispatched');
+  assert.equal(unavailable.dispatched, false);
+  assert.equal(attempted, 0, '不可写流不得尝试写入');
+
+  // P1-3：params 序列化失败必须结构化拒绝，写入 0 帧、无重试、无遗留 pending
+  const serTimers = [];
+  const serFrames = [];
+  const serClient = new helperClientModule.HelperClient(
+    { command: 'synthetic-noop', args: [] },
+    { timers: { setTimeout(fn) { serTimers.push(fn); return { unref() {} }; }, clearTimeout() {} } },
+  );
+  serClient.ensureStarted = async () => {
+    serClient.child = {
+      exitCode: null, signalCode: null,
+      stdin: { write(line) { serFrames.push(JSON.parse(line)); return true; }, on() {}, end() {} },
+      on() {}, once() {}, off() {}, kill() {},
+    };
+  };
+  const serErr = await serClient.call('capture', { mode: 'window', windowId: 42, get region() { throw new Error('region getter exploded'); } }).catch(err => err);
+  assert.equal(serErr.code, 'HELPER_SERIALIZATION_FAILED');
+  assert.equal(serErr.effect, 'not_dispatched');
+  assert.equal(serErr.dispatched, false);
+  assert.equal(serErr.requiresReadback, false);
+  assert.equal(serFrames.length, 0, '序列化失败绝不得写入任何帧');
+  assert.equal(serTimers.length, 0, '序列化失败不得注册超时重试定时器');
+  assert.equal(serClient.pending.size, 0, '不得遗留 pending');
+
+  // P2-2：非法 dispatched/effect 值一律走 unknown 文案，绝不提示可重跑
+  for (const opts of [
+    { dispatched: 'true' },
+    { effect: ['unknown'] },
+    { effect: ' NOT_DISPATCHED ' },
+    { effect: 'not_dispatched', dispatched: 'false' },
+  ]) {
+    const err = safetyGuard.createBackgroundForegroundRequiredError('click', '', opts);
+    assert.equal(err.effect, 'unknown', JSON.stringify(opts));
+    assert.equal(err.requiresReadback, true);
+    assert.doesNotMatch(err.message, /No action was dispatched/);
+  }
+
+  // P2-2：协议层空串/全空白 message 回退默认文案
+  for (const message of ['', '   ']) {
+    const err = helperClientModule.createHelperProtocolError({ error: { code: 'A11Y_ELEMENT_NOT_FOUND', message, effect: 'not_dispatched', dispatched: false } });
+    assert.equal(err.message, 'Desktop helper returned an error.');
+  }
+
+  // P2-3：从未授权重连失败后旧令牌永久作废；非法/继承 token 不生效
+  const never = platformModule.createMacPermissionStateMachine();
+  never.update({ accessibilityTrusted: false, screenRecordingGranted: false });
+  const probe = never.beginReconnect();
+  never.update({ accessibilityTrusted: false, screenRecordingGranted: false }, { probeToken: probe.probeToken, probeSequence: probe.probeSequence });
+  assert.equal(never.snapshot().activeProbe, null);
+  const replayed = never.update({ accessibilityTrusted: true, screenRecordingGranted: true }, { probeToken: probe.probeToken, probeSequence: probe.probeSequence });
+  assert.equal(replayed.canAutomate, false, '过期令牌重放绝不得进入 granted');
+  assert.equal(replayed.ok, false);
+  for (const badToken of [null, '', false, 123]) {
+    const verdict = never.update({ accessibilityTrusted: true, screenRecordingGranted: true }, { probeToken: badToken });
+    assert.equal(verdict.ok, false, `非法 token=${String(badToken)} 必须拒绝`);
+    assert.equal(verdict.canAutomate, false);
+  }
+  const inherited = Object.create({ accessibilityTrusted: true, screenRecordingGranted: true });
+  const inheritedVerdict = never.update(inherited);
+  assert.equal(inheritedVerdict.canAutomate, false, '原型继承的双真字段不得生效');
 });

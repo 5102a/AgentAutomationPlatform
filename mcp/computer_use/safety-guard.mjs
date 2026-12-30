@@ -193,6 +193,23 @@ function nextTakeoverMachineId() {
   return `tm${takeoverMachineSeq.toString(36)}${Math.random().toString(36).slice(2, 10)}`;
 }
 
+function deepCloneSnapshotValue(value, seen = new WeakMap()) {
+  if (value === null || value === undefined || typeof value !== 'object') return value;
+  if (seen.has(value)) return seen.get(value);
+  if (Array.isArray(value)) {
+    const out = [];
+    seen.set(value, out);
+    for (const item of value) out.push(deepCloneSnapshotValue(item, seen));
+    return out;
+  }
+  const out = {};
+  seen.set(value, out);
+  for (const key of Object.keys(value)) {
+    out[key] = deepCloneSnapshotValue(value[key], seen);
+  }
+  return out;
+}
+
 export function createHumanTakeoverStateMachine() {
   // 实例/会话级唯一标识：编入 instanceId，杜绝两个任务首键同为 key-0-1 + 轮次 1 的跨任务回执重放。
   const machineId = nextTakeoverMachineId();
@@ -248,12 +265,8 @@ export function createHumanTakeoverStateMachine() {
     requiresReobservationToResume: state === HUMAN_TAKEOVER_STATES.HUMAN_TAKEOVER
       || state === HUMAN_TAKEOVER_STATES.AWAITING_REOBSERVATION,
     releaseRequired: releaseRequired(),
-    // 深拷贝 events（含 instanceIds 数组）防止外部改写内部事件快照。
-    events: events.map(event => {
-      const copy = { ...event };
-      if (Array.isArray(event.instanceIds)) copy.instanceIds = [...event.instanceIds];
-      return copy;
-    }),
+    // 递归深拷贝 events（含对象型 tag/reason/detail 与嵌套数组/对象）防止外部改写内部事件快照。
+    events: events.map(event => deepCloneSnapshotValue(event)),
   });
 
   return {
@@ -276,6 +289,7 @@ export function createHumanTakeoverStateMachine() {
       }
       // 入口先记录快照：key.toString() 等抛错/重入接管不得写入 pressedKeys。
       const beforeEpoch = epoch;
+      const beforeRound = takeoverRound;
       const beforeState = state;
       let name;
       try {
@@ -286,10 +300,7 @@ export function createHumanTakeoverStateMachine() {
         return { ok: false, code: 'KEY_UNREADABLE', state, reason };
       }
       if (!name) return { ok: false, code: 'KEY_REQUIRED', state };
-      if (state === HUMAN_TAKEOVER_STATES.HUMAN_TAKEOVER && state !== beforeState) {
-        return { ok: false, code: 'HUMAN_TAKEOVER_ACTIVE', state };
-      }
-      if (state !== beforeState || epoch !== beforeEpoch
+      if (state !== beforeState || epoch !== beforeEpoch || takeoverRound !== beforeRound
         || state === HUMAN_TAKEOVER_STATES.HUMAN_TAKEOVER
         || state === HUMAN_TAKEOVER_STATES.AWAITING_REOBSERVATION) {
         if (state === HUMAN_TAKEOVER_STATES.HUMAN_TAKEOVER) {
@@ -313,7 +324,29 @@ export function createHumanTakeoverStateMachine() {
       if (state === HUMAN_TAKEOVER_STATES.HUMAN_TAKEOVER) {
         return { ok: false, code: 'USE_CONFIRM_KEY_RELEASE', state };
       }
-      const wanted = String(keyOrInstanceId ?? '').trim();
+      // 入口先记录快照：key.toString() 内重入接管/切轮/交还/再观察/按键必须立即中止，绝不误删新轮按键。
+      const beforeEpoch = epoch;
+      const beforeRound = takeoverRound;
+      const beforeState = state;
+      let wanted;
+      try {
+        wanted = String(keyOrInstanceId ?? '').trim();
+      } catch (err) {
+        let reason = 'unreadable_key';
+        try { reason = String(err?.message || err); } catch { reason = 'unreadable_key'; }
+        return { ok: false, code: 'KEY_UNREADABLE', state, reason };
+      }
+      if (state !== beforeState || epoch !== beforeEpoch || takeoverRound !== beforeRound
+        || state === HUMAN_TAKEOVER_STATES.HUMAN_TAKEOVER
+        || state === HUMAN_TAKEOVER_STATES.AWAITING_REOBSERVATION) {
+        if (state === HUMAN_TAKEOVER_STATES.HUMAN_TAKEOVER) {
+          return { ok: false, code: 'USE_CONFIRM_KEY_RELEASE', state };
+        }
+        if (state === HUMAN_TAKEOVER_STATES.AWAITING_REOBSERVATION) {
+          return { ok: false, code: 'REOBSERVATION_REQUIRED', state };
+        }
+        return { ok: false, code: 'KEY_UP_INTERRUPTED', state, epoch };
+      }
       if (!wanted) return { ok: false, code: 'KEY_REQUIRED', state };
       let instanceId = pressedKeys.has(wanted) ? wanted : null;
       if (!instanceId) {
@@ -358,12 +391,13 @@ export function createHumanTakeoverStateMachine() {
       const beforeState = state;
       const beforeRound = releaseManifest.round;
       const beforeManifest = releaseManifest;
-      // 单次读取 round（含抛错 getter 与已撤销 Proxy 捕获）。
+      // 单次读取自有 round（含抛错 getter 与已撤销 Proxy 捕获；拒绝原型继承 round）。
       let round;
       let roundUnreadable = false;
       try {
-        const rawRound = options === null || options === undefined ? undefined : options.round;
-        round = rawRound;
+        const slot = readOwnPropertySlot(options, 'round');
+        if (slot.state === 'thrown') throw new Error('unreadable round');
+        round = slot.state === 'value' ? slot.value : undefined;
       } catch (err) {
         roundUnreadable = true;
         let reason = 'unreadable_round';
@@ -387,13 +421,17 @@ export function createHumanTakeoverStateMachine() {
           if (typeof item === 'string') {
             value = item.trim();
           } else if (item && typeof item === 'object' && !Array.isArray(item)) {
-            const raw = item.instanceId;
-            const released = item.released;
-            if (Object.hasOwn(item, 'keys')) {
-              const keys = item.keys;
-              if (!Array.isArray(keys)) {
-                return { ok: false, code: 'KEY_RELEASE_RECEIPT_INVALID', state, expectedRound: beforeRound, reason: 'keys_invalid' };
-              }
+            // 仅接受自有属性：原型链继承的 instanceId / released / keys 一律不读取（视为缺失/非法）。
+            const idSlot = readOwnPropertySlot(item, 'instanceId');
+            const releasedSlot = readOwnPropertySlot(item, 'released');
+            const keysSlot = readOwnPropertySlot(item, 'keys');
+            if (idSlot.state === 'thrown' || releasedSlot.state === 'thrown' || keysSlot.state === 'thrown') {
+              return { ok: false, code: 'KEY_RELEASE_RECEIPT_INVALID', state, expectedRound: beforeRound, reason: 'unreadable_receipt' };
+            }
+            const raw = idSlot.state === 'value' ? idSlot.value : undefined;
+            const released = releasedSlot.state === 'value' ? releasedSlot.value : undefined;
+            if (keysSlot.state === 'value' && !Array.isArray(keysSlot.value)) {
+              return { ok: false, code: 'KEY_RELEASE_RECEIPT_INVALID', state, expectedRound: beforeRound, reason: 'keys_invalid' };
             }
             if (released === false) {
               return { ok: false, code: 'KEY_RELEASE_RECEIPT_INVALID', state, expectedRound: beforeRound, instanceId: typeof raw === 'string' ? raw.trim() || null : null, reason: 'released_false' };
@@ -943,10 +981,10 @@ export function createBackgroundForegroundRequiredError(action, detail = '', { r
   // 入参已显式携带 unknown、矛盾 effect（如 dispatched）或已派发时一律 unknown，
   // 与 helper-client.mjs 口径一致，绝不硬编码降级为 not_dispatched。
   let resolvedEffect = 'not_dispatched';
-  const normalizedEffect = typeof effect === 'string' ? effect.trim().toLowerCase() : null;
-  if (normalizedEffect !== null && normalizedEffect !== 'not_dispatched') {
-    resolvedEffect = 'unknown';
-  } else if (dispatched === true) {
+  const effectAbsent = effect === undefined || effect === null;
+  const effectPureNotDispatched = typeof effect === 'string' && effect === 'not_dispatched';
+  const dispatchedPureFalseOrAbsent = dispatched === undefined || dispatched === false;
+  if ((!effectAbsent && !effectPureNotDispatched) || !dispatchedPureFalseOrAbsent) {
     resolvedEffect = 'unknown';
   }
   const message = resolvedEffect === 'unknown'
@@ -993,50 +1031,85 @@ const pureNotDispatchedEffect = value => value === 'not_dispatched';
 const KNOWN_FAILURE_EFFECTS = new Set(['not_dispatched', 'unknown', 'dispatched']);
 
 /**
- * 单次自有属性快照：拒绝原型链继承属性，try/catch 内单次读取 code/effect/dispatched，
- * 杜绝可变 getter 与抛错 getter 外泄；类型不合法一律记为 unreadable/缺失（保守 unknown）。
+ * 原子读取自有属性描述符并只取值一次：不存在返回 absent；描述符查询/取值抛错返回 thrown；
+ * accessor 最多调用一次 desc.get.call(obj)，绝不先 hasOwn 再 obj[key] 造成双读或原型回退。
+ */
+export function readOwnPropertySlot(obj, key) {
+  if (obj === null || obj === undefined || (typeof obj !== 'object' && typeof obj !== 'function')) {
+    return { state: 'absent' };
+  }
+  let desc;
+  try {
+    desc = Object.getOwnPropertyDescriptor(obj, key);
+  } catch {
+    return { state: 'thrown' };
+  }
+  if (desc === undefined) return { state: 'absent' };
+  try {
+    if (Object.prototype.hasOwnProperty.call(desc, 'value')) {
+      return { state: 'value', value: desc.value };
+    }
+    if (typeof desc.get === 'function') {
+      return { state: 'value', value: desc.get.call(obj) };
+    }
+    return { state: 'value', value: undefined };
+  } catch {
+    return { state: 'thrown' };
+  }
+}
+
+function failureLayer(present) {
+  return {
+    present,
+    code: null,
+    effect: null,
+    dispatched: undefined,
+    unreadable: false,
+    codePresent: false,
+    effectPresent: false,
+    dispatchedPresent: false,
+  };
+}
+
+/**
+ * 单次自有属性快照：拒绝原型链继承属性，try/catch 内用 getOwnPropertyDescriptor 一次性读取
+ * code/effect/dispatched，杜绝可变 getter、双读漂移与抛错 getter 外泄；
+ * 类型不合法一律记为 unreadable（保守 unknown）。
  */
 export function readFailureSnapshot(record) {
-  const empty = { present: false, code: null, effect: null, dispatched: undefined, unreadable: false };
+  const empty = failureLayer(false);
   if (record === null || record === undefined || (typeof record !== 'object' && typeof record !== 'function')) {
     return empty;
   }
-  try {
-    const hasCode = Object.hasOwn(record, 'code');
-    const hasEffect = Object.hasOwn(record, 'effect');
-    const hasDispatched = Object.hasOwn(record, 'dispatched');
-    let code = null;
-    let effect = null;
-    let dispatched;
-    let unreadable = false;
-    if (hasCode) {
-      const rawCode = record.code;
-      if (typeof rawCode === 'string') {
-        code = rawCode.trim().toUpperCase();
-      } else {
-        unreadable = true;
-      }
-    }
-    if (hasEffect) {
-      const rawEffect = record.effect;
-      if (typeof rawEffect === 'string') {
-        effect = rawEffect;
-      } else if (rawEffect !== undefined && rawEffect !== null) {
-        unreadable = true;
-      }
-    }
-    if (hasDispatched) {
-      const rawDispatched = record.dispatched;
-      if (typeof rawDispatched === 'boolean') {
-        dispatched = rawDispatched;
-      } else if (rawDispatched !== undefined && rawDispatched !== null) {
-        unreadable = true;
-      }
-    }
-    return { present: true, code, effect, dispatched, unreadable };
-  } catch {
-    return { present: true, code: null, effect: null, dispatched: undefined, unreadable: true };
+  const snap = failureLayer(true);
+  const codeSlot = readOwnPropertySlot(record, 'code');
+  const effectSlot = readOwnPropertySlot(record, 'effect');
+  const dispatchedSlot = readOwnPropertySlot(record, 'dispatched');
+  if (codeSlot.state === 'thrown') {
+    snap.codePresent = true;
+    snap.unreadable = true;
+  } else if (codeSlot.state === 'value') {
+    snap.codePresent = true;
+    if (typeof codeSlot.value === 'string') snap.code = codeSlot.value.trim().toUpperCase();
+    else snap.unreadable = true;
   }
+  if (effectSlot.state === 'thrown') {
+    snap.effectPresent = true;
+    snap.unreadable = true;
+  } else if (effectSlot.state === 'value') {
+    snap.effectPresent = true;
+    if (typeof effectSlot.value === 'string') snap.effect = effectSlot.value;
+    else if (effectSlot.value !== undefined && effectSlot.value !== null) snap.unreadable = true;
+  }
+  if (dispatchedSlot.state === 'thrown') {
+    snap.dispatchedPresent = true;
+    snap.unreadable = true;
+  } else if (dispatchedSlot.state === 'value') {
+    snap.dispatchedPresent = true;
+    if (typeof dispatchedSlot.value === 'boolean') snap.dispatched = dispatchedSlot.value;
+    else if (dispatchedSlot.value !== undefined && dispatchedSlot.value !== null) snap.unreadable = true;
+  }
+  return snap;
 }
 
 function isUnknownLikeEffect(raw) {
@@ -1044,29 +1117,53 @@ function isUnknownLikeEffect(raw) {
   return raw.trim().toLowerCase() === 'unknown';
 }
 
+function layerCodeValid(layer) {
+  if (!layer?.codePresent) return true;
+  return typeof layer.code === 'string' && BACKGROUND_NOT_DISPATCHED_CODES.includes(layer.code);
+}
+
 /**
- * 统一后台失败 effect 保守判定（auditBackgroundInterference / classifyBackgroundHelperFailure /
- * helper-client 共用同一口径，内部基于单次自有属性快照）：
- * 唯有外层与内层均明确精确 effect === 'not_dispatched'（不放行大小写/空白伪装变体或未知/矛盾 effect）、
- * 且双方均明确 dispatched === false（缺失 dispatched 一律不得放行）、
- * 且 code 严格为属于纯派发前白名单的字符串时，才判 not_dispatched；
- * 其余一律 unknown + requiresReadback=true。
+ * 唯一真相源：auditBackgroundInterference / classifyBackgroundHelperFailure / helper-client 共用。
+ * 外层与内层各自独立满足：无读取抛错、存在 code 时必须是白名单字符串、dispatched 严格 false、
+ * effect 严格 not_dispatched；且至少内层给出合法白名单 code。任一不满足即 unknown + requiresReadback。
  */
-export function resolveConservativeFailureState(outerSnap, innerSnap) {
-  const proven = outerSnap?.present === true
-    && innerSnap?.present === true
-    && outerSnap.unreadable !== true
-    && innerSnap.unreadable !== true
-    && pureNotDispatchedEffect(outerSnap.effect)
-    && pureNotDispatchedEffect(innerSnap.effect)
-    && outerSnap.dispatched === false
-    && innerSnap.dispatched === false
-    && typeof innerSnap.code === 'string'
-    && BACKGROUND_NOT_DISPATCHED_CODES.includes(innerSnap.code);
+function layerHasFailureEvidence(layer) {
+  return Boolean(layer)
+    && (layer.unreadable === true
+      || layer.codePresent === true
+      || layer.effectPresent === true
+      || layer.dispatchedPresent === true);
+}
+
+function layerProven(layer) {
+  return layer?.present === true
+    && layer.unreadable !== true
+    && pureNotDispatchedEffect(layer.effect)
+    && layer.dispatched === false
+    && layerCodeValid(layer);
+}
+
+/**
+ * 逐层独立保守判定：带任何失败证据的层都必须自身满足 effect 严格 not_dispatched、
+ * dispatched 严格 false、code 若存在必须属白名单；纯协议信封层（无任何失败字段）不参与证明；
+ * 至少存在一层带白名单 code 的证明层。任一层矛盾/畸形/抛错一律 unknown + requiresReadback。
+ */
+export function resolveConservativeFailureLayers(layers) {
+  const list = (Array.isArray(layers) ? layers : []).filter(layer => layer && layer.present === true);
+  const evidenceLayers = list.filter(layer => layerHasFailureEvidence(layer) || layer.required === true);
+  const proven = evidenceLayers.length > 0
+    && evidenceLayers.every(layer => layerProven(layer))
+    && evidenceLayers.some(layer => layer.codePresent === true
+      && typeof layer.code === 'string'
+      && BACKGROUND_NOT_DISPATCHED_CODES.includes(layer.code));
   return {
     effect: proven ? 'not_dispatched' : 'unknown',
     requiresReadback: !proven,
   };
+}
+
+export function resolveConservativeFailureState(outerSnap, innerSnap) {
+  return resolveConservativeFailureLayers([outerSnap, innerSnap]);
 }
 
 export function resolveConservativeFailureEffect(outerRecord = {}, innerRecord = undefined) {
@@ -1076,47 +1173,40 @@ export function resolveConservativeFailureEffect(outerRecord = {}, innerRecord =
 }
 
 /**
- * 从错误对象（可能任意伪造）单次快照并归一化判定：
- * 外层与嵌套 error 双层统一保守：任意一侧显式 unknown（含空白/大小写变体）或读数失败一律 unknown。
+ * 从错误对象（可能任意伪造）单次快照并归一化判定：外层与嵌套自有 error 双层统一保守。
+ * 嵌套 error 只读取一次描述符；任一层抛错、非法类型、非白名单 code 或矛盾值一律 unknown。
  */
 export function evaluateFailureRecord(record) {
-  let outer = readFailureSnapshot(record);
-  let nestedThrew = false;
-  const nestedRaw = (() => {
-    if (record === null || record === undefined || (typeof record !== 'object' && typeof record !== 'function')) return undefined;
-    try {
-      return Object.hasOwn(record, 'error') ? record.error : undefined;
-    } catch {
-      nestedThrew = true;
-      return undefined;
+  const outer = readFailureSnapshot(record);
+  const nestedSlot = readOwnPropertySlot(record, 'error');
+  const hasNestedField = nestedSlot.state === 'thrown'
+    || (nestedSlot.state === 'value' && nestedSlot.value !== undefined && nestedSlot.value !== null);
+  let hasNested = false;
+  let inner = outer;
+  if (nestedSlot.state === 'thrown') {
+    hasNested = true;
+    inner = { ...failureLayer(true), unreadable: true, codePresent: true, effectPresent: true, dispatchedPresent: true };
+  } else if (nestedSlot.state === 'value' && nestedSlot.value !== null && nestedSlot.value !== undefined) {
+    hasNested = true;
+    if (typeof nestedSlot.value === 'object' || typeof nestedSlot.value === 'function') {
+      inner = readFailureSnapshot(nestedSlot.value);
+    } else {
+      inner = { ...failureLayer(true), unreadable: true, codePresent: true, effectPresent: true, dispatchedPresent: true };
     }
-  })();
-  const hasNested = nestedRaw !== undefined && nestedRaw !== null && typeof nestedRaw === 'object';
-  const inner = hasNested ? readFailureSnapshot(nestedRaw) : outer;
-  if (nestedThrew || (hasNested && inner.unreadable && !inner.present)) {
-    outer = { ...outer, unreadable: true };
   }
-  const outerUnknownLike = isUnknownLikeEffect(outer.effect);
-  const nestedUnknownLike = hasNested && isUnknownLikeEffect(inner.effect);
-  const verdict = resolveConservativeFailureState(outer, inner);
-  const unknown = outerUnknownLike || nestedUnknownLike || outer.unreadable === true || (hasNested && inner.unreadable === true);
-  if (unknown) {
-    return {
-      outer,
-      inner,
-      hasNested,
-      effect: 'unknown',
-      requiresReadback: true,
-      code: (inner.code ?? outer.code ?? null),
-    };
-  }
+  if (hasNested) inner = { ...inner, required: true };
+  const layers = hasNested ? [outer, inner] : [outer];
+  const verdict = resolveConservativeFailureLayers(layers);
+  const code = inner.code ?? outer.code ?? null;
   return {
     outer,
     inner,
+    layers,
     hasNested,
+    hasErrorField: hasNestedField,
     effect: verdict.effect,
     requiresReadback: verdict.requiresReadback,
-    code: (inner.code ?? outer.code ?? null),
+    code,
   };
 }
 
@@ -1127,9 +1217,7 @@ export function evaluateFailureRecord(record) {
  */
 export function classifyBackgroundHelperFailure(error, { platform = process.platform } = {}) {
   const evaluated = evaluateFailureRecord(error);
-  const rawCode = evaluated.inner.present && evaluated.inner.code !== null
-    ? evaluated.inner.code
-    : (evaluated.outer.code ?? null);
+  const rawCode = evaluated.code;
   const helperCode = typeof rawCode === 'string' ? rawCode : '';
   const reason = WINDOWS_BACKGROUND_STATUS_CODES[helperCode] ?? 'background_helper_error';
   const { effect, requiresReadback } = evaluated;
@@ -1230,72 +1318,176 @@ function findDuplicateWindowIds(windows) {
 }
 
 /**
- * display.id 合法性判定：仅接受非空字符串或有限整数（拒绝 null/undefined/""/NaN/非整数/布尔等）。
+ * display.id 合法性判定：仅接受非空字符串或有限整数（拒绝 null/undefined/""/NaN/非整数/布尔/Symbol/BigInt/对象等）。
  */
 function normalizeDisplayIdRaw(id) {
-  if (typeof id === 'string') return id.trim();
+  if (typeof id === 'string') {
+    const trimmed = id.trim();
+    return trimmed === '' ? null : trimmed;
+  }
   if (typeof id === 'number' && Number.isFinite(id) && Number.isInteger(id)) return String(id);
   return null;
-}
-
-/**
- * displays 拓扑中出现无效或重复 id（含跨类型规范化同值 [1, "1"]、重复空 ID [1, null, null]）
- * 时显式拒绝，严禁 displays.find 静默命中首项。
- */
-function safeDisplayIdRaw(display) {
-  if (display === null || display === undefined || (typeof display !== 'object' && typeof display !== 'function')) {
-    return { ok: false, raw: null };
-  }
-  try {
-    const has = Object.hasOwn(display, 'id');
-    if (!has) return { ok: true, raw: undefined };
-    return { ok: true, raw: display.id };
-  } catch {
-    return { ok: false, raw: null };
-  }
 }
 
 function safeStringLabel(value) {
   try {
     if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') return String(value);
+    if (typeof value === 'bigint') return `${value.toString()}n`;
+    if (typeof value === 'symbol') return value.toString();
+    if (typeof value === 'function') return '[function]';
     return value === null || value === undefined ? String(value) : Object.prototype.toString.call(value);
   } catch {
     return '[unreadable]';
   }
 }
 
-function findDuplicateDisplayIds(displays) {
+function safeRawLabel(value) {
+  if (typeof value === 'string' || typeof value === 'boolean') return value;
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  return safeStringLabel(value);
+}
+
+/**
+ * 读取 display 的单个自有属性值（不存在返回 undefined，抛错返回 { thrown: true }）。
+ */
+function readDisplayField(display, key) {
+  const slot = readOwnPropertySlot(display, key);
+  if (slot.state === 'thrown') return { thrown: true, value: undefined };
+  return { thrown: false, value: slot.state === 'value' ? slot.value : undefined };
+}
+
+/**
+ * displays 入口单次快照：每个 display 的 id/bounds/pixelWidth/pixelHeight/scaleFactor/coordinateUnit
+ * 只读取一次并归一化为纯对象，后续查重、匹配、边界校验与返回信息全部只用该快照。
+ * 返回 { ok, displays, failure }；非法或重复 id 统一报 DUPLICATE_DISPLAY_ID（失败对象 100% 可 JSON 序列化）。
+ */
+function snapshotDisplayTopology(snapshot) {
+  let rawDisplays;
+  try {
+    const slot = readOwnPropertySlot(snapshot, 'displays');
+    if (slot.state === 'thrown') {
+      return {
+        ok: false,
+        displays: [],
+        failure: groundingFailure('DISPLAY_METRICS_INVALID', 'Display topology could not be read.', { reason: 'unreadable_displays' }),
+      };
+    }
+    rawDisplays = slot.state === 'value' && Array.isArray(slot.value) ? slot.value : [];
+  } catch {
+    return {
+      ok: false,
+      displays: [],
+      failure: groundingFailure('DISPLAY_METRICS_INVALID', 'Display topology could not be read.', { reason: 'unreadable_displays' }),
+    };
+  }
+  const displays = [];
   const seen = new Set();
-  const duplicates = new Map();
+  const duplicates = [];
   const invalid = [];
-  for (const display of displays) {
-    const slot = safeDisplayIdRaw(display);
-    const raw = slot.raw;
-    const key = slot.ok ? normalizeDisplayIdRaw(raw) : null;
-    if (key === null || key === '') {
-      invalid.push(slot.ok ? (raw ?? null) : null);
+  for (let index = 0; index < rawDisplays.length; index += 1) {
+    let item;
+    try {
+      const slot = readOwnPropertySlot(rawDisplays, String(index));
+      if (slot.state === 'thrown') throw new Error('unreadable display entry');
+      item = slot.state === 'value' ? slot.value : undefined;
+    } catch {
+      item = undefined;
+    }
+    if (item === null || item === undefined || (typeof item !== 'object' && typeof item !== 'function')) {
+      invalid.push(null);
+      continue;
+    }
+    const idField = readDisplayField(item, 'id');
+    const rawId = idField.value;
+    const idThrown = idField.thrown;
+    const key = idThrown ? null : normalizeDisplayIdRaw(rawId);
+    if (key === null) {
+      invalid.push(idThrown ? '[unreadable]' : safeRawLabel(rawId));
       continue;
     }
     if (seen.has(key)) {
-      if (!duplicates.has(key)) duplicates.set(key, raw);
+      if (!duplicates.some(entry => entry.key === key)) duplicates.push({ key, raw: safeRawLabel(rawId) });
       continue;
     }
     seen.add(key);
+    const boundsField = readDisplayField(item, 'bounds');
+    let bounds = null;
+    if (!boundsField.thrown && boundsField.value && typeof boundsField.value === 'object') {
+      const bx = readDisplayField(boundsField.value, 'x');
+      const by = readDisplayField(boundsField.value, 'y');
+      const bw = readDisplayField(boundsField.value, 'width');
+      const bh = readDisplayField(boundsField.value, 'height');
+      bounds = {
+        x: bx.thrown ? NaN : bx.value,
+        y: by.thrown ? NaN : by.value,
+        width: bw.thrown ? NaN : bw.value,
+        height: bh.thrown ? NaN : bh.value,
+      };
+    }
+    const pixelWidthField = readDisplayField(item, 'pixelWidth');
+    const pixelHeightField = readDisplayField(item, 'pixelHeight');
+    const scaleField = readDisplayField(item, 'scaleFactor');
+    const unitField = readDisplayField(item, 'coordinateUnit');
+    displays.push({
+      key,
+      id: typeof rawId === 'string' ? rawId.trim() : rawId,
+      rawId: safeRawLabel(rawId),
+      bounds,
+      pixelWidth: pixelWidthField.thrown ? NaN : pixelWidthField.value,
+      pixelHeight: pixelHeightField.thrown ? NaN : pixelHeightField.value,
+      scaleFactor: scaleField.thrown ? NaN : scaleField.value,
+      coordinateUnitPresent: !unitField.thrown && unitField.value !== undefined,
+      coordinateUnit: unitField.thrown ? undefined : unitField.value,
+      coordinateUnitThrown: unitField.thrown,
+    });
   }
-  return { duplicateDisplayIds: [...duplicates.values()], invalidDisplayIds: invalid };
+  if (duplicates.length > 0 || invalid.length > 0) {
+    const duplicateDisplayIds = duplicates.map(entry => entry.raw);
+    const parts = [];
+    if (invalid.length > 0) parts.push(`invalid display ids (${invalid.map(safeStringLabel).join(', ')})`);
+    if (duplicateDisplayIds.length > 0) parts.push(`duplicate display ids (${duplicateDisplayIds.map(safeStringLabel).join(', ')})`);
+    return {
+      ok: false,
+      displays: [],
+      failure: groundingFailure(
+        'DUPLICATE_DISPLAY_ID',
+        `Snapshot contains ${parts.join(' and ')}; refusing to silently take the first match.`,
+        { duplicateDisplayIds, invalidDisplayIds: invalid },
+      ),
+    };
+  }
+  return { ok: true, displays, failure: null };
 }
 
-function duplicateDisplayFailure(displays) {
-  const { duplicateDisplayIds, invalidDisplayIds } = findDuplicateDisplayIds(displays);
-  if (duplicateDisplayIds.length === 0 && invalidDisplayIds.length === 0) return null;
-  const parts = [];
-  if (invalidDisplayIds.length > 0) parts.push(`invalid display ids (${invalidDisplayIds.map(safeStringLabel).join(', ')})`);
-  if (duplicateDisplayIds.length > 0) parts.push(`duplicate display ids (${duplicateDisplayIds.map(safeStringLabel).join(', ')})`);
-  return groundingFailure(
-    'DUPLICATE_DISPLAY_ID',
-    `Snapshot contains ${parts.join(' and ')}; refusing to silently take the first match.`,
-    { duplicateDisplayIds, invalidDisplayIds },
-  );
+function readOptionSlot(options, key) {
+  const slot = readOwnPropertySlot(options, key);
+  if (slot.state === 'absent') {
+    try {
+      if (options !== null && options !== undefined
+        && (typeof options === 'object' || typeof options === 'function')
+        && Reflect.has(options, key)) {
+        return { state: 'inherited' };
+      }
+    } catch {
+      return { state: 'thrown' };
+    }
+  }
+  return slot;
+}
+
+function optionValue(slot) {
+  return slot.state === 'value' ? slot.value : undefined;
+}
+
+function invalidOptionsFailure(reason) {
+  return groundingFailure('INVALID_TARGET_OPTIONS', `Target options could not be read safely (${reason}).`, { reason });
+}
+
+function normalizeOptionDisplayId(value) {
+  if (value === undefined || value === null) return { present: false, key: null };
+  const key = normalizeDisplayIdRaw(value);
+  if (key === null) return { present: true, key: null, invalid: true };
+  return { present: true, key };
 }
 
 function isFinitePoint(point) {
@@ -1310,62 +1502,71 @@ function isFinitePoint(point) {
  * - 支持直接传入组合校验已解析出的唯一窗口对象（window），并与显式 targetWindowId 交叉核对。
  */
 export function checkDisplayScope(snapshot, options = {}) {
-  // 单次直接属性读取（支持非枚举属性，杜绝双读 getter 与抛错 getter 外泄）。
-  let displayId;
-  let targetWindowId;
-  let resolvedWindow;
-  let rawPoint;
-  try {
-    const opts = options ?? {};
-    displayId = opts.displayId;
-    targetWindowId = opts.targetWindowId;
-    resolvedWindow = opts.window;
-    rawPoint = opts.point;
-  } catch (err) {
-    let reason = 'unreadable_options';
-    try { reason = String(err?.message || err); } catch { reason = 'unreadable_options'; }
-    return groundingFailure('DISPLAY_METRICS_INVALID', `Options could not be read: ${reason}`, { reason });
+  // 单次自有属性描述符读取（支持非枚举属性，拒绝原型继承与抛错 getter，杜绝双读）。
+  const opts = options === null || options === undefined ? {} : options;
+  const displayIdSlot = readOptionSlot(opts, 'displayId');
+  const targetWindowIdSlot = readOptionSlot(opts, 'targetWindowId');
+  const resolvedWindowSlot = readOptionSlot(opts, 'window');
+  const pointSlot = readOptionSlot(opts, 'point');
+  for (const slot of [displayIdSlot, targetWindowIdSlot, resolvedWindowSlot, pointSlot]) {
+    if (slot.state === 'thrown') {
+      return groundingFailure('DISPLAY_METRICS_INVALID', 'Options could not be read safely.', { reason: 'unreadable_options' });
+    }
+    if (slot.state === 'inherited') {
+      return groundingFailure('INVALID_TARGET_OPTIONS', 'Options must provide own properties only.', { reason: 'inherited_option' });
+    }
   }
+  const rawDisplayId = displayIdSlot.state === 'value' ? displayIdSlot.value : undefined;
+  const targetWindowId = targetWindowIdSlot.state === 'value' ? targetWindowIdSlot.value : undefined;
+  const resolvedWindow = resolvedWindowSlot.state === 'value' ? resolvedWindowSlot.value : undefined;
+  const rawPoint = pointSlot.state === 'value' ? pointSlot.value : undefined;
+  const displayIdInfo = normalizeOptionDisplayId(rawDisplayId);
+  if (displayIdInfo.invalid) {
+    return groundingFailure('INVALID_TARGET_OPTIONS', 'Display id option must be a non-empty string or finite integer.', { reason: 'invalid_display_id' });
+  }
+  const displayId = displayIdInfo.present ? displayIdInfo.key : undefined;
   let point = rawPoint;
   if (rawPoint !== undefined && rawPoint !== null) {
     if (typeof rawPoint !== 'object' && typeof rawPoint !== 'function') {
       return groundingFailure('TARGET_POINT_OUT_OF_DISPLAY', 'Target point must be finite numbers.', { point: null });
     }
-    try {
-      const px = rawPoint.x;
-      const py = rawPoint.y;
-      point = { x: px, y: py };
-    } catch (err) {
-      let reason = 'unreadable_point';
-      try { reason = String(err?.message || err); } catch { reason = 'unreadable_point'; }
-      return groundingFailure('TARGET_POINT_OUT_OF_DISPLAY', `Target point could not be read: ${reason}`, { reason });
+    const xSlot = readOptionSlot(rawPoint, 'x');
+    const ySlot = readOptionSlot(rawPoint, 'y');
+    if (xSlot.state === 'thrown' || ySlot.state === 'thrown') {
+      return groundingFailure('TARGET_POINT_OUT_OF_DISPLAY', 'Target point could not be read safely.', { reason: 'unreadable_point' });
     }
+    // 与组合入口 checkCoordinateGrounding 完全一致：原型链继承的 point.x/y 一律结构化拒绝，
+    // 绝不允许独立入口与组合入口对同一越界继承点给出不同口径。
+    if (xSlot.state === 'inherited' || ySlot.state === 'inherited') {
+      return invalidOptionsFailure('inherited_point');
+    }
+    point = {
+      x: xSlot.state === 'value' ? xSlot.value : undefined,
+      y: ySlot.state === 'value' ? ySlot.value : undefined,
+    };
   }
-  const displays = Array.isArray(snapshot?.displays) ? snapshot.displays : [];
+  const topology = snapshotDisplayTopology(snapshot);
+  if (!topology.ok) return topology.failure;
+  const windowsSlot = readOptionSlot(snapshot, 'windows');
+  const windows = windowsSlot.state === 'value' && Array.isArray(windowsSlot.value) ? windowsSlot.value : [];
+  return evaluateDisplayScope(topology.displays, windows, { displayId, targetWindowId, resolvedWindow, point });
+}
+
+function evaluateDisplayScope(displays, windows, { displayId, targetWindowId, resolvedWindow, point }) {
   if (displays.length === 0) {
     return groundingFailure('DISPLAY_TOPOLOGY_UNKNOWN', 'No display topology was reported; refusing to ground coordinates.');
   }
-  let duplicateDisplays;
-  try {
-    duplicateDisplays = duplicateDisplayFailure(displays);
-  } catch (err) {
-    let reason = 'unreadable_display';
-    try { reason = String(err?.message || err); } catch { reason = 'unreadable_display'; }
-    return groundingFailure('DUPLICATE_DISPLAY_ID', `Display topology could not be read: ${reason}`, { reason });
-  }
-  if (duplicateDisplays) return duplicateDisplays;
   for (const display of displays) {
-    const bounds = display?.bounds;
+    const bounds = display.bounds;
     if (!bounds || !isFiniteNumber(bounds.x) || !isFiniteNumber(bounds.y)
       || !isPositiveFinite(bounds.width) || !isPositiveFinite(bounds.height)) {
       return groundingFailure(
         'DISPLAY_METRICS_INVALID',
-        `Display ${String(display?.id)} must report finite numeric bounds (x/y number, positive width/height).`,
-        { displayId: display?.id ?? null, bounds: bounds ?? null },
+        `Display ${display.id} must report finite numeric bounds (x/y number, positive width/height).`,
+        { displayId: display.id, bounds: bounds ?? null },
       );
     }
   }
-  const windows = Array.isArray(snapshot?.windows) ? snapshot.windows : [];
 
   const duplicateIds = findDuplicateWindowIds(windows);
   if (duplicateIds.length > 0) {
@@ -1376,6 +1577,15 @@ export function checkDisplayScope(snapshot, options = {}) {
     );
   }
 
+  const matchesDisplay = (display, rawId) => normalizeDisplayIdRaw(rawId) === display.key;
+  const publicDisplay = display => ({
+    id: display.id,
+    bounds: display.bounds ? { ...display.bounds } : null,
+    pixelWidth: display.pixelWidth,
+    pixelHeight: display.pixelHeight,
+    scaleFactor: display.scaleFactor,
+    ...(display.coordinateUnitPresent ? { coordinateUnit: display.coordinateUnit } : {}),
+  });
   let target = null;
   if (resolvedWindow && typeof resolvedWindow === 'object') {
     if (targetWindowId !== undefined && targetWindowId !== null && resolvedWindow.windowId !== targetWindowId) {
@@ -1403,12 +1613,12 @@ export function checkDisplayScope(snapshot, options = {}) {
 
   // 窗口自述的 displayId 必须存在于实际拓扑且与所在屏幕一致（即使只有一块屏、即使调用方未显式传 displayId）。
   if (target && target.displayId !== undefined && target.displayId !== null) {
-    const declared = displays.find(item => item.id === target.displayId);
+    const declared = displays.find(item => matchesDisplay(item, target.displayId));
     if (!declared) {
       return groundingFailure(
         'DISPLAY_MISMATCH',
-        `Window ${target.windowId} declares display ${target.displayId}, which is not present in the latest topology.`,
-        { windowId: target.windowId, windowDisplayId: target.displayId, displayIds: displays.map(item => item.id) },
+        `Window ${target.windowId} declares display ${safeStringLabel(target.displayId)}, which is not present in the latest topology.`,
+        { windowId: target.windowId, windowDisplayId: safeRawLabel(target.displayId), displayIds: displays.map(item => item.id) },
       );
     }
   }
@@ -1419,14 +1629,14 @@ export function checkDisplayScope(snapshot, options = {}) {
     }
     // 目标点必须严格落入「目标屏」边界：显式 displayId 优先，其次目标窗口自述 displayId，
     // 再次唯一屏；不得只校验「落入拓扑中任意一块屏」。
-    const targetDisplayId = displayId !== undefined && displayId !== null
+    const targetDisplayKey = displayId !== undefined && displayId !== null
       ? displayId
       : (target && target.displayId !== undefined && target.displayId !== null
-        ? target.displayId
-        : (displays.length === 1 ? displays[0].id : null));
-    const targetDisplay = targetDisplayId === null ? null : displays.find(display => display.id === targetDisplayId);
-    if (targetDisplayId !== null && !targetDisplay) {
-      return groundingFailure('DISPLAY_NOT_FOUND', `Display ${targetDisplayId} is not present in the latest topology.`, { displayId: targetDisplayId });
+        ? normalizeDisplayIdRaw(target.displayId)
+        : (displays.length === 1 ? displays[0].key : null));
+    const targetDisplay = targetDisplayKey === null ? null : displays.find(display => display.key === targetDisplayKey);
+    if (targetDisplayKey !== null && !targetDisplay) {
+      return groundingFailure('DISPLAY_NOT_FOUND', `Display ${safeStringLabel(targetDisplayKey)} is not present in the latest topology.`, { displayId: targetDisplayKey });
     }
     // 半开区间点入屏判定：[x, x + width) × [y, y + height)，避免 1×1 探针把屏边界像素误拒。
     const pointInBounds = (bounds, px, py) => px >= bounds.x && px < bounds.x + bounds.width
@@ -1449,19 +1659,22 @@ export function checkDisplayScope(snapshot, options = {}) {
   }
 
   if (displayId !== undefined && displayId !== null) {
-    const display = displays.find(item => item.id === displayId);
+    const display = displays.find(item => item.key === displayId);
     if (!display) {
-      return groundingFailure('DISPLAY_NOT_FOUND', `Display ${displayId} is not present in the latest topology.`, { displayId });
+      return groundingFailure('DISPLAY_NOT_FOUND', `Display ${safeStringLabel(displayId)} is not present in the latest topology.`, { displayId });
     }
     if (target) {
-      if (target.displayId !== undefined && target.displayId !== null && target.displayId !== displayId) {
-        return groundingFailure('DISPLAY_MISMATCH', `Window ${target.windowId} is on display ${target.displayId}, not ${displayId}.`, { displayId, windowId: target.windowId });
+      const targetDisplayKey = target.displayId !== undefined && target.displayId !== null
+        ? normalizeDisplayIdRaw(target.displayId)
+        : null;
+      if (targetDisplayKey !== null && targetDisplayKey !== displayId) {
+        return groundingFailure('DISPLAY_MISMATCH', `Window ${target.windowId} is on display ${target.displayId}, not ${display.id}.`, { displayId: display.id, windowId: target.windowId });
       }
       if (!rectsContain(display.bounds, target.bounds)) {
-        return groundingFailure('DISPLAY_MISMATCH', `Window ${target.windowId} bounds are not contained in display ${displayId}.`, { displayId, windowId: target.windowId });
+        return groundingFailure('DISPLAY_MISMATCH', `Window ${target.windowId} bounds are not contained in display ${display.id}.`, { displayId: display.id, windowId: target.windowId });
       }
     }
-    return { ok: true, displayId, display };
+    return { ok: true, displayId: display.id, display: publicDisplay(display) };
   }
 
   if (displays.length > 1) {
@@ -1479,7 +1692,7 @@ export function checkDisplayScope(snapshot, options = {}) {
   if (target && !rectsContain(only.bounds, target.bounds)) {
     return groundingFailure('DISPLAY_MISMATCH', `Window ${target.windowId} bounds are outside display ${only.id}.`, { displayId: only.id, windowId: target.windowId });
   }
-  return { ok: true, displayId: only.id, display: only };
+  return { ok: true, displayId: only.id, display: publicDisplay(only) };
 }
 
 /**
@@ -1490,29 +1703,68 @@ export function checkDisplayScope(snapshot, options = {}) {
  *   physical_px（Windows Helper 实际构造：bounds 与物理像素同值，scaleFactor 仅信息）
  *   或 logical_pt（pixel = bounds × scaleFactor）；口径未知一律 COORDINATE_UNIT_UNKNOWN。
  */
-export function checkScaleConsistency(snapshot, { displayId, coordinateUnit } = {}) {
-  const displays = Array.isArray(snapshot?.displays) ? snapshot.displays : [];
+export function checkScaleConsistency(snapshot, options = {}) {
+  const opts = options === null || options === undefined ? {} : options;
+  const displayIdSlot = readOptionSlot(opts, 'displayId');
+  const unitSlot = readOptionSlot(opts, 'coordinateUnit');
+  for (const slot of [displayIdSlot, unitSlot]) {
+    if (slot.state === 'thrown') {
+      return groundingFailure('DISPLAY_METRICS_INVALID', 'Options could not be read safely.', { reason: 'unreadable_options' });
+    }
+    if (slot.state === 'inherited') {
+      return groundingFailure('INVALID_TARGET_OPTIONS', 'Options must provide own properties only.', { reason: 'inherited_option' });
+    }
+  }
+  const rawDisplayId = displayIdSlot.state === 'value' ? displayIdSlot.value : undefined;
+  const coordinateUnit = unitSlot.state === 'value' ? unitSlot.value : undefined;
+  const displayIdInfo = normalizeOptionDisplayId(rawDisplayId);
+  if (displayIdInfo.invalid) {
+    return groundingFailure('INVALID_TARGET_OPTIONS', 'Display id option must be a non-empty string or finite integer.', { reason: 'invalid_display_id' });
+  }
+  const displayId = displayIdInfo.present ? displayIdInfo.key : undefined;
+  const topology = snapshotDisplayTopology(snapshot);
+  if (!topology.ok) return topology.failure;
+  const displays = topology.displays;
   if (displays.length === 0) {
     return groundingFailure('DISPLAY_TOPOLOGY_UNKNOWN', 'No display topology was reported; refusing to trust coordinates.');
   }
-  const duplicateDisplays = duplicateDisplayFailure(displays);
-  if (duplicateDisplays) return duplicateDisplays;
-  const scoped = displayId === undefined || displayId === null
+  const scoped = displayId === undefined
     ? displays
-    : displays.filter(display => display.id === displayId);
+    : displays.filter(display => display.key === displayId);
   if (scoped.length === 0) {
-    return groundingFailure('DISPLAY_NOT_FOUND', `Display ${displayId} is not present in the latest topology.`, { displayId });
+    return groundingFailure('DISPLAY_NOT_FOUND', `Display ${safeStringLabel(displayId)} is not present in the latest topology.`, { displayId });
+  }
+  const snapshotUnitSlot = readOptionSlot(snapshot, 'coordinateUnit');
+  if (snapshotUnitSlot.state === 'thrown') {
+    return groundingFailure('COORDINATE_UNIT_INVALID', 'Snapshot coordinate unit could not be read safely.', { reason: 'unreadable_coordinate_unit' });
+  }
+  const snapshotUnit = snapshotUnitSlot.state === 'value' ? snapshotUnitSlot.value : undefined;
+  return evaluateScaleConsistency(displays, snapshotUnit, { displayId, coordinateUnit });
+}
+
+function evaluateScaleConsistency(displays, snapshotUnit, { displayId, coordinateUnit }) {
+  if (displays.length === 0) {
+    return groundingFailure('DISPLAY_TOPOLOGY_UNKNOWN', 'No display topology was reported; refusing to trust coordinates.');
+  }
+  const scoped = displayId === undefined
+    ? displays
+    : displays.filter(display => display.key === displayId);
+  if (scoped.length === 0) {
+    return groundingFailure('DISPLAY_NOT_FOUND', `Display ${safeStringLabel(displayId)} is not present in the latest topology.`, { displayId });
   }
 
   const units = [];
   const declaredUnits = [];
   for (const display of scoped) {
+    if (display.coordinateUnitThrown) {
+      return groundingFailure('COORDINATE_UNIT_INVALID', `Display ${display.id} declares an unreadable coordinate unit.`, { displayId: display.id, reason: 'unreadable_coordinate_unit' });
+    }
     // 严格区分「键未提供（undefined）」与「显式非法声明」：任意来源显式给出非法值必须立刻拒绝，
     // 不得被另一来源的合法值静默覆盖；多来源均合法但相互冲突必须显式报错并如实上报全部单位。
     const sources = [
       { source: 'options', value: coordinateUnit },
-      { source: 'display', value: display?.coordinateUnit },
-      { source: 'snapshot', value: snapshot?.coordinateUnit },
+      { source: 'display', value: display.coordinateUnitPresent ? display.coordinateUnit : undefined },
+      { source: 'snapshot', value: snapshotUnit },
     ];
     const provided = sources.filter(entry => entry.value !== undefined);
     const invalid = provided.find(entry => !DESKTOP_COORDINATE_UNITS.includes(entry.value));
@@ -1668,66 +1920,66 @@ export function checkAmbiguousTargetWindow(snapshot, { targetApp, targetTitle, t
  * 多屏作用域与 DPI 口径校验；任一失败即拒绝且不派发。
  */
 export function checkCoordinateGrounding(snapshot, options = {}) {
-  // 单次直接属性读取捕获全部选项（含非枚举 displayId / point 与抛错 getter 捕获），
-  // 构造纯数据快照向下透传，杜绝对象展开 { ...options } 丢失非枚举属性或双读 getter。
-  let displayId;
-  let targetWindowId;
-  let targetApp;
-  let targetTitle;
-  let coordinateUnit;
-  let rawPoint;
-  let hasPointOwn = false;
-  let point;
-  try {
-    const opts = options ?? {};
-    displayId = opts.displayId;
-    targetWindowId = opts.targetWindowId;
-    targetApp = opts.targetApp;
-    targetTitle = opts.targetTitle;
-    coordinateUnit = opts.coordinateUnit;
-    let hasPoint;
-    try { hasPoint = Object.hasOwn(opts, 'point'); } catch { hasPoint = false; }
-    if (hasPoint) {
-      hasPointOwn = true;
-      rawPoint = opts.point;
-      if (rawPoint !== undefined && rawPoint !== null) {
-        if (typeof rawPoint !== 'object' && typeof rawPoint !== 'function') {
-          return groundingFailure('TARGET_POINT_OUT_OF_DISPLAY', 'Target point must be finite numbers.', { point: null });
-        }
-        const px = rawPoint.x;
-        const py = rawPoint.y;
-        point = { x: px, y: py };
-      } else {
-        point = rawPoint;
-      }
+  // 单次自有属性描述符快照捕获全部选项（支持非枚举属性，拒绝原型继承与抛错 getter），
+  // 与 checkDisplayScope / checkScaleConsistency 共享同一显示拓扑与选项快照。
+  const opts = options === null || options === undefined ? {} : options;
+  const displayIdSlot = readOptionSlot(opts, 'displayId');
+  const targetWindowIdSlot = readOptionSlot(opts, 'targetWindowId');
+  const targetAppSlot = readOptionSlot(opts, 'targetApp');
+  const targetTitleSlot = readOptionSlot(opts, 'targetTitle');
+  const coordinateUnitSlot = readOptionSlot(opts, 'coordinateUnit');
+  const pointSlot = readOptionSlot(opts, 'point');
+  const optionSlots = [displayIdSlot, targetWindowIdSlot, targetAppSlot, targetTitleSlot, coordinateUnitSlot, pointSlot];
+  for (const slot of optionSlots) {
+    if (slot.state === 'thrown') {
+      return groundingFailure('DISPLAY_METRICS_INVALID', 'Options could not be read safely.', { reason: 'unreadable_options' });
     }
-  } catch (err) {
-    let reason = 'unreadable_options';
-    try { reason = String(err?.message || err); } catch { reason = 'unreadable_options'; }
-    return groundingFailure('DISPLAY_METRICS_INVALID', `Options could not be read: ${reason}`, { reason });
-  }
-  const displays = Array.isArray(snapshot?.displays) ? snapshot.displays : [];
-  if (displays.length > 0) {
-    let duplicateDisplays;
-    try {
-      duplicateDisplays = duplicateDisplayFailure(displays);
-    } catch (err) {
-      let reason = 'unreadable_display';
-      try { reason = String(err?.message || err); } catch { reason = 'unreadable_display'; }
-      return groundingFailure('DUPLICATE_DISPLAY_ID', `Display topology could not be read: ${reason}`, { reason });
+    if (slot.state === 'inherited') {
+      return invalidOptionsFailure('inherited_option');
     }
-    if (duplicateDisplays) return duplicateDisplays;
   }
+  const displayIdInfo = normalizeOptionDisplayId(optionValue(displayIdSlot));
+  if (displayIdInfo.invalid) {
+    return invalidOptionsFailure('invalid_display_id');
+  }
+  const displayId = displayIdInfo.present ? displayIdInfo.key : undefined;
+  const targetWindowId = optionValue(targetWindowIdSlot);
+  const targetApp = optionValue(targetAppSlot);
+  const targetTitle = optionValue(targetTitleSlot);
+  const coordinateUnit = optionValue(coordinateUnitSlot);
+  let point = optionValue(pointSlot);
+  if (point !== undefined && point !== null) {
+    if (typeof point !== 'object' && typeof point !== 'function') {
+      return groundingFailure('TARGET_POINT_OUT_OF_DISPLAY', 'Target point must be finite numbers.', { point: null });
+    }
+    const xSlot = readOptionSlot(point, 'x');
+    const ySlot = readOptionSlot(point, 'y');
+    if (xSlot.state === 'thrown' || ySlot.state === 'thrown') {
+      return groundingFailure('TARGET_POINT_OUT_OF_DISPLAY', 'Target point could not be read safely.', { reason: 'unreadable_point' });
+    }
+    if (xSlot.state === 'inherited' || ySlot.state === 'inherited') {
+      return invalidOptionsFailure('inherited_point');
+    }
+    point = { x: optionValue(xSlot), y: optionValue(ySlot) };
+  }
+  const topology = snapshotDisplayTopology(snapshot);
+  if (!topology.ok) return topology.failure;
+  const displays = topology.displays;
+  const windowsSlot = readOptionSlot(snapshot, 'windows');
+  const windows = windowsSlot.state === 'value' && Array.isArray(windowsSlot.value) ? windowsSlot.value : [];
+  const snapshotUnitSlot = readOptionSlot(snapshot, 'coordinateUnit');
+  if (snapshotUnitSlot.state === 'thrown') {
+    return groundingFailure('COORDINATE_UNIT_INVALID', 'Snapshot coordinate unit could not be read safely.', { reason: 'unreadable_coordinate_unit' });
+  }
+  const snapshotUnit = optionValue(snapshotUnitSlot);
   const ambiguity = checkAmbiguousTargetWindow(snapshot, { targetApp, targetTitle, targetWindowId });
   if (!ambiguity.ok) return ambiguity;
   // 先校验全拓扑显示指标/DPI 合法性，再判屏作用域匹配，确保非法指标优先报 DISPLAY_METRICS_INVALID。
-  const preScale = checkScaleConsistency(snapshot, { coordinateUnit });
+  const preScale = evaluateScaleConsistency(displays, snapshotUnit, { coordinateUnit });
   if (!preScale.ok) return preScale;
-  const scopeOptions = { displayId, targetWindowId, window: ambiguity.window };
-  if (hasPointOwn) scopeOptions.point = point;
-  const display = checkDisplayScope(snapshot, scopeOptions);
+  const display = evaluateDisplayScope(displays, windows, { displayId, targetWindowId, resolvedWindow: ambiguity.window, point });
   if (!display.ok) return display;
-  const scale = checkScaleConsistency(snapshot, { displayId: display.displayId, coordinateUnit });
+  const scale = evaluateScaleConsistency(displays, snapshotUnit, { displayId: normalizeDisplayIdRaw(display.displayId), coordinateUnit });
   if (!scale.ok) return scale;
   return {
     ok: true,
@@ -1801,30 +2053,27 @@ export function auditBackgroundInterference(helperCalls = [], { spawnOptions = n
   let pendingPhysicalFallback = false;
 
   for (const call of Array.isArray(helperCalls) ? helperCalls : []) {
-    const method = call?.method;
-    const params = call?.params ?? {};
-    // 单次自有属性快照（try/catch 内一次性读取，防可变/抛错 getter 与原型链继承属性）：
+    const methodSlot = readOwnPropertySlot(call, 'method');
+    const method = optionValue(methodSlot);
+    const paramsSlot = readOwnPropertySlot(call, 'params');
+    const params = optionValue(paramsSlot) ?? {};
+    const kindSlot = readOwnPropertySlot(call, 'kind');
+    const kind = optionValue(kindSlot);
+    const responseSlot = readOwnPropertySlot(call, 'response');
+    const hasResponse = responseSlot.state === 'value' && responseSlot.value !== undefined && responseSlot.value !== null;
+    // 单次自有属性快照（getOwnPropertyDescriptor 一次读取 error/code/effect/dispatched）：
     // 与 classifyBackgroundHelperFailure / helper-client 共用同一保守判定口径。
-    const hasOwnErrorField = (() => {
-      if (call === null || call === undefined || (typeof call !== 'object' && typeof call !== 'function')) return false;
-      try { return Object.hasOwn(call, 'error') && call.error !== undefined && call.error !== null; } catch { return false; }
-    })();
     const evaluated = evaluateFailureRecord(call);
     const errorCode = typeof evaluated.code === 'string' ? evaluated.code : '';
-    const errorEffect = typeof (evaluated.hasNested ? evaluated.inner.effect : evaluated.outer.effect) === 'string'
-      ? (evaluated.hasNested ? evaluated.inner.effect : evaluated.outer.effect)
-      : null;
+    const effectLayer = evaluated.hasNested ? evaluated.inner : evaluated.outer;
+    const errorEffect = typeof effectLayer.effect === 'string' ? effectLayer.effect : null;
     const dispatched = evaluated.outer.dispatched === true || evaluated.inner.dispatched === true;
-    const hasResponse = (() => {
-      try { return Object.hasOwn(call, 'response') && call.response !== undefined && call.response !== null; } catch { return false; }
-    })();
-    const hasError = call?.kind === 'helper_error' || Boolean(errorCode)
-      || hasOwnErrorField
-      || evaluated.outer.unreadable
-      || evaluated.inner.unreadable
-      || errorEffect === 'unknown' || errorEffect === 'not_dispatched';
+    const hasError = kind === 'helper_error' || Boolean(errorCode)
+      || evaluated.hasErrorField
+      || evaluated.layers.some(layer => layer.unreadable === true || layer.codePresent || layer.effectPresent)
+      || (typeof errorEffect === 'string' && errorEffect.trim().toLowerCase() === 'unknown');
 
-    // unknown 优先：只有外层与内层均明确 not_dispatched、双方 dispatched === false 且 code 属纯派发前白名单才放行；
+    // unknown 优先：只有所有层均明确 not_dispatched、dispatched === false 且 code 属纯派发前白名单才放行；
     // 其余一律保守计入 unknown_effect 且 ok=false。
     const provenNotDispatched = hasError && evaluated.effect === 'not_dispatched';
     if (hasError && !provenNotDispatched) {

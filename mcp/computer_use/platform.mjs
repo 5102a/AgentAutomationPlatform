@@ -339,7 +339,32 @@ export function createMacPermissionStateMachine() {
   let reconnectAttempts = 0;
   let probeSequence = 0;
   let activeProbe = null;
+  // 已消耗/作废的探针令牌集合：一旦 activeProbe 清空或轮次被取代，旧令牌永久作废。
+  const retiredTokens = new Set();
   const events = [];
+  const retireActiveProbe = () => {
+    if (activeProbe && typeof activeProbe.token === 'string') retiredTokens.add(activeProbe.token);
+    activeProbe = null;
+  };
+  const readOwnField = (obj, key) => {
+    if (obj === null || obj === undefined || (typeof obj !== 'object' && typeof obj !== 'function')) {
+      return { state: 'absent' };
+    }
+    let desc;
+    try {
+      desc = Object.getOwnPropertyDescriptor(obj, key);
+    } catch {
+      return { state: 'thrown' };
+    }
+    if (desc === undefined) return { state: 'absent' };
+    try {
+      if (Object.prototype.hasOwnProperty.call(desc, 'value')) return { state: 'value', value: desc.value };
+      if (typeof desc.get === 'function') return { state: 'value', value: desc.get.call(obj) };
+      return { state: 'value', value: undefined };
+    } catch {
+      return { state: 'thrown' };
+    }
+  };
   const pushEvent = (type, extra = {}) => events.push({ type, state, ...extra });
 
   const missingPermissions = () => {
@@ -363,9 +388,12 @@ export function createMacPermissionStateMachine() {
     events: events.map(event => ({ ...event })),
   });
 
+  const isValidProbeToken = token => typeof token === 'string' && token.trim().length > 0;
   const probeMatches = (probeToken, probeSequenceHint) => {
     if (activeProbe === null) return false;
-    if (typeof probeToken !== 'string' || probeToken !== activeProbe.token) return false;
+    if (!isValidProbeToken(probeToken)) return false;
+    if (retiredTokens.has(probeToken)) return false;
+    if (probeToken !== activeProbe.token) return false;
     // 令牌与当前探针序号严格绑定：第 3 轮令牌配第 2 轮序号必须拒绝。
     if (probeSequenceHint !== undefined && probeSequenceHint !== activeProbe.sequence) return false;
     return true;
@@ -382,24 +410,48 @@ export function createMacPermissionStateMachine() {
      */
     update(next = {}, options = {}) {
       const previous = state;
-      // 单次读取 health 字段并捕获抛错 getter（已撤销 Proxy / 抛错 getter 一律结构化错误、零副作用）。
+      // 单次读取自有 health 字段与自有 probeToken（拒绝原型继承；抛错 getter 一律结构化错误、零副作用）。
       let observed;
       let probeToken;
+      let explicitToken = false;
       let probeSequenceHint;
       try {
-        const accessibilityTrusted = next === null || next === undefined ? false : next.accessibilityTrusted === true;
-        const screenRecordingGranted = next === null || next === undefined ? false : next.screenRecordingGranted === true;
+        const accSlot = next === null || next === undefined ? { state: 'absent' } : readOwnField(next, 'accessibilityTrusted');
+        const scrSlot = next === null || next === undefined ? { state: 'absent' } : readOwnField(next, 'screenRecordingGranted');
+        if (accSlot.state === 'thrown' || scrSlot.state === 'thrown') throw new Error('unreadable health field');
+        const accessibilityTrusted = accSlot.state === 'value' && accSlot.value === true;
+        const screenRecordingGranted = scrSlot.state === 'value' && scrSlot.value === true;
         observed = { accessibilityTrusted, screenRecordingGranted };
         const opts = options === null || options === undefined ? {} : options;
-        probeToken = opts.probeToken;
-        probeSequenceHint = opts.probeSequence;
+        const tokenSlot = readOwnField(opts, 'probeToken');
+        if (tokenSlot.state === 'thrown') throw new Error('unreadable probeToken');
+        if (tokenSlot.state === 'value' && tokenSlot.value !== undefined) {
+          explicitToken = true;
+          probeToken = tokenSlot.value;
+        }
+        const seqSlot = readOwnField(opts, 'probeSequence');
+        if (seqSlot.state === 'thrown') throw new Error('unreadable probeSequence');
+        probeSequenceHint = seqSlot.state === 'value' ? seqSlot.value : undefined;
       } catch (err) {
         let reason = 'unreadable_health';
         try { reason = String(err?.message || err); } catch { reason = 'unreadable_health'; }
         return { ok: false, code: 'PERMISSION_HEALTH_UNREADABLE', state, reason };
       }
       const allGranted = observed.accessibilityTrusted && observed.screenRecordingGranted;
-      const tokenMatches = probeMatches(probeToken, probeSequenceHint);
+      // 显式携带的令牌（含 null/空串/false/非字符串/继承缺失）必须活跃且为当前探针；否则一律视为陈旧探针拒绝。
+      const tokenValid = explicitToken && probeMatches(probeToken, probeSequenceHint);
+      const staleExplicitToken = explicitToken && !tokenValid;
+      const rejectStale = () => {
+        pushEvent('health_update', {
+          previousState: previous,
+          ...observed,
+          accepted: false,
+          reason: 'STALE_PERMISSION_PROBE',
+        });
+        return { ...snapshot(), ok: false, code: 'STALE_PERMISSION_PROBE' };
+      };
+
+      if (staleExplicitToken) return rejectStale();
 
       if (everGranted) {
         // 已处于 granted 时收到连续双真 health 探针：正常保持 granted，不报 STALE_PERMISSION_PROBE。
@@ -408,78 +460,40 @@ export function createMacPermissionStateMachine() {
           pushEvent('health_update', { previousState: previous, ...observed, accepted: true });
           return { ...snapshot(), ok: true };
         }
-        // 已处于 granted 状态时，携带 probeToken 的失败包视为旧轮次/不匹配探针失败：
-        // 直接忽略报错，不得把 granted 误退回 revoked；无令牌的健康检查仍按真实撤权处理。
-        if (state === MACOS_PERMISSION_STATES.GRANTED && !allGranted && probeToken !== undefined) {
-          pushEvent('health_update', {
-            previousState: previous,
-            ...observed,
-            accepted: false,
-            reason: 'STALE_PERMISSION_PROBE',
-          });
-          return { ...snapshot(), ok: false, code: 'STALE_PERMISSION_PROBE' };
-        }
-        if (state === MACOS_PERMISSION_STATES.GRANTED && allGranted) {
-          health = observed;
-          pushEvent('health_update', { previousState: previous, ...observed, accepted: true });
-          return { ...snapshot(), ok: true };
-        }
         if (!allGranted) {
           // reconnecting 状态下旧轮次/不匹配令牌的失败包必须直接忽略并报错，绝不作废当前新轮次探针。
-          if (state === MACOS_PERMISSION_STATES.RECONNECTING && !tokenMatches) {
-            pushEvent('health_update', {
-              previousState: previous,
-              ...observed,
-              accepted: false,
-              reason: 'STALE_PERMISSION_PROBE',
-            });
-            return { ...snapshot(), ok: false, code: 'STALE_PERMISSION_PROBE' };
-          }
+          if (state === MACOS_PERMISSION_STATES.RECONNECTING && !tokenValid) return rejectStale();
           health = observed;
           if (state === MACOS_PERMISSION_STATES.RECONNECTING) {
             state = MACOS_PERMISSION_STATES.DENIED;
-            activeProbe = null;
+            retireActiveProbe();
           } else {
             state = MACOS_PERMISSION_STATES.REVOKED;
           }
           pushEvent('health_update', { previousState: previous, ...observed, accepted: true });
           return { ...snapshot(), ok: true };
         }
-        if (state === MACOS_PERMISSION_STATES.RECONNECTING && tokenMatches) {
+        if (state === MACOS_PERMISSION_STATES.RECONNECTING && tokenValid) {
           health = observed;
           state = MACOS_PERMISSION_STATES.GRANTED;
-          activeProbe = null;
+          retireActiveProbe();
           pushEvent('health_update', { previousState: previous, ...observed, accepted: true, probeToken });
           return { ...snapshot(), ok: true };
         }
-        pushEvent('health_update', {
-          previousState: previous,
-          ...observed,
-          accepted: false,
-          reason: 'STALE_PERMISSION_PROBE',
-        });
-        return { ...snapshot(), ok: false, code: 'STALE_PERMISSION_PROBE' };
+        return rejectStale();
       }
 
-      if (state === MACOS_PERMISSION_STATES.RECONNECTING && !tokenMatches) {
-        pushEvent('health_update', {
-          previousState: previous,
-          ...observed,
-          accepted: false,
-          reason: 'STALE_PERMISSION_PROBE',
-        });
-        return { ...snapshot(), ok: false, code: 'STALE_PERMISSION_PROBE' };
-      }
+      if (state === MACOS_PERMISSION_STATES.RECONNECTING && !tokenValid) return rejectStale();
 
       health = observed;
       if (allGranted) {
         everGranted = true;
         state = MACOS_PERMISSION_STATES.GRANTED;
-        activeProbe = null;
+        retireActiveProbe();
       } else {
         state = MACOS_PERMISSION_STATES.DENIED;
-        // 从未授权过时重连失败必须清空 activeProbe，防同 token 后续恢复。
-        if (previous === MACOS_PERMISSION_STATES.RECONNECTING) activeProbe = null;
+        // 从未授权过时重连失败必须清空并永久作废 activeProbe，防旧令牌后续恢复。
+        if (previous === MACOS_PERMISSION_STATES.RECONNECTING) retireActiveProbe();
       }
       pushEvent('health_update', { previousState: previous, ...observed, accepted: true });
       return { ...snapshot(), ok: true };
@@ -496,6 +510,7 @@ export function createMacPermissionStateMachine() {
         return { ok: false, code: 'RECONNECT_NOT_REQUIRED', state };
       }
       const supersededToken = activeProbe ? activeProbe.token : null;
+      if (supersededToken !== null) retiredTokens.add(supersededToken);
       reconnectAttempts += 1;
       probeSequence += 1;
       const token = `mac-probe-${instanceId}-${reconnectAttempts}-${probeSequence}`;

@@ -887,3 +887,74 @@ test('W1-06 R6 P1 按键释放/按下跨轮重入防护与 P2 加固（events �
   assert.equal(dispatchedErr.requiresReadback, true);
   assert.match(dispatchedErr.message, /Side effects are unknown/);
 });
+
+test('W1-06 R7 P1-5/P2-1：noteKeyUp 跨轮重入防护、confirmKeyRelease 仅自有属性、events 嵌套对象深拷贝', () => {
+  const machine = safetyGuard.createHumanTakeoverStateMachine();
+  assert.equal(machine.observe({ observationId: 'obs-r7-1', epoch: 0, taskId: 'task-r7', tag: 'init' }).ok, true);
+  const key1 = machine.noteKeyDown('shift');
+  assert.equal(key1.ok, true);
+
+  // noteKeyUp：toString 内重入「接管→确认释放→交还→重观察→新一轮按下→再接管」，
+  // 外层必须立即中止，绝不误删新一轮按键。
+  let newKey = null;
+  let round2 = null;
+  const hostileKey = {};
+  Object.defineProperty(hostileKey, 'toString', {
+    get() {
+      machine.claimTakeover({ reason: 'cursor_movement', source: 'cursor' });
+      const round1 = machine.snapshot().releaseRequired.round;
+      machine.confirmKeyRelease([key1.instanceId], { round: round1 });
+      const handBack = machine.handBack({ source: 'user' });
+      machine.observe({ observationId: 'obs-r7-2', epoch: machine.epoch, taskId: 'task-r7', handBackRound: handBack.handBackRound, tag: 'reobs' });
+      newKey = machine.noteKeyDown('shift');
+      machine.claimTakeover({ reason: 'cursor_movement', source: 'cursor' });
+      round2 = machine.snapshot().releaseRequired.round;
+      return () => 'shift';
+    },
+  });
+  const upVerdict = machine.noteKeyUp(hostileKey);
+  assert.equal(upVerdict.ok, false, '重入后 noteKeyUp 必须拒绝');
+  assert.equal(machine.state, 'human_takeover');
+  assert.ok(newKey && newKey.ok && newKey.instanceId, '重入产生的新一轮按键必须存在');
+  assert.ok(round2 > 1, '必须已切到新一轮');
+  const manifest = machine.snapshot().releaseRequired;
+  assert.equal(manifest.round, round2);
+  assert.equal(manifest.pending, true, '新一轮按键必须仍待释放');
+  assert.ok(manifest.pendingKeys.some(entry => entry.instanceId === newKey.instanceId), 'noteKeyUp 绝不得误删新一轮按键');
+
+  // confirmKeyRelease：round / instanceId / released 仅接受自有属性（原型继承一律不生效）
+  const own = safetyGuard.createHumanTakeoverStateMachine();
+  own.observe({ observationId: 'obs-r7-3', epoch: 0, taskId: 'task-r7b', tag: 'init' });
+  const key = own.noteKeyDown('ctrl');
+  own.claimTakeover({ reason: 'cursor_movement', source: 'cursor' });
+  const round = own.snapshot().releaseRequired.round;
+
+  const roundVerdict = own.confirmKeyRelease([key.instanceId], Object.create({ round }));
+  assert.equal(roundVerdict.ok, false, '原型继承 round 不得生效');
+  assert.equal(roundVerdict.code, 'RELEASE_ROUND_REQUIRED');
+  assert.equal(own.snapshot().releaseRequired.pending, true, '继承 round 不得释放按键');
+
+  const idVerdict = own.confirmKeyRelease([Object.create({ instanceId: key.instanceId })], { round });
+  assert.equal(idVerdict.ok, false, '原型继承 instanceId 不得生效');
+  assert.equal(idVerdict.code, 'KEY_RELEASE_RECEIPT_INVALID');
+  assert.equal(own.snapshot().releaseRequired.pending, true, '继承回执不得释放按键');
+
+  const inheritedReleased = Object.create({ released: false });
+  inheritedReleased.instanceId = key.instanceId;
+  const releasedVerdict = own.confirmKeyRelease([inheritedReleased], { round });
+  assert.equal(releasedVerdict.ok, true, '原型继承 released 不得参与判定');
+  assert.equal(own.snapshot().releaseRequired.pending, false);
+
+  // P2-1：events 递归深拷贝（对象型 reason/source 与嵌套数组）
+  const deep = safetyGuard.createHumanTakeoverStateMachine();
+  deep.observe({ observationId: 'obs-r7-4', epoch: 0, taskId: 'task-r7c', tag: 'init' });
+  deep.noteKeyDown('alt');
+  deep.claimTakeover({ reason: { nested: { deep: [1, 2, 3] } }, source: { tag: { a: 1 } }, detail: { d: { e: [4] } } });
+  const first = deep.snapshot().events.find(event => event.type === 'human_takeover');
+  assert.ok(first && typeof first.reason === 'object', '事件必须携带对象型 reason');
+  first.reason.nested.deep.push('tampered');
+  first.source.tag.a = 'tampered';
+  const second = deep.snapshot().events.find(event => event.type === 'human_takeover');
+  assert.deepEqual(second.reason.nested.deep, [1, 2, 3], '外部改写嵌套数组不得污染内部事件');
+  assert.equal(second.source.tag.a, 1, '外部改写嵌套对象不得污染内部事件');
+});
