@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -1964,11 +1963,6 @@ test('SDK-02 R2-P3h: 3x6 entry capability matrix (SDK/CLI/MCP x observe/batch/go
 // P2-4 unknown 优先取消、P2-5 阻断语义标注。
 // ---------------------------------------------------------------------------
 
-function writeLockPathFor(dir, identityHash, actionFingerprint) {
-  const intentKey = createHash('sha256').update(JSON.stringify({ identityHash, actionFingerprint }), 'utf8').digest('hex').slice(0, 32);
-  return { intentKey, path: join(dir, 'sdk', 'write-locks', `${intentKey}.json`) };
-}
-
 test('SDK-03 R3-P1-3/P1-4: tampered lock status evidence, enum fields and reauthorized consistency fail closed as corruptLock', async t => {
   const fs = await import('node:fs/promises');
   const { dir, driver, sdk } = await withSdk(t, 'aap-sdk-r3-p13-');
@@ -2272,7 +2266,7 @@ test('SDK-03 R3-P2-1: binding/reauthorization sequences come from SQLite kv_meta
   assert.ok(JSON.parse(row.value_json) >= lock.reauthorizationSeq + 1);
 });
 
-test('SDK-03 R3-P2-5: reauthorized_by_other is RECONCILIATION_REQUIRED/rejected and healthy reconciled_applied sets corruptLock false', async t => {
+test('SDK-03 R3-P2-5: healthy reconciled_applied blocks with OPERATION_ALREADY_APPLIED and corruptLock false', async t => {
   const { dir, driver, sdk } = await withSdk(t, 'aap-sdk-r3-p25-');
   const target = driver.addTarget({ domain: 'browser', app: 'p25-app', title: 'P25', fields: { '#note': 'original' } });
   const bound = await sdk.bindTarget({ domain: 'browser', app: 'p25-app', targetId: target.targetId, readScope: ['#note'], writeScope: ['#note'] });
@@ -2363,4 +2357,289 @@ test('SDK-03 R3-P2-5: reauthorized_by_other is RECONCILIATION_REQUIRED with stat
   assert.notEqual(otherRes.error.code, 'OPERATION_ALREADY_APPLIED');
   assert.equal(otherRes.effect, 'not_dispatched');
   assert.equal(base.getTargetState(target.targetId).writeCount, 0);
+});
+
+// ---------------------------------------------------------------------------
+// R4 硬回归：P1-N1 state-kernel 单调序号 fail-closed、P2-A 锁证据统一为 unknown、
+// P2-B 写锁/授权范围纵深校验、P3-N2 顶层 state 与账本一致、P3-N3 原 opId 对账脉络、
+// P3-N4 EFFECT_UNKNOWN 省略 effect、P3-N5 identityHash 失配优先 corrupt。
+// ---------------------------------------------------------------------------
+
+function makeSdkProbe(t, dir, { dropUnknown = false } = {}) {
+  const base = createSyntheticFixtureDriver();
+  let drop = dropUnknown;
+  const setDrop = value => { drop = Boolean(value); };
+  const driver = {
+    name: 'r4-probe-driver',
+    synthetic: true,
+    capabilities: () => base.capabilities(),
+    getDevice: () => base.getDevice(),
+    listTargets: args => base.listTargets(args),
+    inspectTarget: args => base.inspectTarget(args),
+    events: () => base.events(),
+    addTarget: args => base.addTarget(args),
+    getTargetState: id => base.getTargetState(id),
+    holdNextAction: args => base.holdNextAction(args),
+    waitForEvent: (type, opts) => base.waitForEvent(type, opts),
+    performAction: async args => {
+      if (drop && args.action.type !== 'read_text') {
+        drop = false;
+        return { ok: false, effect: 'unknown', error: { code: 'EFFECT_UNKNOWN', message: 'Receipt lost.' } };
+      }
+      return await base.performAction(args);
+    },
+  };
+  const sdk = createAapSdk({ driver, dataDir: dir });
+  t.after(async () => {
+    await sdk.close().catch(() => {});
+    await rm(dir, { recursive: true, force: true });
+  });
+  return { base, driver, sdk, setDrop };
+}
+
+test('SDK-03 R4-P1-N1: corrupt kv_meta monotonic sequence fails closed as RECONCILIATION_REQUIRED instead of resetting to 1', async t => {
+  const fs = await import('node:fs/promises');
+  const dir = await mkdtemp(join(tmpdir(), 'aap-sdk-r4-p1n1-'));
+  const { base, sdk } = makeSdkProbe(t, dir);
+  const target = base.addTarget({ domain: 'browser', app: 'r4-app', title: 'R4', fields: { '#note': 'init' } });
+  const bound = await sdk.bindTarget({ domain: 'browser', app: 'r4-app', targetId: target.targetId, readScope: ['#note'], writeScope: ['#note'] });
+  // Confirm sdk/index.mjs has no direct node:sqlite/DatabaseSync bypass.
+  const sdkSource = readFileSync(new URL('../sdk/index.mjs', import.meta.url), 'utf8');
+  assert.doesNotMatch(sdkSource, /node:sqlite|DatabaseSync/);
+
+  const { DatabaseSync } = await import('node:sqlite');
+  const dbPath = join(dir, 'state', 'aap.db');
+  for (const bad of ['not-json', '0', '-3', 'null', '{}', '"5"', '1e30']) {
+    const db = new DatabaseSync(dbPath);
+    db.prepare("INSERT INTO kv_meta(key, value_json, updated_at) VALUES ('sdk_monotonic_seq', ?, ?) ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json")
+      .run(bad, Date.now());
+    db.close();
+    const bindRes = await sdk.bindTarget({ domain: 'browser', app: 'r4-app', targetId: target.targetId, readScope: ['#note'], writeScope: ['#note'] });
+    assert.equal(bindRes.ok, false, `corrupt seq ${bad} must block bind`);
+    assert.equal(bindRes.error.code, 'RECONCILIATION_REQUIRED');
+    assert.equal(bindRes.error.corruptLock, true);
+    assert.equal(bindRes.error.reason, 'MONOTONIC_SEQ_CORRUPT');
+    const beforeWrites = base.getTargetState(target.targetId).writeCount;
+    const execRes = await sdk.execute(bound.bindingId, {
+      operationId: `r4-seq-${bad.replace(/[^a-z0-9]/gi, '')}`,
+      action: { type: 'set_text', selector: '#note', value: 'v1' },
+    });
+    assert.equal(execRes.ok, true, `write path with bound seq must stay usable: ${JSON.stringify(execRes.error)}`);
+    assert.equal(base.getTargetState(target.targetId).writeCount, beforeWrites + 1);
+  }
+  const check = new DatabaseSync(dbPath);
+  const stored = check.prepare("SELECT value_json FROM kv_meta WHERE key = 'sdk_monotonic_seq'").get().value_json;
+  check.close();
+  assert.equal(stored, '1e30', 'corrupt stored value must be left untouched, never silently reset to 1');
+});
+
+test('SDK-03 R4-P2-A: cancelled/failed write whose lock is absent, corrupt or reassigned moves to unknown with cleanup_refused audit', async t => {
+  const fs = await import('node:fs/promises');
+  const cases = [
+    { name: 'absent', mutate: async lockPath => { await fs.rm(lockPath, { force: true }); }, reason: 'lock_missing_during_write', preserved: null },
+    { name: 'corrupt', mutate: async lockPath => { await fs.writeFile(lockPath, '{broken', 'utf8'); }, reason: 'invalid' },
+    {
+      name: 'reassigned',
+      mutate: async lockPath => {
+        const doc = JSON.parse(readFileSync(lockPath, 'utf8'));
+        await fs.writeFile(lockPath, JSON.stringify({ ...doc, operationId: 'other-op' }), 'utf8');
+      },
+      reason: 'owned_by_other_operation',
+    },
+  ];
+  for (const item of cases) {
+    const dir = await mkdtemp(join(tmpdir(), `aap-sdk-r4-p2a-${item.name}-`));
+    const { base, driver, sdk } = makeSdkProbe(t, dir);
+    const target = base.addTarget({ domain: 'browser', app: 'r4-p2a', title: 'P2A', fields: { '#note': 'orig' } });
+    const bound = await sdk.bindTarget({ domain: 'browser', app: 'r4-p2a', targetId: target.targetId, readScope: ['#note'], writeScope: ['#note'] });
+    driver.holdNextAction({ delayMs: 5_000, when: 'before_write' });
+    const holding = driver.waitForEvent('action_holding');
+    const pending = sdk.execute(bound.bindingId, {
+      operationId: `p2a-${item.name}-1`,
+      action: { type: 'set_text', selector: '#note', value: 'v1' },
+    });
+    await holding;
+    const locksDir = join(dir, 'sdk', 'write-locks');
+    const lockFiles = (await fs.readdir(locksDir)).filter(name => name.endsWith('.json'));
+    assert.equal(lockFiles.length, 1);
+    const lockPath = join(locksDir, lockFiles[0]);
+    await item.mutate(lockPath);
+    await sdk.cancel({ operationId: `p2a-${item.name}-1` });
+    const res = await pending;
+    assert.equal(res.ok, false);
+    assert.equal(res.state, 'unknown', `${item.name}: state must be unknown`);
+    assert.equal(res.effect, 'unknown');
+    assert.equal(res.unconfirmed, true);
+    assert.equal(res.error.code, 'RECONCILIATION_REQUIRED');
+    assert.equal(res.error.corruptLock, true);
+    if (item.name === 'absent') {
+      assert.ok(!/owned_by_other_operation/.test(String(res.error.reason)), `absent must not be reported as owned_by_other_operation (got ${res.error.reason})`);
+      assert.ok(String(res.error.reason).includes('lock_missing_during_write'), `absent must report lock_missing_during_write (got ${res.error.reason})`);
+    }
+    if (item.name === 'corrupt') assert.match(String(res.error.reason), /json_syntax_error|invalid/);
+    if (item.name === 'reassigned') assert.ok(String(res.error.reason).startsWith('owned_by_other_operation'), `reassigned must report owner (got ${res.error.reason})`);
+    assert.equal(res.ledger.state, 'unknown');
+    assert.equal(res.ledger.effect, 'unknown');
+    assert.ok(sdk.events({ operationId: `p2a-${item.name}-1` }).some(event => event.type === 'write_lock_cleanup_refused'));
+    if (item.name === 'corrupt') {
+      assert.equal(await fs.readFile(lockPath, 'utf8'), '{broken', 'corrupt lock evidence must be preserved');
+    }
+  }
+});
+
+test('SDK-03 R4-P2-B: write-lock and approval-scope validation rejects read actions, bad action keys, updatedAt<createdAt, wildcard blank selector and partial reauth fields', async t => {
+  const fs = await import('node:fs/promises');
+  const { dir, driver, sdk } = await withSdk(t, 'aap-sdk-r4-p2b-');
+  const target = driver.addTarget({ domain: 'browser', app: 'r4-p2b', title: 'P2B', fields: { '#note': 'init' } });
+  const bound = await sdk.bindTarget({ domain: 'browser', app: 'r4-p2b', targetId: target.targetId, readScope: ['#note'], writeScope: ['#note'] });
+  driver.loseNextReceipt({ mode: 'unknown' });
+  const seed = await sdk.execute(bound.bindingId, { operationId: 'p2b-seed-1', action: { type: 'set_text', selector: '#note', value: 'v1' } });
+  assert.equal(seed.effect, 'unknown');
+  const locksDir = join(dir, 'sdk', 'write-locks');
+  const lockPath = join(locksDir, (await fs.readdir(locksDir)).find(name => name.endsWith('.json')));
+  const original = JSON.parse(readFileSync(lockPath, 'utf8'));
+  const expectCorrupt = async (mutate, label) => {
+    const tampered = JSON.parse(JSON.stringify(original));
+    mutate(tampered);
+    await fs.writeFile(lockPath, JSON.stringify(tampered), 'utf8');
+    const res = await sdk.execute(bound.bindingId, {
+      operationId: `p2b-${label}`,
+      action: { type: 'set_text', selector: '#note', value: 'v1' },
+    });
+    assert.equal(res.ok, false, `${label} must be blocked`);
+    assert.equal(res.error.code, 'RECONCILIATION_REQUIRED');
+    assert.equal(res.error.corruptLock, true, `${label} must be corruptLock`);
+    assert.equal(res.effect, 'not_dispatched');
+    assert.equal(driver.getTargetState(target.targetId).writeCount, 1);
+  };
+  await expectCorrupt(doc => { doc.action = { type: 'read_text', selector: '#note' }; }, 'read-action');
+  await expectCorrupt(doc => { doc.action.extra = 'x'; }, 'extra-action-key');
+  await expectCorrupt(doc => { delete doc.action.value; }, 'missing-action-key');
+  await expectCorrupt(doc => { doc.updatedAt = doc.createdAt - 1; }, 'updatedAt-before-createdAt');
+  await expectCorrupt(doc => { doc.selector = '  '; doc.action.selector = '  '; doc.approvalScope.writeScope = ['*']; }, 'wildcard-blank-selector');
+  await expectCorrupt(doc => { doc.approvalScope.bindingId = 'bind_other'; }, 'scope-binding-mismatch');
+  await expectCorrupt(doc => { doc.approvalScope.writeScope = ['#note', '']; }, 'scope-empty-string');
+  await expectCorrupt(doc => { doc.approvalScope.readScope = ['#note', 5]; }, 'scope-non-string');
+  await expectCorrupt(doc => { doc.reauthorizedFrom = 'bind_x'; }, 'partial-reauth-on-unresolved');
+  await expectCorrupt(doc => { doc.status = 'needs_reauthorization'; doc.resolution = { decision: 'not_dispatched' }; doc.reauthorizationSeq = 1; doc.reauthorizedBy = { bindingId: 'b' }; }, 'partial-reauth-on-needs-reauth');
+  await expectCorrupt(doc => { doc.status = 'reconciled_applied'; doc.resolution = { decision: 'applied' }; doc.reauthorizedBindingId = 'bind_x'; }, 'partial-reauth-on-reconciled');
+  await expectCorrupt(doc => {
+    doc.status = 'reauthorized';
+    doc.reauthorizationSeq = 1;
+    doc.reauthorizedFrom = 'bind_other_not_lock_binding';
+    doc.reauthorizedBindingId = 'bind_fresh';
+    doc.reauthorizedOperationId = 'r4-op-x';
+    doc.reauthorizedBy = { bindingId: 'bind_fresh', operationId: 'r4-op-x', executorId: 'sdk_x', bindingSeq: 9, at: Date.now() };
+  }, 'reauthorized-from-not-lock-binding');
+  await expectCorrupt(doc => {
+    doc.status = 'reauthorized';
+    doc.reauthorizationSeq = 10;
+    doc.reauthorizedFrom = doc.bindingId;
+    doc.reauthorizedBindingId = 'bind_fresh';
+    doc.reauthorizedOperationId = 'r4-op-x';
+    doc.reauthorizedBy = { bindingId: 'bind_fresh', operationId: 'r4-op-x', executorId: 'sdk_x', bindingSeq: 10, at: Date.now() };
+  }, 'reauthorized-bindingSeq-not-advancing');
+  await fs.rm(lockPath, { force: true });
+});
+
+test('SDK-03/04 R4-P3: ledger state sync, original opId reconciliation trail, EFFECT_UNKNOWN default and identity mismatch corruption', async t => {
+  const fs = await import('node:fs/promises');
+  const dir = await mkdtemp(join(tmpdir(), 'aap-sdk-r4-p3-'));
+  const { base, driver, sdk, setDrop } = makeSdkProbe(t, dir, { dropUnknown: true });
+  const target = base.addTarget({ domain: 'browser', app: 'r4-p3', title: 'P3', fields: { '#note': 'original' } });
+  const bound = await sdk.bindTarget({ domain: 'browser', app: 'r4-p3', targetId: target.targetId, readScope: ['#note'], writeScope: ['#note'] });
+  const unknown = await sdk.execute(bound.bindingId, { operationId: 'p3-unknown-1', action: { type: 'set_text', selector: '#note', value: 'v1' } });
+  assert.equal(unknown.effect, 'unknown');
+  const readback = await sdk.execute(bound.bindingId, { operationId: 'p3-read-1', action: { type: 'read_text', selector: '#note' } });
+  assert.equal(readback.reconciled[0].status, 'needs_reauthorization');
+  const fresh = await sdk.bindTarget({ domain: 'browser', app: 'r4-p3', targetId: target.targetId, readScope: ['#note'], writeScope: ['#note'] });
+  const reauth = await sdk.execute(fresh.bindingId, { operationId: 'p3-reauth-1', action: { type: 'set_text', selector: '#note', value: 'v1' } });
+  assert.equal(reauth.ok, true);
+  // P3-N3: the original unknown opId still surfaces the reconciliation trail.
+  const orig = await sdk.readResult('p3-unknown-1');
+  assert.ok(orig.operation.reconciliation, 'original opId must keep reconciliation trail');
+  assert.equal(orig.operation.reconciliation.status, 'reconciled_applied');
+  const applied = await sdk.readResult('p3-reauth-1');
+  assert.equal(applied.operation.reconciliation.status, 'reconciled_applied');
+  // P3-N2: an early-blocked operation has no ledger row, while a reserved
+  // lease-blocked operation finalises ledger.state='rejected' and must not
+  // report a contradictory top-level state.
+  const earlyBlocked = await sdk.execute(fresh.bindingId, {
+    operationId: 'p3-blocked-1',
+    action: { type: 'set_text', selector: '#note', value: 'v1' },
+  });
+  assert.equal(earlyBlocked.ok, false);
+  assert.equal(earlyBlocked.error.code, 'OPERATION_ALREADY_APPLIED');
+  assert.equal(earlyBlocked.ledger, null);
+
+  // A true lease-stage block: two concurrent writes of a new intent on the same
+  // fresh binding; the loser reserves, waits on the lease, then finds the winner's lock.
+  const fresh2 = await sdk.bindTarget({ domain: 'browser', app: 'r4-p3', targetId: target.targetId, readScope: ['#note'], writeScope: ['#note'] });
+  setDrop(true);
+  const stageUnknown = await sdk.execute(fresh2.bindingId, { operationId: 'p3-stage-unknown', action: { type: 'set_text', selector: '#note', value: 'v2' } });
+  assert.equal(stageUnknown.effect, 'unknown');
+  await sdk.execute(fresh2.bindingId, { operationId: 'p3-stage-read', action: { type: 'read_text', selector: '#note' } });
+  const fresh3 = await sdk.bindTarget({ domain: 'browser', app: 'r4-p3', targetId: target.targetId, readScope: ['#note'], writeScope: ['#note'] });
+  driver.holdNextAction({ delayMs: 120, when: 'before_write' });
+  const [c1, c2] = await Promise.all([
+    sdk.execute(fresh3.bindingId, { operationId: 'p3-race-A', action: { type: 'set_text', selector: '#note', value: 'v2' }, waitTimeoutMs: 5_000 }),
+    sdk.execute(fresh3.bindingId, { operationId: 'p3-race-B', action: { type: 'set_text', selector: '#note', value: 'v2' }, waitTimeoutMs: 5_000 }),
+  ]);
+  assert.equal([c1, c2].filter(r => r.ok).length, 1);
+  const reservedLoser = [c1, c2].find(r => !r.ok);
+  assert.equal(reservedLoser.error.code, 'OPERATION_ALREADY_APPLIED');
+  assert.equal(reservedLoser.effect, 'not_dispatched');
+  assert.ok(reservedLoser.ledger, 'lease-stage blocked op must have a ledger row');
+  assert.equal(reservedLoser.ledger.state, 'rejected');
+  assert.equal(reservedLoser.state, reservedLoser.ledger.state);
+
+  // P3-N4: driver returning { ok:false, error:{ code:'EFFECT_UNKNOWN' } } omitting effect is unknown.
+  const dir2 = await mkdtemp(join(tmpdir(), 'aap-sdk-r4-p3n4-'));
+  const base2 = createSyntheticFixtureDriver();
+  const driver2 = {
+    name: 'no-effect-driver',
+    synthetic: true,
+    capabilities: () => base2.capabilities(),
+    getDevice: () => base2.getDevice(),
+    listTargets: args => base2.listTargets(args),
+    inspectTarget: args => base2.inspectTarget(args),
+    events: () => base2.events(),
+    performAction: async args => (args.action.type !== 'read_text'
+      ? { ok: false, error: { code: 'EFFECT_UNKNOWN', message: 'Receipt lost without effect.' } }
+      : await base2.performAction(args)),
+  };
+  const sdk2 = createAapSdk({ driver: driver2, dataDir: dir2 });
+  t.after(async () => { await sdk2.close().catch(() => {}); await rm(dir2, { recursive: true, force: true }); });
+  const target2 = base2.addTarget({ domain: 'browser', app: 'r4-p3n4', title: 'P3N4', fields: { '#note': 'orig' } });
+  const bound2 = await sdk2.bindTarget({ domain: 'browser', app: 'r4-p3n4', targetId: target2.targetId, readScope: ['#note'], writeScope: ['#note'] });
+  const resN4 = await sdk2.execute(bound2.bindingId, { operationId: 'n4-1', action: { type: 'set_text', selector: '#note', value: 'v' } });
+  assert.equal(resN4.state, 'unknown');
+  assert.equal(resN4.effect, 'unknown');
+  assert.equal(resN4.unconfirmed, true);
+  const locksDir2 = join(dir2, 'sdk', 'write-locks');
+  const lockFiles2 = (await fs.readdir(locksDir2)).filter(name => name.endsWith('.json'));
+  assert.equal(JSON.parse(readFileSync(join(locksDir2, lockFiles2[0]), 'utf8')).status, 'unresolved');
+
+  // P3-N5: reconciled_applied lock with a mismatched identityHash is corrupt, not alreadyApplied.
+  const dir3 = await mkdtemp(join(tmpdir(), 'aap-sdk-r4-p3n5-'));
+  const { base: base3, sdk: sdk3 } = makeSdkProbe(t, dir3, { dropUnknown: true });
+  const target3 = base3.addTarget({ domain: 'browser', app: 'r4-p3n5', title: 'P3N5', fields: { '#note': 'v' } });
+  const bound3 = await sdk3.bindTarget({ domain: 'browser', app: 'r4-p3n5', targetId: target3.targetId, readScope: ['#note'], writeScope: ['#note'] });
+  // Seed an unknown write and confirm applied by readback -> healthy reconciled_applied lock.
+  const unknown3 = await sdk3.execute(bound3.bindingId, { operationId: 'n5-seed', action: { type: 'set_text', selector: '#note', value: 'v' } });
+  assert.equal(unknown3.effect, 'unknown');
+  const read3 = await sdk3.execute(bound3.bindingId, { operationId: 'n5-read', action: { type: 'read_text', selector: '#note' } });
+  assert.equal(read3.reconciled[0].status, 'reconciled_applied');
+  const locksDir3 = join(dir3, 'sdk', 'write-locks');
+  const lockPath3 = join(locksDir3, (await fs.readdir(locksDir3)).find(name => name.endsWith('.json')));
+  const lock3 = JSON.parse(readFileSync(lockPath3, 'utf8'));
+  assert.equal(lock3.status, 'reconciled_applied');
+  const forged = { ...lock3, identityHash: '0'.repeat(64), approvalScope: { ...lock3.approvalScope, identityHash: '0'.repeat(64) } };
+  await fs.writeFile(lockPath3, JSON.stringify(forged), 'utf8');
+  const freshN5 = await sdk3.bindTarget({ domain: 'browser', app: 'r4-p3n5', targetId: target3.targetId, readScope: ['#note'], writeScope: ['#note'] });
+  const blocked3 = await sdk3.execute(freshN5.bindingId, { operationId: 'n5-2', action: { type: 'set_text', selector: '#note', value: 'v' } });
+  assert.equal(blocked3.ok, false);
+  assert.equal(blocked3.error.code, 'RECONCILIATION_REQUIRED');
+  assert.equal(blocked3.error.corruptLock, true);
+  assert.equal(blocked3.effect, 'not_dispatched');
 });

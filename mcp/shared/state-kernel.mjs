@@ -1312,6 +1312,44 @@ export function openStateKernel({ dbPath = resolveStateDbPath(), env } = {}) {
     };
   }
 
+  /**
+   * Durable monotonic counter kept in kv_meta (no new table/column).
+   * Atomic read-increment-write inside one IMMEDIATE transaction so all SDK
+   * instances sharing a SQLite file observe the same ordering. Fail-closed:
+   * an existing key whose stored value is not a positive safe integer raises
+   * MONOTONIC_SEQ_CORRUPT instead of silently resetting to 1.
+   */
+  function nextMonotonicSeq(key = 'sdk_monotonic_seq') {
+    if (typeof key !== 'string' || !key.trim()) {
+      throw Object.assign(new Error('nextMonotonicSeq requires a non-empty key.'), { code: 'INVALID_META_KEY' });
+    }
+    return runInTransaction(() => {
+      const row = db.prepare('SELECT value_json FROM kv_meta WHERE key = ?').get(key);
+      let current = 0;
+      if (row) {
+        let parsed;
+        try {
+          parsed = JSON.parse(row.value_json);
+        } catch {
+          throw Object.assign(new Error(`Monotonic sequence "${key}" is corrupt (unparseable stored value).`), { code: 'MONOTONIC_SEQ_CORRUPT', key, reason: 'unparseable_value' });
+        }
+        if (!Number.isSafeInteger(parsed) || parsed <= 0) {
+          throw Object.assign(new Error(`Monotonic sequence "${key}" is corrupt (stored value must be a positive safe integer).`), { code: 'MONOTONIC_SEQ_CORRUPT', key, reason: 'invalid_value' });
+        }
+        current = parsed;
+      }
+      const next = current + 1;
+      if (!Number.isSafeInteger(next)) {
+        throw Object.assign(new Error(`Monotonic sequence "${key}" overflowed.`), { code: 'MONOTONIC_SEQ_CORRUPT', key, reason: 'overflow' });
+      }
+      db.prepare(`
+        INSERT INTO kv_meta(key, value_json, updated_at) VALUES (?, ?, ?)
+        ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
+      `).run(key, JSON.stringify(next), Date.now());
+      return next;
+    });
+  }
+
   function inspectHealth() {
     const tables = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all().map(r => r.name);
     const check = db.prepare('PRAGMA quick_check(1)').get();
@@ -1355,6 +1393,7 @@ export function openStateKernel({ dbPath = resolveStateDbPath(), env } = {}) {
     evaluatePolicy,
     sweepStaleLedger,
     inspectHealth,
+    nextMonotonicSeq,
     close: () => { try { db.close(); } catch {} },
   };
 }
