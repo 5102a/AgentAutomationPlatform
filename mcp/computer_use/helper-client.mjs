@@ -10,8 +10,37 @@ import {
   readOwnPropertySlot,
   resolveConservativeFailureEffect,
   resolveConservativeFailureLayers,
+  safeDataClone,
   snapshotFailureChain,
 } from './safety-guard.mjs';
+
+// R9 B：公开 pending 视图只暴露深拷贝并冻结的 params 副本，彻底切断与内部真实 params 引用共享。
+function freezeCloneParams(value, depth = 0) {
+  if (value === null || typeof value !== 'object' || depth > 12) return value;
+  const cloned = safeDataClone(value);
+  const seen = new WeakSet();
+  const freeze = node => {
+    if (node === null || typeof node !== 'object' || seen.has(node)) return;
+    seen.add(node);
+    for (const key of Object.keys(node)) freeze(node[key]);
+    Object.freeze(node);
+  };
+  freeze(cloned);
+  return cloned;
+}
+
+// R9 P2：错误事件单次快照读取 message（绝不双读可变 getter / 抛错外泄）。
+function readErrorMessageOnce(err) {
+  try {
+    const chain = snapshotFailureChain(err);
+    if (typeof chain.message === 'string' && chain.message.trim()) return chain.message.slice(0, 200);
+  } catch {}
+  try {
+    const slot = readOwnPropertySlot(err, 'message');
+    if (slot.state === 'value' && typeof slot.value === 'string' && slot.value.trim()) return slot.value.slice(0, 200);
+  } catch {}
+  return 'unreadable error';
+}
 
 function readBinaryStamp(command) {
   if (typeof command !== 'string' || !isAbsolute(command)) return null;
@@ -66,13 +95,15 @@ export function applyDispatchEffect(err, method, params = {}) {
   // R8 A：沿自有 error 任意深度单读链式快照；任一层抛错/非对象/环/矛盾一律 unknown。
   const chain = snapshotFailureChain(err);
   const root = chain.layers[0];
+  // R9 A：任一层 requiresReadback 字段存在（含 true / 非严格布尔 / 抛错）一律计入失败证据。
   const nestedEvidence = chain.layers.slice(1).some(layer => layer.codePresent
     || layer.effectPresent
     || layer.dispatchedPresent
+    || layer.requiresReadbackPresent === true
     || layer.unreadable === true);
   const anyDispatched = chain.layers.some(layer => layer.dispatched === true);
   const anyUnreadable = chain.layers.some(layer => layer.unreadable === true) || chain.truncated;
-  if (root.effectPresent || nestedEvidence) {
+  if (root.effectPresent || root.requiresReadbackPresent === true || nestedEvidence) {
     err.effect = resolveConservativeFailureLayers(chain.layers).effect;
   } else if (anyDispatched || anyUnreadable) {
     err.effect = 'unknown';
@@ -127,7 +158,8 @@ export function cloneDispatchError(err) {
   }
   // R8 A：链上任一层不可读 / 自引用环 / 超深 / 已派发矛盾一律保守 unknown（写错克隆与协议/审计同口径）。
   const hostile = chain.truncated
-    || chain.layers.some(layer => layer.unreadable === true || layer.dispatched === true)
+    || chain.layers.some(layer => layer.unreadable === true || layer.dispatched === true
+      || layer.requiresReadback === true || layer.requiresReadbackPresent === true)
     || chain.hasNested;
   if (hostile) {
     cloned.effect = 'unknown';
@@ -211,9 +243,13 @@ export class HelperClient {
     const view = entry => {
       if (!entry) return undefined;
       const meta = ENTRY_META.get(entry);
+      // R9 B：深层克隆并冻结 params 副本，外部改写 client.pending.get(id).params.action 对重试零影响。
+      const paramsView = meta?.params === undefined || meta?.params === null
+        ? (meta?.params ?? null)
+        : freezeCloneParams(meta.params);
       return Object.freeze({
         method: meta?.method ?? null,
-        params: meta?.params ?? null,
+        params: paramsView,
         hasTimer: Boolean(entry.timer),
       });
     };
@@ -367,13 +403,16 @@ export class HelperClient {
       }
     };
 
+    // R9 P2：stdin / child error 事件一律单次快照读取 message（绝不双读错误字段 / 抛错外泄）。
     child.stdin?.on('error', err => {
-      this.emitDiagnostic({ kind: 'helper_stdin_error', message: String(err?.message || err).slice(0, 200) }, { persistRuntime: true });
-      failAll(`Helper stdin error: ${err.message}`);
+      const message = readErrorMessageOnce(err);
+      this.emitDiagnostic({ kind: 'helper_stdin_error', message }, { persistRuntime: true });
+      failAll(`Helper stdin error: ${message}`);
     });
     child.on('error', err => {
-      this.emitDiagnostic({ kind: 'helper_process_error', message: String(err?.message || err).slice(0, 200) }, { persistRuntime: true });
-      failAll(`Helper process error: ${err.message}`);
+      const message = readErrorMessageOnce(err);
+      this.emitDiagnostic({ kind: 'helper_process_error', message }, { persistRuntime: true });
+      failAll(`Helper process error: ${message}`);
     });
     child.on('exit', (code, signal) => {
       rl.close();
@@ -514,9 +553,40 @@ async function dispatchRpc(client, method, params = {}, { timeoutMs, signal, ret
     frozenParams = frozen.frozenParams;
     dispatchMeta = frozen.dispatchMeta;
   } else {
+    // R9 H：perform_action 的 params.action 在 JSON.stringify 之前单次描述符快照校验严格
+    // typeof === 'string'——拒 { toJSON() { return 'click'; } } 与 { toString: null }，
+    // 写前立即结构化拒绝 HELPER_INVALID_PARAMS（0 帧写出、not_dispatched、dispatched:false、requiresReadback:false）。
+    let wireParams = params;
+    if (method === 'perform_action') {
+      const actionSlot = readOwnPropertySlot(params, 'action');
+      if (actionSlot.state !== 'value' || typeof actionSlot.value !== 'string') {
+        const err = new Error("Desktop helper params for 'perform_action' must provide a string action.");
+        err.code = 'HELPER_INVALID_PARAMS';
+        err.effect = 'not_dispatched';
+        err.dispatched = false;
+        err.requiresReadback = false;
+        throw err;
+      }
+      // 单次快照值直接写入线缆负载：action getter 只读一次，线缆与元数据必然同源。
+      wireParams = {};
+      try {
+        for (const key of Object.keys(params)) {
+          if (key === 'action') continue;
+          wireParams[key] = params[key];
+        }
+      } catch {
+        const err = new Error(`Desktop helper params for '${method}' could not be serialized.`);
+        err.code = 'HELPER_SERIALIZATION_FAILED';
+        err.effect = 'not_dispatched';
+        err.dispatched = false;
+        err.requiresReadback = false;
+        throw err;
+      }
+      wireParams.action = actionSlot.value;
+    }
     let serialized;
     try {
-      serialized = JSON.stringify(params);
+      serialized = JSON.stringify(wireParams);
     } catch {
       // R7 P1-3：序列化失败必须结构化拒绝，绝不回退发送 {} 扩大动作范围。
       const err = new Error(`Desktop helper params for '${method}' could not be serialized.`);
@@ -544,9 +614,9 @@ async function dispatchRpc(client, method, params = {}, { timeoutMs, signal, ret
     }
     dispatchMeta = createDispatchMeta(method, frozenParams);
   }
-  // R8 H2：perform_action 的 action 必须是非空字符串；非字符串（含 { toString: null }）一律结构化拒绝，
-  // 绝不调用其 toString 外泄裸 TypeError，且 0 帧写出（可证明未派发）。
-  if (method === 'perform_action' && typeof frozenParams?.action !== 'string') {
+  // R8 H2 / R9 H：perform_action 的 action 必须是非空字符串；序列化前的原始与解析回来的
+  // action 均严格校验（非字符串 / toJSON 伪装一律写前拒绝），且 0 帧写出（可证明未派发）。
+  if (method === 'perform_action' && (frozenParams === null || typeof frozenParams !== 'object' || typeof frozenParams.action !== 'string')) {
     const err = new Error("Desktop helper params for 'perform_action' must provide a string action.");
     err.code = 'HELPER_INVALID_PARAMS';
     err.effect = 'not_dispatched';

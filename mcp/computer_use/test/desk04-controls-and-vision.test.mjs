@@ -1045,7 +1045,8 @@ test('W1-06 R8 C：windows 单次快照、displays 引用去重、point 错码�
     const verdict = run();
     assert.equal(verdict.ok, false, '重复屏引用必须拒绝');
     assert.equal(verdict.code, 'DUPLICATE_DISPLAY_ID');
-    assert.equal(idReads, 1, '同一屏对象每次调用只读一次');
+    // R9 C：重复引用查重在读取任何屏属性之前完成，拒绝时零属性读取。
+    assert.equal(idReads, 0, '重复屏引用必须零属性读取即拒绝');
   }
 
   // 3) BigInt / Symbol 拒绝返回必须 100% 可 JSON.stringify
@@ -1059,5 +1060,114 @@ test('W1-06 R8 C：windows 单次快照、displays 引用去重、point 错码�
   ]) {
     assert.equal(verdict.ok, false);
     assert.doesNotThrow(() => JSON.stringify(verdict), '拒绝返回必须可 JSON.stringify');
+  }
+});
+
+test('W1-06 R9 C/P2：同名窗 getter 退化与缩短 displays 绕过去重归零；Symbol 目标与 sanitizeForJson 数组边界', () => {
+  const spawnOptions = { windowsHide: true };
+  const baseDisplay = { id: 1, isMain: true, bounds: { x: 0, y: 0, width: 1280, height: 800 }, pixelWidth: 2560, pixelHeight: 1600, scaleFactor: 2 };
+  const snapWith = windows => w106Snapshot({ windows });
+
+  // 1) 同名第二窗 appName / title 为 accessor getter：绝不置占位值后放行首窗，直接结构化拒绝
+  for (const field of ['appName', 'title']) {
+    const first = { windowId: 30, pid: 300, appName: 'Notes', title: 'Memo', displayId: 1, bounds: { x: 0, y: 0, width: 400, height: 300 }, sensitive: false };
+    const second = { windowId: 31, pid: 301, appName: 'Notes', title: 'Memo', displayId: 1, bounds: { x: 0, y: 0, width: 400, height: 300 }, sensitive: false };
+    let reads = 0;
+    Object.defineProperty(second, field, { enumerable: true, get() { reads += 1; return field === 'appName' ? 'Notes' : 'Memo'; } });
+    const snap = snapWith([first, second]);
+    for (const verdict of [
+      safetyGuard.checkCoordinateGrounding(snap, { targetApp: 'Notes' }),
+      safetyGuard.checkDisplayScope(snap, {}),
+      safetyGuard.checkAmbiguousTargetWindow(snap, { targetApp: 'Notes' }),
+    ]) {
+      assert.equal(verdict.ok, false, `同名窗 ${field} getter 必须结构化拒绝`);
+      assert.equal(verdict.code, 'INVALID_TARGET_OPTIONS');
+      assert.doesNotThrow(() => JSON.stringify(verdict));
+    }
+    assert.equal(reads, 0, `${field} getter 绝不得被调用`);
+  }
+  // 非字符串 appName（Symbol / null 原型对象）同样结构化拒绝
+  for (const bad of [Symbol('app'), Object.create(null)]) {
+    const snap = snapWith([{ windowId: 30, pid: 300, appName: bad, title: 'Memo', displayId: 1, bounds: { x: 0, y: 0, width: 400, height: 300 }, sensitive: false }]);
+    const verdict = safetyGuard.checkCoordinateGrounding(snap, { targetApp: 'Notes' });
+    assert.equal(verdict.ok, false);
+    assert.equal(verdict.code, 'INVALID_TARGET_OPTIONS');
+  }
+
+  // 2) displays 第 1 屏 id getter 内缩短原数组（length=1）：仍必须按冻结 refs 识别 [d, d] 重复引用
+  let idReads = 0;
+  const rawDisplays = [];
+  const reused = { isMain: true, bounds: { x: 0, y: 0, width: 1280, height: 800 }, pixelWidth: 2560, pixelHeight: 1600, scaleFactor: 2 };
+  Object.defineProperty(reused, 'id', { enumerable: true, get() { idReads += 1; rawDisplays.length = 1; return 1; } });
+  rawDisplays.push(reused, reused);
+  const shrinkSnapshot = w106Snapshot({ displays: rawDisplays });
+  for (const verdict of [
+    () => safetyGuard.checkDisplayScope(shrinkSnapshot, {}),
+    () => safetyGuard.checkCoordinateGrounding(shrinkSnapshot, { targetApp: 'Notes' }),
+    () => safetyGuard.checkScaleConsistency(shrinkSnapshot),
+  ]) {
+    idReads = 0;
+    const res = verdict();
+    assert.equal(res.ok, false, '缩短原数组不得绕过重复屏去重');
+    assert.equal(res.code, 'DUPLICATE_DISPLAY_ID');
+    assert.equal(idReads, 0, '重复引用在任何属性读取前即拒绝');
+  }
+
+  // 3) P2：Symbol / null 原型对象目标、应用名、窗口 ID 一律结构化拒绝，不外泄 TypeError
+  for (const bad of [Symbol('target'), Object.create(null)]) {
+    const targetVerdicts = [
+      () => safetyGuard.checkCoordinateGrounding(w106Snapshot(), { targetApp: bad }),
+      () => safetyGuard.checkCoordinateGrounding(w106Snapshot(), { targetTitle: bad }),
+      () => safetyGuard.checkCoordinateGrounding(w106Snapshot(), { targetWindowId: bad }),
+      () => safetyGuard.checkDisplayScope(w106Snapshot(), { targetWindowId: bad }),
+      () => safetyGuard.evaluateBackgroundAction(bad, {}),
+      () => safetyGuard.evaluateBackgroundHelperCall('perform_action', { action: bad }),
+      () => safetyGuard.createBackgroundForegroundRequiredError(bad, '', {}),
+    ];
+    for (const run of targetVerdicts) {
+      assert.doesNotThrow(run, '绝不外泄 Cannot convert a Symbol value to a string');
+      const res = run();
+      if (typeof res?.ok === 'boolean') {
+        assert.equal(res.ok, false, 'Symbol / null 原型目标必须结构化拒绝');
+      } else {
+        assert.equal(res?.code, 'BACKGROUND_FOREGROUND_REQUIRED');
+      }
+    }
+    // checkFocusScope 对非字符串 targetApp 不得抛错（过滤为空允许列表）
+    assert.doesNotThrow(() => safetyGuard.checkFocusScope(w106Snapshot(), { targetApp: bad }));
+  }
+
+  // 4) P2：sanitizeForJson 数组边界——稀疏洞 / BigInt / Symbol / getter / 循环引用恒为纯 JSON 且不抛
+  const cyclicArr = [1];
+  cyclicArr.push(cyclicArr);
+  const hostileArr = [];
+  hostileArr.length = 4;
+  hostileArr[1] = 2n;
+  hostileArr[2] = Symbol('s');
+  Object.defineProperty(hostileArr, '3', { enumerable: true, get() { throw new Error('arr getter'); } });
+  const sanitized = safetyGuard.sanitizeForJson({ hostileArr, cyclicArr });
+  assert.doesNotThrow(() => JSON.stringify(sanitized), 'sanitizeForJson 数组输出必须可 JSON 序列化');
+  assert.equal(Array.isArray(sanitized.hostileArr), true);
+  assert.equal(sanitized.hostileArr[0], null, '稀疏洞补 null');
+  assert.equal(sanitized.hostileArr[1], '2n');
+  assert.equal(sanitized.hostileArr[2], 'Symbol(s)');
+  assert.equal(sanitized.hostileArr[3], '[accessor]', 'accessor 绝不执行，占位');
+  assert.equal(sanitized.cyclicArr[1], '[circular]');
+
+  // 5) P2：审计 params.action 单次描述符读取与类型判断（非字符串 / 抛错一律 ok:false，不外泄）
+  const throwingAction = {};
+  Object.defineProperty(throwingAction, 'action', { enumerable: true, get() { throw new Error('action getter'); } });
+  for (const params of [
+    { action: Symbol('click') },
+    { action: Object.create(null) },
+    throwingAction,
+  ]) {
+    const audit = safetyGuard.auditBackgroundInterference(
+      [{ method: 'perform_action', params }],
+      { spawnOptions },
+    );
+    assert.equal(audit.ok, false, '非法 action 必须计违例');
+    assert.equal(audit.counts.unknown_effect, 1);
+    assert.doesNotThrow(() => JSON.stringify(audit));
   }
 });

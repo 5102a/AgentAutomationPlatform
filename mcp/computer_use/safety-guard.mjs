@@ -10,7 +10,9 @@ export function isAppRestrictionEnabled(env = process.env) {
 }
 
 function stripExeSuffix(name) {
-  return String(name ?? '').trim().replace(/\.exe$/i, '').trim();
+  // R9 P2：Symbol / null 原型对象绝不直接 String() 强转抛裸 TypeError。
+  if (typeof name !== 'string') return '';
+  return name.trim().replace(/\.exe$/i, '').trim();
 }
 
 function escapeRegExp(text) {
@@ -463,11 +465,35 @@ export function createHumanTakeoverStateMachine() {
       try {
         const rawCount = Array.isArray(receipts) ? receipts.length : 1;
         for (let index = 0; index < rawCount; index += 1) {
-          // R8 D：仅接受自有索引元素；稀疏数组原型继承（Array(1) + setPrototypeOf([id])）一律拒绝。
-          if (Array.isArray(receipts) && !Object.hasOwn(receipts, index)) {
-            return { ok: false, code: 'KEY_RELEASE_RECEIPT_INVALID', state, expectedRound: beforeRound, reason: 'inherited_index' };
+          // R9 D：单步原子读取自有索引描述符（绝不 hasOwn 后再索引双读）：
+          // - 自有项缺失（稀疏数组 + 原型链继承 instanceId）一律 inherited_index 拒绝；
+          // - 自有数据项直接取 desc.value；accessor 最多调用一次 get（抛错结构化拒绝）；
+          // 彻底消除 hasOwn 与索引读取之间「删除自有 null → 回退原型链」竞态窗口。
+          let item;
+          if (Array.isArray(receipts)) {
+            let desc;
+            try {
+              desc = Object.getOwnPropertyDescriptor(receipts, String(index));
+            } catch {
+              return { ok: false, code: 'KEY_RELEASE_RECEIPT_INVALID', state, expectedRound: beforeRound, reason: 'unreadable_receipt' };
+            }
+            if (desc === undefined) {
+              return { ok: false, code: 'KEY_RELEASE_RECEIPT_INVALID', state, expectedRound: beforeRound, reason: 'inherited_index' };
+            }
+            if (Object.prototype.hasOwnProperty.call(desc, 'value')) {
+              item = desc.value;
+            } else if (typeof desc.get === 'function') {
+              try {
+                item = desc.get.call(receipts);
+              } catch {
+                return { ok: false, code: 'KEY_RELEASE_RECEIPT_INVALID', state, expectedRound: beforeRound, reason: 'unreadable_receipt' };
+              }
+            } else {
+              return { ok: false, code: 'KEY_RELEASE_RECEIPT_INVALID', state, expectedRound: beforeRound, reason: 'inherited_index' };
+            }
+          } else {
+            item = receipts;
           }
-          const item = Array.isArray(receipts) ? receipts[index] : receipts;
           let value = null;
           if (typeof item === 'string') {
             value = item.trim();
@@ -557,17 +583,31 @@ export function createHumanTakeoverStateMachine() {
      * 全部通过才切换到 automating 并更新 observedEpoch；任何失败保持原状态且零副作用。
      */
     observe(meta) {
+      // R9 E：入口快照 → 先单读 + 纯数据克隆 tag（绝不执行嵌套 getter）→ 克隆完成后立即复核零重入；
+      // Proxy ownKeys / getOwnPropertyDescriptor trap 内重入 claimTakeover() 一律中止，
+      // 绝不把 human_takeover 改回 automating 放行 authorizeDispatch。
+      const beforeEpoch = epoch;
+      const beforeState = state;
+      const beforeTakeover = takeover;
+      const beforeKeyMutationSeq = keyMutationSeq;
+      const tagSlot = readOwnPropertySlot(meta, 'tag');
+      if (tagSlot.state === 'thrown') {
+        return { ok: false, code: 'OBSERVATION_FIELD_UNREADABLE', state, reason: 'unreadable_field' };
+      }
+      const clonedTag = tagSlot.state === 'value' && tagSlot.value !== undefined
+        ? safeDataClone(tagSlot.value)
+        : null;
+      if (epoch !== beforeEpoch || state !== beforeState || takeover !== beforeTakeover
+        || keyMutationSeq !== beforeKeyMutationSeq) {
+        return { ok: false, code: 'OBSERVATION_INTERRUPTED_BY_TAKEOVER', state, epoch };
+      }
       if (state === HUMAN_TAKEOVER_STATES.HUMAN_TAKEOVER) {
         return { ok: false, code: 'HUMAN_TAKEOVER_ACTIVE', state };
       }
       if (meta === null || meta === undefined || typeof meta !== 'object' || Array.isArray(meta)) {
         return { ok: false, code: 'OBSERVATION_INVALID', state };
       }
-      // 在读取任何 input 属性前记录快照，防止 getter 内重入 claimTakeover() 篡改状态后仍提交观察。
-      const beforeEpoch = epoch;
-      const beforeState = state;
-      const beforeTakeover = takeover;
-      // 一次性提取全部输入字段（含可能抛错的 getter）：任何抛错都必须保持全快照不变且观察 ID 未被污染。
+      // 一次性提取全部剩余输入字段（含可能抛错的 getter）：任何抛错都必须保持全快照不变且观察 ID 未被污染。
       let raw;
       try {
         raw = {
@@ -575,7 +615,6 @@ export function createHumanTakeoverStateMachine() {
           epoch: meta.epoch,
           taskId: meta.taskId,
           handBackRound: meta.handBackRound,
-          tag: meta.tag,
         };
       } catch (err) {
         let reason = 'unreadable_field';
@@ -586,8 +625,9 @@ export function createHumanTakeoverStateMachine() {
         }
         return { ok: false, code: 'OBSERVATION_FIELD_UNREADABLE', state, reason };
       }
-      // 若读取期间发生重入接管（epoch/state/takeover 任一变化或已处于人工接管），立即中止提交。
+      // 若读取期间发生重入接管（epoch/state/takeover/keyMutationSeq 任一变化或已处于人工接管），立即中止提交。
       if (epoch !== beforeEpoch || state !== beforeState || takeover !== beforeTakeover
+        || keyMutationSeq !== beforeKeyMutationSeq
         || state === HUMAN_TAKEOVER_STATES.HUMAN_TAKEOVER) {
         return { ok: false, code: 'OBSERVATION_INTERRUPTED_BY_TAKEOVER', state, epoch };
       }
@@ -622,8 +662,9 @@ export function createHumanTakeoverStateMachine() {
         return { ok: false, code: 'OBSERVATION_NOT_AFTER_HANDBACK', state, handBackRound };
       }
 
-      // 提交前再次核对重入接管：任何状态/epoch 变化都必须放弃提交并保持接管态零破坏。
+      // 提交前再次核对重入接管：任何状态/epoch/keyMutationSeq 变化都必须放弃提交并保持接管态零破坏。
       if (epoch !== beforeEpoch || state !== beforeState || takeover !== beforeTakeover
+        || keyMutationSeq !== beforeKeyMutationSeq
         || state === HUMAN_TAKEOVER_STATES.HUMAN_TAKEOVER) {
         return { ok: false, code: 'OBSERVATION_INTERRUPTED_BY_TAKEOVER', state, epoch };
       }
@@ -635,8 +676,8 @@ export function createHumanTakeoverStateMachine() {
         state: nextState,
         epoch,
         observationId: observationId || null,
-        // R8 E：入口即纯数据深拷贝 tag（绝不执行 getter），提交后外部改写原对象不污染内部事件。
-        tag: safeDataClone(raw.tag ?? null),
+        // R9 E：tag 已在入口单读并纯数据深拷贝（绝不执行嵌套 getter），提交后外部改写原对象不污染内部事件。
+        tag: clonedTag,
         reobservedAfterTakeover: reobserving,
       };
 
@@ -674,8 +715,12 @@ export function createHumanTakeoverStateMachine() {
       return { ok: true, state, epoch, action };
     },
     claimTakeover(options = undefined) {
-      // R8 E：在修改任何内部状态之前，先对外部传入的 reason / source / detail 做纯数据快照
-      // （只读自有数据属性，绝不执行 getter），takeover 与 events 各自持有独立深拷贝。
+      // R9 E：入口快照 → 先纯数据克隆 reason / source / detail（绝不执行 getter）→ 克隆完成后
+      // 立即复核 epoch / state / keyMutationSeq 零重入；Proxy ownKeys 等 trap 期间重入调用
+      // claimTakeover() / handBack() / observe() 一律中止，绝不改写状态。
+      const beforeEpoch = epoch;
+      const beforeState = state;
+      const beforeKeyMutationSeq = keyMutationSeq;
       const opts = options === null || options === undefined ? {} : options;
       const reasonSlot = readOwnPropertySlot(opts, 'reason');
       const sourceSlot = readOwnPropertySlot(opts, 'source');
@@ -689,6 +734,9 @@ export function createHumanTakeoverStateMachine() {
       const detail = detailSlot.state === 'value' && detailSlot.value !== undefined
         ? safeDataClone(detailSlot.value)
         : null;
+      if (epoch !== beforeEpoch || state !== beforeState || keyMutationSeq !== beforeKeyMutationSeq) {
+        return { ok: false, code: 'TAKEOVER_CLAIM_INTERRUPTED', state, epoch };
+      }
       if (state === HUMAN_TAKEOVER_STATES.HUMAN_TAKEOVER) return snapshot();
       epoch += 1;
       takeoverRound += 1;
@@ -711,12 +759,18 @@ export function createHumanTakeoverStateMachine() {
       return snapshot();
     },
     handBack(options = undefined) {
-      // R8 E：入口立即纯数据快照 source（绝不执行 getter）。
+      // R9 E：入口快照 → 先纯数据克隆 source（绝不执行 getter）→ 克隆后立即复核零重入。
+      const beforeEpoch = epoch;
+      const beforeState = state;
+      const beforeKeyMutationSeq = keyMutationSeq;
       const opts = options === null || options === undefined ? {} : options;
       const sourceSlot = readOwnPropertySlot(opts, 'source');
       const source = sourceSlot.state === 'value' && sourceSlot.value !== undefined
         ? safeDataClone(sourceSlot.value)
         : 'user';
+      if (epoch !== beforeEpoch || state !== beforeState || keyMutationSeq !== beforeKeyMutationSeq) {
+        return { ok: false, code: 'HAND_BACK_INTERRUPTED', state, epoch };
+      }
       if (state !== HUMAN_TAKEOVER_STATES.HUMAN_TAKEOVER) {
         return { ok: false, code: 'NOT_IN_HUMAN_TAKEOVER', state };
       }
@@ -813,8 +867,9 @@ export function checkSensitiveWindow(windowSnapshot, { targetWindowId } = {}) {
  */
 export function checkFocusScope(windowSnapshot, { targetApp, targetWindowId } = {}) {
   const { focused, target } = resolveFocusedAndTarget(windowSnapshot, targetWindowId);
+  // R9 P2：目标应用名非字符串（Symbol / null 原型对象）一律安全标签化，绝不 String() 抛错。
   const allowedList = (Array.isArray(targetApp) ? targetApp : (targetApp ? [targetApp] : []))
-    .map(item => String(item ?? '').trim())
+    .map(item => (typeof item === 'string' ? item.trim() : ''))
     .filter(Boolean);
 
   if (targetWindowId !== undefined && targetWindowId !== null) {
@@ -832,7 +887,8 @@ export function checkFocusScope(windowSnapshot, { targetApp, targetWindowId } = 
     if (focused.windowId !== targetWindowId) {
       const samePid = typeof target?.pid === 'number' && target.pid > 0 && focused.pid === target.pid;
       const targetAppNorm = stripExeSuffix(target?.appName).toLowerCase();
-      const focusedAppRaw = String(focused.appName || windowSnapshot?.focusedApp || '').trim();
+      const focusedAppRaw = typeof focused.appName === 'string' ? focused.appName.trim()
+        : (typeof windowSnapshot?.focusedApp === 'string' ? windowSnapshot.focusedApp.trim() : '');
       const focusedAppNorm = stripExeSuffix(focusedAppRaw).toLowerCase();
       const sameAppName = Boolean(targetAppNorm && focusedAppNorm && targetAppNorm === focusedAppNorm);
       const matchesAllowedApp = allowedList.length === 0
@@ -865,7 +921,8 @@ export function checkFocusScope(windowSnapshot, { targetApp, targetWindowId } = 
   }
 
   if (allowedList.length > 0) {
-    const actual = String(focused?.appName || windowSnapshot?.focusedApp || '').trim();
+    const actual = typeof focused?.appName === 'string' ? focused.appName.trim()
+      : (typeof windowSnapshot?.focusedApp === 'string' ? windowSnapshot.focusedApp.trim() : '');
     if (!actual) {
       return {
         ok: false,
@@ -999,7 +1056,11 @@ function denyBackgroundAction(action, reason, category, why) {
  * 其余前台专属能力显式 fail-closed，避免静默回退物理键鼠、剪贴板或窗口激活。
  */
 export function evaluateBackgroundAction(action, input = {}) {
-  const act = String(action ?? '').trim().toLowerCase();
+  // R9 P2：非字符串 action（含 Symbol / null 原型对象）结构化拒绝，绝不 String() 抛错。
+  if (action !== undefined && action !== null && typeof action !== 'string') {
+    return denyBackgroundAction(safeStringLabel(action), 'invalid_action', 'foreground_only', 'action must be a string');
+  }
+  const act = typeof action === 'string' ? action.trim().toLowerCase() : '';
   const data = input && typeof input === 'object' ? input : {};
   if (BACKGROUND_OBSERVE_ONLY_ACTIONS.has(act)) return { ok: true, action: act };
   if (BACKGROUND_AX_ACTION_SET.has(act)) {
@@ -1055,20 +1116,66 @@ export function evaluateBackgroundHelperCall(method, params = {}) {
 }
 
 export function createBackgroundForegroundRequiredError(action, detail = '', options = undefined) {
-  const act = String(action ?? 'desktop_action');
+  // R9 P2：action 绝不直接 String() 强转（Symbol / null 原型对象一律安全标签化，绝不外泄 TypeError）。
+  const act = action === null || action === undefined ? 'desktop_action'
+    : (typeof action === 'string' ? action : safeStringLabel(action));
   const why = detail || BACKGROUND_FOREGROUND_ONLY_ACTIONS[act]?.reason || 'foreground-only desktop capability';
-  // R8 F：只有调用方完全未传 effect 键时才默认 not_dispatched；
-  // 只要显式携带 effect（哪怕 null / undefined / 非 'not_dispatched'）或 dispatched 无法证伪，一律 unknown。
+  // R9 F：effect / dispatched / requiresReadback 同时检查自有与原型链（`key in options`，单次 try/catch 读取）。
+  // 只有调用方完全未提供任何此类字段（自有与原型链均不存在）时才默认 not_dispatched；
+  // 自有或原型链存在 effect: 'unknown' / dispatched: true / requiresReadback: true（或任何无法证伪的取值）
+  // 一律保守返回 effect: 'unknown' + requiresReadback: true，绝不提示「未派发可重跑」。
   const opts = options === null || options === undefined ? {} : options;
-  const effectSlot = readOwnPropertySlot(opts, 'effect');
-  const dispatchedSlot = readOwnPropertySlot(opts, 'dispatched');
+  const probeKeys = ['effect', 'dispatched', 'requiresReadback'];
+  const probeValues = {};
+  let unreadable = false;
+  for (const key of probeKeys) {
+    const slot = readOwnPropertySlot(opts, key);
+    if (slot.state === 'thrown') {
+      unreadable = true;
+      probeValues[key] = { present: true, value: undefined };
+      continue;
+    }
+    if (slot.state === 'value') {
+      probeValues[key] = { present: true, value: slot.value };
+      continue;
+    }
+    // R9 F：原型链继承字段也必须单读（沿原型逐层 getOwnPropertyDescriptor，绝不经 opts[key] 二次读取）。
+    let inherited = false;
+    let inheritedValue;
+    try {
+      inherited = key in opts;
+      if (inherited) {
+        let cursor = opts;
+        while (cursor !== null && cursor !== undefined) {
+          const desc = Object.getOwnPropertyDescriptor(cursor, key);
+          if (desc) {
+            if (Object.prototype.hasOwnProperty.call(desc, 'value')) inheritedValue = desc.value;
+            else if (typeof desc.get === 'function') inheritedValue = desc.get.call(opts);
+            else inheritedValue = undefined;
+            break;
+          }
+          cursor = Object.getPrototypeOf(cursor);
+        }
+      }
+    } catch {
+      unreadable = true;
+      inherited = true;
+    }
+    probeValues[key] = { present: inherited, value: inheritedValue };
+  }
   const reasonSlot = readOwnPropertySlot(opts, 'reason');
   const categorySlot = readOwnPropertySlot(opts, 'category');
-  const effectExplicit = effectSlot.state !== 'absent';
-  const effectPureNotDispatched = effectSlot.state === 'value' && effectSlot.value === 'not_dispatched';
-  const dispatchedPureFalseOrAbsent = dispatchedSlot.state === 'absent'
-    || (dispatchedSlot.state === 'value' && dispatchedSlot.value === false);
-  const resolvedEffect = (effectExplicit && !effectPureNotDispatched) || !dispatchedPureFalseOrAbsent
+  const effectProbe = probeValues.effect;
+  const dispatchedProbe = probeValues.dispatched;
+  const readbackProbe = probeValues.requiresReadback;
+  const effectExplicit = effectProbe.present;
+  const effectPureNotDispatched = effectProbe.value === 'not_dispatched';
+  const dispatchedPureFalseOrAbsent = !dispatchedProbe.present || dispatchedProbe.value === false;
+  const readbackPureFalseOrAbsent = !readbackProbe.present || readbackProbe.value === false;
+  const resolvedEffect = unreadable
+    || (effectExplicit && !effectPureNotDispatched)
+    || !dispatchedPureFalseOrAbsent
+    || !readbackPureFalseOrAbsent
     ? 'unknown'
     : 'not_dispatched';
   const reason = reasonSlot.state === 'value' ? reasonSlot.value : undefined;
@@ -1152,10 +1259,12 @@ function failureLayer(present) {
     code: null,
     effect: null,
     dispatched: undefined,
+    requiresReadback: undefined,
     unreadable: false,
     codePresent: false,
     effectPresent: false,
     dispatchedPresent: false,
+    requiresReadbackPresent: false,
   };
 }
 
@@ -1197,6 +1306,17 @@ export function readFailureSnapshot(record) {
     if (typeof dispatchedSlot.value === 'boolean') snap.dispatched = dispatchedSlot.value;
     else if (dispatchedSlot.value !== undefined && dispatchedSlot.value !== null) snap.unreadable = true;
   }
+  // R9 A：单次自有描述符读取 requiresReadback——true / 非严格布尔值 / 读取抛错一律判定
+  // 「该层未能证明免读回 / 未派发」，三处（审计 / classify / helper-client）统一 unknown + requiresReadback。
+  const readbackSlot = readOwnPropertySlot(record, 'requiresReadback');
+  if (readbackSlot.state === 'thrown') {
+    snap.requiresReadbackPresent = true;
+    snap.unreadable = true;
+  } else if (readbackSlot.state === 'value') {
+    snap.requiresReadbackPresent = true;
+    if (typeof readbackSlot.value === 'boolean') snap.requiresReadback = readbackSlot.value;
+    else if (readbackSlot.value !== undefined && readbackSlot.value !== null) snap.unreadable = true;
+  }
   return snap;
 }
 
@@ -1220,7 +1340,9 @@ function layerHasFailureEvidence(layer) {
     && (layer.unreadable === true
       || layer.codePresent === true
       || layer.effectPresent === true
-      || layer.dispatchedPresent === true);
+      || layer.dispatchedPresent === true
+      // R9 A：requiresReadback 字段存在即计为失败证据（含 true / 非严格布尔 / 抛错）。
+      || layer.requiresReadbackPresent === true);
 }
 
 function layerProven(layer) {
@@ -1228,6 +1350,8 @@ function layerProven(layer) {
     && layer.unreadable !== true
     && pureNotDispatchedEffect(layer.effect)
     && layer.dispatched === false
+    // R9 A：任一层 requiresReadback === true 即无法证明免读回，一律保守 unknown。
+    && layer.requiresReadback !== true
     && layerCodeValid(layer);
 }
 
@@ -1429,7 +1553,31 @@ export function sanitizeForJson(value, seen = new WeakSet()) {
   if (seen.has(value)) return '[circular]';
   seen.add(value);
   try {
-    if (Array.isArray(value)) return value.map(item => sanitizeForJson(item, seen));
+    // R9 P2：数组一律按自有索引描述符逐项清洗（绝不 value.map 触发宿主 getter / Proxy trap），
+    // 稀疏洞补 null、accessor 占位、抛错占位、循环引用断开，结果恒为纯 JSON 数组且不抛异常。
+    if (Array.isArray(value)) {
+      let length = 0;
+      try {
+        length = Number.isInteger(value.length) && value.length >= 0 ? value.length : 0;
+      } catch {
+        return '[unreadable]';
+      }
+      const items = [];
+      for (let index = 0; index < length; index += 1) {
+        let desc;
+        try {
+          desc = Object.getOwnPropertyDescriptor(value, String(index));
+        } catch {
+          items.push('[unreadable]');
+          continue;
+        }
+        if (!desc) { items.push(null); continue; }
+        items.push(Object.prototype.hasOwnProperty.call(desc, 'value')
+          ? sanitizeForJson(desc.value, seen)
+          : '[accessor]');
+      }
+      return items;
+    }
     const out = {};
     for (const key of Object.getOwnPropertyNames(value)) {
       const desc = Object.getOwnPropertyDescriptor(value, key);
@@ -1565,12 +1713,17 @@ function snapshotDisplayTopology(snapshot) {
       failure: groundingFailure('DISPLAY_METRICS_INVALID', 'Display topology could not be read.', { reason: 'unreadable_displays' }),
     };
   }
-  const displays = [];
-  const seen = new Set();
-  const seenDisplayRefs = new Set();
-  const duplicates = [];
-  const invalid = [];
-  for (let index = 0; index < rawDisplays.length; index += 1) {
+  // R9 C：先把 displays 按索引自有描述符一次性冻结拷贝为本地引用数组（length 只读一次），
+  // 并在任何屏属性读取之前完成重复引用查重——彻底杜绝「读第 1 个屏 id getter 时执行
+  // displays.length = 1 缩短原数组」绕过重复屏去重；之后全部属性只从 refs 逐个单读。
+  let rawLength = 0;
+  try {
+    rawLength = Number.isInteger(rawDisplays.length) && rawDisplays.length >= 0 ? rawDisplays.length : 0;
+  } catch {
+    rawLength = 0;
+  }
+  const refs = [];
+  for (let index = 0; index < rawLength; index += 1) {
     let item;
     try {
       const slot = readOwnPropertySlot(rawDisplays, String(index));
@@ -1579,12 +1732,12 @@ function snapshotDisplayTopology(snapshot) {
     } catch {
       item = undefined;
     }
-    if (item === null || item === undefined || (typeof item !== 'object' && typeof item !== 'function')) {
-      invalid.push(null);
-      continue;
-    }
-    // R8 C2：同一屏对象引用重复出现（即使 id getter 每次递增）立即结构化拒绝，
-    // 保证每个屏对象只被读取一次。
+    refs.push(item);
+  }
+  const seenDisplayRefs = new Set();
+  for (const item of refs) {
+    if (item === null || item === undefined || (typeof item !== 'object' && typeof item !== 'function')) continue;
+    // 同一屏对象引用重复出现（即使 id getter 每次递增）立即结构化拒绝，保证每个屏对象只被读取一次。
     if (seenDisplayRefs.has(item)) {
       return {
         ok: false,
@@ -1597,6 +1750,16 @@ function snapshotDisplayTopology(snapshot) {
       };
     }
     seenDisplayRefs.add(item);
+  }
+  const displays = [];
+  const seen = new Set();
+  const duplicates = [];
+  const invalid = [];
+  for (const item of refs) {
+    if (item === null || item === undefined || (typeof item !== 'object' && typeof item !== 'function')) {
+      invalid.push(null);
+      continue;
+    }
     const idField = readDisplayField(item, 'id');
     const rawId = idField.value;
     const idThrown = idField.thrown;
@@ -1726,6 +1889,9 @@ export function checkDisplayScope(snapshot, options = {}) {
     return groundingFailure('INVALID_TARGET_OPTIONS', 'Display id option must be a non-empty string or finite integer.', { reason: 'invalid_display_id' });
   }
   const displayId = displayIdInfo.present ? displayIdInfo.key : undefined;
+  // R9 P2：targetWindowId / window 选项类型闸（Symbol 与 null 原型对象一律结构化拒绝）。
+  const windowIdInfo = normalizeTargetIdOption(targetWindowId);
+  if (windowIdInfo.invalid) return invalidOptionsFailure('invalid_target_window_id');
   let point = rawPoint;
   if (rawPoint !== undefined && rawPoint !== null) {
     if (typeof rawPoint !== 'object' && typeof rawPoint !== 'function') {
@@ -1750,7 +1916,12 @@ export function checkDisplayScope(snapshot, options = {}) {
   if (!topology.ok) return topology.failure;
   const windowList = snapshotWindowList(snapshot);
   if (!windowList.ok) return windowList.failure;
-  return evaluateDisplayScope(topology.displays, windowList.windows, { displayId, targetWindowId, resolvedWindow, point });
+  // R9 P2：任何宿主对象 getter / Symbol 强转异常一律结构化拒绝，绝不外泄 TypeError。
+  try {
+    return evaluateDisplayScope(topology.displays, windowList.windows, { displayId, targetWindowId, resolvedWindow, point });
+  } catch {
+    return invalidOptionsFailure('unreadable_target');
+  }
 }
 
 function evaluateDisplayScope(displays, windows, { displayId, targetWindowId, resolvedWindow, point }) {
@@ -2061,32 +2232,169 @@ function evaluateScaleConsistency(displays, snapshotUnit, { displayId, coordinat
  * 绝不执行 getter）；getter 抛错一律结构化拒绝 INVALID_TARGET_OPTIONS，绝不外泄异常。
  * 组合入口与独立入口共用同一份快照，杜绝「首读双窗、次读单窗」漏报 AMBIGUOUS_TARGET_WINDOW。
  */
+const WINDOW_STRING_FIELDS = Object.freeze(['appName', 'title']);
+const WINDOW_ID_FIELDS = Object.freeze(['windowId', 'id', 'displayId', 'ownerWindowId']);
+
+/**
+ * R9 C：窗口字段纯数据克隆——任何自有 accessor getter、描述符读取抛错、稀疏洞、循环引用、
+ * Symbol/函数值一律结构化拒绝（绝不静默替换占位字符串后继续选中首窗）。
+ */
+function cloneWindowValue(value, seen = new WeakSet()) {
+  if (value === null || value === undefined) return { ok: true, value };
+  const type = typeof value;
+  if (type === 'string' || type === 'number' || type === 'boolean' || type === 'bigint') return { ok: true, value };
+  if (type === 'symbol' || type === 'function') return { ok: false, reason: 'non_data_window_field' };
+  if (seen.has(value)) return { ok: false, reason: 'circular_window_field' };
+  seen.add(value);
+  try {
+    let names;
+    try {
+      names = Array.isArray(value) ? null : Object.getOwnPropertyNames(value);
+    } catch {
+      return { ok: false, reason: 'unreadable_window_field' };
+    }
+    if (names === null) {
+      let length = 0;
+      try {
+        length = Number.isInteger(value.length) && value.length >= 0 ? value.length : 0;
+      } catch {
+        return { ok: false, reason: 'unreadable_window_field' };
+      }
+      const out = [];
+      for (let index = 0; index < length; index += 1) {
+        let desc;
+        try {
+          desc = Object.getOwnPropertyDescriptor(value, String(index));
+        } catch {
+          return { ok: false, reason: 'unreadable_window_field' };
+        }
+        if (!desc) return { ok: false, reason: 'sparse_window_field' };
+        if (!Object.prototype.hasOwnProperty.call(desc, 'value')) return { ok: false, reason: 'accessor_window_field' };
+        const cloned = cloneWindowValue(desc.value, seen);
+        if (!cloned.ok) return cloned;
+        out.push(cloned.value);
+      }
+      return { ok: true, value: out };
+    }
+    const out = {};
+    for (const key of names) {
+      let desc;
+      try {
+        desc = Object.getOwnPropertyDescriptor(value, key);
+      } catch {
+        return { ok: false, reason: 'unreadable_window_field' };
+      }
+      if (!desc) continue;
+      if (!Object.prototype.hasOwnProperty.call(desc, 'value')) return { ok: false, reason: 'accessor_window_field' };
+      const cloned = cloneWindowValue(desc.value, seen);
+      if (!cloned.ok) return cloned;
+      out[key] = cloned.value;
+    }
+    return { ok: true, value: out };
+  } finally {
+    seen.delete(value);
+  }
+}
+
+/**
+ * R9 C：windows 单次快照——只读一次自有 `windows`，先把索引自有描述符冻结为本地引用数组
+ * （length 只读一次），再逐窗纯数据克隆；任何窗口关键字段存在 accessor getter / 读取抛错 /
+ * 非字符串（appName、title）或非法 id（Symbol / 对象 / 非有限数）一律结构化拒绝，
+ * 绝不静默替换为占位字符串后继续选中首窗（封死同名窗 getter 退化）。
+ */
 function snapshotWindowList(snapshot) {
   const slot = readOwnPropertySlot(snapshot, 'windows');
   if (slot.state === 'thrown') {
     return { ok: false, windows: [], failure: invalidOptionsFailure('unreadable_windows') };
   }
   const raw = slot.state === 'value' && Array.isArray(slot.value) ? slot.value : [];
-  const windows = [];
-  for (let index = 0; index < raw.length; index += 1) {
+  let rawLength = 0;
+  try {
+    rawLength = Number.isInteger(raw.length) && raw.length >= 0 ? raw.length : 0;
+  } catch {
+    rawLength = 0;
+  }
+  const refs = [];
+  for (let index = 0; index < rawLength; index += 1) {
     const itemSlot = readOwnPropertySlot(raw, String(index));
     if (itemSlot.state === 'thrown') {
       return { ok: false, windows: [], failure: invalidOptionsFailure('unreadable_window_entry') };
     }
-    const item = itemSlot.state === 'value' ? itemSlot.value : undefined;
+    refs.push(itemSlot.state === 'value' ? itemSlot.value : undefined);
+  }
+  const windows = [];
+  for (const item of refs) {
     if (item === null || item === undefined || (typeof item !== 'object' && typeof item !== 'function')) {
-      windows.push(null);
-      continue;
+      return { ok: false, windows: [], failure: invalidOptionsFailure('unreadable_window_entry') };
     }
-    windows.push(safeDataClone(item));
+    const cloned = cloneWindowValue(item);
+    if (!cloned.ok) return { ok: false, windows: [], failure: invalidOptionsFailure(cloned.reason) };
+    const window = cloned.value;
+    for (const key of WINDOW_STRING_FIELDS) {
+      if (!Object.prototype.hasOwnProperty.call(window, key)) continue;
+      if (typeof window[key] !== 'string') {
+        return { ok: false, windows: [], failure: invalidOptionsFailure('non_string_window_field') };
+      }
+    }
+    for (const key of WINDOW_ID_FIELDS) {
+      if (!Object.prototype.hasOwnProperty.call(window, key)) continue;
+      const value = window[key];
+      if (value === null || value === undefined) continue;
+      if (typeof value === 'string' || (typeof value === 'number' && Number.isFinite(value))) continue;
+      return { ok: false, windows: [], failure: invalidOptionsFailure('invalid_window_id_field') };
+    }
+    windows.push(window);
   }
   return { ok: true, windows, failure: null };
 }
 
-export function checkAmbiguousTargetWindow(snapshot, { targetApp, targetTitle, targetWindowId } = {}) {
+export function checkAmbiguousTargetWindow(snapshot, options = {}) {
+  // R9 P2：选项一律单次自有描述符读取（抛错 getter / 原型继承 / Symbol 一律结构化拒绝，绝不外泄 TypeError）。
+  const opts = options === null || options === undefined ? {} : options;
+  const appSlot = readOptionSlot(opts, 'targetApp');
+  const titleSlot = readOptionSlot(opts, 'targetTitle');
+  const idSlot = readOptionSlot(opts, 'targetWindowId');
+  for (const slot of [appSlot, titleSlot, idSlot]) {
+    if (slot.state === 'thrown') return invalidOptionsFailure('unreadable_options');
+    if (slot.state === 'inherited') return invalidOptionsFailure('inherited_option');
+  }
   const list = snapshotWindowList(snapshot);
   if (!list.ok) return list.failure;
-  return resolveAmbiguousTargetWindow(list.windows, { targetApp, targetTitle, targetWindowId });
+  try {
+    return resolveAmbiguousTargetWindow(list.windows, {
+      targetApp: optionValue(appSlot),
+      targetTitle: optionValue(titleSlot),
+      targetWindowId: optionValue(idSlot),
+    });
+  } catch {
+    return invalidOptionsFailure('unreadable_target');
+  }
+}
+
+/**
+ * R9 P2：目标 windowId 选项类型闸——仅接受字符串或有限数字；Symbol / null 原型对象 / 对象一律
+ * 结构化拒绝，绝不外泄 "Cannot convert a Symbol value to a string"。
+ */
+function normalizeTargetIdOption(value) {
+  if (value === undefined || value === null) return { present: false, value: null };
+  if (typeof value === 'string') return { present: true, value };
+  if (typeof value === 'number' && Number.isFinite(value)) return { present: true, value };
+  return { present: true, invalid: true };
+}
+
+/**
+ * R9 P2：目标 app 列表选项类型闸——仅接受字符串；非字符串（Symbol / 对象 / null 原型对象）一律结构化拒绝。
+ */
+function normalizeStringListOption(value) {
+  const items = Array.isArray(value) ? value : (value === undefined || value === null ? [] : [value]);
+  const list = [];
+  for (const item of items) {
+    if (item === undefined || item === null) continue;
+    if (typeof item !== 'string') return { ok: false, list: [] };
+    const trimmed = item.trim();
+    if (trimmed) list.push(trimmed);
+  }
+  return { ok: true, list };
 }
 
 function resolveAmbiguousTargetWindow(windows, { targetApp, targetTitle, targetWindowId } = {}) {
@@ -2094,16 +2402,21 @@ function resolveAmbiguousTargetWindow(windows, { targetApp, targetTitle, targetW
   if (duplicateIds.length > 0) {
     return groundingFailure(
       'DUPLICATE_WINDOW_ID',
-      `Snapshot contains duplicate window ids (${duplicateIds.join(', ')}); refusing to silently take the first match.`,
-      { duplicateWindowIds: duplicateIds },
+      `Snapshot contains duplicate window ids (${duplicateIds.map(safeStringLabel).join(', ')}); refusing to silently take the first match.`,
+      { duplicateWindowIds: duplicateIds.map(safeRawLabel) },
     );
   }
-  const allowedApps = (Array.isArray(targetApp) ? targetApp : (targetApp ? [targetApp] : []))
-    .map(item => String(item ?? '').trim())
-    .filter(Boolean);
-  const wantedTitle = String(targetTitle ?? '').trim().toLowerCase();
+  const appInfo = normalizeStringListOption(targetApp);
+  if (!appInfo.ok) return invalidOptionsFailure('invalid_target_app');
+  const allowedApps = appInfo.list;
+  if (targetTitle !== undefined && targetTitle !== null && typeof targetTitle !== 'string') {
+    return invalidOptionsFailure('invalid_target_title');
+  }
+  const wantedTitle = typeof targetTitle === 'string' ? targetTitle.trim().toLowerCase() : '';
+  const idInfo = normalizeTargetIdOption(targetWindowId);
+  if (idInfo.invalid) return invalidOptionsFailure('invalid_target_window_id');
 
-  if (targetWindowId !== undefined && targetWindowId !== null) {
+  if (idInfo.present) {
     const window = windows.find(item => item.windowId === targetWindowId);
     if (!window) {
       return groundingFailure('TARGET_WINDOW_NOT_FOUND', `Target window ${targetWindowId} is not present in the latest snapshot.`, { targetWindowId });
@@ -2208,22 +2521,27 @@ export function checkCoordinateGrounding(snapshot, options = {}) {
     return groundingFailure('COORDINATE_UNIT_INVALID', 'Snapshot coordinate unit could not be read safely.', { reason: 'unreadable_coordinate_unit' });
   }
   const snapshotUnit = optionValue(snapshotUnitSlot);
-  const ambiguity = resolveAmbiguousTargetWindow(windows, { targetApp, targetTitle, targetWindowId });
-  if (!ambiguity.ok) return ambiguity;
-  // 先校验全拓扑显示指标/DPI 合法性，再判屏作用域匹配，确保非法指标优先报 DISPLAY_METRICS_INVALID。
-  const preScale = evaluateScaleConsistency(displays, snapshotUnit, { coordinateUnit });
-  if (!preScale.ok) return preScale;
-  const display = evaluateDisplayScope(displays, windows, { displayId, targetWindowId, resolvedWindow: ambiguity.window, point });
-  if (!display.ok) return display;
-  const scale = evaluateScaleConsistency(displays, snapshotUnit, { displayId: normalizeDisplayIdRaw(display.displayId), coordinateUnit });
-  if (!scale.ok) return scale;
-  return {
-    ok: true,
-    window: ambiguity.window,
-    displayId: display.displayId,
-    coordinateUnit: scale.coordinateUnit,
-    scaleFactors: scale.scaleFactors,
-  };
+  // R9 P2：任何宿主对象 getter / Symbol 强转异常一律结构化拒绝，绝不外泄 TypeError。
+  try {
+    const ambiguity = resolveAmbiguousTargetWindow(windows, { targetApp, targetTitle, targetWindowId });
+    if (!ambiguity.ok) return ambiguity;
+    // 先校验全拓扑显示指标/DPI 合法性，再判屏作用域匹配，确保非法指标优先报 DISPLAY_METRICS_INVALID。
+    const preScale = evaluateScaleConsistency(displays, snapshotUnit, { coordinateUnit });
+    if (!preScale.ok) return preScale;
+    const display = evaluateDisplayScope(displays, windows, { displayId, targetWindowId, resolvedWindow: ambiguity.window, point });
+    if (!display.ok) return display;
+    const scale = evaluateScaleConsistency(displays, snapshotUnit, { displayId: normalizeDisplayIdRaw(display.displayId), coordinateUnit });
+    if (!scale.ok) return scale;
+    return {
+      ok: true,
+      window: ambiguity.window,
+      displayId: display.displayId,
+      coordinateUnit: scale.coordinateUnit,
+      scaleFactors: scale.scaleFactors,
+    };
+  } catch {
+    return invalidOptionsFailure('unreadable_target');
+  }
 }
 
 export const BACKGROUND_INTERFERENCE_KINDS = Object.freeze([
@@ -2315,9 +2633,12 @@ export function auditBackgroundInterference(helperCalls = [], { spawnOptions = n
     const effectLayer = evaluated.hasNested ? evaluated.inner : evaluated.outer;
     const errorEffect = typeof effectLayer.effect === 'string' ? effectLayer.effect : null;
     const dispatched = evaluated.layers.some(layer => layer.dispatched === true);
+    // R9 A：任一层 requiresReadback === true（或非严格布尔 / 读取抛错）即计为错误证据，
+    // 绝不允许「仅带 requiresReadback: true」的无 code 记录被当作零干扰放行。
     const hasError = kind === 'helper_error' || Boolean(errorCode)
       || evaluated.hasErrorField
-      || evaluated.layers.some(layer => layer.unreadable === true || layer.codePresent || layer.effectPresent)
+      || evaluated.layers.some(layer => layer.unreadable === true || layer.codePresent || layer.effectPresent
+        || layer.requiresReadback === true)
       || (typeof errorEffect === 'string' && errorEffect.trim().toLowerCase() === 'unknown');
 
     // unknown 优先：只有所有层均明确 not_dispatched、dispatched === false 且 code 属纯派发前白名单才放行；
@@ -2340,20 +2661,40 @@ export function auditBackgroundInterference(helperCalls = [], { spawnOptions = n
     }
     if (method !== 'perform_action') continue;
 
-    const action = String(params.action ?? '').trim().toLowerCase();
+    // R9 P2：params.action / elementId / 坐标一律单次描述符读取 + 严格类型判断；
+    // 非字符串 action、读取抛错一律计违例（ok:false），绝不 String(action) 抛错外泄。
+    let action = '';
+    let elementId = null;
+    let rawCoordinates = false;
+    try {
+      const actionSlot = readOwnPropertySlot(params, 'action');
+      if (actionSlot.state === 'thrown') throw new Error('unreadable_action');
+      const rawAction = actionSlot.state === 'value' ? actionSlot.value : undefined;
+      if (rawAction !== undefined && rawAction !== null && typeof rawAction !== 'string') {
+        record('unknown_effect', { method, action: null, reason: 'invalid_action' });
+        continue;
+      }
+      action = typeof rawAction === 'string' ? rawAction.trim().toLowerCase() : '';
+      const elementIdSlot = readOwnPropertySlot(params, 'elementId');
+      if (elementIdSlot.state === 'thrown') throw new Error('unreadable_element_id');
+      elementId = elementIdSlot.state === 'value' ? elementIdSlot.value : null;
+      rawCoordinates = hasRawCoordinates(params);
+    } catch {
+      record('unknown_effect', { method, action: null, reason: 'unreadable_params' });
+      continue;
+    }
     if (!action) {
       record('unknown_effect', { method, action: null, reason: 'missing_action' });
       continue;
     }
 
-    const rawCoordinates = hasRawCoordinates(params);
     const pureSemantic = AUDIT_PURE_SEMANTIC_ACTIONS.has(action)
-      && isA11yElementId(params.elementId)
+      && isA11yElementId(elementId)
       && !rawCoordinates;
     const observeOnly = AUDIT_OBSERVE_ONLY_ACTIONS.has(action) && !rawCoordinates;
     if (pureSemantic || observeOnly) continue;
 
-    const detail = { method, action, elementId: params.elementId ?? null, rawCoordinates };
+    const detail = { method, action, elementId: safeRawLabel(elementId), rawCoordinates };
     if (pendingPhysicalFallback) {
       record('physical_fallback', detail);
       pendingPhysicalFallback = false;

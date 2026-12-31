@@ -430,14 +430,11 @@ export function createMacPermissionStateMachine() {
       let explicitToken = false;
       let probeSequenceHint;
       let sequenceCarried = false;
+      let payloadTokenValid = true;
       try {
-        const accSlot = next === null || next === undefined ? { state: 'absent' } : readOwnField(next, 'accessibilityTrusted');
-        const scrSlot = next === null || next === undefined ? { state: 'absent' } : readOwnField(next, 'screenRecordingGranted');
-        if (accSlot.state === 'thrown' || scrSlot.state === 'thrown') throw new Error('unreadable health field');
-        const accessibilityTrusted = accSlot.state === 'value' && accSlot.value === true;
-        const screenRecordingGranted = scrSlot.state === 'value' && scrSlot.value === true;
-        observed = { accessibilityTrusted, screenRecordingGranted };
         const opts = options === null || options === undefined ? {} : options;
+        // R9 G：先于读取任何 health 字段（可能被 health getter 删除探针降级）一次性快照
+        // payload 与 options 双方的自有探针字段（单读）与存在标记（含原型继承）。
         const tokenSlot = readOwnField(opts, 'probeToken');
         if (tokenSlot.state === 'thrown') throw new Error('unreadable probeToken');
         const seqSlot = readOwnField(opts, 'probeSequence');
@@ -445,14 +442,32 @@ export function createMacPermissionStateMachine() {
         const payloadTokenSlot = readOwnField(next, 'probeToken');
         const payloadSeqSlot = readOwnField(next, 'probeSequence');
         if (payloadTokenSlot.state === 'thrown' || payloadSeqSlot.state === 'thrown') throw new Error('unreadable probe field');
-        // R8 G：只要 payload 或 options 携带任一重连探针字段（自有或原型继承，含 { probeToken: undefined }），
+        const optsCarries = carriesProbeField(opts);
+        const payloadCarries = carriesProbeField(next);
+        const payloadSequenceCarried = payloadSeqSlot.state !== 'absent'
+          || hasField(next, 'probeSequence');
+        // R8 G / R9 G：只要 payload 或 options 携带任一重连探针字段（自有或原型继承，含 { probeToken: undefined }），
         // 一律按严格重连探针校验，绝不降级为普通无令牌观察放行 granted。
         explicitToken = tokenSlot.state !== 'absent'
           || seqSlot.state !== 'absent'
           || payloadTokenSlot.state !== 'absent'
           || payloadSeqSlot.state !== 'absent'
-          || carriesProbeField(opts)
-          || carriesProbeField(next);
+          || optsCarries
+          || payloadCarries;
+        // R9 G：payload 自身携带的探针字段必须独立有效且匹配当前 activeProbe；旧轮/已作废/不匹配
+        // 即使 options 附带本轮新探针也一律拒绝（封死旧 payload + 新 options 混合绕过）。
+        const payloadHasProbe = payloadTokenSlot.state !== 'absent'
+          || payloadSeqSlot.state !== 'absent'
+          || payloadCarries;
+        payloadTokenValid = !payloadHasProbe || (
+          activeProbe !== null
+          && payloadTokenSlot.state === 'value'
+          && typeof payloadTokenSlot.value === 'string'
+          && payloadTokenSlot.value.trim().length > 0
+          && probeMatches(payloadTokenSlot.value, payloadSeqSlot.state === 'value' ? payloadSeqSlot.value : undefined)
+          && (!payloadSequenceCarried
+            || (payloadSeqSlot.state === 'value' && payloadSeqSlot.value === activeProbe.sequence))
+        );
         probeToken = tokenSlot.state === 'value'
           ? tokenSlot.value
           : (payloadTokenSlot.state === 'value' ? payloadTokenSlot.value : undefined);
@@ -463,6 +478,13 @@ export function createMacPermissionStateMachine() {
           || payloadSeqSlot.state !== 'absent'
           || hasField(opts, 'probeSequence')
           || hasField(next, 'probeSequence');
+        // health 字段最后读取：任何 health getter 副作用都不得影响已冻结的探针快照。
+        const accSlot = next === null || next === undefined ? { state: 'absent' } : readOwnField(next, 'accessibilityTrusted');
+        const scrSlot = next === null || next === undefined ? { state: 'absent' } : readOwnField(next, 'screenRecordingGranted');
+        if (accSlot.state === 'thrown' || scrSlot.state === 'thrown') throw new Error('unreadable health field');
+        const accessibilityTrusted = accSlot.state === 'value' && accSlot.value === true;
+        const screenRecordingGranted = scrSlot.state === 'value' && scrSlot.value === true;
+        observed = { accessibilityTrusted, screenRecordingGranted };
       } catch (err) {
         let reason = 'unreadable_health';
         try { reason = String(err?.message || err); } catch { reason = 'unreadable_health'; }
@@ -470,8 +492,10 @@ export function createMacPermissionStateMachine() {
       }
       const allGranted = observed.accessibilityTrusted && observed.screenRecordingGranted;
       // 显式携带的令牌（含 null/空串/false/非字符串/继承缺失）必须活跃且为当前探针；否则一律视为陈旧探针拒绝。
-      // R8 G：携带任一探针字段即严格校验——必须自有非空字符串匹配当前令牌，且携带序号时序号必须匹配。
+      // R8 G / R9 G：携带任一探针字段即严格校验——必须自有非空字符串匹配当前令牌，且携带序号时序号必须匹配；
+      // payload 自身的探针字段也必须独立通过同一校验。
       const tokenValid = explicitToken
+        && payloadTokenValid
         && activeProbe !== null
         && typeof probeToken === 'string'
         && probeToken.trim().length > 0

@@ -2238,3 +2238,207 @@ test('W1-06 R8 F/G/H：显式 effect:null 保守、探针字段不可绕过、�
   assert.equal(accepted.ok, true, '自有当前令牌 + 匹配序号仍必须放行');
   assert.equal(accepted.state, 'granted');
 });
+
+test('W1-06 R9 F/A：原型继承 effect/dispatched/requiresReadback 保守 unknown；requiresReadback 三处统一口径', () => {
+  const spawnOptions = { windowsHide: true };
+
+  // F：原型链继承 effect:'unknown' / dispatched:true / requiresReadback:true 一律保守 unknown
+  for (const proto of [
+    { effect: 'unknown' },
+    { effect: 'not_dispatched', dispatched: true },
+    { requiresReadback: true },
+    { effect: 'not_dispatched', dispatched: false, requiresReadback: true },
+  ]) {
+    const opts = Object.create(proto);
+    const err = safetyGuard.createBackgroundForegroundRequiredError('click', '', opts);
+    assert.equal(err.effect, 'unknown', JSON.stringify(proto));
+    assert.equal(err.requiresReadback, true);
+    assert.doesNotMatch(err.message, /No action was dispatched/);
+  }
+  // 原型链 getter 抛错亦保守 unknown，绝不外泄
+  const throwingProto = Object.create({});
+  Object.defineProperty(throwingProto, 'effect', { enumerable: true, get() { throw new Error('proto effect'); } });
+  const throwingErr = safetyGuard.createBackgroundForegroundRequiredError('click', '', throwingProto);
+  assert.equal(throwingErr.effect, 'unknown');
+  assert.equal(throwingErr.requiresReadback, true);
+  // 完全未提供任何字段（自有与原型链均无）才默认 not_dispatched
+  assert.equal(safetyGuard.createBackgroundForegroundRequiredError('click', '', Object.create(null)).effect, 'not_dispatched');
+
+  // A：任一层 requiresReadback === true / 非布尔 / 抛错 → 三处统一 unknown + requiresReadback:true
+  const base = { code: 'A11Y_ELEMENT_NOT_FOUND', effect: 'not_dispatched', dispatched: false };
+  const throwingReadback = {};
+  Object.defineProperty(throwingReadback, 'requiresReadback', { enumerable: true, get() { throw new Error('rb'); } });
+  const hostile = [
+    { ...base, requiresReadback: true },
+    { ...base, requiresReadback: 'yes' },
+    { ...base, error: { ...base, requiresReadback: true } },
+  ];
+  const makeCall = record => ({ method: 'perform_action', params: { action: 'ax_press', elementId: 'e1' }, ...record });
+  for (const record of hostile) {
+    const audit = safetyGuard.auditBackgroundInterference([makeCall(record)], { spawnOptions });
+    assert.equal(audit.ok, false, 'requiresReadback 未知必须计为错误证据');
+    assert.equal(audit.counts.unknown_effect, 1);
+    const verdict = safetyGuard.classifyBackgroundHelperFailure(record, { platform: 'win32' });
+    assert.equal(verdict.effect, 'unknown');
+    assert.equal(verdict.requiresReadback, true);
+    const protocol = helperClientModule.createHelperProtocolError(record);
+    assert.equal(protocol.effect, 'unknown');
+    assert.equal(protocol.requiresReadback, true);
+  }
+  // 抛错 requiresReadback getter 亦不抛未捕获异常，三处统一 unknown
+  const throwingCall = { method: 'perform_action', params: { action: 'ax_press', elementId: 'e1' } };
+  Object.defineProperty(throwingCall, 'requiresReadback', { enumerable: true, get() { throw new Error('rb'); } });
+  const throwingAudit = safetyGuard.auditBackgroundInterference([throwingCall], { spawnOptions });
+  assert.equal(throwingAudit.ok, false);
+  assert.equal(throwingAudit.counts.unknown_effect, 1);
+  assert.equal(safetyGuard.classifyBackgroundHelperFailure(throwingReadback, { platform: 'win32' }).effect, 'unknown');
+  assert.equal(helperClientModule.createHelperProtocolError(throwingReadback).requiresReadback, true);
+  // cloneDispatchError 对 requiresReadback:true 同样保守 unknown（与协议/写错/审计一致）
+  const cloned = helperClientModule.cloneDispatchError(Object.assign(new Error('x'), { ...base, requiresReadback: true }));
+  assert.equal(cloned.effect, 'unknown');
+  assert.equal(cloned.requiresReadback, true);
+  // 仅携带 requiresReadback:true 的无 code 记录也不得被审计放行
+  const onlyReadback = safetyGuard.auditBackgroundInterference(
+    [{ method: 'perform_action', params: { action: 'wait' }, requiresReadback: true }],
+    { spawnOptions },
+  );
+  assert.equal(onlyReadback.ok, false);
+  assert.equal(onlyReadback.counts.unknown_effect, 1);
+});
+
+test('W1-06 R9 G：探针快照先于 health 读取与旧 payload + 新 options 混合绕过一律拒绝', () => {
+  const machine = platformModule.createMacPermissionStateMachine();
+  machine.update({ accessibilityTrusted: true, screenRecordingGranted: true });
+  machine.update({ accessibilityTrusted: false, screenRecordingGranted: false });
+  const round = machine.beginReconnect();
+  assert.equal(machine.state, 'reconnecting');
+
+  // 1) health getter 中 delete payload.probeToken（payload 携带旧/作废探针）：
+  //    探针字段已在读取 health 之前快照，即使被删除并按无探针降级、options 又传本轮新探针，
+  //    仍必须拒绝——封死「health getter 删除探针降级放行」。
+  const payload = { probeToken: 'stale-round-token', probeSequence: 99 };
+  Object.defineProperty(payload, 'screenRecordingGranted', {
+    enumerable: true,
+    get() { delete payload.probeToken; delete payload.probeSequence; return true; },
+  });
+  payload.accessibilityTrusted = true;
+  const verdict = machine.update(payload, { probeToken: round.probeToken, probeSequence: round.probeSequence });
+  assert.equal(verdict.ok, false, 'health getter 删除探针字段不得降级放行');
+  assert.equal(verdict.code, 'STALE_PERMISSION_PROBE');
+  assert.equal(verdict.canAutomate, false);
+  // 干净本轮探针快照（无 payload 旧字段）仍正常放行
+  const cleanAccept = machine.update(
+    { accessibilityTrusted: true, screenRecordingGranted: true },
+    { probeToken: round.probeToken, probeSequence: round.probeSequence },
+  );
+  assert.equal(cleanAccept.ok, true);
+  assert.equal(cleanAccept.state, 'granted');
+
+  // 2) payload 携带旧轮/非法探针：即使 options 传本轮新探针也必须一律拒绝
+  const machine2 = platformModule.createMacPermissionStateMachine();
+  machine2.update({ accessibilityTrusted: true, screenRecordingGranted: true });
+  machine2.update({ accessibilityTrusted: false, screenRecordingGranted: false });
+  const r1 = machine2.beginReconnect();
+  machine2.update({ accessibilityTrusted: false, screenRecordingGranted: false }, { probeToken: r1.probeToken, probeSequence: r1.probeSequence });
+  const r2 = machine2.beginReconnect();
+  assert.notEqual(r1.probeToken, r2.probeToken);
+  const mixedOld = machine2.update(
+    { accessibilityTrusted: true, screenRecordingGranted: true, probeToken: r1.probeToken, probeSequence: r1.probeSequence },
+    { probeToken: r2.probeToken, probeSequence: r2.probeSequence },
+  );
+  assert.equal(mixedOld.ok, false, '旧 payload + 新 options 绝不兼容');
+  assert.equal(mixedOld.code, 'STALE_PERMISSION_PROBE');
+  assert.equal(mixedOld.canAutomate, false);
+  // payload 自带错误的 probeSequence（token 匹配新轮）也必须拒绝
+  const mixedSeq = machine2.update(
+    { accessibilityTrusted: true, screenRecordingGranted: true, probeToken: r2.probeToken, probeSequence: r1.probeSequence },
+    { probeToken: r2.probeToken, probeSequence: r2.probeSequence },
+  );
+  assert.equal(mixedSeq.ok, false);
+  assert.equal(mixedSeq.code, 'STALE_PERMISSION_PROBE');
+  // 干净本轮探针（options 单传）仍正常放行
+  const ok = machine2.update(
+    { accessibilityTrusted: true, screenRecordingGranted: true },
+    { probeToken: r2.probeToken, probeSequence: r2.probeSequence },
+  );
+  assert.equal(ok.ok, true);
+  assert.equal(ok.state, 'granted');
+});
+
+test('W1-06 R9 B/H/P2：pending 深拷贝隔离、action toJSON 伪装写前拒绝（0 帧）、stdin error 单读', async () => {
+  // B：外部改写 client.pending.get(id).params.action 对重试零影响
+  const timers = [];
+  const writes = [];
+  const client = new helperClientModule.HelperClient(
+    { command: 'synthetic-noop', args: [] },
+    { timers: { setTimeout(fn) { timers.push(fn); return { unref() {} }; }, clearTimeout() {} } },
+  );
+  client.ensureStarted = async () => {
+    client.child = {
+      exitCode: null, signalCode: null,
+      stdin: { write(line) { writes.push(line); return true; }, on() {}, end() {} },
+      on() {}, once() {}, off() {}, kill() {},
+    };
+  };
+  const pendingCall = client.call('perform_action', { action: 'wait', nested: { a: 1 } }, { timeoutMs: 10 }).catch(err => err);
+  await new Promise(r => setImmediate(r));
+  const id = [...client.pending.keys()][0];
+  const entry = client.pending.get(id);
+  assert.ok(entry, '首帧必须进入 pending');
+  assert.throws(() => { entry.params.action = null; }, TypeError, 'params 副本必须冻结');
+  assert.throws(() => { entry.params.nested.a = 99; }, TypeError, '深层 params 副本必须冻结');
+  assert.equal(entry.params.action, 'wait');
+  timers[0]();
+  for (let i = 0; i < 10 && writes.length < 3; i += 1) await new Promise(r => setTimeout(r, 5));
+  const rpcWrites = writes.map(w => JSON.parse(w)).filter(msg => msg.id !== '__cancel__');
+  assert.equal(rpcWrites.length, 2, 'wait 重试一次');
+  assert.equal(rpcWrites[1].params.action, 'wait');
+  assert.equal(rpcWrites[1].params.nested.a, 1);
+  timers[timers.length - 1]();
+  assert.equal((await pendingCall).code, 'HELPER_TIMEOUT');
+
+  // H：toJSON 伪装成 string action 在写前拒绝，0 帧写出、not_dispatched、dispatched:false、requiresReadback:false
+  const frames = [];
+  const client2 = new helperClientModule.HelperClient(
+    { command: 'synthetic-noop', args: [] },
+    { timers: { setTimeout: () => ({ unref() {} }), clearTimeout() {} } },
+  );
+  client2.ensureStarted = async () => {
+    client2.child = {
+      exitCode: null, signalCode: null,
+      stdin: { write(line) { frames.push(line); return true; }, on() {}, end() {} },
+      on() {}, once() {}, off() {}, kill() {},
+    };
+  };
+  for (const params of [
+    { action: { toJSON() { return 'click'; } } },
+    { action: { toString: null } },
+  ]) {
+    const err = await client2.call('perform_action', params).catch(e => e);
+    assert.equal(err.code, 'HELPER_INVALID_PARAMS');
+    assert.equal(err.effect, 'not_dispatched');
+    assert.equal(err.dispatched, false);
+    assert.equal(err.requiresReadback, false);
+  }
+  assert.equal(frames.length, 0, '非法 action 绝不得写入任何帧');
+
+  // P2：stdin / child error 事件单次读取错误字段，抛错 getter 不导致未捕获异常
+  const errorClient = new helperClientModule.HelperClient(
+    { command: process.execPath, args: ['-e', 'process.exit(0)'] },
+    { timers: { setTimeout: () => ({ unref() {} }), clearTimeout() {} } },
+  );
+  const diagnostics = [];
+  errorClient.onDiagnostic(entry => diagnostics.push(entry));
+  errorClient._spawnChild();
+  const spawned = errorClient.child;
+  assert.ok(spawned, '必须真实派生子进程用于错误监听测试');
+  let messageReads = 0;
+  const hostileErr = new Error('boom');
+  Object.defineProperty(hostileErr, 'message', { configurable: true, get() { messageReads += 1; return 'boom'; } });
+  assert.doesNotThrow(() => spawned.stdin.emit('error', hostileErr));
+  assert.equal(messageReads, 1, 'stdin error 的 message 必须单次读取（诊断与文案共用同一快照）');
+  const stdinDiag = diagnostics.find(entry => entry.kind === 'helper_stdin_error');
+  assert.ok(stdinDiag, '必须记录 helper_stdin_error 诊断');
+  assert.equal(stdinDiag.message, 'boom');
+  await errorClient.close();
+});

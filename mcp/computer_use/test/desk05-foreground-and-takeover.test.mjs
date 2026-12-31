@@ -1027,3 +1027,77 @@ test('W1-06 R8 D/E：同轮 noteKeyUp 重入防护、稀疏数组原型继承清
   assert.doesNotThrow(() => cyclicMachine.claimTakeover({ reason: cyclic, source: 'cursor' }));
   assert.equal(cyclicMachine.snapshot().takeover.reason.self, '[circular]');
 });
+test('W1-06 R9 E/D：observe/claimTakeover/handBack 先纯数据克隆且克隆后复核零重入；confirmKeyRelease 单步描述符防 TOCTOU', () => {
+  // 1) claimTakeover：reason Proxy ownKeys 内重入「接管→交还」，外层必须中止且不得覆写状态
+  const m1 = safetyGuard.createHumanTakeoverStateMachine();
+  m1.observe({ observationId: 'r9-e-1', epoch: 0, taskId: 'task-r9-e', tag: 'init' });
+  const hostileClaim = new Proxy({}, {
+    ownKeys() {
+      m1.claimTakeover({ reason: 'inner_claim', source: 'cursor' });
+      m1.handBack({ source: 'inner' });
+      return ['deep'];
+    },
+    getOwnPropertyDescriptor() { return { value: 1, enumerable: true, configurable: true }; },
+  });
+  const claimVerdict = m1.claimTakeover({ reason: hostileClaim, source: 'cursor' });
+  assert.equal(claimVerdict.ok, false, '克隆期重入必须中止外层 claimTakeover');
+  assert.equal(claimVerdict.code, 'TAKEOVER_CLAIM_INTERRUPTED');
+  assert.equal(m1.state, 'awaiting_reobservation', '外层不得把状态改回 human_takeover 或 automating');
+  assert.equal(m1.snapshot().takeover.reason, 'inner_claim', '外层不得覆写内层接管记录');
+
+  // 2) handBack：source Proxy ownKeys 内重入 handBack，外层必须中止
+  const m2 = safetyGuard.createHumanTakeoverStateMachine();
+  m2.observe({ observationId: 'r9-e-2', epoch: 0, taskId: 'task-r9-e2', tag: 'init' });
+  m2.claimTakeover({ reason: 'cursor_movement', source: 'cursor' });
+  const hostileSource = new Proxy({}, {
+    ownKeys() {
+      m2.handBack({ source: 'inner_handback' });
+      return ['x'];
+    },
+    getOwnPropertyDescriptor() { return { value: 1, enumerable: true, configurable: true }; },
+  });
+  const handBackVerdict = m2.handBack({ source: hostileSource });
+  assert.equal(handBackVerdict.ok, false, '克隆期重入必须中止外层 handBack');
+  assert.equal(handBackVerdict.code, 'HAND_BACK_INTERRUPTED');
+  assert.equal(m2.state, 'awaiting_reobservation');
+  assert.equal(m2.handBackRound, 1, '外层不得再次推进 handBackRound');
+
+  // 3) observe：tag Proxy ownKeys 内重入交还，外层必须中止且保持非 automating
+  const m3 = safetyGuard.createHumanTakeoverStateMachine();
+  m3.observe({ observationId: 'r9-e-3', epoch: 0, taskId: 'task-r9-e3', tag: 'init' });
+  m3.claimTakeover({ reason: 'cursor_movement', source: 'cursor' });
+  const hostileTag = new Proxy({}, {
+    ownKeys() {
+      m3.handBack({ source: 'inner' });
+      return ['deep'];
+    },
+    getOwnPropertyDescriptor() { return { value: 1, enumerable: true, configurable: true }; },
+  });
+  const observeVerdict = m3.observe({ observationId: 'r9-e-obs', epoch: m3.epoch, taskId: 'task-r9-e3', tag: hostileTag });
+  assert.equal(observeVerdict.ok, false, '克隆期重入必须中止外层 observe');
+  assert.equal(observeVerdict.code, 'OBSERVATION_INTERRUPTED_BY_TAKEOVER');
+  assert.notEqual(m3.state, 'automating', '绝不把状态改为 automating 放行派发');
+
+  // 4) D：confirmKeyRelease 单步描述符读取——accessor getter 删除自有项回退原型链亦不得清键
+  const m4 = safetyGuard.createHumanTakeoverStateMachine();
+  m4.observe({ observationId: 'r9-d-1', epoch: 0, taskId: 'task-r9-d', tag: 'init' });
+  const key = m4.noteKeyDown('shift');
+  m4.claimTakeover({ reason: 'cursor_movement', source: 'cursor' });
+  const round = m4.snapshot().releaseRequired.round;
+  const receipts = [null];
+  Object.defineProperty(receipts, '0', {
+    configurable: true,
+    get() { delete receipts[0]; return undefined; },
+  });
+  Object.setPrototypeOf(receipts, [key.instanceId]);
+  const toctou = m4.confirmKeyRelease(receipts, { round });
+  assert.equal(toctou.ok, false, 'accessor 返回 undefined 绝不得回退原型继承');
+  assert.equal(toctou.code, 'KEY_RELEASE_RECEIPT_INVALID');
+  assert.equal(m4.snapshot().releaseRequired.pending, true, '拒绝必须零污染');
+  // 自有数据 null：单步描述符读取直接取 null（绝不回退原型链）
+  const receipts2 = [null];
+  Object.setPrototypeOf(receipts2, [key.instanceId]);
+  const ownNull = m4.confirmKeyRelease(receipts2, { round });
+  assert.equal(ownNull.ok, false, '自有 null 不得回退原型继承 instanceId');
+  assert.equal(m4.snapshot().releaseRequired.pending, true);
+});
