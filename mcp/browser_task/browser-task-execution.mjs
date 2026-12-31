@@ -261,6 +261,12 @@ export async function runCheckedBrowserTask(root, run, args, signal, status = {}
       if (opStatus.state !== 'not_applied') return await unresolved(opStatus);
       unresolvedPrior = false;
     }
+    const current = ledger.last();
+    if (current?.state === 'unknown' || current?.effect === 'unknown') {
+      // An unknown outcome is never silently replayed into applied; only reconciliation may resolve it.
+      await trace.record('replay_prevented', { state: 'unknown', previousTraceId: current.traceId });
+      return await unresolved({ reason: 'PRIOR_OUTCOME_UNKNOWN' });
+    }
     signal.throwIfAborted();
     // browser_task 已有 openBrowserOperation 针对 operationId/业务目标的精确防双写账本锁；
     // 默认不套粗粒度整源锁，但支持通过 acquireOriginLease / args.serializeRouteWrites / AAP_SERIALIZE_ROUTE_WRITES=1

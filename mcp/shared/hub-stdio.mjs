@@ -57,12 +57,14 @@ function isFiniteScalarParam(value) {
 function recipeParamKeys(recipe) {
   return new Set(Array.isArray(recipe?.requiredParams) ? recipe.requiredParams.filter(key => typeof key === 'string') : []);
 }
-function canonicalizeForHash(value) {
-  if (Array.isArray(value)) return value.map(canonicalizeForHash);
+function canonicalizeForHash(value, { nullProto = true } = {}) {
+  if (Array.isArray(value)) return value.map(item => canonicalizeForHash(item, { nullProto }));
   if (value && typeof value === 'object') {
-    const out = Object.create(null);
+    const out = nullProto ? Object.create(null) : {};
     for (const key of Object.keys(value).sort()) {
-      Object.defineProperty(out, key, { value: canonicalizeForHash(value[key]), enumerable: true, configurable: true, writable: true });
+      const next = canonicalizeForHash(value[key], { nullProto });
+      if (nullProto) Object.defineProperty(out, key, { value: next, enumerable: true, configurable: true, writable: true });
+      else out[key] = next;
     }
     return out;
   }
@@ -73,35 +75,59 @@ function normalizeRecipeParams(rawParams) {
   if (!isPlainParamRecord(rawParams)) {
     return { ok: false, invalidShape: true, paramsType: Array.isArray(rawParams) ? 'array' : typeof rawParams };
   }
-  const rejectedKeys = [];
-  for (const key of Reflect.ownKeys(rawParams)) {
-    const desc = Object.getOwnPropertyDescriptor(rawParams, key);
-    if (typeof key !== 'string' || !desc || !desc.enumerable) {
-      rejectedKeys.push(typeof key === 'symbol' ? key.toString() : String(key));
+  try {
+    const rejectedKeys = [];
+    for (const key of Reflect.ownKeys(rawParams)) {
+      const desc = Object.getOwnPropertyDescriptor(rawParams, key);
+      if (typeof key !== 'string' || !desc || !desc.enumerable) {
+        rejectedKeys.push(typeof key === 'symbol' ? key.toString() : String(key));
+      }
     }
+    if (rejectedKeys.length > 0) return { ok: false, rejectedKeys, params: Object.create(null) };
+    const params = Object.create(null);
+    for (const key of Reflect.ownKeys(rawParams)) {
+      Object.defineProperty(params, key, {
+        value: rawParams[key],
+        enumerable: true,
+        configurable: true,
+        writable: true,
+      });
+    }
+    return { ok: true, params, rejectedKeys: [] };
+  } catch (err) {
+    return { ok: false, getterError: String(err?.message || err), params: Object.create(null) };
   }
-  if (rejectedKeys.length > 0) return { ok: false, rejectedKeys, params: Object.create(null) };
-  const params = Object.create(null);
-  for (const key of Reflect.ownKeys(rawParams)) {
-    Object.defineProperty(params, key, {
-      value: rawParams[key],
-      enumerable: true,
-      configurable: true,
-      writable: true,
-    });
-  }
-  return { ok: true, params, rejectedKeys: [] };
 }
-function deriveRecipeReplayOperationId({ recipeName, recipeParams, startUrl, sessionId, attachTab }) {
+function deriveReplayIdForHash({ recipeName, recipeParams, startUrl, sessionId, attachTab, nullProto }) {
   const canonical = JSON.stringify({
     v: 1,
     recipe: String(recipeName || ''),
-    params: recipeParams && typeof recipeParams === 'object' ? canonicalizeForHash(recipeParams) : {},
+    params: recipeParams && typeof recipeParams === 'object' ? canonicalizeForHash(recipeParams, { nullProto }) : {},
     startUrl: String(startUrl || ''),
     sessionId: String(sessionId || ''),
-    attachTab: attachTab === undefined ? null : canonicalizeForHash(attachTab),
+    attachTab: attachTab === undefined ? null : canonicalizeForHash(attachTab, { nullProto }),
   });
   return `recipe_replay_${createHash('sha256').update(canonical, 'utf8').digest('hex').slice(0, 24)}`;
+}
+// R3 stores hashes with a null-prototype canonical form (distinct __proto__ values stay distinct);
+// R2 used a plain {} where assigning __proto__ dropped the key. Check both so pre-upgrade ledger
+// rows remain authoritative.
+function deriveRecipeReplayOperationIds(input) {
+  let id = '';
+  let legacyId = '';
+  try { id = deriveReplayIdForHash({ ...input, nullProto: true }); } catch {}
+  try { legacyId = deriveReplayIdForHash({ ...input, nullProto: false }); } catch {}
+  return { id, legacyId };
+}
+function deriveRecipeReplayOperationId(input) {
+  return deriveRecipeReplayOperationIds(input).id;
+}
+function hasDirectFastPathKeys(adv) {
+  if (!adv || typeof adv !== 'object') return false;
+  const hasSteps = Array.isArray(adv.steps) && adv.steps.length > 0;
+  const hasInspect = adv.screenshotOnly === true || adv.inspect === true || (adv.inspect && typeof adv.inspect === 'object');
+  const hasExtract = adv.extract === true || (adv.extract && typeof adv.extract === 'object');
+  return hasSteps || hasInspect || hasExtract;
 }
 function normalizeReplayEffect(effect) {
   if (effect === 'applied') return 'applied';
@@ -296,6 +322,33 @@ function replaceFallbackContent(resolved, annotated, { append = false } = {}) {
   content.push({ type: 'text', text: JSON.stringify(annotated) });
   return content;
 }
+export function explicitReplayLedgerError(kernel, operationId, errJson) {
+  if (typeof operationId !== 'string' || !/^recipe_replay_[0-9a-f]{24}$/.test(operationId)) return null;
+  const prior = kernel.getOperation(operationId);
+  if (!prior) return null;
+  const applied = prior.state === 'applied' || prior.effect === 'applied';
+  const unknown = !applied && (prior.state === 'dispatching' || prior.state === 'cleanup_unverified' || prior.state === 'unknown' || prior.effect === 'unknown');
+  if (!unknown && !applied) return null;
+  return applied
+    ? errJson('OPERATION_ALREADY_APPLIED', `Operation "${operationId}" already applied; duplicate replay suppressed.`, { operationId, operation: prior, effect: 'applied' })
+    : errJson('RECONCILIATION_REQUIRED', `Operation "${operationId}" has an unresolved earlier dispatch; reconcile it before replaying.`, { operationId, operation: prior, effect: 'unknown' });
+}
+export function recipeFallbackDispatchError({ kernel, recipeFallback, err, errJson }) {
+  const message = String(err?.message || err);
+  if (recipeFallback.operationId) {
+    try { kernel.transitionOperation(recipeFallback.operationId, { state: 'unknown', effect: 'unknown' }); } catch {}
+    return errJson('RECONCILIATION_REQUIRED', `Recipe fallback dispatch outcome is unknown (${recipeFallback.operationId}): ${message}`, {
+      recipe: recipeFallback.recipe,
+      operationId: recipeFallback.operationId,
+      effect: 'unknown',
+      recipeFallback,
+      error: { code: 'RECONCILIATION_REQUIRED', message, effect: 'unknown' },
+    });
+  }
+  // No derived operationId: keep recipeFallback context even on a thrown L2 error.
+  const annotated = { ok: false, effect: 'unknown', recipeFallback };
+  return { isError: true, structuredContent: annotated, content: [{ type: 'text', text: JSON.stringify(annotated) }] };
+}
 export function finalizeRecipeFallbackResponse({ kernel, recipeFallback, resolved }) {
   if (!recipeFallback || !resolved) return null;
   const sc = parseStructuredPayload(resolved);
@@ -309,12 +362,16 @@ export function finalizeRecipeFallbackResponse({ kernel, recipeFallback, resolve
     } catch {}
   }
   if (!sc || typeof sc !== 'object') {
-    if (!resolved.isError) return null;
-    const annotated = { ok: false, recipeFallback };
+    // Plain-text L2 result or error: keep the full recipeFallback context (including effect).
+    const plainEffect = resolveFallbackReplayEffect(sc, resolved.isError);
+    const context = recipeFallback.effect === undefined ? { ...recipeFallback, effect: plainEffect } : recipeFallback;
+    const annotated = resolved.isError
+      ? { ok: false, effect: plainEffect, recipeFallback: context }
+      : { ok: true, executionPath: 'l2_after_recipe_fallback', effect: plainEffect, recipeFallback: context };
     return {
       ...resolved,
       structuredContent: annotated,
-      content: replaceFallbackContent(resolved, annotated, { append: true }),
+      content: replaceFallbackContent(resolved, annotated, { append: resolved.isError }),
     };
   }
   if (sc.status === 'approval_required') {
@@ -886,6 +943,7 @@ function isBrowserStepsReadOnly(steps) {
 
 function hasUnsupportedBatchAdvancedParams(adv) {
   if (!adv || typeof adv !== 'object') return false;
+  if (hasDirectFastPathKeys(adv)) return true;
   if (typeof adv.session === 'string' && adv.session.trim().toLowerCase() === 'isolated') return true;
   if (adv.recordVideo && typeof adv.recordVideo === 'object' && adv.recordVideo.mode === 'manual') return true;
   return UNSUPPORTED_BATCH_ADVANCED_KEYS.some(key => {
@@ -1047,9 +1105,11 @@ export async function tryBrowserRecipeFastPath({
   const effSessionTtlMs = args.sessionTtlMs ?? adv?.sessionTtlMs;
   const dryRunRequested = Boolean(args.dryRun ?? adv?.dryRun);
   const explicitOperationId = args.operationId || adv?.operation?.id || '';
-  const derivePendingReplayId = recipe => {
-    if (!recipe || !normalizedParams.ok || dryRunRequested || explicitOperationId || isBrowserStepsReadOnly(recipe.steps)) return '';
-    return deriveRecipeReplayOperationId({
+  const deriveReplayIds = recipe => {
+    if (!recipe || !normalizedParams.ok || dryRunRequested || explicitOperationId || isBrowserStepsReadOnly(recipe.steps)) {
+      return { id: '', legacyId: '' };
+    }
+    return deriveRecipeReplayOperationIds({
       recipeName: recipe.name,
       recipeParams,
       startUrl: args.startUrl,
@@ -1057,25 +1117,48 @@ export async function tryBrowserRecipeFastPath({
       attachTab: effAttachTab,
     });
   };
+  const derivePendingReplayId = recipe => deriveReplayIds(recipe).id;
+  // The ledger row for a derived write is authoritative across R2 (plain-object hash) and R3
+  // (null-prototype hash) so an upgrade can never re-dispatch an earlier applied/unknown write.
+  const ledgerRowsFor = recipe => {
+    const { id, legacyId } = deriveReplayIds(recipe);
+    const rows = [];
+    if (id) {
+      const row = kernel.getOperation(id);
+      if (row) rows.push({ opId: id, operation: row });
+    }
+    if (legacyId && legacyId !== id) {
+      const row = kernel.getOperation(legacyId);
+      if (row) rows.push({ opId: legacyId, operation: row });
+    }
+    return rows;
+  };
+  const ledgerRowsError = (recipe, rows) => {
+    if (!rows.length) return null;
+    const unknownRow = rows.find(r => r.operation.state === 'dispatching' || r.operation.state === 'cleanup_unverified' || r.operation.state === 'unknown' || r.operation.effect === 'unknown');
+    if (unknownRow) {
+      return errJson(
+        'RECONCILIATION_REQUIRED',
+        `Write recipe "${recipe.name}" has an unresolved earlier dispatch (${unknownRow.opId}); reconcile the operation status before replaying.`,
+        { recipe: recipe.name, recipeVersion: recipe.version, operationId: unknownRow.opId, operation: unknownRow.operation, effect: 'unknown' },
+      );
+    }
+    const appliedRow = rows.find(r => r.operation.state === 'applied' || r.operation.effect === 'applied');
+    if (appliedRow) {
+      return errJson(
+        'OPERATION_ALREADY_APPLIED',
+        `Write recipe "${recipe.name}" already applied under ${appliedRow.opId}; duplicate replay suppressed.`,
+        { recipe: recipe.name, recipeVersion: recipe.version, operationId: appliedRow.opId, operation: appliedRow.operation, effect: 'applied' },
+      );
+    }
+    return null;
+  };
+  const existingReplayErrorForRecipe = recipe => ledgerRowsError(recipe, ledgerRowsFor(recipe));
   const existingReplayError = (opId, recipeName, recipeVersion) => {
     if (!opId) return null;
     const existing = kernel.getOperation(opId);
     if (!existing) return null;
-    if (existing.state === 'dispatching' || existing.state === 'cleanup_unverified' || existing.effect === 'unknown') {
-      return errJson(
-        'RECONCILIATION_REQUIRED',
-        `Write recipe "${recipeName}" has an unresolved earlier dispatch (${opId}); reconcile the operation status before replaying.`,
-        { recipe: recipeName, recipeVersion, operationId: opId, operation: existing, effect: 'unknown' },
-      );
-    }
-    if (existing.state === 'applied' || existing.effect === 'applied') {
-      return errJson(
-        'OPERATION_ALREADY_APPLIED',
-        `Write recipe "${recipeName}" already applied under ${opId}; duplicate replay suppressed.`,
-        { recipe: recipeName, recipeVersion, operationId: opId, operation: existing, effect: 'applied' },
-      );
-    }
-    return null;
+    return ledgerRowsError({ name: recipeName, version: recipeVersion }, [{ opId, operation: existing }]);
   };
   let rec = null;
 
@@ -1096,125 +1179,73 @@ export async function tryBrowserRecipeFastPath({
     }
     return true;
   };
+  const recipeParamBindingMatches = r => {
+    if (!normalizedParams.ok) return false;
+    const declared = recipeParamKeys(r);
+    return [...declared].every(p => Object.hasOwn(recipeParams, p))
+      && Object.keys(recipeParams).every(key => declared.has(key));
+  };
   const selectAutoRecipe = () => {
     let origin = '';
-    try { origin = new URL(String(args.startUrl || '')).origin; } catch {}
-    if (!origin) return null;
-    const originRecipes = kernel.listRecipes({ domain: 'browser', origin, includeArchived: false });
-    const active = originRecipes.filter(r => !r.disabled && !r.archived && (r.healthScore ?? 100) >= 60);
-    const paramMatches = active.filter(r => {
-      if (!normalizedParams.ok) return false;
-      const declared = recipeParamKeys(r);
-      return [...declared].every(p => Object.hasOwn(recipeParams, p))
-        && Object.keys(recipeParams).every(key => declared.has(key));
-    });
-    const strictMatch = paramMatches.filter(matchAutoRecipe);
-    if (strictMatch.length === 1) return { rec: strictMatch[0], rejectedParamRecipe: null, priorLedgerRecipe: null };
-    if (strictMatch.length > 1) return { rec: null, rejectedParamRecipe: null, priorLedgerRecipe: null };
-    const goalMatches = active.filter(matchAutoRecipe);
-    if (goalMatches.length >= 1) {
-      // A goal/route match whose params were rejected must fail closed naming that recipe
-      // instead of silently dropping the candidate and falling back to L2.
-      const candidate = goalMatches[0];
-      const opId = derivePendingReplayId(candidate);
-      if (opId && kernel.getOperation(opId)) {
-        return { rec: null, rejectedParamRecipe: null, priorLedgerRecipe: candidate };
-      }
-      return { rec: null, rejectedParamRecipe: candidate, priorLedgerRecipe: null };
-    }
-    // Disabled/archived recipes still participate in the replay ledger gate: an applied or
-    // unknown earlier write must be intercepted before L2 can dispatch the same intent again.
-    const disabledMatches = originRecipes
-      .filter(r => (r.disabled || r.archived || (r.healthScore ?? 100) < 60) && matchAutoRecipe(r));
-    for (const candidate of disabledMatches) {
-      const opId = derivePendingReplayId(candidate);
-      if (opId && kernel.getOperation(opId)) {
-        return { rec: null, rejectedParamRecipe: null, priorLedgerRecipe: candidate };
-      }
-    }
-    if (!fallbackToL2 && disabledMatches.length > 0) {
-      return { rec: null, rejectedParamRecipe: null, priorLedgerRecipe: null, disabledRecipe: disabledMatches[0] };
-    }
-    return { rec: null, rejectedParamRecipe: null, priorLedgerRecipe: null };
+    try {
+      const parsed = new URL(String(args.startUrl || ''));
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') origin = parsed.origin;
+    } catch {}
+    if (!origin) return { invalidRoute: true, allCandidates: [] };
+    const allCandidates = kernel.listRecipes({ domain: 'browser', includeArchived: true })
+      .filter(r => {
+        const recOrigin = String(r.origin || '').toLowerCase();
+        return !recOrigin || recOrigin.includes(origin.toLowerCase());
+      })
+      .filter(matchAutoRecipe);
+    const active = allCandidates.filter(r => !r.disabled && !r.archived && (r.healthScore ?? 100) >= 60);
+    const strictMatch = active.filter(recipeParamBindingMatches);
+    const disabledMatches = allCandidates.filter(r => r.disabled || r.archived || (r.healthScore ?? 100) < 60);
+    // Candidate used for parameter validation: unique active exact match, else unique active
+    // same-shape match, else unique candidate of any status. Ambiguity never skips validation.
+    const validationRecipe = strictMatch.length === 1
+      ? strictMatch[0]
+      : (active.length === 1 ? active[0] : (allCandidates.length === 1 ? allCandidates[0] : (strictMatch[0] ?? active[0] ?? allCandidates[0] ?? null)));
+    const ambiguous = strictMatch.length > 1 || (strictMatch.length === 0 && active.length > 1);
+    const rec = strictMatch.length === 1
+      ? strictMatch[0]
+      : (!ambiguous && active.length === 1 ? active[0] : null);
+    const disabledRecipe = !rec && !ambiguous && disabledMatches.length === 1 ? disabledMatches[0] : null;
+    const disabledAmbiguous = !rec && disabledMatches.length > 1;
+    return { rec, validationRecipe, ambiguous, disabledRecipe, disabledAmbiguous, allCandidates };
   };
 
+  // Resolution only: parameters, replay ledger checks and post-validation branches all run
+  // after the matched recipe is known so a rejected parameter fails closed before any fallback.
+  let autoState = null;
+  let selected = null;
   if (explicitName) {
     const found = kernel.getRecipe(explicitName);
     if (!found || found.domain !== 'browser') {
       if (!fallbackToL2) return { response: errJson('RECIPE_NOT_FOUND', `Browser recipe "${explicitName}" not found.`, { effect: 'not_dispatched' }) };
       return { fallback: { recipe: explicitName, reason: 'RECIPE_NOT_FOUND', effect: 'not_dispatched' } };
     }
-    // The replay ledger is checked before disabled/archived or incompatible-option branches:
-    // a write that already applied or stayed unknown must never dispatch again via L2.
-    const priorLedgerError = existingReplayError(derivePendingReplayId(found), found.name, found.version);
-    if (priorLedgerError) return { response: priorLedgerError };
-    if (found.disabled || found.archived) {
-      const reason = found.disabled ? 'RECIPE_DISABLED' : 'RECIPE_ARCHIVED';
-      if (!fallbackToL2) {
-        return {
-          response: errJson('RECIPE_DISABLED', `Browser recipe "${explicitName}" is disabled/archived; fall back to L2 browser_task.`, {
-            recipe: explicitName, recipeVersion: found.version, effect: 'not_dispatched',
-          }),
-        };
-      }
-      return { fallback: { recipe: explicitName, reason, recipeVersion: found.version, disabled: Boolean(found.disabled), effect: 'not_dispatched' } };
-    }
-    if (incompatibleOptions) {
-      if (!fallbackToL2) {
-        return {
-          response: errJson('RECIPE_OPTIONS_INCOMPATIBLE', `Browser recipe "${explicitName}" cannot run with the supplied L2-only advanced options while fallbackToL2 is false.`, {
-            recipe: explicitName, recipeVersion: found.version, effect: 'not_dispatched',
-          }),
-        };
-      }
-      return { fallback: { recipe: explicitName, recipeVersion: found.version, reason: 'RECIPE_OPTIONS_INCOMPATIBLE', effect: 'not_dispatched' } };
-    }
-    rec = found;
+    selected = found;
   } else {
-    const auto = selectAutoRecipe();
-    if (!auto.rec && !auto.rejectedParamRecipe && !auto.priorLedgerRecipe && !auto.disabledRecipe) return null;
-    if (auto.priorLedgerRecipe) {
-      const priorLedgerError = existingReplayError(
-        derivePendingReplayId(auto.priorLedgerRecipe),
-        auto.priorLedgerRecipe.name,
-        auto.priorLedgerRecipe.version,
-      );
-      if (priorLedgerError) return { response: priorLedgerError };
+    autoState = selectAutoRecipe();
+    if (autoState.invalidRoute) {
+      const emptyMsg = `No browser recipe can be auto-matched: startUrl "${args.startUrl ?? ''}" is missing or not a valid HTTP(S) URL.`;
+      if (!fallbackToL2) {
+        return {
+          response: errJson('RECIPE_NOT_FOUND', emptyMsg, {
+            recipe: '', effect: 'not_dispatched', candidates: 0, reason: 'INVALID_START_URL',
+          }),
+        };
+      }
       return null;
     }
-    if (auto.disabledRecipe) {
-      return {
-        response: errJson('RECIPE_DISABLED', `Browser recipe "${auto.disabledRecipe.name}" is disabled/archived; fall back to L2 browser_task is disabled while fallbackToL2 is false.`, {
-          recipe: auto.disabledRecipe.name, recipeVersion: auto.disabledRecipe.version, effect: 'not_dispatched',
-        }),
-      };
-    }
-    if (!auto.rec) {
-      // Unique goal/route match whose params failed the exact binding: fall through to the
-      // param validator so the explicit RECIPE_PARAM_* rejection names the recipe/version.
-      rec = auto.rejectedParamRecipe;
-    } else {
-      const priorLedgerError = existingReplayError(derivePendingReplayId(auto.rec), auto.rec.name, auto.rec.version);
-      if (priorLedgerError) return { response: priorLedgerError };
-      if (incompatibleOptions) {
-        if (!fallbackToL2) {
-          return {
-            response: errJson('RECIPE_OPTIONS_INCOMPATIBLE', `Browser recipe "${auto.rec.name}" cannot run with the supplied L2-only advanced options while fallbackToL2 is false.`, {
-              recipe: auto.rec.name, recipeVersion: auto.rec.version, effect: 'not_dispatched',
-            }),
-          };
-        }
-        return { fallback: { recipe: auto.rec.name, recipeVersion: auto.rec.version, reason: 'RECIPE_OPTIONS_INCOMPATIBLE', effect: 'not_dispatched' } };
-      }
-      rec = auto.rec;
-    }
+    if (autoState.rec) selected = autoState.rec;
+    else if (autoState.validationRecipe) selected = autoState.validationRecipe;
+    else if (autoState.disabledRecipe) selected = autoState.disabledRecipe;
+    else return null;
   }
 
-  // 只读模式遇到含写操作的配方时，直接跳过快路径由 L2 readonly 护栏接管
-  if (args?.mode === 'readonly' && !isBrowserStepsReadOnly(rec.steps)) {
-    return null;
-  }
-
+  rec = selected;
   // Intent params bind exactly to the placeholders the recipe steps actually render. A
   // paramsSchema-only key stays undeclared, so an unused key can never widen the binding or
   // mint a second replay ledger key for the same rendered write.
@@ -1235,16 +1266,12 @@ export async function tryBrowserRecipeFastPath({
   if (!normalizedParams.ok) {
     return rejectParams(
       'RECIPE_PARAM_INVALID',
-      `Browser recipe "${rec.name}" recipeParams must not carry non-enumerable or symbol keys.`,
-      { invalidParams: [...normalizedParams.rejectedKeys].sort() },
-    );
-  }
-  const invalidParams = Object.keys(recipeParams).filter(key => !isFiniteScalarParam(recipeParams[key])).sort();
-  if (invalidParams.length > 0) {
-    return rejectParams(
-      'RECIPE_PARAM_INVALID',
-      `Browser recipe "${rec.name}" parameter(s) ${invalidParams.map(key => `"${key}"`).join(', ')} must be finite scalars (string, finite number or boolean).`,
-      { invalidParams },
+      normalizedParams.getterError
+        ? `Browser recipe "${rec.name}" recipeParams getter threw while reading parameters.`
+        : `Browser recipe "${rec.name}" recipeParams must not carry non-enumerable or symbol keys.`,
+      normalizedParams.getterError
+        ? { recipeParamsError: normalizedParams.getterError }
+        : { invalidParams: [...normalizedParams.rejectedKeys].sort() },
     );
   }
   const unknownParams = Object.keys(recipeParams).filter(key => !declaredParams.has(key)).sort();
@@ -1255,6 +1282,14 @@ export async function tryBrowserRecipeFastPath({
       { unknownParams },
     );
   }
+  const invalidParams = Object.keys(recipeParams).filter(key => !isFiniteScalarParam(recipeParams[key])).sort();
+  if (invalidParams.length > 0) {
+    return rejectParams(
+      'RECIPE_PARAM_INVALID',
+      `Browser recipe "${rec.name}" parameter(s) ${invalidParams.map(key => `"${key}"`).join(', ')} must be finite scalars (string, finite number or boolean).`,
+      { invalidParams },
+    );
+  }
 
   let renderedSteps;
   try {
@@ -1262,6 +1297,120 @@ export async function tryBrowserRecipeFastPath({
   } catch (err) {
     const code = err.code || 'RECIPE_PARAM_MISSING';
     return rejectParams(code, err.message, { missingParam: err.param ?? null });
+  }
+
+  // Parameter validation has now passed. Only below may ledger checks and controlled
+  // fallback branches (disabled, incompatible options, ambiguity) run.
+  if (explicitName) {
+    const priorLedgerError = existingReplayErrorForRecipe(rec);
+    if (priorLedgerError) return { response: priorLedgerError };
+  }
+  if (explicitOperationId && /^recipe_replay_[0-9a-f]{24}$/.test(explicitOperationId)) {
+    // Caller fed an earlier derived receipt id back as the operationId: its SQLite row decides
+    // whether replay is blocked, whether or not this request falls back to L2.
+    const explicitRow = kernel.getOperation(explicitOperationId);
+    const explicitError = ledgerRowsError(rec, explicitRow ? [{ opId: explicitOperationId, operation: explicitRow }] : []);
+    if (explicitError) return { response: explicitError };
+  }
+  if (!explicitName && autoState) {
+    // Every same-shape candidate (archived, disabled, low-health included) participates in
+    // the replay ledger gate: unknown blocks reconciliation, applied suppresses replay.
+    let appliedRow = null;
+    for (const candidate of autoState.allCandidates) {
+      const candidateLedger = ledgerRowsFor(candidate);
+      for (const row of candidateLedger) {
+        if (row.operation.state === 'dispatching' || row.operation.state === 'cleanup_unverified' || row.operation.state === 'unknown' || row.operation.effect === 'unknown') {
+          const priorLedgerError = ledgerRowsError(candidate, [row]);
+          if (priorLedgerError) return { response: priorLedgerError };
+        }
+        if (!appliedRow && (row.operation.state === 'applied' || row.operation.effect === 'applied')) {
+          appliedRow = { candidate, row };
+        }
+      }
+    }
+    if (appliedRow) {
+      return { response: ledgerRowsError(appliedRow.candidate, [appliedRow.row]) };
+    }
+    if (autoState.ambiguous || autoState.disabledAmbiguous) {
+      const candidates = autoState.ambiguous
+        ? autoState.allCandidates.filter(r => !r.disabled && !r.archived && (r.healthScore ?? 100) >= 60)
+        : autoState.allCandidates.filter(r => r.disabled || r.archived || (r.healthScore ?? 100) < 60);
+      if (!fallbackToL2) {
+        return {
+          response: errJson('RECIPE_AMBIGUOUS', `Multiple browser recipes match this goal/route (${candidates.map(r => r.name).join(', ')}); supply an explicit advanced.recipe.`, {
+            recipe: null,
+            recipeVersion: null,
+            effect: 'not_dispatched',
+            candidates: candidates.map(r => ({ name: r.name, version: r.version, disabled: Boolean(r.disabled), archived: Boolean(r.archived), healthScore: r.healthScore ?? 100 })),
+          }),
+        };
+      }
+      return null;
+    }
+  }
+  // A write recipe whose derived ledger row is already bound to this intent keeps that row
+  // when handing off to L2 (isolated session, mocks, disabled/archived, incompatible options)
+  // so an L2 applied/unknown outcome lands on the same deduplicated ledger entry.
+  const fallbackOperationId = !isBrowserStepsReadOnly(rec.steps) && !explicitOperationId && !dryRunRequested
+    ? derivePendingReplayId(rec)
+    : '';
+  const beginFallbackLedger = () => {
+    if (!fallbackOperationId) return null;
+    const priorError = existingReplayErrorForRecipe(rec);
+    if (priorError) return priorError;
+    // The L2 executor owns this row from here on (it sees the same derived operationId and
+    // transitions dispatching -> applied/unknown itself). Hub only reserves the key.
+    const reserved = kernel.reserveOperation({ operationId: fallbackOperationId, domain: 'browser', target: String(args.startUrl || ''), bindingHash: '' });
+    if (!reserved.ok) {
+      const code = reserved.code || 'RECONCILIATION_REQUIRED';
+      return errJson(code, `Write recipe "${rec.name}" replay blocked (${code}).`, {
+        recipe: rec.name,
+        recipeVersion: rec.version,
+        operationId: fallbackOperationId,
+        operation: reserved.operation,
+      });
+    }
+    return null;
+  };
+  // Health is an auto-match gate only: an explicitly named enabled recipe is still runnable.
+  const lowHealth = !explicitName && rec.healthScore !== undefined && rec.healthScore < 60;
+  if (hasDirectFastPathKeys(adv)) {
+    return {
+      response: errJson('RECIPE_OPTIONS_INCOMPATIBLE', `Browser recipe "${rec.name}" cannot be combined with advanced.steps/inspect/extract in the same request; run them separately.`, {
+        recipe: rec.name, recipeVersion: rec.version, effect: 'not_dispatched',
+      }),
+    };
+  }
+  const disabledOrArchived = Boolean(rec.disabled || rec.archived || lowHealth);
+  if (disabledOrArchived) {
+    const reason = rec.disabled ? 'RECIPE_DISABLED' : (rec.archived ? 'RECIPE_ARCHIVED' : 'RECIPE_LOW_HEALTH');
+    if (!fallbackToL2) {
+      return {
+        response: errJson('RECIPE_DISABLED', `Browser recipe "${rec.name}" is ${reason === 'RECIPE_ARCHIVED' ? 'archived' : (lowHealth ? `unhealthy (healthScore ${rec.healthScore})` : 'disabled')}; fall back to L2 browser_task.`, {
+          recipe: rec.name, recipeVersion: rec.version, effect: 'not_dispatched', reason, healthScore: rec.healthScore ?? null,
+        }),
+      };
+    }
+    const ledgerError = beginFallbackLedger();
+    if (ledgerError) return { response: ledgerError };
+    return { fallback: { recipe: rec.name, reason, recipeVersion: rec.version, disabled: Boolean(rec.disabled), effect: 'not_dispatched', ...(fallbackOperationId ? { operationId: fallbackOperationId } : {}) } };
+  }
+  if (incompatibleOptions) {
+    if (!fallbackToL2) {
+      return {
+        response: errJson('RECIPE_OPTIONS_INCOMPATIBLE', `Browser recipe "${rec.name}" cannot run with the supplied L2-only advanced options while fallbackToL2 is false.`, {
+          recipe: rec.name, recipeVersion: rec.version, effect: 'not_dispatched',
+        }),
+      };
+    }
+    const ledgerError = beginFallbackLedger();
+    if (ledgerError) return { response: ledgerError };
+    return { fallback: { recipe: rec.name, recipeVersion: rec.version, reason: 'RECIPE_OPTIONS_INCOMPATIBLE', effect: 'not_dispatched', ...(fallbackOperationId ? { operationId: fallbackOperationId } : {}) } };
+  }
+
+  // 只读模式遇到含写操作的配方时（参数已校验），直接跳过快路径由 L2 readonly 护栏接管
+  if (args?.mode === 'readonly' && !isBrowserStepsReadOnly(rec.steps)) {
+    return null;
   }
 
   // 若首步 goto 与 startUrl 同源同路径且同查询串，剔除冗余导航并在断言评估时重映射索引 -1
@@ -1290,7 +1439,7 @@ export async function tryBrowserRecipeFastPath({
     : '';
   const beginReplayLedger = () => {
     if (!replayOperationId) return null;
-    const priorError = existingReplayError(replayOperationId, rec.name, rec.version);
+    const priorError = existingReplayErrorForRecipe(rec);
     if (priorError) return priorError;
     const reserved = kernel.reserveOperation({ operationId: replayOperationId, domain: 'browser', target: String(args.startUrl || ''), bindingHash: '' });
     if (!reserved.ok) {

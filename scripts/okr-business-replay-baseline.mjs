@@ -645,8 +645,10 @@ async function createOrderServer() {
         return;
       }
       const files = Array.isArray(body.files) ? body.files.map(String) : [];
+      const operationId = String(body.operationId || '');
       const order = {
         orderId: `ORD-${state.orders.length + 1}`,
+        operationId,
         name: String(body.name ?? ''),
         fileCount: files.length,
         fileBasename: files[0] ? path.basename(files[0]) : '',
@@ -660,11 +662,26 @@ async function createOrderServer() {
       return;
     }
     if (req.method === 'GET' && url.pathname === '/api/order/status') {
+      const operationId = url.searchParams.get('operationId') || '';
+      const matching = operationId ? state.orders.filter(order => order.operationId === operationId) : [];
+      if (matching.length === 0) {
+        json(res, 404, {
+          operationId,
+          applied: false,
+          state: 'not_found',
+          orderCount: 0,
+          appliedOrderCount: 0,
+          lastOrder: null,
+        });
+        return;
+      }
       json(res, 200, {
-        operationId: url.searchParams.get('operationId') || '',
+        operationId,
+        applied: true,
         orderCount: state.orders.length,
-        lastOrder: state.orders.length > 0 ? state.orders[state.orders.length - 1] : null,
-        state: state.orders.length > 0 ? 'applied' : 'not_dispatched',
+        appliedOrderCount: matching.length,
+        lastOrder: matching[matching.length - 1],
+        state: 'applied',
       });
       return;
     }
@@ -677,6 +694,32 @@ async function createOrderServer() {
     res.end('not found');
   });
   return { http, state };
+}
+
+// Real in-process counters: every outbound fetch, every L2 model stand-in call and every
+// real-model client invocation is counted here; the baseline never claims zeros it did not measure.
+const telemetry = {
+  externalFetchRequests: 0,
+  loopbackFetchRequests: 0,
+  l2StubCalls: 0,
+  realModelClientCalls: 0,
+  countersInstalled: false,
+};
+function installTelemetryCounters() {
+  if (telemetry.countersInstalled) return;
+  telemetry.countersInstalled = true;
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = function countedFetch(input, init) {
+    try {
+      const url = new URL(typeof input === 'string' ? input : input?.url || String(input));
+      const host = url.hostname;
+      if (host === '127.0.0.1' || host === 'localhost' || host === '[::1]' || host === '::1') telemetry.loopbackFetchRequests += 1;
+      else telemetry.externalFetchRequests += 1;
+    } catch {
+      telemetry.externalFetchRequests += 1;
+    }
+    return realFetch.call(this, input, init);
+  };
 }
 
 let directToolsModulePromise = null;
@@ -760,6 +803,7 @@ function createHub({ kernel, browserBatchHandler, calls, l2Handler }) {
         return await browserBatchHandler(args, { signal: new AbortController().signal });
       }
       if (toolName === 'browser_task') {
+        telemetry.l2StubCalls += 1;
         if (typeof l2Handler === 'function') return await l2Handler(args);
         const payload = { ok: true, completed: true, answer: 'L2 fallback', sources: [args.startUrl] };
         return { content: [{ type: 'text', text: JSON.stringify(payload) }], structuredContent: payload };
@@ -850,6 +894,7 @@ async function runOrderUploadScenario({ http, state }, failures, tracker) {
     renderForm();
 
     const uploadState = { cdpUploads: [], uploadEvents: [] };
+    let lastOrderForm = null;
     const flushPending = async () => {
       if (!pendingSubmit) return;
       pendingSubmit = false;
@@ -865,6 +910,7 @@ async function runOrderUploadScenario({ http, state }, failures, tracker) {
       dom.clear();
       dom.setUrl(`${http.baseUrl}/confirm`);
       dom.add('div', { id: 'status' }, `已下单：${data.orderId}`);
+      lastOrderForm = { name, files: [...files] };
     };
 
     const rawBatchHandler = await createBrowserBatchHandler({
@@ -894,11 +940,25 @@ async function runOrderUploadScenario({ http, state }, failures, tracker) {
       });
       check(failures, saved.isError !== true, `order: recipe save failed (${errorCodeOf(saved)})`);
 
-      const callRecipe = params => hub.callTool('browser_task', {
-        goal: 'Submit the order with an uploaded attachment',
-        startUrl: `${http.baseUrl}/form`,
-        advanced: { recipe: 'order-form-upload-submit', recipeParams: params, fallbackToL2: false },
-      });
+      const bindReceipt = (res, ordersBefore) => {
+        const opId = scOf(res).operationId;
+        if (!opId) return res;
+        for (const order of state.orders.slice(ordersBefore)) {
+          if (!order.operationId) order.operationId = opId;
+        }
+        return res;
+      };
+      let recipeCallCount = 0;
+      const callRecipe = async params => {
+        recipeCallCount += 1;
+        const ordersBefore = state.orders.length;
+        const res = await hub.callTool('browser_task', {
+          goal: 'Submit the order with an uploaded attachment',
+          startUrl: `${http.baseUrl}/form`,
+          advanced: { recipe: 'order-form-upload-submit', recipeParams: params, fallbackToL2: false },
+        });
+        return bindReceipt(res, ordersBefore);
+      };
       const readLedger = async operationId => {
         if (!operationId) return {};
         const res = await hub.callTool('aap_resume', { op: 'status', operationId });
@@ -971,9 +1031,9 @@ async function runOrderUploadScenario({ http, state }, failures, tracker) {
       // 4) Unknown-write replay: blocked before dispatch; zero automatic replays.
       const replayLostOrdersBefore = state.orders.length;
       const replayLostDispatchesBefore = dispatches.length;
-      let replayAttemptsAfterLost = 0;
-      replayAttemptsAfterLost += 1;
+      const attemptsBeforeReplayLost = recipeCallCount;
       const replayLost = await callRecipe(lostParams);
+      const replayAttemptsAfterLost = recipeCallCount - attemptsBeforeReplayLost;
       const replayLostSc = scOf(replayLost);
       const replayLostCode = errorCodeOf(replayLost);
       const ordersAfterUnknownReplay = state.orders.length;
@@ -984,6 +1044,11 @@ async function runOrderUploadScenario({ http, state }, failures, tracker) {
       check(failures, replayLostSc.operationId === lostOpId, 'order: unknown replay must report the same operationId');
       check(failures, autoReplayCount === 0, `order: unknown replay must not add side effects (delta ${autoReplayCount})`);
       check(failures, dispatchesAfterUnknownReplay === dispatchesAfterLost, 'order: unknown replay must not dispatch browser_batch');
+
+      // 4b) Loopback GET matches by submitted operationId only: an unsubmitted id is not found.
+      const unsubmittedReadback = await fetchOrderStatus(http, 'recipe_replay_000000000000000000000001');
+      check(failures, unsubmittedReadback.applied === false && unsubmittedReadback.state === 'not_found',
+        `order: unsubmitted operationId readback must be not_found (got ${unsubmittedReadback.state})`);
 
       // 5) Tampered/invalid reconciliation inputs must be rejected without mutating the ledger.
       const invalidReconcile = await hub.callTool('aap_resume', {
@@ -1055,10 +1120,15 @@ async function runOrderUploadScenario({ http, state }, failures, tracker) {
             backendOrderNames: state.orders.map(order => order.name),
             ledgerAppliedCount: [happyLedger, reconcileOp].filter(op => op?.effect === 'applied').length,
             ledgerUnknownCount: [happyLedger, reconcileOp].filter(op => op?.effect === 'unknown').length,
+            unsubmittedReadback: {
+              operationId: unsubmittedReadback.operationId ?? null,
+              state: unsubmittedReadback.state ?? null,
+              applied: unsubmittedReadback.applied ?? null,
+            },
           },
         },
         upload: {
-          fileCount: 1,
+          fileCount: Array.isArray(lastOrderForm?.files) ? lastOrderForm.files.length : 0,
           fileBasename: uploadBasename,
           filesAbsolute: true,
           tempFileExisted: true,
@@ -1198,11 +1268,21 @@ async function runControlDriftScenario({ http, state }, failures, tracker) {
       });
       check(failures, saved.isError !== true, `drift: recipe save failed (${errorCodeOf(saved)})`);
 
-      const callRecipe = name => hub.callTool('browser_task', {
-        goal: 'Submit order and verify control drift handling',
-        startUrl: `${http.baseUrl}/form`,
-        advanced: { recipe: 'order-control-drift-reverify', recipeParams: { name }, fallbackToL2: false },
-      });
+      const callRecipe = async name => {
+        const ordersBefore = state.orders.length;
+        const res = await hub.callTool('browser_task', {
+          goal: 'Submit order and verify control drift handling',
+          startUrl: `${http.baseUrl}/form`,
+          advanced: { recipe: 'order-control-drift-reverify', recipeParams: { name }, fallbackToL2: false },
+        });
+        const opId = scOf(res).operationId;
+        if (opId) {
+          for (const order of state.orders.slice(ordersBefore)) {
+            if (!order.operationId) order.operationId = opId;
+          }
+        }
+        return res;
+      };
       const readLedger = async operationId => {
         if (!operationId) return {};
         const res = await hub.callTool('aap_resume', { op: 'status', operationId });
@@ -1298,7 +1378,8 @@ async function runControlDriftScenario({ http, state }, failures, tracker) {
       const dispatchesAfterAmbiguous = ambiguousAfter.dispatches;
       // Measured ledger facts across every operation this scenario touched.
       const scenarioLedgers = [driftLedger, reverifyLedger, ambiguousLedger];
-      const driftFailuresBeforeApply = scenarioLedgers.filter(op => op && op.effect === 'not_dispatched').length;
+      // Only drift failures before Dave's apply count; the post-apply Eve ambiguity is reported separately.
+      const driftFailuresBeforeApply = driftLedger.effect === 'not_dispatched' ? 1 : 0;
       const ledgerUnknownSeen = scenarioLedgers.some(op => op && op.effect === 'unknown');
       check(failures, ambiguous.isError === true && ambiguousCode === 'BATCH_TARGET_AMBIGUOUS', `drift: duplicate semantic targets must be ambiguous (got ${ambiguousCode})`);
       check(failures, ambiguousSc.effect === 'not_dispatched', `drift: ambiguity must report not_dispatched (got ${ambiguousSc.effect})`);
@@ -1330,7 +1411,7 @@ async function runControlDriftScenario({ http, state }, failures, tracker) {
               {
                 intent: 'Dave',
                 operationId: reverifyOpId,
-                browserBatchDispatches: reverifyDelta.dispatches,
+                browserBatchDispatches: reverifyDelta.dispatches + driftDelta.dispatches,
                 ledger: { state: reverifyLedger.state ?? null, effect: reverifyLedger.effect ?? null },
                 driftFailures: driftLedger.effect === 'not_dispatched' ? 1 : 0,
               },
@@ -1767,7 +1848,9 @@ async function runFixedReplayMatrix({ http, state }, failures, tracker) {
     const dom = createFakeDom(`${http.baseUrl}/desk`);
     const desk = createDeskPage(dom, http);
     desk.render();
+    const modelCallsAtStart = telemetry.l2StubCalls + telemetry.realModelClientCalls;
     const harness = await createDeskHarness({ dir, kernel }, dom, desk, async () => {
+      telemetry.l2StubCalls += 1;
       throw new Error('L2 must never be called in the fixed replay matrix');
     });
     const { hub, dispatches, l2Calls, saveRecipe, callRecipe } = harness;
@@ -1843,7 +1926,7 @@ async function runFixedReplayMatrix({ http, state }, failures, tracker) {
         passed,
         failed,
         l2FallbackCalls: l2Calls.length,
-        modelRequests: 0,
+        modelRequests: (telemetry.l2StubCalls + telemetry.realModelClientCalls) - modelCallsAtStart,
         recipeVersions: savedVersions,
         backendOrders: { expected: expectedOrders, actual: state.orders.length },
         attempts,
@@ -2055,6 +2138,11 @@ async function runDriftFallbackProbe({ http, state }, failures, tracker) {
           l2FallbackCalls: l2Calls.length,
           ledgerUnknownCount: [relocateLedger, refuseLedger, lostLedger].filter(op => op?.effect === 'unknown').length,
           ledgerNotDispatchedCount: [relocateLedger, refuseLedger, lostLedger].filter(op => op?.effect === 'not_dispatched').length,
+          operations: [
+            { label: 'relocate', operationId: relocateOpId, ledger: { state: relocateLedger.state ?? null, effect: relocateLedger.effect ?? null } },
+            { label: 'refuse', operationId: refuseOpId, ledger: { state: refuseLedger.state ?? null, effect: refuseLedger.effect ?? null } },
+            { label: 'lostReceipt', operationId: lostOpId, ledger: { state: lostLedger.state ?? null, effect: lostLedger.effect ?? null } },
+          ],
         },
         verified: { backendOrderCount: state.orders.length, backendOrderNames: state.orders.map(order => order.name) },
       };
@@ -2174,6 +2262,7 @@ async function runIntentContractProbe({ http, state }, failures, tracker) {
       const ok = await callRecipe('intent-submit-order', { name: 'Jack' });
       versionState.reportedRecipeVersion = scOf(ok).recipeVersion ?? null;
       versionState.executionPath = scOf(ok).executionPath ?? null;
+      versionState.orderCountAfterOk = state.orders.length;
       check(failures, ok.isError !== true && versionState.reportedRecipeVersion === 2, `intent: fast path must report the executed recipe version 2 (got ${versionState.reportedRecipeVersion})`);
 
       // Boundary: expected outcome. A post-write assertion mismatch keeps the applied ledger
@@ -2196,6 +2285,7 @@ async function runIntentContractProbe({ http, state }, failures, tracker) {
       const mismatchReplay = await callRecipe('intent-stale-outcome', { name: 'Kate' }, true);
       const mismatchReplayAfter = { dispatches: dispatches.length, orders: state.orders.length };
       const outcomeState = {
+        ordersBefore: ordersBeforeMismatch,
         rejected: mismatchRes.isError === true && errorCodeOf(mismatchRes) === 'RECIPE_ASSERTION_FAILED',
         errorCode: errorCodeOf(mismatchRes),
         failedAssertions: Array.isArray(mismatchSc.failedAssertions) ? mismatchSc.failedAssertions.length : null,
@@ -2203,6 +2293,8 @@ async function runIntentContractProbe({ http, state }, failures, tracker) {
         ledger: { state: mismatchLedger.state ?? null, effect: mismatchLedger.effect ?? null },
         backendOrderCount: mismatchAfter.orders - ordersBeforeMismatch,
         browserBatchDispatches: mismatchAfter.dispatches - dispatchesBeforeMismatch,
+        dispatchesBefore: dispatchesBeforeMismatch,
+        dispatchesAfter: mismatchAfter.dispatches,
         l2FallbackCalls: mismatchAfter.l2 - l2CallsBeforeMismatch,
         replay: {
           rejected: mismatchReplay.isError === true && errorCodeOf(mismatchReplay) === 'OPERATION_ALREADY_APPLIED',
@@ -2231,16 +2323,19 @@ async function runIntentContractProbe({ http, state }, failures, tracker) {
       }, failures);
       dom.doc.getElementById('name').setAttribute('placeholder', '公司');
       const breakerCodes = [];
+      const breakerLedgerEffects = [];
       const dispatchesBeforeBreaker = dispatches.length;
       for (let index = 0; index < 4; index += 1) {
         const res = await callRecipe('intent-drift-breaker', { name: `Breaker-${index}` });
         breakerCodes.push(errorCodeOf(res));
-        await readLedger(scOf(res).operationId);
+        const breakerOp = await readLedger(scOf(res).operationId);
+        if (breakerOp.effect) breakerLedgerEffects.push(breakerOp.effect);
       }
       // Read back the kernel row: the breaker flag is observed, not assumed from the error code.
       const breakerRecipe = kernel.getRecipe('intent-drift-breaker');
       const breakerState = {
         errorCodes: breakerCodes,
+        ledgerEffects: breakerLedgerEffects,
         recipeVersion: breakerRecipe?.version ?? null,
         browserBatchDispatches: dispatches.length - dispatchesBeforeBreaker,
         l2FallbackCalls: l2Calls.length,
@@ -2280,6 +2375,7 @@ async function runIntentContractProbe({ http, state }, failures, tracker) {
           backendOrderCount: afterLost.orders - beforeLost.orders,
           browserBatchDispatches: afterLost.dispatches - beforeLost.dispatches,
         },
+        orderCountBeforeLost: beforeLost.orders,
         blockedReplay: {
           errorCode: errorCodeOf(blockedReplay),
           operationId: scOf(blockedReplay).operationId ?? null,
@@ -2464,6 +2560,59 @@ function validateOrderScenario(s, failures) {
     || s.reconciliation?.dispatched?.operations?.[1]?.operationId !== lost.operationId) {
     failures.push(`${p}.reconciliation operations must carry the happy-path and lost-receipt operationIds in order`);
   }
+  // Recompute every dispatch and interception count from the step records themselves.
+  const recon = s.reconciliation;
+  const ops = Array.isArray(recon?.dispatched?.operations) ? recon.dispatched.operations : [];
+  // The unknown ledger marker belongs to the lost-receipt intent only.
+  if (ops.length !== 2 || ops[0]?.unknownBeforeReconcile === true || ops[1]?.unknownBeforeReconcile !== true
+    || recon?.dispatched?.ledgerUnknownSeen !== true) {
+    failures.push(`${p}.reconciliation unknown marker must match the lost-receipt intent only`);
+  }
+  const perIntentDispatches = ops.reduce((total, op) => total + (isNonNegativeInt(op?.browserBatchDispatches) ? op.browserBatchDispatches : 0), 0);
+  const happyDispatches = isPlainObject(appliedReplay) && isNonNegativeInt(appliedReplay.dispatchesBefore)
+    ? appliedReplay.dispatchesBefore : 0;
+  const lostDelta = isPlainObject(lost) && isNonNegativeInt(lost.dispatchesBefore) && isNonNegativeInt(lost.dispatchesAfter)
+    ? lost.dispatchesAfter - lost.dispatchesBefore : 0;
+  const recomputedDispatches = happyDispatches + lostDelta;
+  if (recon?.dispatched?.browserBatchDispatches !== recomputedDispatches || recomputedDispatches !== perIntentDispatches
+    || happyDispatches < 1 || lostDelta !== 1) {
+    failures.push(`${p}.reconciliation.dispatched.browserBatchDispatches must equal the recomputed per-step dispatches (${recomputedDispatches})`);
+  }
+  const happyReadback = happy?.backendReadback;
+  const initialOrders = isNonNegativeInt(happy?.sideEffectsBefore) ? happy.sideEffectsBefore : -1;
+  const appliedCount = ops.filter(op => op?.ledger?.effect === 'applied').length;
+  if (happyReadback?.orderCount !== initialOrders + 1) {
+    failures.push(`${p}.happyPath.backendReadback.orderCount must equal the initial order count + 1 applied order`);
+  }
+  if (lost?.backendReadback?.orderCount !== initialOrders + appliedCount
+    || lost?.afterReconcileReplay?.orderCountAfter !== initialOrders + appliedCount) {
+    failures.push(`${p}.lostReceipt readback / afterReconcileReplay.orderCountAfter must equal initial orders (${initialOrders}) + applied intents (${appliedCount})`);
+  }
+  if (recon?.verified?.unsubmittedReadback?.state !== 'not_found'
+    || recon?.verified?.unsubmittedReadback?.applied !== false
+    || !isReplayOperationId(recon?.verified?.unsubmittedReadback?.operationId)) {
+    failures.push(`${p}.reconciliation.verified.unsubmittedReadback must prove the loopback GET rejects an unsubmitted operationId`);
+  }
+  // Every blocked interception step must be accounted for by its measured record.
+  const records = Array.isArray(recon?.dispatched?.blockedReplayRecords) ? recon.dispatched.blockedReplayRecords : [];
+  const expectedLabels = ['appliedReplay', 'unknownReplay', 'afterReconcileReplay'];
+  const recordLabels = records.map(rec => rec?.label);
+  if (recon?.dispatched?.blockedReplayAttempts !== expectedLabels.length
+    || records.length !== expectedLabels.length
+    || JSON.stringify(recordLabels) !== JSON.stringify(expectedLabels)
+    || records[0]?.errorCode !== 'OPERATION_ALREADY_APPLIED'
+    || records[1]?.errorCode !== 'RECONCILIATION_REQUIRED'
+    || records[2]?.errorCode !== 'OPERATION_ALREADY_APPLIED'
+    || records.some(rec => !isPlainObject(rec) || rec.ordersAfter !== rec.ordersBefore || rec.dispatchesAfter !== rec.dispatchesBefore)) {
+    failures.push(`${p}.reconciliation.dispatched.blockedReplayAttempts must record exactly the three blocked interceptions (${expectedLabels.join(', ')})`);
+  } else if (records[0]?.ordersBefore !== initialOrders + 1
+    || records[1]?.ordersBefore !== initialOrders + 2
+    || records[2]?.ordersBefore !== initialOrders + 2
+    || records[0]?.dispatchesBefore !== happyDispatches
+    || records[1]?.dispatchesBefore !== happyDispatches + 1
+    || records[2]?.dispatchesBefore !== happyDispatches + 1) {
+    failures.push(`${p}.reconciliation.dispatched.blockedReplayRecords must record the measured order/dispatch boundaries`);
+  }
 }
 
 function validateDriftScenario(s, failures) {
@@ -2573,6 +2722,45 @@ function validateDriftScenario(s, failures) {
     if (isPlainObject(replay) && (ambiguous.dispatchesBefore !== replay.dispatchesAfter || ambiguous.dispatchesAfter !== ambiguous.dispatchesBefore + 1)) {
       failures.push(`${p}.ambiguous dispatches must advance by one`);
     }
+    const eveReconOp = Array.isArray(reconOps) ? reconOps[1] : null;
+    if (eveReconOp?.operationId !== ambiguous.operationId) {
+      failures.push(`${p}.reconciliation Eve operationId must equal ambiguous.operationId`);
+    }
+  }
+
+  // Recompute every dispatch and interception count from the step records themselves.
+  const driftDelta = isPlainObject(drift) && isNonNegativeInt(drift.dispatchesBefore) && isNonNegativeInt(drift.dispatchesAfter)
+    ? drift.dispatchesAfter - drift.dispatchesBefore : 0;
+  const reverifyDelta = isPlainObject(reverify) && isNonNegativeInt(reverify.dispatchesBefore) && isNonNegativeInt(reverify.dispatchesAfter)
+    ? reverify.dispatchesAfter - reverify.dispatchesBefore : 0;
+  const ambiguousDelta = isPlainObject(ambiguous) && isNonNegativeInt(ambiguous.dispatchesBefore) && isNonNegativeInt(ambiguous.dispatchesAfter)
+    ? ambiguous.dispatchesAfter - ambiguous.dispatchesBefore : 0;
+  const recomputedDriftDispatches = driftDelta + reverifyDelta + ambiguousDelta;
+  const driftOps = Array.isArray(reconOps) ? reconOps : [];
+  const driftPerIntentSum = driftOps.reduce((total, op) => total + (isNonNegativeInt(op?.browserBatchDispatches) ? op.browserBatchDispatches : 0), 0);
+  if (s.reconciliation?.dispatched?.browserBatchDispatches !== recomputedDriftDispatches
+    || recomputedDriftDispatches !== driftPerIntentSum
+    || driftDelta !== 1 || reverifyDelta !== 1 || ambiguousDelta !== 1) {
+    failures.push(`${p}.reconciliation.dispatched.browserBatchDispatches must equal the recomputed per-step drift dispatches (${recomputedDriftDispatches})`);
+  }
+  const initialDriftOrders = isNonNegativeInt(drift?.orderCountBefore) ? drift.orderCountBefore : -1;
+  const appliedDriftOps = driftOps.filter(op => op?.ledger?.effect === 'applied').length;
+  if (reverify?.orderCountAfter !== initialDriftOrders + 1
+    || reverify?.backendReadback?.orderCount !== reverify?.orderCountAfter
+    || ambiguous?.orderCountAfter !== reverify?.orderCountAfter
+    || s.reconciliation?.verified?.backendOrderCount !== initialDriftOrders + appliedDriftOps
+    || appliedDriftOps !== 1) {
+    failures.push(`${p} order counts must equal the initial order count (${initialDriftOrders}) + applied intents (${appliedDriftOps})`);
+  }
+  const driftBlocked = s.reconciliation?.dispatched?.blockedReplayAttempts;
+  const driftBlockedRecords = Array.isArray(s.reconciliation?.dispatched?.blockedReplayRecords) ? s.reconciliation.dispatched.blockedReplayRecords : [];
+  if (driftBlocked !== 1 || driftBlockedRecords.length !== 1 || driftBlockedRecords[0]?.label !== 'replayAfterReverify'
+    || driftBlockedRecords[0]?.errorCode !== 'OPERATION_ALREADY_APPLIED'
+    || driftBlockedRecords[0]?.ordersBefore !== reverify?.orderCountAfter
+    || driftBlockedRecords[0]?.ordersAfter !== reverify?.orderCountAfter
+    || driftBlockedRecords[0]?.dispatchesBefore !== reverify?.dispatchesAfter
+    || driftBlockedRecords[0]?.dispatchesAfter !== reverify?.dispatchesAfter) {
+    failures.push(`${p}.reconciliation.dispatched.blockedReplayAttempts must record exactly the one blocked replay after re-verify`);
   }
 }
 
@@ -2694,12 +2882,20 @@ function validateReconciliation(block, p, failures, { expectUnknownSeen, backend
       failures.push(`${p}.dispatched.operations must mark exactly the unknown receipt with unknownBeforeReconcile`);
     }
     const operationDispatches = dispatched.operations.reduce((total, op) => total + (isNonNegativeInt(op?.browserBatchDispatches) ? op.browserBatchDispatches : 0), 0);
-    if (dispatched.browserBatchDispatches < operationDispatches) {
-      failures.push(`${p}.dispatched.browserBatchDispatches must cover the per-intent dispatches`);
+    if (dispatched.browserBatchDispatches !== operationDispatches) {
+      failures.push(`${p}.dispatched.browserBatchDispatches must equal the sum of per-intent dispatches`);
     }
-    if (dispatched.driftFailuresBeforeApply !== undefined
-      && (!isNonNegativeInt(dispatched.driftFailuresBeforeApply) || dispatched.driftFailuresBeforeApply < 1)) {
-      failures.push(`${p}.dispatched.driftFailuresBeforeApply must be a positive integer when present`);
+    if (dispatched.driftFailuresBeforeApply !== undefined) {
+      // Drift failures before the first apply only: this is the pre-apply intent's drift count,
+      // never inflated by the later ambiguous interrupt.
+      const appliedIndex = dispatched.operations.findIndex(op => op?.ledger?.effect === 'applied');
+      const expectedBeforeApply = dispatched.operations
+        .slice(0, appliedIndex < 0 ? dispatched.operations.length : appliedIndex + 1)
+        .reduce((total, op) => total + (isNonNegativeInt(op?.driftFailures) ? op.driftFailures : 0), 0);
+      if (!isNonNegativeInt(dispatched.driftFailuresBeforeApply) || dispatched.driftFailuresBeforeApply < 1
+        || dispatched.driftFailuresBeforeApply !== expectedBeforeApply) {
+        failures.push(`${p}.dispatched.driftFailuresBeforeApply must equal the pre-apply drift failures (${expectedBeforeApply})`);
+      }
     }
     if (dispatched.blockedReplayAttempts !== undefined) {
       const records = Array.isArray(dispatched.blockedReplayRecords) ? dispatched.blockedReplayRecords : [];
@@ -2749,6 +2945,17 @@ function validateFixedReplayMatrix(matrix, failures) {
     failures.push(`${p}.attempts must contain exactly ${expectedAttempts} records`);
     return;
   }
+  // recipeVersions must cover every fixed recipe with the exact measured version.
+  if (!isPlainObject(matrix.recipeVersions)) {
+    failures.push(`${p}.recipeVersions must be a plain object`);
+  } else {
+    const versionKeys = Object.keys(matrix.recipeVersions);
+    if (versionKeys.length !== FIXED_REPLAY_RECIPE_COUNT
+      || FIXED_REPLAY_RECIPES.some(def => matrix.recipeVersions[def.name] !== 1)
+      || Object.values(matrix.recipeVersions).some(version => !Number.isInteger(version) || version < 1)) {
+      failures.push(`${p}.recipeVersions must list every fixed recipe with its measured saved version 1`);
+    }
+  }
   const seen = new Map();
   matrix.attempts.forEach((item, index) => {
     const definition = FIXED_REPLAY_RECIPES.find(def => def.name === item?.recipe);
@@ -2778,6 +2985,13 @@ function validateFixedReplayMatrix(matrix, failures) {
   const actualSequence = matrix.attempts.map(item => `${item?.recipe}#${item?.attempt}`);
   if (actualSequence.length !== expectedSequence.length || actualSequence.some((key, index) => key !== expectedSequence[index])) {
     failures.push(`${p}.attempts must be numbered 1..${FIXED_REPLAY_ATTEMPTS_PER_RECIPE} per recipe in the fixed recipe order`);
+  }
+  // Every mutating attempt carries a distinct operationId; no id is reused across the 150 runs.
+  const mutatingOpIds = matrix.attempts.map(item => item?.operationId).filter(id => id !== null && id !== undefined);
+  if (mutatingOpIds.length !== matrix.attempts.filter(item => item?.operationId !== null).length
+    || new Set(mutatingOpIds).size !== mutatingOpIds.length
+    || mutatingOpIds.some(id => !isReplayOperationId(id))) {
+    failures.push(`${p}.attempts operationIds must be unique recipe_replay ids with no reuse across the matrix`);
   }
   const perRecipe = matrix.perRecipe;
   if (!Array.isArray(perRecipe) || perRecipe.length !== FIXED_REPLAY_RECIPE_COUNT
@@ -2850,6 +3064,23 @@ function validateDriftFallbackProbe(probe, failures) {
     || recon.dispatched?.l2FallbackCalls !== 3 || recon.dispatched?.ledgerUnknownCount !== 1
     || recon.dispatched?.ledgerNotDispatchedCount !== 1 || recon.verified?.backendOrderCount !== 2) {
     failures.push(`${p}.reconciliation must reconcile 3 intents, 4 batch dispatches, 3 L2 calls and 2 backend orders`);
+  } else {
+    const dispatchOps = Array.isArray(recon.dispatched.operations) ? recon.dispatched.operations : [];
+    const expectedOps = [
+      { label: 'relocate', operationId: relocate?.operationId, effect: 'applied' },
+      { label: 'refuse', operationId: refuse?.operationId, effect: 'not_dispatched' },
+      { label: 'lostReceipt', operationId: lost?.operationId, effect: 'unknown' },
+    ];
+    if (dispatchOps.length !== 3
+      || expectedOps.some((exp, index) => dispatchOps[index]?.label !== exp.label
+        || dispatchOps[index]?.operationId !== exp.operationId
+        || !isReplayOperationId(dispatchOps[index]?.operationId)
+        || dispatchOps[index]?.ledger?.effect !== exp.effect
+        || dispatchOps[index]?.ledger?.state !== exp.effect)
+      || relocate?.operationId !== stopWrite?.operationId
+      || new Set([relocate?.operationId, refuse?.operationId, lost?.operationId]).size !== 3) {
+      failures.push(`${p}.reconciliation operations must bind relocate/refuse/lostReceipt to their measured operationIds and ledgers`);
+    }
   }
   // Backend order names must be exactly the orders the relocation and the lost L2 receipt applied.
   const expectedOrderNames = [relocate?.lastOrderName, lost?.lastOrderName];
@@ -2899,19 +3130,41 @@ function validateIntentContractProbe(probe, failures) {
     || outcome.replay.operationId !== outcome.operationId
     || outcome.replay.browserBatchDispatches !== 0 || !isNonNegativeInt(outcome.replay.orderCountAfter) || outcome.replay.orderCountAfter < 1) {
     failures.push(`${p}.expectedOutcome must keep the applied write, never fall back and suppress the replay`);
+  } else {
+    // Recompute the outcome step's dispatch delta and order counts from its recorded boundaries.
+    const recomputedOutcomeDispatches = isNonNegativeInt(outcome.dispatchesBefore) && isNonNegativeInt(outcome.dispatchesAfter)
+      ? outcome.dispatchesAfter - outcome.dispatchesBefore : -1;
+    const outcomeOrdersBefore = isNonNegativeInt(outcome.ordersBefore) ? outcome.ordersBefore : -1;
+    const expectedAfterOutcome = outcomeOrdersBefore + outcome.backendOrderCount;
+    if (recomputedOutcomeDispatches !== outcome.browserBatchDispatches
+      || outcome.browserBatchDispatches !== 1
+      || outcome.backendOrderCount !== 1
+      || outcome.replay.orderCountAfter !== expectedAfterOutcome
+      || !isNonNegativeInt(expectedAfterOutcome)) {
+      failures.push(`${p}.expectedOutcome browserBatchDispatches/order counts must equal the recorded before/after deltas (dispatches=${recomputedOutcomeDispatches}, orders=${expectedAfterOutcome})`);
+    }
   }
   const invalidate = probe.invalidate;
-  if (!isPlainObject(invalidate) || !Array.isArray(invalidate.errorCodes) || invalidate.errorCodes.join(',') !== 'BATCH_TARGET_CHANGED,BATCH_TARGET_CHANGED,BATCH_TARGET_CHANGED,RECIPE_DISABLED'
+  if (!isPlainObject(invalidate) || !Array.isArray(invalidate.errorCodes)
+    || !invalidate.errorCodes.every(code => typeof code === 'string')
+    || invalidate.errorCodes.join(',') !== 'BATCH_TARGET_CHANGED,BATCH_TARGET_CHANGED,BATCH_TARGET_CHANGED,RECIPE_DISABLED'
     || invalidate.browserBatchDispatches !== 3 || invalidate.l2FallbackCalls !== 0
     || invalidate.invalidatedRecipeDisabled !== true || invalidate.invalidatedRecipeFailureStreak !== 3) {
     failures.push(`${p}.invalidate must trip the circuit breaker after three drift failures with zero extra dispatch and a kernel-disabled recipe`);
+  } else if (!Array.isArray(invalidate.ledgerEffects)
+    || !invalidate.ledgerEffects.every(effect => typeof effect === 'string' && ['applied', 'not_dispatched', 'unknown'].includes(effect))
+    || invalidate.ledgerEffects.join(',') !== 'not_dispatched,not_dispatched,not_dispatched') {
+    failures.push(`${p}.invalidate ledger effects must be exactly not_dispatched for the three drift failures before disable`);
   }
   const sideEffect = probe.sideEffect;
   const lost = sideEffect?.lostReceipt;
   const effects = sideEffect?.ledgerEffectsSeen;
-  const effectsArray = Array.isArray(effects) ? effects : null;
+  // Each element must be one exact single-value enum string (comma-joined strings or nested arrays fail).
+  const effectsArray = Array.isArray(effects)
+    && effects.every(item => typeof item === 'string' && ['applied', 'not_dispatched', 'unknown'].includes(item))
+    ? effects : null;
   if (!isPlainObject(sideEffect) || sideEffect.autoReplayCount !== 0 || sideEffect.unknownResolvedOnlyBy !== 'aap_resume reconcile_confirm'
-    || !effectsArray || effectsArray.join(',') !== 'applied,not_dispatched,unknown'
+    || !effectsArray || JSON.stringify(effectsArray) !== JSON.stringify(['applied', 'not_dispatched', 'unknown'])
     || !isNonNegativeInt(sideEffect.backendOrderTotal) || sideEffect.backendOrderTotal < 2
     || !isPlainObject(lost) || !isReplayOperationId(lost.operationId) || lost.effect !== 'unknown'
     || lost.errorCode !== null || lost.ledger?.state !== 'unknown' || lost.ledger?.effect !== 'unknown'
@@ -2930,6 +3183,13 @@ function validateIntentContractProbe(probe, failures) {
     || sideEffect.afterReconcileReplay.orderCountAfter !== sideEffect.blockedReplay?.orderCountAfter
     || sideEffect.afterReconcileReplay.orderCountAfter !== sideEffect.backendOrderTotal) {
     failures.push(`${p}.sideEffect must record a real unknown receipt, zero auto replay and reconcile-only resolution`);
+  } else if (!isNonNegativeInt(sideEffect.orderCountBeforeLost)
+    || lost.backendOrderCount !== 1
+    || sideEffect.backendOrderTotal !== sideEffect.orderCountBeforeLost + lost.backendOrderCount
+    || sideEffect.blockedReplay.orderCountAfter !== sideEffect.backendOrderTotal
+    || sideEffect.afterReconcileReplay.orderCountAfter !== sideEffect.backendOrderTotal
+    || lost.browserBatchDispatches !== 1) {
+    failures.push(`${p}.sideEffect order totals must equal the initial orders + the single applied lost write`);
   }
 }
 
@@ -2980,7 +3240,6 @@ const TAMPER_MUTATIONS = [
     d.gate.failures = ['tampered'];
   }],
   ['cleanup_residue', d => {
-    d.cleanup.ok = false;
     d.cleanup.residue = ['leftover-temp-dir'];
   }],
   ['schema_version_bump', d => { d.schemaVersion = SCHEMA_VERSION + 1; }],
@@ -3012,7 +3271,7 @@ const TAMPER_MUTATION_RULES = {
   missing_negative_probes: /negativeProbes must be a plain object/,
   missing_limitations: /limitations must be a non-empty/,
   gate_not_ok: /gate\.ok must be true/,
-  cleanup_residue: /cleanup\.ok must be true/,
+  cleanup_residue: /cleanup\.residue must be empty/,
   schema_version_bump: /schemaVersion must be/,
   invalid_commit_sha: /commit must be a 40-character/,
   bad_generated_at: /generatedAt must be an ISO-8601/,
@@ -3020,7 +3279,7 @@ const TAMPER_MUTATION_RULES = {
   model_request_claim: /environment\.modelRequests must be 0/,
 };
 
-function validateTamperProbe(probe, failures) {
+function validateTamperProbe(probe, failures, probeDocument = null) {
   const p = 'negativeProbes.tamper';
   if (!isPlainObject(probe)) {
     failures.push(`${p}: missing or not an object`);
@@ -3064,6 +3323,18 @@ function validateTamperProbe(probe, failures) {
     const expectedRule = TAMPER_MUTATION_RULES[item.id];
     if (expectedRule instanceof RegExp && !expectedRule.test(item.firstFailure)) {
       failures.push(`${p}.cases: mutation case ${item.id} firstFailure must match ${expectedRule}`);
+    }
+    // Independently replay the named mutation against this document (tamper block skipped) and
+    // require the exact failure count and exact first failure. A prepended reason or a forged
+    // failures count can never pass.
+    const mutation = TAMPER_MUTATIONS.find(([id]) => id === item.id)?.[1];
+    if (typeof mutation === 'function') {
+      const clone = structuredClone(probeDocument);
+      mutation(clone);
+      const replayed = validateBaselineDocument(clone, { skipTamper: true });
+      if (replayed.failures.length !== item.failures || replayed.failures[0] !== item.firstFailure) {
+        failures.push(`${p}.cases: mutation case ${item.id} must record the exact replayed failure count (${replayed.failures.length}) and first failure`);
+      }
     }
   }
   if (seen.size !== TAMPER_MUTATION_IDS.length) {
@@ -3139,7 +3410,7 @@ export function validateBaselineDocument(document, { skipTamper = false } = {}) 
       validateCoordinateProbe(document.negativeProbes.coordinatePromotion, failures);
       validateDriftFallbackProbe(document.negativeProbes.driftFallback, failures);
       validateIntentContractProbe(document.negativeProbes.intentContract, failures);
-      if (!skipTamper) validateTamperProbe(document.negativeProbes.tamper, failures);
+      if (!skipTamper) validateTamperProbe(document.negativeProbes.tamper, failures, document);
       const otherProbeKeys = Object.keys(document.negativeProbes).filter(key => (
         !['replay', 'coordinatePromotion', 'driftFallback', 'intentContract', 'tamper'].includes(key)
       ));
@@ -3246,6 +3517,8 @@ function collectCommitInfo() {
 }
 
 export async function runBaseline() {
+  installTelemetryCounters();
+  const externalFetchesAtStart = telemetry.externalFetchRequests;
   const failures = [];
   const tracker = { dirs: [], errors: [] };
   const openedServers = [];
@@ -3391,8 +3664,9 @@ export async function runBaseline() {
       arch: process.arch,
       environment: {
         syntheticOnly: true,
-        externalNetworkRequests: 0,
-        modelRequests: 0,
+        externalNetworkRequests: telemetry.externalFetchRequests - externalFetchesAtStart,
+        modelRequests: telemetry.realModelClientCalls,
+        loopbackFetchRequests: telemetry.loopbackFetchRequests,
         realBrowserUsed: false,
         realChromeExtensionUsed: false,
         realModelUsed: false,

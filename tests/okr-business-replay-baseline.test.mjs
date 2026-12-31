@@ -477,3 +477,134 @@ test('validateBaselineDocument rejects attempt-number, non-finite latency and cr
     d.negativeProbes.tamper.cases[0].firstFailure = d.negativeProbes.tamper.cases[1].firstFailure;
   });
 });
+
+test('R4 cross-field tampering: recomputed dispatch deltas, order totals, interception records, both side-effect readbacks, array bindings and tamper first-failure rules', async t => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'aap-business-replay-r4-'));
+  t.after(async () => {
+    await rm(dir, { recursive: true, force: true });
+  });
+  const evidencePath = path.join(dir, 'evidence.json');
+  const run = runCli(['--out', evidencePath], { env: { ...process.env, AAP_DATA_DIR: path.join(dir, 'data') } });
+  assert.equal(run.status, 0, `${run.stderr}\n${run.stdout.slice(-2000)}`);
+  const doc = JSON.parse(await readFile(evidencePath, 'utf8'));
+
+  const assertRejected = async (id, mutate) => {
+    const altered = structuredClone(doc);
+    mutate(altered);
+    const result = validateBaselineDocument(altered);
+    assert.equal(result.ok, false, `tamper ${id} must fail validation`);
+    const p = path.join(dir, `r4-${id}.json`);
+    await writeFile(p, `${JSON.stringify(altered)}\n`, 'utf8');
+    const res = runCli(['--analyze', p]);
+    assert.equal(res.status, 2, `analyze ${id} must exit 2`);
+  };
+
+  // P1-G: tampering dispatch counts to 99 must fail even when still > 0.
+  await assertRejected('order-batch-99', d => {
+    d.scenarios.orderFormUploadSubmit.reconciliation.dispatched.browserBatchDispatches = 99;
+  });
+  await assertRejected('drift-batch-99', d => {
+    d.scenarios.controlDriftReverify.reconciliation.dispatched.browserBatchDispatches = 99;
+  });
+  await assertRejected('replay-order-after-99', d => {
+    d.scenarios.orderFormUploadSubmit.lostReceipt.afterReconcileReplay.orderCountAfter = 99;
+  });
+  await assertRejected('order-ops-dispatch-sum', d => {
+    d.scenarios.orderFormUploadSubmit.reconciliation.dispatched.operations[0].browserBatchDispatches += 1;
+  });
+  await assertRejected('blocked-records-cleared', d => {
+    d.scenarios.orderFormUploadSubmit.reconciliation.dispatched.blockedReplayRecords = [];
+    d.scenarios.orderFormUploadSubmit.reconciliation.dispatched.blockedReplayAttempts = 0;
+  });
+  await assertRejected('blocked-record-label-tampered', d => {
+    const recs = d.scenarios.orderFormUploadSubmit.reconciliation.dispatched.blockedReplayRecords;
+    if (recs.length > 0) recs[0].label = 'forged-label';
+  });
+  await assertRejected('side-effect-both-99', d => {
+    d.scenarios.orderFormUploadSubmit.lostReceipt.replaySideEffectsAfter = 99;
+    d.scenarios.orderFormUploadSubmit.lostReceipt.sideEffectsAfter = 99;
+  });
+  await assertRejected('intent-side-readback-99', d => {
+    d.negativeProbes.intentContract.sideEffect.backendOrderTotal = 99;
+    d.negativeProbes.intentContract.sideEffect.blockedReplay.orderCountAfter = 99;
+    d.negativeProbes.intentContract.sideEffect.afterReconcileReplay.orderCountAfter = 99;
+  });
+  await assertRejected('intent-expected-dispatches-99', d => {
+    d.negativeProbes.intentContract.expectedOutcome.dispatchesAfter = 99;
+    d.negativeProbes.intentContract.expectedOutcome.browserBatchDispatches = 99;
+  });
+
+  // P2-I: array element exactness and cross-stage bindings.
+  await assertRejected('effects-comma-joined', d => {
+    d.negativeProbes.intentContract.sideEffect.ledgerEffectsSeen = 'applied,not_dispatched,unknown';
+  });
+  await assertRejected('effects-nested-array', d => {
+    d.negativeProbes.intentContract.sideEffect.ledgerEffectsSeen = [['applied', 'not_dispatched', 'unknown']];
+  });
+  await assertRejected('unknown-marker-moved', d => {
+    const ops = d.scenarios.orderFormUploadSubmit.reconciliation.dispatched.operations;
+    ops[0].unknownBeforeReconcile = true;
+    ops[1].unknownBeforeReconcile = false;
+  });
+  await assertRejected('eve-operation-id-swapped', d => {
+    const ops = d.scenarios.controlDriftReverify.reconciliation.dispatched.operations;
+    ops[1].operationId = 'recipe_replay_111111111111111111111111';
+  });
+  await assertRejected('drift-ambiguous-operation-id-swapped', d => {
+    d.scenarios.controlDriftReverify.ambiguous.operationId = 'recipe_replay_222222222222222222222222';
+  });
+  await assertRejected('drift-fallback-lost-receipt-id-unbound', d => {
+    d.negativeProbes.driftFallback.lostReceipt.operationId = 'recipe_replay_222222222222222222222222';
+  });
+  await assertRejected('matrix-operation-id-reused', d => {
+    const withId = d.fixedReplay.attempts.filter(item => typeof item.operationId === 'string');
+    if (withId.length >= 2) withId[1].operationId = withId[0].operationId;
+  });
+  await assertRejected('recipe-versions-empty', d => {
+    d.fixedReplay.recipeVersions = {};
+  });
+  await assertRejected('recipe-version-wrong', d => {
+    const keys = Object.keys(d.fixedReplay.recipeVersions);
+    d.fixedReplay.recipeVersions[keys[0]] = d.fixedReplay.recipeVersions[keys[0]] + 1;
+  });
+
+  // P2-J: driftFailuresBeforeApply must exclude Eve ambiguity; upload fileCount real; retry counter real.
+  await assertRejected('drift-failures-include-eve', d => {
+    d.scenarios.controlDriftReverify.reconciliation.dispatched.driftFailuresBeforeApply += 1;
+  });
+  await assertRejected('upload-filecount-forged', d => {
+    if (d.scenarios.orderFormUploadSubmit.upload) d.scenarios.orderFormUploadSubmit.upload.fileCount = 99;
+  });
+  await assertRejected('drift-ops-dispatch-sum', d => {
+    const ops = d.scenarios.controlDriftReverify.reconciliation.dispatched.operations;
+    ops[0].browserBatchDispatches += 1;
+  });
+  await assertRejected('drift-ops-driftfailure-sum', d => {
+    const ops = d.scenarios.controlDriftReverify.reconciliation.dispatched.operations;
+    ops[0].driftFailures = 2;
+  });
+  await assertRejected('matrix-batch-dispatch-sum', d => {
+    d.fixedReplay.attempts[0].browserBatchDispatches = 99;
+  });
+
+  // P2-L: tamper 17 cleanup_residue mutates residue only and first failure is exactly the residue rule.
+  const residueCase = doc.negativeProbes.tamper.cases.find(item => item.id === 'cleanup_residue');
+  assert.ok(residueCase, 'cleanup_residue case must exist');
+  assert.match(residueCase.firstFailure, /cleanup\.residue must be empty/);
+  await assertRejected('tamper-failures-count-forged', d => {
+    const c = d.negativeProbes.tamper.cases.find(item => item.id === 'cleanup_residue');
+    c.failures += 1;
+  });
+  await assertRejected('tamper-first-failure-prepended', d => {
+    const c = d.negativeProbes.tamper.cases.find(item => item.id === 'cleanup_residue');
+    c.firstFailure = `INJECTED: ${c.firstFailure}`;
+  });
+  await assertRejected('tamper-first-failure-wrong-rule', d => {
+    const c = d.negativeProbes.tamper.cases.find(item => item.id === 'cleanup_residue');
+    c.firstFailure = 'cleanup.ok must be true';
+  });
+
+  // P2-K: loopback GET rejects an unsubmitted operationId.
+  assert.equal(doc.scenarios.orderFormUploadSubmit.reconciliation.verified.unsubmittedReadback.state, 'not_found');
+  assert.equal(doc.scenarios.orderFormUploadSubmit.reconciliation.verified.unsubmittedReadback.applied, false);
+});
