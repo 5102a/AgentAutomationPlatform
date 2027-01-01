@@ -130,6 +130,8 @@ export function createFakeHelper(dir, options = {}) {
     moveCursorAfterScroll = null,
     emitEventAfterAction = null,
     annotationCaptureValid = true,
+    platform = 'win32',
+    displays = [{ id: 1, isMain: true, bounds: { x: 0, y: 0, width: 1280, height: 800 }, pixelWidth: 2560, pixelHeight: 1600, scaleFactor: 2 }],
   } = options;
   const calls = [];
   const windows = initialWindows.map(item => ({ ...item, bounds: { ...item.bounds } }));
@@ -150,6 +152,7 @@ export function createFakeHelper(dir, options = {}) {
     overlayHidden: 0,
     a11yCalls: 0,
     cursorMovePlan: null,
+    pressedKeys: [],
   };
   const listeners = new Set();
   const emit = event => {
@@ -161,8 +164,10 @@ export function createFakeHelper(dir, options = {}) {
   const snapshot = () => {
     const focused = windows.find(item => item.windowId === state.focusedWindowId);
     return {
-      platform: 'win32',
-      displays: [{ id: 1, isMain: true, bounds: { x: 0, y: 0, width: 1280, height: 800 }, pixelWidth: 2560, pixelHeight: 1600, scaleFactor: 2 }],
+      platform,
+      // 合成夹具显式声明坐标单位口径（逻辑点：pixel = bounds × scaleFactor）。
+      coordinateUnit: 'logical_pt',
+      displays: displays.map(item => ({ ...item, bounds: { ...item.bounds } })),
       focusedApp: focused?.appName,
       focusedWindowId: state.focusedWindowId,
       focusedPid: focused?.pid,
@@ -185,7 +190,33 @@ export function createFakeHelper(dir, options = {}) {
       return () => listeners.delete(listener);
     },
     async call(method, params = {}) {
-      calls.push({ method, params: deepClone(params) });
+      // 事件日志如实记录派发阶段与响应证据：成功记 response，失败记 error（含 effect / dispatched）。
+      const entry = { method, params: deepClone(params), dispatched: true };
+      calls.push(entry);
+      try {
+        const response = await helper.__dispatch(method, params);
+        if (response === undefined) {
+          entry.response = null;
+        } else {
+          try {
+            entry.response = deepClone(response);
+          } catch {
+            entry.response = response;
+          }
+        }
+        return response;
+      } catch (err) {
+        entry.response = null;
+        entry.error = {
+          code: err?.code ?? null,
+          message: String(err?.message ?? err),
+          effect: err?.effect ?? null,
+          dispatched: err?.dispatched === true,
+        };
+        throw err;
+      }
+    },
+    async __dispatch(method, params = {}) {
       if (method === 'health') {
         return {
           ok: true,
@@ -269,7 +300,17 @@ export function createFakeHelper(dir, options = {}) {
         if (unsupportedActions.includes(action)) {
           const err = new Error(`UIA pattern unsupported in synthetic helper: ${action}`);
           err.code = 'A11Y_ACTION_UNSUPPORTED';
+          // RPC 已派发到 Helper，副作用未知：协议层如实标注，供零干扰审计按 unknown 优先判定。
+          err.effect = 'unknown';
+          err.dispatched = true;
           throw err;
+        }
+        if (action === 'key_down' || action === 'key_hold') {
+          const key = String(params.key ?? '').trim();
+          if (key && !state.pressedKeys.includes(key)) state.pressedKeys.push(key);
+        } else if (action === 'key_up' || action === 'release_keys') {
+          const keys = Array.isArray(params.keys) ? params.keys : [params.key];
+          state.pressedKeys = state.pressedKeys.filter(key => !keys.map(item => String(item ?? '').trim()).includes(key));
         }
         if (action === 'focus_app') {
           const target = params.windowId !== undefined
