@@ -2787,3 +2787,243 @@ test('P2-M read-only disabled recipe fallback keeps recipeFallback when L2 retur
   assert.equal(throwRes.structuredContent.recipeFallback.reason, 'RECIPE_DISABLED');
   assert.equal(calls.filter(call => call.toolName === 'browser_task').length, 2);
 });
+
+test('P2-N unknown ledger with trusted statusUrl queries GET first: not_applied unlocks retry, applied suppresses, all other outcomes stay locked', async t => {
+  const hits = [];
+  const status = { mode: 'unknown', expectedId: '', redirectTo: '' };
+  const server = await startLoopbackServer((req, res) => {
+    const url = new URL(req.url, 'http://127.0.0.1');
+    if (req.method !== 'GET' || url.pathname !== '/api/status') {
+      json(res, 404, { ok: false });
+      return;
+    }
+    hits.push({ mode: status.mode, expectedId: status.expectedId });
+    if (status.mode === 'http500') return json(res, 500, { ok: false });
+    if (status.mode === 'html') {
+      res.writeHead(200, { 'content-type': 'text/html' });
+      res.end('<html>ok</html>');
+      return;
+    }
+    if (status.mode === 'redirect') {
+      res.writeHead(302, { location: status.redirectTo || '/api/elsewhere' });
+      res.end();
+      return;
+    }
+    if (status.mode === 'wrongid') return json(res, 200, { operationId: 'recipe_replay_ffffffffffffffffffffffff', state: 'not_applied' });
+    if (status.mode === 'badstate') return json(res, 200, { operationId: status.expectedId, state: 'done' });
+    return json(res, 200, { operationId: status.expectedId, state: status.mode });
+  });
+  t.after(async () => { await server.close(); });
+  const startUrl = `${server.baseUrl}/orders`;
+  const statusUrl = `${server.baseUrl}/api/status`;
+  const { kernel } = await withTempAapEnv(t, 'aap-r4-p2n-');
+  const calls = [];
+  let batch = r4UnknownBatch;
+  const hub = createR4Hub({ kernel, calls, batch: a => batch(a), l2: r4OkL2 });
+  t.after(async () => { await hub.close(); });
+  await r4SaveWrite(hub, 'p2n-r', 'Submit p2n order');
+  const call = () => hub.callTool('browser_task', {
+    goal: 'Submit p2n order', startUrl,
+    advanced: { recipe: 'p2n-r', recipeParams: { name: 'Nora' }, operation: { statusUrl } },
+  });
+
+  // 1) Unknown outcome without statusUrl still blocks immediately with zero status GET and zero dispatch.
+  const first = await hub.callTool('browser_task', { goal: 'Submit p2n order', startUrl, advanced: { recipe: 'p2n-r', recipeParams: { name: 'Nora' } } });
+  assert.equal(first.isError, true, JSON.stringify(first.structuredContent));
+  assert.equal(first.structuredContent.effect, 'unknown');
+  const opId = first.structuredContent.operationId;
+  assert.equal(kernel.getOperation(opId).state, 'unknown');
+  assert.match(opId, /^recipe_replay_[a-f0-9]{24}$/);
+  assert.equal(hits.length, 0);
+  status.expectedId = opId;
+
+  // 2) Non-authoritative status outcomes keep the operation locked and dispatch nothing.
+  for (const mode of ['unknown', 'badstate', 'http500', 'html', 'redirect', 'wrongid']) {
+    status.mode = mode;
+    const dispatchesBefore = calls.length;
+    const res = await call();
+    assert.equal(res.isError, true, `${mode}: ${JSON.stringify(res.structuredContent)}`);
+    assert.equal(res.structuredContent.error.code, 'RECONCILIATION_REQUIRED', mode);
+    assert.equal(res.structuredContent.operationId, opId, mode);
+    assert.equal(res.structuredContent.effect, 'unknown', mode);
+    assert.equal(calls.length, dispatchesBefore, `${mode} must dispatch nothing`);
+    assert.equal(kernel.getOperation(opId).state, 'unknown', `${mode} must not launder the ledger`);
+    assert.equal(hits.at(-1)?.mode, mode, `${mode} must have queried the status endpoint`);
+  }
+
+  // 3) Untrusted status URLs are never fetched and stay locked.
+  const hitsBeforeUntrusted = hits.length;
+  for (const badUrl of ['http://127.0.0.1:1/api/status', `${statusUrl}#frag`, `${statusUrl.replace('http://', 'http://user:pass@')}`, 'file:///tmp/status.json', 'not-a-url']) {
+    const res = await hub.callTool('browser_task', {
+      goal: 'Submit p2n order', startUrl,
+      advanced: { recipe: 'p2n-r', recipeParams: { name: 'Nora' }, operation: { statusUrl: badUrl } },
+    });
+    assert.equal(res.isError, true, badUrl);
+    assert.equal(res.structuredContent.error.code, 'RECONCILIATION_REQUIRED');
+    assert.equal(calls.length, 1, `untrusted ${badUrl} must dispatch nothing`);
+  }
+  assert.equal(hits.length, hitsBeforeUntrusted, 'untrusted status URLs must not be fetched');
+
+  // 4) Authoritative not_applied unlocks the same-parameter retry and preserves the operationId.
+  // Blocked probes above count as recipe outcomes; reset the breaker so the explicit retry is runnable.
+  kernel.recordRecipeOutcome('p2n-r', true);
+  assert.equal(kernel.getRecipe('p2n-r').disabled, false);
+  for (let i = 0; i < 6; i += 1) kernel.recordRecipeOutcome('p2n-r', true);
+  assert.ok(kernel.getRecipe('p2n-r').healthScore >= 60, JSON.stringify(kernel.getRecipe('p2n-r')));
+  status.mode = 'not_applied';
+  batch = r4OkBatch;
+  const dispatchesBeforeRetry = calls.length;
+  const retried = await hub.callTool('browser_task', {
+    goal: 'Submit p2n order', startUrl,
+    advanced: { recipe: 'p2n-r', recipeParams: { name: 'Nora' }, fallbackToL2: false, operation: { statusUrl } },
+  });
+  assert.equal(retried.isError, undefined, JSON.stringify(retried.structuredContent));
+  assert.equal(retried.structuredContent.operationId, opId);
+  assert.equal(retried.structuredContent.executionPath, 'recipe_fast_path');
+  assert.equal(calls.length, dispatchesBeforeRetry + 1);
+  assert.equal(kernel.getOperation(opId).state, 'applied');
+  const retriedReplay = await call();
+  assert.equal(retriedReplay.isError, true);
+  assert.equal(retriedReplay.structuredContent.error.code, 'OPERATION_ALREADY_APPLIED');
+  assert.equal(calls.length, dispatchesBeforeRetry + 1);
+
+  // 4b) Auto-match (useRecipe) on a healthy recipe also unlocks after authoritative not_applied.
+  batch = r4UnknownBatch;
+  await r4SaveWrite(hub, 'p2n-auto', 'Submit p2n auto order');
+  const autoFirst = await hub.callTool('browser_task', { goal: 'Submit p2n auto order', startUrl, advanced: { useRecipe: true, recipeParams: { name: 'Quinn' }, fallbackToL2: false } });
+  assert.equal(autoFirst.isError, true, JSON.stringify(autoFirst.structuredContent));
+  assert.equal(autoFirst.structuredContent.effect, 'unknown');
+  const autoOp = autoFirst.structuredContent.operationId;
+  for (let i = 0; i < 6; i += 1) kernel.recordRecipeOutcome('p2n-auto', true);
+  assert.ok(kernel.getRecipe('p2n-auto').healthScore >= 60, JSON.stringify(kernel.getRecipe('p2n-auto')));
+  batch = r4OkBatch;
+  status.expectedId = autoOp;
+  status.mode = 'not_applied';
+  const autoRetried = await hub.callTool('browser_task', {
+    goal: 'Submit p2n auto order', startUrl,
+    advanced: { useRecipe: true, recipeParams: { name: 'Quinn' }, fallbackToL2: false, operation: { statusUrl } },
+  });
+  assert.equal(autoRetried.isError, undefined, JSON.stringify(autoRetried.structuredContent));
+  assert.equal(autoRetried.structuredContent.operationId, autoOp);
+  assert.equal(autoRetried.structuredContent.executionPath, 'recipe_fast_path');
+  assert.equal(kernel.getOperation(autoOp).state, 'applied');
+  status.expectedId = opId;
+
+  // 5) Authoritative applied on a separate unknown row suppresses replay with zero dispatch.
+  batch = r4UnknownBatch;
+  await r4SaveWrite(hub, 'p2n-applied', 'Submit p2n applied order');
+  const appliedFirst = await hub.callTool('browser_task', { goal: 'Submit p2n applied order', startUrl, advanced: { recipe: 'p2n-applied', recipeParams: { name: 'Owen' } } });
+  assert.equal(appliedFirst.structuredContent.effect, 'unknown');
+  const appliedOp = appliedFirst.structuredContent.operationId;
+  status.expectedId = appliedOp;
+  status.mode = 'applied';
+  const dispatchesBeforeApplied = calls.length;
+  const appliedRes = await hub.callTool('browser_task', {
+    goal: 'Submit p2n applied order', startUrl,
+    advanced: { recipe: 'p2n-applied', recipeParams: { name: 'Owen' }, operation: { statusUrl } },
+  });
+  assert.equal(appliedRes.isError, true, JSON.stringify(appliedRes.structuredContent));
+  assert.equal(appliedRes.structuredContent.error.code, 'OPERATION_ALREADY_APPLIED');
+  assert.equal(appliedRes.structuredContent.operationId, appliedOp);
+  assert.equal(appliedRes.structuredContent.effect, 'applied');
+  assert.equal(calls.length, dispatchesBeforeApplied);
+  assert.equal(kernel.getOperation(appliedOp).state, 'applied');
+
+  // 5b) A cleanup_unverified row only accepts positive applied proof; not_applied keeps it locked.
+  const cleanupOp = 'recipe_replay_' + 'd'.repeat(24);
+  kernel.reserveOperation({ operationId: cleanupOp, domain: 'browser', target: startUrl, bindingHash: '' });
+  kernel.transitionOperation(cleanupOp, { state: 'cleanup_unverified', effect: 'unknown' });
+  status.expectedId = cleanupOp;
+  status.mode = 'not_applied';
+  const cleanupLocked = await hub.callTool('browser_task', {
+    goal: 'Submit p2n cleanup order', startUrl, operationId: cleanupOp,
+    advanced: { recipe: 'p2n-r', recipeParams: { name: 'Cleo' }, operation: { statusUrl } },
+  });
+  assert.equal(cleanupLocked.isError, true, JSON.stringify(cleanupLocked.structuredContent));
+  assert.equal(cleanupLocked.structuredContent.error.code, 'RECONCILIATION_REQUIRED');
+  assert.equal(cleanupLocked.structuredContent.statusReason, 'CLEANUP_NOT_CONFIRMED');
+  assert.equal(kernel.getOperation(cleanupOp).state, 'cleanup_unverified');
+  status.mode = 'applied';
+  const cleanupApplied = await hub.callTool('browser_task', {
+    goal: 'Submit p2n cleanup order', startUrl, operationId: cleanupOp,
+    advanced: { recipe: 'p2n-r', recipeParams: { name: 'Cleo' }, operation: { statusUrl } },
+  });
+  assert.equal(cleanupApplied.isError, true, JSON.stringify(cleanupApplied.structuredContent));
+  assert.equal(cleanupApplied.structuredContent.error.code, 'OPERATION_ALREADY_APPLIED');
+  assert.equal(kernel.getOperation(cleanupOp).state, 'applied');
+
+  // 6) Explicit recipe_replay_* operationId without a recipe locator also honors trusted statusUrl before L2.
+  batch = r4UnknownBatch;
+  await r4SaveWrite(hub, 'p2n-explicit', 'Submit p2n explicit order');
+  const explicitFirst = await hub.callTool('browser_task', { goal: 'Submit p2n explicit order', startUrl, advanced: { recipe: 'p2n-explicit', recipeParams: { name: 'Pia' } } });
+  assert.equal(explicitFirst.isError, true, JSON.stringify(explicitFirst.structuredContent));
+  const explicitOp = explicitFirst.structuredContent.operationId;
+  status.expectedId = explicitOp;
+  status.mode = 'not_applied';
+  const l2Before = calls.filter(c => c.toolName === 'browser_task').length;
+  const explicitRes = await hub.callTool('browser_task', {
+    goal: 'Submit p2n explicit order', startUrl, operationId: explicitOp,
+    advanced: { operation: { statusUrl } },
+  });
+  assert.equal(explicitRes.isError, undefined, JSON.stringify(explicitRes.structuredContent));
+  assert.equal(calls.filter(c => c.toolName === 'browser_task').length, l2Before + 1);
+  assert.notEqual(kernel.getOperation(explicitOp).state, 'unknown');
+
+  // 6b) Authoritative not_applied unlocks the recipe->L2 fallback branch (incompatible option) with the same operationId.
+  batch = r4UnknownBatch;
+  await r4SaveWrite(hub, 'p2n-fallback', 'Submit p2n fallback order');
+  const fallbackFirst = await hub.callTool('browser_task', { goal: 'Submit p2n fallback order', startUrl, advanced: { recipe: 'p2n-fallback', recipeParams: { name: 'Rae' } } });
+  assert.equal(fallbackFirst.isError, true, JSON.stringify(fallbackFirst.structuredContent));
+  const fallbackOp = fallbackFirst.structuredContent.operationId;
+  batch = r4OkBatch;
+  const fallbackBlocked = await hub.callTool('browser_task', {
+    goal: 'Submit p2n fallback order', startUrl,
+    advanced: { recipe: 'p2n-fallback', recipeParams: { name: 'Rae' }, session: 'isolated' },
+  });
+  assert.equal(fallbackBlocked.isError, true, JSON.stringify(fallbackBlocked.structuredContent));
+  assert.equal(fallbackBlocked.structuredContent.error.code, 'RECONCILIATION_REQUIRED');
+  status.expectedId = fallbackOp;
+  status.mode = 'not_applied';
+  const l2FallbackBefore = calls.filter(c => c.toolName === 'browser_task').length;
+  const fallbackRetried = await hub.callTool('browser_task', {
+    goal: 'Submit p2n fallback order', startUrl,
+    advanced: { recipe: 'p2n-fallback', recipeParams: { name: 'Rae' }, session: 'isolated', operation: { statusUrl } },
+  });
+  assert.equal(fallbackRetried.isError, undefined, JSON.stringify(fallbackRetried.structuredContent));
+  assert.equal(fallbackRetried.structuredContent.executionPath, 'l2_after_recipe_fallback');
+  assert.equal(fallbackRetried.structuredContent.operationId, fallbackOp);
+  assert.equal(calls.filter(c => c.toolName === 'browser_task').length, l2FallbackBefore + 1);
+  const fallbackL2Call = calls.filter(c => c.toolName === 'browser_task').at(-1);
+  assert.equal(fallbackL2Call.args.operation.id, fallbackOp);
+  assert.equal(kernel.getOperation(fallbackOp).state, 'applied');
+
+  // 7) L2 runCheckedBrowserTask unknown row with trusted statusUrl: GET decides; non-authoritative stays locked.
+  const { runCheckedBrowserTask } = await import('./browser-task-execution.mjs');
+  const l2Dir = await mkdtemp(path.join(tmpdir(), 'aap-r4-p2n-l2-'));
+  t.after(async () => { await rm(l2Dir, { recursive: true, force: true }); });
+  const l2Env = { AAP_DATA_DIR: l2Dir, AAP_STATE_DB: path.join(l2Dir, 'state', 'aap.db') };
+  const l2Kernel = openStateKernel({ env: l2Env });
+  t.after(() => { try { l2Kernel.close(); } catch {} });
+  const l2OpId = 'recipe_replay_' + 'c'.repeat(24);
+  l2Kernel.reserveOperation({ operationId: l2OpId, domain: 'browser', target: startUrl, bindingHash: '' });
+  l2Kernel.transitionOperation(l2OpId, { state: 'unknown', effect: 'unknown' });
+  let l2Ran = 0;
+  const l2Args = { goal: 'Submit p2n order', startUrl, operation: { id: l2OpId, statusUrl } };
+  status.expectedId = l2OpId;
+  status.mode = 'unknown';
+  const l2Locked = await runCheckedBrowserTask(
+    l2Dir, async () => { l2Ran += 1; return { structuredContent: { ok: true } }; }, l2Args,
+    new AbortController().signal, {}, { dbPath: l2Env.AAP_STATE_DB, leasesDir: path.join(l2Dir, 'leases'), env: l2Env },
+  );
+  assert.equal(l2Ran, 0, 'unknown status must keep L2 locked');
+  assert.equal(l2Locked.structuredContent.error.code, 'RECONCILIATION_REQUIRED');
+  assert.equal(l2Kernel.getOperation(l2OpId).state, 'unknown');
+  status.mode = 'not_applied';
+  const l2Retried = await runCheckedBrowserTask(
+    l2Dir, async () => { l2Ran += 1; return { structuredContent: { ok: true } }; }, l2Args,
+    new AbortController().signal, {}, { dbPath: l2Env.AAP_STATE_DB, leasesDir: path.join(l2Dir, 'leases'), env: l2Env },
+  );
+  assert.equal(l2Ran, 1, 'authoritative not_applied must let L2 run once');
+  assert.notEqual(l2Retried.structuredContent.error?.code, 'RECONCILIATION_REQUIRED');
+  assert.notEqual(l2Kernel.getOperation(l2OpId).state, 'unknown');
+});

@@ -322,16 +322,95 @@ function replaceFallbackContent(resolved, annotated, { append = false } = {}) {
   content.push({ type: 'text', text: JSON.stringify(annotated) });
   return content;
 }
-export function explicitReplayLedgerError(kernel, operationId, errJson) {
+const UNKNOWN_LEDGER_STATES = new Set(['dispatching', 'cleanup_unverified', 'unknown']);
+function isUnknownLedgerOperation(op) {
+  return Boolean(op) && (UNKNOWN_LEDGER_STATES.has(op.state) || op.effect === 'unknown');
+}
+function trustedStatusUrl(statusUrl, startUrl) {
+  if (typeof statusUrl !== 'string' || !statusUrl.trim()) return '';
+  let status;
+  let start;
+  try {
+    status = new URL(statusUrl);
+    start = new URL(String(startUrl || ''));
+  } catch {
+    return '';
+  }
+  if (status.protocol !== 'http:' && status.protocol !== 'https:') return '';
+  if (start.protocol !== 'http:' && start.protocol !== 'https:') return '';
+  if (status.origin !== start.origin || status.username || status.password || status.hash) return '';
+  return status.href;
+}
+// Authoritative status read for a reconciliation-blocked ledger row. Fail-closed: any
+// untrusted URL, network error, non-JSON, HTTP error or id/state mismatch keeps the write locked.
+async function readTrustedOperationStatus({ operationId, statusUrl, startUrl, signal }) {
+  const url = trustedStatusUrl(statusUrl, startUrl);
+  if (!url) {
+    return {
+      state: 'unknown',
+      reason: typeof statusUrl === 'string' && statusUrl.trim() ? 'STATUS_URL_UNTRUSTED' : 'AUTHORITATIVE_STATUS_REQUIRED',
+    };
+  }
+  try {
+    const signals = [AbortSignal.timeout(5000)];
+    if (signal instanceof AbortSignal) signals.unshift(signal);
+    const response = await fetch(url, {
+      method: 'GET',
+      redirect: 'error',
+      cache: 'no-store',
+      headers: { accept: 'application/json' },
+      signal: AbortSignal.any(signals),
+    });
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => {});
+      return { state: 'unknown', reason: `STATUS_HTTP_${response.status}` };
+    }
+    if (!response.headers.get('content-type')?.toLowerCase().includes('application/json')) {
+      await response.body?.cancel().catch(() => {});
+      return { state: 'unknown', reason: 'STATUS_FORMAT_INVALID' };
+    }
+    const body = await response.json();
+    if (body?.operationId !== operationId || !['applied', 'not_applied', 'unknown'].includes(body?.state)) {
+      return { state: 'unknown', reason: 'STATUS_ID_OR_STATE_MISMATCH' };
+    }
+    return { state: body.state, ...(body.state === 'unknown' && { reason: 'STATUS_NOT_FINAL' }) };
+  } catch {
+    return { state: 'unknown', reason: 'STATUS_UNREACHABLE' };
+  }
+}
+async function resolveUnknownLedgerRow({ kernel, opId, operation, statusUrl, startUrl, signal }) {
+  if (!isUnknownLedgerOperation(operation)) return { status: 'resolved', operation };
+  const checked = await readTrustedOperationStatus({ operationId: opId, statusUrl, startUrl, signal });
+  if (checked.state === 'applied') {
+    const updated = kernel.transitionOperation(opId, { state: 'applied', effect: 'applied' });
+    return { status: 'applied', operation: updated, checked };
+  }
+  if (checked.state === 'not_applied') {
+    // A "cleanup_unverified" row lost its post-dispatch observation; only a positive
+    // "applied" confirms it, so not_applied keeps the operation locked.
+    if (operation.state === 'cleanup_unverified') return { status: 'unknown', operation, reason: 'CLEANUP_NOT_CONFIRMED', checked };
+    const updated = kernel.transitionOperation(opId, { state: 'not_dispatched', effect: 'not_dispatched' });
+    return { status: 'not_applied', operation: updated, checked };
+  }
+  return { status: 'unknown', operation, reason: checked.reason, checked };
+}
+export async function explicitReplayLedgerError({ kernel, operationId, statusUrl, startUrl, errJson, signal }) {
   if (typeof operationId !== 'string' || !/^recipe_replay_[0-9a-f]{24}$/.test(operationId)) return null;
   const prior = kernel.getOperation(operationId);
   if (!prior) return null;
   const applied = prior.state === 'applied' || prior.effect === 'applied';
-  const unknown = !applied && (prior.state === 'dispatching' || prior.state === 'cleanup_unverified' || prior.state === 'unknown' || prior.effect === 'unknown');
-  if (!unknown && !applied) return null;
-  return applied
-    ? errJson('OPERATION_ALREADY_APPLIED', `Operation "${operationId}" already applied; duplicate replay suppressed.`, { operationId, operation: prior, effect: 'applied' })
-    : errJson('RECONCILIATION_REQUIRED', `Operation "${operationId}" has an unresolved earlier dispatch; reconcile it before replaying.`, { operationId, operation: prior, effect: 'unknown' });
+  if (applied) {
+    return errJson('OPERATION_ALREADY_APPLIED', `Operation "${operationId}" already applied; duplicate replay suppressed.`, { operationId, operation: prior, effect: 'applied' });
+  }
+  if (!isUnknownLedgerOperation(prior)) return null;
+  // A trusted same-origin statusUrl is queried before blocking the caller; "not_applied"
+  // unlocks the retry, "applied" suppresses it, anything else stays locked.
+  const resolved = await resolveUnknownLedgerRow({ kernel, opId: operationId, operation: prior, statusUrl, startUrl, signal });
+  if (resolved.status === 'applied') {
+    return errJson('OPERATION_ALREADY_APPLIED', `Operation "${operationId}" already applied; duplicate replay suppressed.`, { operationId, operation: resolved.operation, effect: 'applied', reconciledFromStatus: true });
+  }
+  if (resolved.status === 'not_applied') return null;
+  return errJson('RECONCILIATION_REQUIRED', `Operation "${operationId}" has an unresolved earlier dispatch; reconcile it before replaying.`, { operationId, operation: resolved.operation, effect: 'unknown', ...(resolved.reason ? { statusReason: resolved.reason } : {}) });
 }
 export function recipeFallbackDispatchError({ kernel, recipeFallback, err, errJson }) {
   const message = String(err?.message || err);
@@ -1133,14 +1212,31 @@ export async function tryBrowserRecipeFastPath({
     }
     return rows;
   };
-  const ledgerRowsError = (recipe, rows) => {
+  const statusUrl = adv?.operation?.statusUrl || adv?.statusUrl;
+  const ledgerRowsError = async (recipe, rows) => {
     if (!rows.length) return null;
-    const unknownRow = rows.find(r => r.operation.state === 'dispatching' || r.operation.state === 'cleanup_unverified' || r.operation.state === 'unknown' || r.operation.effect === 'unknown');
-    if (unknownRow) {
+    for (const row of rows) {
+      if (!isUnknownLedgerOperation(row.operation)) continue;
+      // A trusted same-origin statusUrl is queried before blocking; only an authoritative
+      // "not_applied" unlocks the retry, while "applied" suppresses it and anything else locks.
+      const resolved = await resolveUnknownLedgerRow({
+        kernel, opId: row.opId, operation: row.operation, statusUrl, startUrl: args.startUrl, signal: ctx?.signal,
+      });
+      if (resolved.status === 'applied') {
+        return errJson(
+          'OPERATION_ALREADY_APPLIED',
+          `Write recipe "${recipe.name}" already applied under ${row.opId}; duplicate replay suppressed.`,
+          { recipe: recipe.name, recipeVersion: recipe.version, operationId: row.opId, operation: resolved.operation, effect: 'applied', reconciledFromStatus: true },
+        );
+      }
+      if (resolved.status === 'not_applied') {
+        row.operation = resolved.operation;
+        continue;
+      }
       return errJson(
         'RECONCILIATION_REQUIRED',
-        `Write recipe "${recipe.name}" has an unresolved earlier dispatch (${unknownRow.opId}); reconcile the operation status before replaying.`,
-        { recipe: recipe.name, recipeVersion: recipe.version, operationId: unknownRow.opId, operation: unknownRow.operation, effect: 'unknown' },
+        `Write recipe "${recipe.name}" has an unresolved earlier dispatch (${row.opId}); reconcile the operation status before replaying.`,
+        { recipe: recipe.name, recipeVersion: recipe.version, operationId: row.opId, operation: resolved.operation, effect: 'unknown', ...(resolved.reason ? { statusReason: resolved.reason } : {}) },
       );
     }
     const appliedRow = rows.find(r => r.operation.state === 'applied' || r.operation.effect === 'applied');
@@ -1153,13 +1249,7 @@ export async function tryBrowserRecipeFastPath({
     }
     return null;
   };
-  const existingReplayErrorForRecipe = recipe => ledgerRowsError(recipe, ledgerRowsFor(recipe));
-  const existingReplayError = (opId, recipeName, recipeVersion) => {
-    if (!opId) return null;
-    const existing = kernel.getOperation(opId);
-    if (!existing) return null;
-    return ledgerRowsError({ name: recipeName, version: recipeVersion }, [{ opId, operation: existing }]);
-  };
+  const existingReplayErrorForRecipe = async recipe => await ledgerRowsError(recipe, ledgerRowsFor(recipe));
   let rec = null;
 
   const matchAutoRecipe = r => {
@@ -1302,14 +1392,14 @@ export async function tryBrowserRecipeFastPath({
   // Parameter validation has now passed. Only below may ledger checks and controlled
   // fallback branches (disabled, incompatible options, ambiguity) run.
   if (explicitName) {
-    const priorLedgerError = existingReplayErrorForRecipe(rec);
+    const priorLedgerError = await existingReplayErrorForRecipe(rec);
     if (priorLedgerError) return { response: priorLedgerError };
   }
   if (explicitOperationId && /^recipe_replay_[0-9a-f]{24}$/.test(explicitOperationId)) {
     // Caller fed an earlier derived receipt id back as the operationId: its SQLite row decides
     // whether replay is blocked, whether or not this request falls back to L2.
     const explicitRow = kernel.getOperation(explicitOperationId);
-    const explicitError = ledgerRowsError(rec, explicitRow ? [{ opId: explicitOperationId, operation: explicitRow }] : []);
+    const explicitError = await ledgerRowsError(rec, explicitRow ? [{ opId: explicitOperationId, operation: explicitRow }] : []);
     if (explicitError) return { response: explicitError };
   }
   if (!explicitName && autoState) {
@@ -1319,8 +1409,8 @@ export async function tryBrowserRecipeFastPath({
     for (const candidate of autoState.allCandidates) {
       const candidateLedger = ledgerRowsFor(candidate);
       for (const row of candidateLedger) {
-        if (row.operation.state === 'dispatching' || row.operation.state === 'cleanup_unverified' || row.operation.state === 'unknown' || row.operation.effect === 'unknown') {
-          const priorLedgerError = ledgerRowsError(candidate, [row]);
+        if (isUnknownLedgerOperation(row.operation)) {
+          const priorLedgerError = await ledgerRowsError(candidate, [row]);
           if (priorLedgerError) return { response: priorLedgerError };
         }
         if (!appliedRow && (row.operation.state === 'applied' || row.operation.effect === 'applied')) {
@@ -1329,7 +1419,7 @@ export async function tryBrowserRecipeFastPath({
       }
     }
     if (appliedRow) {
-      return { response: ledgerRowsError(appliedRow.candidate, [appliedRow.row]) };
+      return { response: await ledgerRowsError(appliedRow.candidate, [appliedRow.row]) };
     }
     if (autoState.ambiguous || autoState.disabledAmbiguous) {
       const candidates = autoState.ambiguous
@@ -1354,9 +1444,9 @@ export async function tryBrowserRecipeFastPath({
   const fallbackOperationId = !isBrowserStepsReadOnly(rec.steps) && !explicitOperationId && !dryRunRequested
     ? derivePendingReplayId(rec)
     : '';
-  const beginFallbackLedger = () => {
+  const beginFallbackLedger = async () => {
     if (!fallbackOperationId) return null;
-    const priorError = existingReplayErrorForRecipe(rec);
+    const priorError = await existingReplayErrorForRecipe(rec);
     if (priorError) return priorError;
     // The L2 executor owns this row from here on (it sees the same derived operationId and
     // transitions dispatching -> applied/unknown itself). Hub only reserves the key.
@@ -1391,7 +1481,7 @@ export async function tryBrowserRecipeFastPath({
         }),
       };
     }
-    const ledgerError = beginFallbackLedger();
+    const ledgerError = await beginFallbackLedger();
     if (ledgerError) return { response: ledgerError };
     return { fallback: { recipe: rec.name, reason, recipeVersion: rec.version, disabled: Boolean(rec.disabled), effect: 'not_dispatched', ...(fallbackOperationId ? { operationId: fallbackOperationId } : {}) } };
   }
@@ -1403,7 +1493,7 @@ export async function tryBrowserRecipeFastPath({
         }),
       };
     }
-    const ledgerError = beginFallbackLedger();
+    const ledgerError = await beginFallbackLedger();
     if (ledgerError) return { response: ledgerError };
     return { fallback: { recipe: rec.name, recipeVersion: rec.version, reason: 'RECIPE_OPTIONS_INCOMPATIBLE', effect: 'not_dispatched', ...(fallbackOperationId ? { operationId: fallbackOperationId } : {}) } };
   }
@@ -1437,9 +1527,9 @@ export async function tryBrowserRecipeFastPath({
       attachTab: effAttachTab,
     })
     : '';
-  const beginReplayLedger = () => {
+  const beginReplayLedger = async () => {
     if (!replayOperationId) return null;
-    const priorError = existingReplayErrorForRecipe(rec);
+    const priorError = await existingReplayErrorForRecipe(rec);
     if (priorError) return priorError;
     const reserved = kernel.reserveOperation({ operationId: replayOperationId, domain: 'browser', target: String(args.startUrl || ''), bindingHash: '' });
     if (!reserved.ok) {
@@ -1482,7 +1572,7 @@ export async function tryBrowserRecipeFastPath({
         ),
       };
     }
-    const ledgerError = beginReplayLedger();
+    const ledgerError = await beginReplayLedger();
     if (ledgerError) return { response: ledgerError };
     return {
       fallback: {
@@ -1497,7 +1587,7 @@ export async function tryBrowserRecipeFastPath({
     };
   }
 
-  const replayLedgerError = beginReplayLedger();
+  const replayLedgerError = await beginReplayLedger();
   if (replayLedgerError) return { response: replayLedgerError };
 
   const buildBatchArgs = extraAuth => ({

@@ -263,9 +263,23 @@ export async function runCheckedBrowserTask(root, run, args, signal, status = {}
     }
     const current = ledger.last();
     if (current?.state === 'unknown' || current?.effect === 'unknown') {
-      // An unknown outcome is never silently replayed into applied; only reconciliation may resolve it.
-      await trace.record('replay_prevented', { state: 'unknown', previousTraceId: current.traceId });
-      return await unresolved({ reason: 'PRIOR_OUTCOME_UNKNOWN' });
+      // An unknown outcome is never silently replayed into applied; a trusted same-origin
+      // statusUrl is queried first, and only an authoritative "not_applied" unlocks the retry.
+      if (!operation?.statusUrl) {
+        await trace.record('replay_prevented', { state: 'unknown', previousTraceId: current.traceId });
+        return await unresolved({ reason: 'PRIOR_OUTCOME_UNKNOWN' });
+      }
+      const proof = await readOperationStatus(operation, signal, statusHeaders);
+      await trace.record('reconciled', proof);
+      if (proof.state === 'applied') {
+        await ledger.set('applied');
+        return reconciled();
+      }
+      if (proof.state !== 'not_applied') {
+        await trace.record('replay_prevented', { state: 'unknown', previousTraceId: current.traceId, reason: proof.reason });
+        return await unresolved({ reason: proof.reason ?? 'PRIOR_OUTCOME_UNKNOWN' });
+      }
+      await ledger.set('not_dispatched');
     }
     signal.throwIfAborted();
     // browser_task 已有 openBrowserOperation 针对 operationId/业务目标的精确防双写账本锁；

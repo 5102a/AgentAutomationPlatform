@@ -542,7 +542,7 @@ export function createAapHub({
       // A recipe-locator request validates params and reads its derived ledger inside the fast
       // path; requests reaching L2 check the explicit recipe_replay_* receipt before any RPC.
       if (domain === 'browser') {
-        const explicitReceiptError = explicitReplayLedgerError(kernel, operationId, errJson);
+        const explicitReceiptError = await explicitReplayLedgerError({ kernel, operationId, statusUrl: advanced?.operation?.statusUrl || advanced?.statusUrl, startUrl, errJson, signal: ctx?.signal });
         if (explicitReceiptError) return explicitReceiptError;
       }
       const requestedTimeout = advanced?.timeoutMs;
