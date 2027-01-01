@@ -18,7 +18,9 @@ import { probeL2Gateway } from './shared/gateway-auth.mjs';
 import {
   ADVANCED_TOPICS,
   createStdioMcpChild,
+  explicitReplayLedgerError,
   finalizeRecipeFallbackResponse,
+  recipeFallbackDispatchError,
   handleHubDiscoverTool,
   handleHubRecipeTool,
   handleHubResumeTool,
@@ -512,7 +514,8 @@ export function createAapHub({
         return errJson('INVALID_EXECUTION_SCOPE', 'Run review on the resulting session separately from direct steps or a recipe.');
       }
       let recipeFallback = null;
-      if (domain === 'browser' && advanced) {
+      const hasRecipeLocator = domain === 'browser' && advanced && (advanced.recipe || advanced.useRecipe);
+      if (domain === 'browser' && advanced && !hasRecipeLocator) {
         const directFastPath = await tryBrowserDirectFastPath({
           args,
           invokeDownstream,
@@ -521,7 +524,7 @@ export function createAapHub({
         });
         if (directFastPath?.response) return directFastPath.response;
       }
-      if (domain === 'browser' && advanced && (advanced.recipe || advanced.useRecipe)) {
+      if (hasRecipeLocator) {
         const fastPath = await tryBrowserRecipeFastPath({
           args,
           kernel,
@@ -536,6 +539,12 @@ export function createAapHub({
         if (fastPath?.response) return fastPath.response;
         if (fastPath?.fallback) recipeFallback = fastPath.fallback;
       }
+      // A recipe-locator request validates params and reads its derived ledger inside the fast
+      // path; requests reaching L2 check the explicit recipe_replay_* receipt before any RPC.
+      if (domain === 'browser') {
+        const explicitReceiptError = await explicitReplayLedgerError({ kernel, operationId, statusUrl: advanced?.operation?.statusUrl || advanced?.statusUrl, startUrl, errJson, signal: ctx?.signal });
+        if (explicitReceiptError) return explicitReceiptError;
+      }
       const requestedTimeout = advanced?.timeoutMs;
       const cleanAdvanced = advanced
         ? Object.fromEntries(Object.entries(advanced).filter(([k]) => !['recipe', 'recipeParams', 'useRecipe', 'fallbackToL2', 'steps', 'inspect', 'screenshotOnly', 'extract'].includes(k)))
@@ -545,7 +554,7 @@ export function createAapHub({
       const effKeepSession = keepSession ?? cleanAdvanced?.keepSession;
       const effSessionTtlMs = sessionTtlMs ?? cleanAdvanced?.sessionTtlMs;
       const buildDownstreamArgs = extraAuth => {
-        const effOpId = extraAuth?.operationId || operationId;
+        const effOpId = extraAuth?.operationId || operationId || recipeFallback?.operationId;
         const effAprId = extraAuth?.approvalId || approvalId;
         const effDryRun = extraAuth?.wasDryRun ? false : (dryRun ?? cleanAdvanced?.dryRun);
         const fallbackHint = recipeFallback
@@ -592,21 +601,10 @@ export function createAapHub({
         const initialRes = await dispatch();
         resolved = await maybeConfirmViaElicitation(initialRes, auth => dispatch(auth), ctx.hubTrace);
       } catch (err) {
-        if (recipeFallback?.operationId) {
-          try { kernel.transitionOperation(recipeFallback.operationId, { state: 'dispatching', effect: 'unknown' }); } catch {}
-          const message = String(err?.message || err);
-          return errJson(
-            'RECONCILIATION_REQUIRED',
-            `Recipe fallback dispatch outcome is unknown (${recipeFallback.operationId}): ${message}`,
-            {
-              recipe: recipeFallback.recipe,
-              operationId: recipeFallback.operationId,
-              effect: 'unknown',
-              recipeFallback,
-              error: { code: 'RECONCILIATION_REQUIRED', message, effect: 'unknown' },
-            },
-          );
-        }
+        const fallbackError = recipeFallback
+          ? recipeFallbackDispatchError({ kernel, recipeFallback, err, errJson })
+          : null;
+        if (fallbackError) return fallbackError;
         throw err;
       }
       if (recipeFallback) {

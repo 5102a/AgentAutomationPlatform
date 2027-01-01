@@ -1170,6 +1170,214 @@ test('browser recipe fallback keeps the derived replay ledger across L2 handoff'
   assert.equal(retriedRejected.isError, undefined, JSON.stringify(retriedRejected.structuredContent));
 });
 
+test('recipe fast-path binds recipeParams exactly to declared placeholders and reports the executed recipe version', async t => {
+  const { kernel } = await withTempAapEnv(t, 'aap-kr12-intent-params-');
+  const calls = [];
+  const hub = createHub({
+    kernel,
+    calls,
+    browserBatchHandler: async args => {
+      const payload = {
+        ok: true,
+        finalUrl: 'https://app.example.test/orders/done',
+        completedSteps: args.steps.length,
+        steps: args.steps.map(step => ({ op: step.op })),
+      };
+      return { content: [{ type: 'text', text: JSON.stringify(payload) }], structuredContent: payload };
+    },
+  });
+  t.after(async () => { await hub.close(); });
+
+  const saved = await hub.callTool('aap_recipe', {
+    op: 'save',
+    name: 'intent-exact-params',
+    domain: 'browser',
+    description: 'Submit one declared parameter',
+    steps: [
+      { op: 'fill', selector: '#name', value: '{{name}}' },
+      { op: 'click', selector: '#submit' },
+    ],
+  });
+  assert.equal(saved.isError, undefined);
+  const recipeVersion = saved.structuredContent?.recipe?.version ?? saved.structuredContent?.recipeVersion ?? saved.structuredContent?.version;
+  assert.notEqual(recipeVersion, undefined, `saved payload keys: ${Object.keys(saved.structuredContent || {}).join(",")}`);
+  assert.equal(recipeVersion, 1, `saved recipe must expose version (got ${JSON.stringify(saved.structuredContent)})`);
+
+  // Declared parameter only: one dispatch, executed recipe version reported.
+  const ok = await hub.callTool('browser_task', {
+    goal: 'Submit order',
+    startUrl: 'https://app.example.test/orders',
+    advanced: { recipe: 'intent-exact-params', recipeParams: { name: 'Alice' }, fallbackToL2: false },
+  });
+  assert.equal(ok.isError, undefined, JSON.stringify(ok.structuredContent));
+  assert.equal(ok.structuredContent.executionPath, 'recipe_fast_path');
+  assert.equal(ok.structuredContent.recipeVersion, recipeVersion);
+  assert.equal(calls.length, 1);
+
+  // Undeclared parameter keys are never ignored silently: fail closed, zero dispatch, no ledger row.
+  const unknown = await hub.callTool('browser_task', {
+    goal: 'Submit order',
+    startUrl: 'https://app.example.test/orders',
+    advanced: { recipe: 'intent-exact-params', recipeParams: { name: 'Bob', note: 'extra' }, fallbackToL2: false },
+  });
+  assert.equal(unknown.isError, true);
+  assert.equal(unknown.structuredContent.error.code, 'RECIPE_PARAM_UNKNOWN');
+  assert.deepEqual(unknown.structuredContent.unknownParams, ['note']);
+  assert.deepEqual(unknown.structuredContent.requiredParams, ['name']);
+  assert.equal(unknown.structuredContent.effect, 'not_dispatched');
+  assert.equal(unknown.structuredContent.operationId, undefined);
+  assert.equal(calls.length, 1, 'undeclared params must not dispatch browser_batch');
+
+  // The rejected intent left no ledger row: the declared subset still dispatches normally.
+  const bob = await hub.callTool('browser_task', {
+    goal: 'Submit order',
+    startUrl: 'https://app.example.test/orders',
+    advanced: { recipe: 'intent-exact-params', recipeParams: { name: 'Bob' }, fallbackToL2: false },
+  });
+  assert.equal(bob.isError, undefined, JSON.stringify(bob.structuredContent));
+  assert.equal(calls.length, 2, 'rejected intent must not reserve a replay ledger row');
+
+  // Even with fallbackToL2: true, a parameter violation NEVER falls back to L2: zero dispatch.
+  const unknownFallback = await hub.callTool('browser_task', {
+    goal: 'Submit order',
+    startUrl: 'https://app.example.test/orders',
+    advanced: { recipe: 'intent-exact-params', recipeParams: { name: 'Carol', note: 'extra' }, fallbackToL2: true },
+  });
+  assert.equal(unknownFallback.isError, true, JSON.stringify(unknownFallback.structuredContent));
+  assert.equal(unknownFallback.structuredContent.error.code, 'RECIPE_PARAM_UNKNOWN');
+  assert.equal(unknownFallback.structuredContent.effect, 'not_dispatched');
+  assert.equal(unknownFallback.structuredContent.recipeVersion, 1);
+  assert.deepEqual(unknownFallback.structuredContent.unknownParams, ['note']);
+  assert.equal(calls.length, 2, 'parameter rejection must dispatch neither browser_batch nor L2');
+});
+
+test('recipe fast-path rejects malformed recipeParams fail-closed and binds only placeholders the recipe actually uses', async t => {
+  const { kernel } = await withTempAapEnv(t, 'aap-kr12-intent-shape-');
+  const calls = [];
+  const rendered = [];
+  const hub = createHub({
+    kernel,
+    calls,
+    browserBatchHandler: async args => {
+      rendered.push(args.steps.map(step => step.value));
+      const payload = {
+        ok: true,
+        finalUrl: 'https://app.example.test/orders/done',
+        completedSteps: args.steps.length,
+        steps: args.steps.map(step => ({ op: step.op })),
+      };
+      return { content: [{ type: 'text', text: JSON.stringify(payload) }], structuredContent: payload };
+    },
+    l2Handler: async () => {
+      const payload = { ok: true, completed: true, answer: 'L2 fallback', sources: [] };
+      return { content: [{ type: 'text', text: JSON.stringify(payload) }], structuredContent: payload };
+    },
+  });
+  t.after(async () => { await hub.close(); });
+
+  // `note` is declared in paramsSchema but never used by a step: it must not widen the binding.
+  const saved = await hub.callTool('aap_recipe', {
+    op: 'save',
+    name: 'intent-param-shape',
+    domain: 'browser',
+    description: 'Submit one declared parameter',
+    steps: [
+      { op: 'fill', selector: '#name', value: '{{name}}' },
+      { op: 'fill', selector: '#count', value: '{{count}}' },
+      { op: 'fill', selector: '#agree', value: '{{agree}}' },
+      { op: 'click', selector: '#submit' },
+    ],
+    paramsSchema: { properties: { note: { type: 'string' } } },
+  });
+  assert.equal(saved.isError, undefined);
+  assert.deepEqual(saved.structuredContent.recipe.requiredParams, ['name', 'count', 'agree']);
+  const call = recipeParams => hub.callTool('browser_task', {
+    goal: 'Submit order',
+    startUrl: 'https://app.example.test/orders',
+    advanced: { recipe: 'intent-param-shape', recipeParams, fallbackToL2: false },
+  });
+
+  // 1) Non-plain-object params: null, arrays, scalars and class instances all fail closed.
+  class PseudoParams {}
+  const malformed = [null, [], ['Alice'], 'Alice', 7, true, new PseudoParams()];
+  for (const recipeParams of malformed) {
+    calls.length = 0;
+    const res = await call(recipeParams);
+    assert.equal(res.isError, true, `recipeParams ${String(recipeParams)} must be rejected`);
+    assert.equal(res.structuredContent.error.code, 'RECIPE_PARAM_INVALID', JSON.stringify(res.structuredContent));
+    assert.equal(res.structuredContent.effect, 'not_dispatched');
+    assert.equal(res.structuredContent.recipeVersion, 1);
+    assert.equal(res.structuredContent.operationId, undefined);
+    assert.equal(calls.length, 0, 'malformed recipeParams must dispatch nothing');
+  }
+
+  // 2) Non-scalar or non-finite values are never stringified into the write.
+  const badValues = [{ a: 1 }, ['a', 'b'], NaN, Infinity, -Infinity, null, undefined];
+  for (const value of badValues) {
+    calls.length = 0;
+    const res = await call({ name: 'Alice', count: value });
+    assert.equal(res.isError, true, `param value ${String(value)} must be rejected`);
+    assert.equal(res.structuredContent.error.code, 'RECIPE_PARAM_INVALID', JSON.stringify(res.structuredContent));
+    assert.deepEqual(res.structuredContent.invalidParams, ['count']);
+    assert.equal(res.structuredContent.effect, 'not_dispatched');
+    assert.equal(calls.length, 0, 'invalid param values must dispatch nothing');
+  }
+
+  // 3) A paramsSchema-only key is undeclared: rejected, and it cannot mint a second operationId.
+  const first = await call({ name: 'Alice', count: 2, agree: true });
+  assert.equal(first.isError, undefined, JSON.stringify(first.structuredContent));
+  assert.deepEqual(rendered.at(-1), ['Alice', '2', 'true', undefined]);
+  assert.equal(first.structuredContent.recipeVersion, 1);
+  const withNote = await call({ name: 'Alice', count: 2, agree: true, note: 'schema-only' });
+  assert.equal(withNote.isError, true);
+  assert.equal(withNote.structuredContent.error.code, 'RECIPE_PARAM_UNKNOWN');
+  assert.deepEqual(withNote.structuredContent.unknownParams, ['note']);
+  assert.deepEqual(withNote.structuredContent.requiredParams, ['name', 'count', 'agree']);
+  assert.equal(calls.length, 1, 'schema-only key must not dispatch or widen the binding');
+  const reordered = await call({ agree: true, count: 2, name: 'Alice' });
+  assert.equal(reordered.structuredContent.error.code, 'OPERATION_ALREADY_APPLIED');
+  assert.equal(reordered.structuredContent.operationId, first.structuredContent.operationId);
+
+  // 4) Pre-dispatch rejections carry recipeVersion + not_dispatched; fallback carries recipeVersion.
+  const missing = await call({ name: 'Alice' });
+  assert.equal(missing.structuredContent.error.code, 'RECIPE_PARAM_MISSING');
+  assert.equal(missing.structuredContent.effect, 'not_dispatched');
+  assert.equal(missing.structuredContent.recipeVersion, 1);
+  const disabled = await hub.callTool('aap_recipe', { op: 'save', name: 'intent-param-disabled', domain: 'browser', description: 'x', steps: [{ op: 'read', selector: '#s' }] });
+  assert.equal(disabled.isError, undefined);
+  assert.equal(kernel.recordRecipeOutcome('intent-param-disabled', false).disabled, false);
+  kernel.recordRecipeOutcome('intent-param-disabled', false);
+  assert.equal(kernel.recordRecipeOutcome('intent-param-disabled', false).disabled, true);
+  const disabledRes = await hub.callTool('browser_task', {
+    goal: 'Read status',
+    startUrl: 'https://app.example.test/orders',
+    advanced: { recipe: 'intent-param-disabled', fallbackToL2: false },
+  });
+  assert.equal(disabledRes.structuredContent.error.code, 'RECIPE_DISABLED');
+  assert.equal(disabledRes.structuredContent.effect, 'not_dispatched');
+  assert.equal(disabledRes.structuredContent.recipeVersion, 1);
+  const unknownFallback = await hub.callTool('browser_task', {
+    goal: 'Submit order',
+    startUrl: 'https://app.example.test/orders',
+    advanced: { recipe: 'intent-param-shape', recipeParams: { name: 'Bob', count: 1, agree: false, extra: 1 }, fallbackToL2: true },
+  });
+  assert.equal(unknownFallback.isError, true, JSON.stringify(unknownFallback.structuredContent));
+  assert.equal(unknownFallback.structuredContent.error.code, 'RECIPE_PARAM_UNKNOWN');
+  assert.equal(unknownFallback.structuredContent.effect, 'not_dispatched');
+  assert.equal(unknownFallback.structuredContent.recipeVersion, 1);
+  const invalidFallback = await hub.callTool('browser_task', {
+    goal: 'Submit order',
+    startUrl: 'https://app.example.test/orders',
+    advanced: { recipe: 'intent-param-shape', recipeParams: [], fallbackToL2: true },
+  });
+  assert.equal(invalidFallback.isError, true, JSON.stringify(invalidFallback.structuredContent));
+  assert.equal(invalidFallback.structuredContent.error.code, 'RECIPE_PARAM_INVALID');
+  assert.equal(invalidFallback.structuredContent.effect, 'not_dispatched');
+  assert.equal(invalidFallback.structuredContent.recipeVersion, 1);
+  assert.equal(rendered.length, 1, 'rejected params must never render a partially bound recipe');
+  assert.equal(calls.filter(call => call.toolName === 'browser_task').length, 0, 'parameter rejection must never dispatch L2');
+});
+
 test('recipe replay operation id is invariant to parameter and attachTab key order', async t => {
   const { kernel } = await withTempAapEnv(t, 'aap-kr12-key-order-');
   const calls = [];
@@ -1194,13 +1402,17 @@ test('recipe replay operation id is invariant to parameter and attachTab key ord
     name: 'key-order-recipe',
     domain: 'browser',
     description: 'Key order replay recipe',
-    steps: [{ op: 'click', selector: '#submit' }],
+    steps: [
+      { op: 'fill', selector: '#a', value: '{{a}}' },
+      { op: 'fill', selector: '#b', value: '{{b_c}}/{{b_d}}' },
+      { op: 'click', selector: '#submit' },
+    ],
   });
 
   const firstArgs = {
     goal: 'Submit form',
     startUrl: 'https://app.example.test/orders',
-    advanced: { recipe: 'key-order-recipe', recipeParams: { a: '1', b: { c: 2, d: 3 } }, fallbackToL2: false },
+    advanced: { recipe: 'key-order-recipe', recipeParams: { a: '1', b_c: 2, b_d: 3 }, fallbackToL2: false },
   };
   const first = await hub.callTool('browser_task', firstArgs);
   assert.equal(first.isError, undefined, JSON.stringify(first.structuredContent));
@@ -1209,7 +1421,7 @@ test('recipe replay operation id is invariant to parameter and attachTab key ord
   assert.equal(calls.length, 1);
   const reordered = await hub.callTool('browser_task', {
     ...firstArgs,
-    advanced: { recipe: 'key-order-recipe', recipeParams: { b: { d: 3, c: 2 }, a: '1' }, fallbackToL2: false },
+    advanced: { recipe: 'key-order-recipe', recipeParams: { b_d: 3, b_c: 2, a: '1' }, fallbackToL2: false },
   });
   assert.equal(reordered.isError, true);
   assert.equal(reordered.structuredContent.error.code, 'OPERATION_ALREADY_APPLIED');
@@ -1220,7 +1432,7 @@ test('recipe replay operation id is invariant to parameter and attachTab key ord
     goal: 'Submit form',
     startUrl: 'https://app.example.test/orders',
     attachTab: { tabId: 42, active: true },
-    advanced: { recipe: 'key-order-recipe', recipeParams: { name: 'Tab' }, fallbackToL2: false },
+    advanced: { recipe: 'key-order-recipe', recipeParams: { a: '1', b_c: 2, b_d: 3 }, fallbackToL2: false },
   });
   assert.equal(tabFirst.isError, undefined, JSON.stringify(tabFirst.structuredContent));
   const tabOpId = tabFirst.structuredContent.operationId;
@@ -1229,7 +1441,7 @@ test('recipe replay operation id is invariant to parameter and attachTab key ord
     goal: 'Submit form',
     startUrl: 'https://app.example.test/orders',
     attachTab: { active: true, tabId: 42 },
-    advanced: { recipe: 'key-order-recipe', recipeParams: { name: 'Tab' }, fallbackToL2: false },
+    advanced: { recipe: 'key-order-recipe', recipeParams: { b_d: 3, b_c: 2, a: '1' }, fallbackToL2: false },
   });
   assert.equal(tabReordered.isError, true);
   assert.equal(tabReordered.structuredContent.error.code, 'OPERATION_ALREADY_APPLIED');
@@ -1590,10 +1802,11 @@ test('list select + modal confirm loopback fixture: replay is idempotent and mod
   assert.equal(saved.isError, undefined);
 
   const errorCodeOf = result => result?.structuredContent?.error?.code || result?.structuredContent?.code;
+  // Each run is a distinct intent bound by its start URL; params stay exactly declared (none).
   const callRecipe = (run = 'first') => hub.callTool('browser_task', {
     goal: 'Select item B and confirm',
-    startUrl: `${server.baseUrl}/list`,
-    advanced: { recipe: 'list-select-modal-confirm', recipeParams: { run }, fallbackToL2: false },
+    startUrl: `${server.baseUrl}/list?run=${run}`,
+    advanced: { recipe: 'list-select-modal-confirm', recipeParams: {}, fallbackToL2: false },
   });
 
   // 1) Happy path applies once; replay is suppressed by the ledger.
@@ -1692,4 +1905,1125 @@ test('list select + modal confirm loopback fixture: replay is idempotent and mod
   assert.equal(errorCodeOf(ambiguous), 'BATCH_TARGET_AMBIGUOUS');
   assert.equal(state.confirmations, 3, 'ambiguous confirm must not confirm');
   duplicateConfirm = false;
+});
+
+// ---------------------------------------------------------------------------
+// Test 6 (W1-05 R3): replay ledger gate precedes disabled/breaker fallback,
+// parameter rejections never bypass to L2, and incompatible options fail closed.
+// ---------------------------------------------------------------------------
+
+test('disabled or circuit-broken write recipes still enforce the replay ledger before L2 fallback', async t => {
+  const { kernel } = await withTempAapEnv(t, 'aap-kr12-r3-breaker-');
+  const calls = [];
+  let mode = 'uncertain';
+  const hub = createHub({
+    kernel,
+    calls,
+    browserBatchHandler: async args => {
+      if (mode === 'uncertain') {
+        const payload = {
+          ok: false,
+          dispatchUncertain: true,
+          effect: 'unknown',
+          error: { code: 'RECIPE_BATCH_FAILED', message: 'Write may have reached the site.', effect: 'unknown' },
+        };
+        return { isError: true, content: [{ type: 'text', text: JSON.stringify(payload) }], structuredContent: payload };
+      }
+      const payload = { ok: true, completedSteps: args.steps.length, steps: args.steps.map(step => ({ op: step.op })), finalUrl: 'https://app.example.test/orders/done' };
+      return { content: [{ type: 'text', text: JSON.stringify(payload) }], structuredContent: payload };
+    },
+  });
+  t.after(async () => { await hub.close(); });
+
+  const saved = await hub.callTool('aap_recipe', {
+    op: 'save',
+    name: 'breaker-write-recipe',
+    domain: 'browser',
+    description: 'Submit an order name',
+    steps: [
+      { op: 'fill', selector: '#name', value: '{{name}}' },
+      { op: 'click', selector: '#submit' },
+    ],
+  });
+  assert.equal(saved.isError, undefined, JSON.stringify(saved.structuredContent));
+
+  const callRecipe = params => hub.callTool('browser_task', {
+    goal: 'Submit the order',
+    startUrl: 'https://app.example.test/orders',
+    advanced: { recipe: 'breaker-write-recipe', recipeParams: params },
+  });
+
+  // Three uncertain writes with distinct params trip the circuit breaker.
+  const opIds = [];
+  for (const name of ['Ann', 'Ben', 'Cal']) {
+    const res = await callRecipe({ name });
+    assert.equal(res.isError, true);
+    assert.equal(res.structuredContent.effect, 'unknown');
+    opIds.push(res.structuredContent.operationId);
+  }
+  const tripped = kernel.getRecipe('breaker-write-recipe');
+  assert.equal(tripped.disabled, true);
+  assert.equal(tripped.failureStreak, 3);
+  assert.equal(calls.length, 3);
+
+  // 4th retry of the broken intent (fallbackToL2 omitted, i.e. allowed) must be blocked by the
+  // unknown ledger before the disabled fallback branch can dispatch L2.
+  const blocked = await callRecipe({ name: 'Cal' });
+  assert.equal(blocked.isError, true, JSON.stringify(blocked.structuredContent));
+  assert.equal(blocked.structuredContent.error.code, 'RECONCILIATION_REQUIRED');
+  assert.equal(blocked.structuredContent.operationId, opIds[2]);
+  assert.equal(blocked.structuredContent.recipeVersion, 1);
+  assert.equal(calls.length, 3, 'disabled fallback must not dispatch L2 while the ledger is unknown');
+
+  // Once reconciled to applied, the same retry returns OPERATION_ALREADY_APPLIED with version.
+  const reconciled = await hub.callTool('aap_resume', { op: 'reconcile_confirm', operationId: opIds[2], confirmedEffect: 'applied' });
+  assert.equal(reconciled.isError, undefined);
+  const appliedReplay = await callRecipe({ name: 'Cal' });
+  assert.equal(appliedReplay.isError, true, JSON.stringify(appliedReplay.structuredContent));
+  assert.equal(appliedReplay.structuredContent.error.code, 'OPERATION_ALREADY_APPLIED');
+  assert.equal(appliedReplay.structuredContent.operationId, opIds[2]);
+  assert.equal(appliedReplay.structuredContent.recipeVersion, 1);
+  assert.equal(calls.length, 3, 'disabled fallback must not dispatch L2 after apply');
+});
+
+test('parameter rejection never falls back to L2 and auto-match uses the same fail-closed contract', async t => {
+  const { kernel } = await withTempAapEnv(t, 'aap-kr12-r3-params-');
+  const calls = [];
+  const hub = createHub({
+    kernel,
+    calls,
+    browserBatchHandler: async args => {
+      const payload = { ok: true, completedSteps: args.steps.length, steps: args.steps.map(step => ({ op: step.op })), finalUrl: 'https://app.example.test/orders/done' };
+      return { content: [{ type: 'text', text: JSON.stringify(payload) }], structuredContent: payload };
+    },
+  });
+  t.after(async () => { await hub.close(); });
+
+  const autoStartUrl = 'https://app.example.test/orders?tab=active';
+  await hub.callTool('aap_recipe', {
+    op: 'save',
+    name: 'auto-param-recipe',
+    domain: 'browser',
+    description: 'Submit an order name',
+    steps: [
+      { op: 'goto', url: autoStartUrl },
+      { op: 'fill', selector: '#name', value: '{{name}}' },
+      { op: 'click', selector: '#submit' },
+    ],
+  });
+  const callsBefore = calls.length;
+
+  // Explicit recipe + undeclared key + fallbackToL2:true still zero dispatch.
+  const explicitExtra = await hub.callTool('browser_task', {
+    goal: 'Submit an order name',
+    startUrl: autoStartUrl,
+    advanced: { recipe: 'auto-param-recipe', recipeParams: { name: 'Alice', note: 'x' }, fallbackToL2: true },
+  });
+  assert.equal(explicitExtra.isError, true);
+  assert.equal(explicitExtra.structuredContent.error.code, 'RECIPE_PARAM_UNKNOWN');
+  assert.equal(explicitExtra.structuredContent.effect, 'not_dispatched');
+  assert.equal(explicitExtra.structuredContent.recipeVersion, 1);
+
+  // Auto-match (useRecipe:true) with an undeclared key returns RECIPE_PARAM_UNKNOWN, never L2.
+  const autoExtra = await hub.callTool('browser_task', {
+    goal: 'Submit an order name',
+    startUrl: autoStartUrl,
+    advanced: { useRecipe: true, recipeParams: { name: 'Alice', note: 'x' } },
+  });
+  assert.equal(autoExtra.isError, true, JSON.stringify(autoExtra.structuredContent));
+  assert.equal(autoExtra.structuredContent.error.code, 'RECIPE_PARAM_UNKNOWN');
+  assert.equal(autoExtra.structuredContent.effect, 'not_dispatched');
+  assert.equal(autoExtra.structuredContent.recipeVersion, 1);
+  assert.deepEqual(autoExtra.structuredContent.unknownParams, ['note']);
+
+  // Auto-match with recipeParams:null returns RECIPE_PARAM_INVALID, never L2.
+  const autoNull = await hub.callTool('browser_task', {
+    goal: 'Submit an order name',
+    startUrl: autoStartUrl,
+    advanced: { useRecipe: true, recipeParams: null },
+  });
+  assert.equal(autoNull.isError, true, JSON.stringify(autoNull.structuredContent));
+  assert.equal(autoNull.structuredContent.error.code, 'RECIPE_PARAM_INVALID');
+  assert.equal(autoNull.structuredContent.effect, 'not_dispatched');
+  assert.equal(calls.length, callsBefore, 'all parameter rejections must dispatch nothing');
+
+  // fallbackToL2:false with incompatible L2 options or disabled recipe rejects explicitly.
+  const isolated = await hub.callTool('browser_task', {
+    goal: 'Submit an order name',
+    startUrl: autoStartUrl,
+    advanced: { recipe: 'auto-param-recipe', recipeParams: { name: 'Alice' }, fallbackToL2: false, session: 'isolated' },
+  });
+  assert.equal(isolated.isError, true);
+  assert.equal(isolated.structuredContent.effect, 'not_dispatched');
+  assert.equal(isolated.structuredContent.recipeVersion, 1);
+  const mocked = await hub.callTool('browser_task', {
+    goal: 'Submit an order name',
+    startUrl: autoStartUrl,
+    advanced: { recipe: 'auto-param-recipe', recipeParams: { name: 'Alice' }, fallbackToL2: false, mockRoutes: [{ urlPattern: '**/api/*' }] },
+  });
+  assert.equal(mocked.isError, true);
+  assert.equal(mocked.structuredContent.effect, 'not_dispatched');
+  assert.equal(mocked.structuredContent.recipeVersion, 1);
+  assert.equal(calls.length, callsBefore, 'incompatible options with fallbackToL2:false must dispatch nothing');
+});
+
+test('null-prototype params preserve __proto__ keys and non-enumerable or symbol keys are rejected', async t => {
+  const { kernel } = await withTempAapEnv(t, 'aap-kr12-r3-keys-');
+  const calls = [];
+  const hub = createHub({
+    kernel,
+    calls,
+    browserBatchHandler: async args => {
+      const payload = { ok: true, completedSteps: args.steps.length, steps: args.steps.map(step => ({ op: step.op })), finalUrl: 'https://app.example.test/orders/done' };
+      return { content: [{ type: 'text', text: JSON.stringify(payload) }], structuredContent: payload };
+    },
+  });
+  t.after(async () => { await hub.close(); });
+
+  await hub.callTool('aap_recipe', {
+    op: 'save',
+    name: 'proto-key-recipe',
+    domain: 'browser',
+    description: 'Fill a proto-named parameter',
+    steps: [
+      { op: 'fill', selector: '#name', value: '{{__proto__}}' },
+      { op: 'click', selector: '#submit' },
+    ],
+  });
+  const call = recipeParams => hub.callTool('browser_task', {
+    goal: 'Fill proto key',
+    startUrl: 'https://app.example.test/orders',
+    advanced: { recipe: 'proto-key-recipe', recipeParams, fallbackToL2: false },
+  });
+
+  // Own "__proto__" key survives normalization and mints a distinct operation per value.
+  const first = await call(JSON.parse('{"__proto__":"alpha"}'));
+  assert.equal(first.isError, undefined, JSON.stringify(first.structuredContent));
+  const firstOpId = first.structuredContent.operationId;
+  assert.match(firstOpId, /^recipe_replay_[a-f0-9]{24}$/);
+  const second = await call(JSON.parse('{"__proto__":"beta"}'));
+  assert.equal(second.isError, undefined, JSON.stringify(second.structuredContent));
+  assert.notEqual(second.structuredContent.operationId, firstOpId);
+
+  // Non-enumerable own key (defineProperty) is rejected instead of being skipped by Object.keys.
+  const hidden = {};
+  Object.defineProperty(hidden, 'name', { value: 'Alice', enumerable: false });
+  const hiddenRes = await call(hidden);
+  assert.equal(hiddenRes.isError, true);
+  assert.equal(hiddenRes.structuredContent.error.code, 'RECIPE_PARAM_INVALID');
+  assert.equal(hiddenRes.structuredContent.effect, 'not_dispatched');
+
+  for (const value of [NaN, undefined]) {
+    const bad = {};
+    Object.defineProperty(bad, '__proto__', { value, enumerable: true });
+    const badRes = await call(bad);
+    assert.equal(badRes.isError, true);
+    assert.equal(badRes.structuredContent.error.code, 'RECIPE_PARAM_INVALID');
+  }
+
+  // Symbol keys are rejected.
+  const withSymbol = { [Symbol('hidden')]: 'x' };
+  const symbolRes = await call(withSymbol);
+  assert.equal(symbolRes.isError, true);
+  assert.equal(symbolRes.structuredContent.error.code, 'RECIPE_PARAM_INVALID');
+  assert.equal(calls.length, 2, 'rejected key shapes must dispatch nothing beyond the two valid runs');
+});
+
+test('recipeFallback carries effect and survives L2 errors without a derived operationId', async t => {
+  const { kernel } = await withTempAapEnv(t, 'aap-kr12-r3-fallback-context-');
+  const calls = [];
+  let l2Mode = 'error';
+  const hub = createHub({
+    kernel,
+    calls,
+    l2Handler: async () => {
+      if (l2Mode === 'error') {
+        const payload = { ok: false, error: { code: 'L2_FAILED', message: 'L2 could not complete.' } };
+        return { isError: true, content: [{ type: 'text', text: JSON.stringify(payload) }], structuredContent: payload };
+      }
+      if (l2Mode === 'plain') {
+        return { content: [{ type: 'text', text: 'L2 completed in plain text' }] };
+      }
+      const payload = { ok: true, completed: true, answer: 'L2 fallback', sources: ['https://app.example.test/orders'] };
+      return { content: [{ type: 'text', text: JSON.stringify(payload) }], structuredContent: payload };
+    },
+    browserBatchHandler: async () => {
+      throw new Error('disabled recipe must not dispatch browser_batch');
+    },
+  });
+  t.after(async () => { await hub.close(); });
+
+  await hub.callTool('aap_recipe', { op: 'save', name: 'disabled-fallback-recipe', domain: 'browser', description: 'Submit', steps: [{ op: 'click', selector: '#submit' }] });
+  for (let i = 0; i < 3; i += 1) kernel.recordRecipeOutcome('disabled-fallback-recipe', false);
+  assert.equal(kernel.getRecipe('disabled-fallback-recipe').disabled, true);
+
+  // Disabled write fallback now reserves its derived operationId; an L2 error must keep
+  // recipeFallback context and leave that row unknown so a later normal-path retry is blocked.
+  const failedArgs = {
+    goal: 'Submit',
+    startUrl: 'https://app.example.test/orders',
+    advanced: { recipe: 'disabled-fallback-recipe', fallbackToL2: true },
+  };
+  const failed = await hub.callTool('browser_task', failedArgs);
+  assert.equal(failed.isError, true);
+  assert.equal(failed.structuredContent.recipeFallback.reason, 'RECIPE_DISABLED');
+  assert.equal(failed.structuredContent.recipeFallback.recipeVersion, 1);
+  assert.equal(failed.structuredContent.recipeFallback.effect, 'not_dispatched');
+  assert.match(failed.structuredContent.operationId, /^recipe_replay_[a-f0-9]{24}$/);
+  assert.equal(failed.structuredContent.executionPath, undefined, 'L2 error path must not claim a fallback success path');
+
+  l2Mode = 'ok';
+  const blocked = await hub.callTool('browser_task', failedArgs);
+  assert.equal(blocked.isError, true, JSON.stringify(blocked.structuredContent));
+  assert.equal(blocked.structuredContent.error.code, 'RECONCILIATION_REQUIRED');
+
+  // A disabled recipe with no derived operationId (explicit caller operationId is bound to L2)
+  // keeps full recipeFallback context for L2 errors and plain-text replies.
+  await hub.callTool('aap_recipe', { op: 'save', name: 'disabled-read-recipe', domain: 'browser', description: 'Read', steps: [{ op: 'read', selector: '#status' }] });
+  for (let i = 0; i < 3; i += 1) kernel.recordRecipeOutcome('disabled-read-recipe', false);
+  assert.equal(kernel.getRecipe('disabled-read-recipe').disabled, true);
+  l2Mode = 'plain';
+  const plainOk = await hub.callTool('browser_task', {
+    goal: 'Read',
+    startUrl: 'https://app.example.test/orders',
+    advanced: { recipe: 'disabled-read-recipe', fallbackToL2: true },
+  });
+  assert.equal(plainOk.isError, undefined);
+  assert.equal(plainOk.structuredContent.executionPath, 'l2_after_recipe_fallback');
+  assert.equal(plainOk.structuredContent.recipeFallback.reason, 'RECIPE_DISABLED');
+  assert.equal(plainOk.structuredContent.recipeFallback.effect, 'not_dispatched');
+  assert.equal(plainOk.structuredContent.effect, 'applied');
+  l2Mode = 'error';
+  const plainError = await hub.callTool('browser_task', {
+    goal: 'Read',
+    startUrl: 'https://app.example.test/orders',
+    advanced: { recipe: 'disabled-read-recipe', fallbackToL2: true },
+  });
+  assert.equal(plainError.isError, true);
+  assert.equal(plainError.structuredContent.recipeFallback.reason, 'RECIPE_DISABLED');
+  assert.equal(plainError.structuredContent.recipeFallback.effect, 'not_dispatched');
+});
+
+test('auto-match disabled write recipe enforces ledger and rejects when fallbackToL2 is false', async t => {
+  const { kernel } = await withTempAapEnv(t, 'aap-kr12-r3-auto-disabled-');
+  const calls = [];
+  let mode = 'uncertain';
+  const hub = createHub({
+    kernel,
+    calls,
+    browserBatchHandler: async args => {
+      if (mode === 'uncertain') {
+        const payload = {
+          ok: false,
+          dispatchUncertain: true,
+          effect: 'unknown',
+          error: { code: 'RECIPE_BATCH_FAILED', message: 'Write may have reached the site.', effect: 'unknown' },
+        };
+        return { isError: true, content: [{ type: 'text', text: JSON.stringify(payload) }], structuredContent: payload };
+      }
+      const payload = { ok: true, completedSteps: args.steps.length, steps: args.steps.map(step => ({ op: step.op })), finalUrl: 'https://app.example.test/orders/done' };
+      return { content: [{ type: 'text', text: JSON.stringify(payload) }], structuredContent: payload };
+    },
+  });
+  t.after(async () => { await hub.close(); });
+
+  const startUrl = 'https://app.example.test/auto-disabled?tab=1';
+  await hub.callTool('aap_recipe', {
+    op: 'save',
+    name: 'auto-breaker-recipe',
+    domain: 'browser',
+    description: 'Submit an auto disabled order',
+    steps: [
+      { op: 'goto', url: startUrl },
+      { op: 'fill', selector: '#name', value: '{{name}}' },
+      { op: 'click', selector: '#submit' },
+    ],
+  });
+  // One uncertain explicit write leaves 'Fay' unknown in the ledger; two more recorded
+  // failures trip the circuit breaker so auto-match must treat the recipe as disabled.
+  const first = await hub.callTool('browser_task', {
+    goal: 'Submit an auto disabled order',
+    startUrl,
+    advanced: { recipe: 'auto-breaker-recipe', recipeParams: { name: 'Fay' } },
+  });
+  assert.equal(first.isError, true, JSON.stringify(first.structuredContent));
+  assert.equal(first.structuredContent.effect, 'unknown');
+  const opId = first.structuredContent.operationId;
+  kernel.recordRecipeOutcome('auto-breaker-recipe', false);
+  kernel.recordRecipeOutcome('auto-breaker-recipe', false);
+  const tripped = kernel.getRecipe('auto-breaker-recipe');
+  assert.equal(tripped.disabled, true);
+  assert.equal(tripped.failureStreak, 3);
+  assert.equal(calls.length, 1);
+
+  // Auto-match retry after circuit breaker: unknown ledger wins over disabled fallback.
+  const blocked = await hub.callTool('browser_task', {
+    goal: 'Submit an auto disabled order',
+    startUrl,
+    advanced: { useRecipe: true, recipeParams: { name: 'Fay' } },
+  });
+  assert.equal(blocked.isError, true, JSON.stringify(blocked.structuredContent));
+  assert.equal(blocked.structuredContent.error.code, 'RECONCILIATION_REQUIRED');
+  assert.equal(blocked.structuredContent.operationId, opId);
+  assert.equal(blocked.structuredContent.recipeVersion, 1);
+  assert.equal(blocked.structuredContent.effect, 'unknown');
+  assert.equal(calls.length, 1, 'auto-match disabled fallback must not dispatch L2 while ledger is unknown');
+
+  // fallbackToL2:false with disabled auto-matched recipe refuses even for a fresh intent.
+  const refused = await hub.callTool('browser_task', {
+    goal: 'Submit an auto disabled order',
+    startUrl,
+    advanced: { useRecipe: true, recipeParams: { name: 'Fay' }, fallbackToL2: false },
+  });
+  assert.equal(refused.isError, true, JSON.stringify(refused.structuredContent));
+  assert.equal(refused.structuredContent.error.code, 'RECONCILIATION_REQUIRED');
+  assert.equal(refused.structuredContent.recipeVersion, 1);
+
+  const newIntent = await hub.callTool('browser_task', {
+    goal: 'Submit an auto disabled order',
+    startUrl,
+    advanced: { useRecipe: true, recipeParams: { name: 'Gus' }, fallbackToL2: false },
+  });
+  assert.equal(newIntent.isError, true, JSON.stringify(newIntent.structuredContent));
+  assert.equal(newIntent.structuredContent.error.code, 'RECIPE_DISABLED');
+  assert.equal(newIntent.structuredContent.effect, 'not_dispatched');
+  assert.equal(newIntent.structuredContent.recipeVersion, 1);
+  assert.equal(calls.length, 1, 'disabled recipe with fallbackToL2:false must dispatch nothing');
+});
+
+// ---------------------------------------------------------------------------
+// R4 regression: P1-A..G, P2-H..M, P3-N
+// ---------------------------------------------------------------------------
+
+function createR4Hub({ kernel, calls, batch, l2 }) {
+  return createAapHub({
+    kernel,
+    env: process.env,
+    probeGateway: async () => ({ available: true }),
+    callDownstream: async (kind, toolName, args, ctx) => {
+      calls?.push({ kind, toolName, args, ctx });
+      if (toolName === 'browser_batch') {
+        return await batch(args);
+      }
+      if (toolName === 'browser_task') return await l2(args);
+      throw new Error(`Unexpected downstream tool: ${toolName}`);
+    },
+  });
+}
+const R4_START = 'https://app.example.test/orders';
+const r4OkBatch = async args => {
+  const payload = { ok: true, completedSteps: args.steps.length, steps: args.steps.map(step => ({ op: step.op })), finalUrl: 'https://app.example.test/done' };
+  return { content: [{ type: 'text', text: JSON.stringify(payload) }], structuredContent: payload };
+};
+const r4UnknownBatch = async () => {
+  const payload = { ok: false, dispatchUncertain: true, effect: 'unknown', error: { code: 'RECIPE_BATCH_FAILED', message: 'may have applied', effect: 'unknown' } };
+  return { isError: true, content: [{ type: 'text', text: JSON.stringify(payload) }], structuredContent: payload };
+};
+const r4OkL2 = async args => {
+  const payload = { ok: true, completed: true, answer: 'L2', sources: [args.startUrl] };
+  return { content: [{ type: 'text', text: JSON.stringify(payload) }], structuredContent: payload };
+};
+const r4SaveWrite = (hub, name, description) => hub.callTool('aap_recipe', {
+  op: 'save', name, domain: 'browser', description,
+  steps: [{ op: 'fill', selector: '#name', value: '{{name}}' }, { op: 'click', selector: '#submit' }],
+});
+
+test('P1-A auto-match scans every same-shape candidate ledger (archived/disabled/low-health) and never silently falls back', async t => {
+  const { kernel } = await withTempAapEnv(t, 'aap-r4-p1a-');
+  const calls = [];
+  let batch = r4UnknownBatch;
+  const hub = createR4Hub({ kernel, calls, batch: a => batch(a), l2: r4OkL2 });
+  t.after(async () => { await hub.close(); });
+  const call = advanced => hub.callTool('browser_task', { goal: 'Submit an order name', startUrl: R4_START, advanced });
+
+  // 1) Single active recipe write stays unknown in the ledger.
+  await r4SaveWrite(hub, 'p1a-a', 'Submit an order name');
+  const first = await call({ recipe: 'p1a-a', recipeParams: { name: 'Ann' } });
+  assert.equal(first.structuredContent.effect, 'unknown');
+  const opId = first.structuredContent.operationId;
+  const callsAfterFirst = calls.length;
+
+  // 2) A second active same-shape recipe appears: auto-match must still hit the unknown ledger, not return ambiguity or L2.
+  await r4SaveWrite(hub, 'p1a-b', 'Submit an order name');
+  const autoUnknown = await call({ useRecipe: true, recipeParams: { name: 'Ann' } });
+  assert.equal(autoUnknown.isError, true, JSON.stringify(autoUnknown.structuredContent));
+  assert.equal(autoUnknown.structuredContent.error.code, 'RECONCILIATION_REQUIRED');
+  assert.equal(autoUnknown.structuredContent.operationId, opId);
+  assert.equal(calls.length, callsAfterFirst, 'unknown ledger must block before any dispatch even with a duplicate candidate');
+
+  // 3) Reconcile applied -> auto-match must still block (OPERATION_ALREADY_APPLIED) instead of resolving ambiguity to L2.
+  await hub.callTool('aap_resume', { op: 'reconcile_confirm', operationId: opId, confirmedEffect: 'applied' });
+  const autoApplied = await call({ useRecipe: true, recipeParams: { name: 'Ann' } });
+  assert.equal(autoApplied.isError, true, JSON.stringify(autoApplied.structuredContent));
+  assert.equal(autoApplied.structuredContent.error.code, 'OPERATION_ALREADY_APPLIED');
+  assert.equal(autoApplied.structuredContent.operationId, opId);
+  assert.equal(calls.length, callsAfterFirst);
+
+  // 4) Two active same-shape candidates with a fresh intent and fallbackToL2:false -> structured rejection, zero dispatch.
+  const { kernel: kAmb } = await withTempAapEnv(t, 'aap-r4-p1a-amb-');
+  const callsAmb = [];
+  const hubAmb = createR4Hub({ kernel: kAmb, calls: callsAmb, batch: r4OkBatch, l2: r4OkL2 });
+  t.after(async () => { await hubAmb.close(); });
+  await r4SaveWrite(hubAmb, 'p1a-amb-a', 'Submit ambiguous order name');
+  await r4SaveWrite(hubAmb, 'p1a-amb-b', 'Submit ambiguous order name');
+  const ambiguous = await hubAmb.callTool('browser_task', { goal: 'Submit ambiguous order name', startUrl: R4_START, advanced: { useRecipe: true, recipeParams: { name: 'Ben' }, fallbackToL2: false } });
+  assert.equal(ambiguous.isError, true, JSON.stringify(ambiguous.structuredContent));
+  assert.equal(ambiguous.structuredContent.error.code, 'RECIPE_AMBIGUOUS');
+  assert.equal(ambiguous.structuredContent.effect, 'not_dispatched');
+  assert.equal(ambiguous.structuredContent.candidates.length, 2);
+  assert.equal(callsAmb.length, 0);
+
+  // 5) Low-health candidate (not disabled) with an unknown ledger is still scanned by auto-match.
+  const { kernel: k2 } = await withTempAapEnv(t, 'aap-r4-p1a-low-');
+  const calls2 = [];
+  let mode2 = 'unknown';
+  const hub2 = createR4Hub({
+    kernel: k2,
+    calls: calls2,
+    batch: a => (mode2 === 'unknown' ? r4UnknownBatch(a) : r4OkBatch(a)),
+    l2: r4OkL2,
+  });
+  t.after(async () => { await hub2.close(); });
+  await r4SaveWrite(hub2, 'p1a-low', 'Submit low health name');
+  const lowFirst = await hub2.callTool('browser_task', { goal: 'Submit low health name', startUrl: R4_START, advanced: { recipe: 'p1a-low', recipeParams: { name: 'Ann' } } });
+  assert.equal(lowFirst.structuredContent.effect, 'unknown');
+  k2.recordRecipeOutcome('p1a-low', true);
+  k2.recordRecipeOutcome('p1a-low', false);
+  const lowRec = k2.getRecipe('p1a-low');
+  assert.equal(lowRec.disabled, false);
+  assert.ok(lowRec.healthScore < 60, `healthScore ${lowRec.healthScore}`);
+  const callsBeforeLow = calls2.length;
+  const lowUnknown = await hub2.callTool('browser_task', { goal: 'Submit low health name', startUrl: R4_START, advanced: { useRecipe: true, recipeParams: { name: 'Ann' } } });
+  assert.equal(lowUnknown.structuredContent.error.code, 'RECONCILIATION_REQUIRED');
+  assert.equal(calls2.length, callsBeforeLow);
+  const lowFresh = await hub2.callTool('browser_task', { goal: 'Submit low health name', startUrl: R4_START, advanced: { useRecipe: true, recipeParams: { name: 'Cid' }, fallbackToL2: false } });
+  assert.equal(lowFresh.isError, true);
+  assert.equal(lowFresh.structuredContent.effect, 'not_dispatched');
+  assert.equal(lowFresh.structuredContent.error.code, 'RECIPE_DISABLED');
+  assert.equal(lowFresh.structuredContent.reason, 'RECIPE_LOW_HEALTH');
+  assert.equal(calls2.length, callsBeforeLow);
+
+  // 6) Archived candidate with an applied ledger still blocks auto-match.
+  const { kernel: k3 } = await withTempAapEnv(t, 'aap-r4-p1a-arch-');
+  const calls3 = [];
+  let mode3 = 'ok';
+  const hub3 = createR4Hub({ kernel: k3, calls: calls3, batch: a => (mode3 === 'failure' ? r4UnknownBatch(a) : r4OkBatch(a)), l2: r4OkL2 });
+  t.after(async () => { await hub3.close(); });
+  await r4SaveWrite(hub3, 'p1a-arch', 'Submit archived name');
+  const archOk = await hub3.callTool('browser_task', { goal: 'Submit archived name', startUrl: R4_START, advanced: { recipe: 'p1a-arch', recipeParams: { name: 'Dawn' }, fallbackToL2: false } });
+  assert.equal(archOk.isError, undefined, JSON.stringify(archOk.structuredContent));
+  k3.pruneRecipes({ archiveAfterDays: 1, nowMs: Date.now() + 2 * 86_400_000, dryRun: false });
+  assert.equal(k3.getRecipe('p1a-arch').archived, true);
+  const callsBeforeArch = calls3.length;
+  const archAuto = await hub3.callTool('browser_task', { goal: 'Submit archived name', startUrl: R4_START, advanced: { useRecipe: true, recipeParams: { name: 'Dawn' } } });
+  assert.equal(archAuto.isError, true, JSON.stringify(archAuto.structuredContent));
+  assert.equal(archAuto.structuredContent.error.code, 'OPERATION_ALREADY_APPLIED');
+  assert.equal(archAuto.structuredContent.operationId, archOk.structuredContent.operationId);
+  assert.equal(calls3.length, callsBeforeArch);
+});
+
+test('P1-B explicit recipe_replay_* operationId is blocked by the ledger before L2, and L2 execution blocks unknown prior state', async t => {
+  const { kernel } = await withTempAapEnv(t, 'aap-r4-p1b-');
+  const calls = [];
+  let batch = r4UnknownBatch;
+  const hub = createR4Hub({ kernel, calls, batch: a => batch(a), l2: r4OkL2 });
+  t.after(async () => { await hub.close(); });
+  await r4SaveWrite(hub, 'p1b-r', 'Submit p1b order');
+  const first = await hub.callTool('browser_task', { goal: 'Submit p1b order', startUrl: R4_START, advanced: { recipe: 'p1b-r', recipeParams: { name: 'Ann' } } });
+  const opId = first.structuredContent.operationId;
+  assert.match(opId, /^recipe_replay_[a-f0-9]{24}$/);
+  const callsAfterFirst = calls.length;
+
+  // Explicit top-level operationId with the derived receipt id: unknown blocks, no L2 RPC.
+  const explicitUnknown = await hub.callTool('browser_task', { goal: 'Submit p1b order', startUrl: R4_START, operationId: opId, advanced: { recipe: 'p1b-r', recipeParams: { name: 'Ann' } } });
+  assert.equal(explicitUnknown.isError, true);
+  assert.equal(explicitUnknown.structuredContent.error.code, 'RECONCILIATION_REQUIRED');
+  assert.equal(calls.length, callsAfterFirst, 'explicit unknown receipt must not dispatch');
+
+  // Without any recipe locator (direct fallback to L2): still blocked before RPC.
+  const explicitNoLocator = await hub.callTool('browser_task', { goal: 'Submit p1b order', startUrl: R4_START, operationId: opId, advanced: {} });
+  assert.equal(explicitNoLocator.isError, true);
+  assert.equal(explicitNoLocator.structuredContent.error.code, 'RECONCILIATION_REQUIRED');
+  assert.equal(calls.length, callsAfterFirst);
+
+  // Applied receipt id: OPERATION_ALREADY_APPLIED, no extra L2 RPC.
+  await hub.callTool('aap_resume', { op: 'reconcile_confirm', operationId: opId, confirmedEffect: 'applied' });
+  const explicitApplied = await hub.callTool('browser_task', { goal: 'Submit p1b order', startUrl: R4_START, operationId: opId, advanced: { recipe: 'p1b-r', recipeParams: { name: 'Ann' } } });
+  assert.equal(explicitApplied.isError, true);
+  assert.equal(explicitApplied.structuredContent.error.code, 'OPERATION_ALREADY_APPLIED');
+  assert.equal(calls.length, callsAfterFirst);
+
+  // A fresh explicit operationId is still allowed through to L2.
+  const freshId = 'op-r4-fresh-explicit';
+  const fresh = await hub.callTool('browser_task', { goal: 'Submit p1b order', startUrl: R4_START, operationId: freshId, advanced: {} });
+  assert.equal(fresh.isError, undefined, JSON.stringify(fresh.structuredContent));
+  assert.equal(calls.length, callsAfterFirst + 1);
+
+  // P1-B L2 side: runCheckedBrowserTask must block state/effect=unknown without dispatch or laundering to applied.
+  const { runCheckedBrowserTask } = await import('./browser-task-execution.mjs');
+  const l2Dir = await mkdtemp(path.join(tmpdir(), 'aap-r4-p1b-l2-'));
+  t.after(async () => { await rm(l2Dir, { recursive: true, force: true }); });
+  const l2Env = { AAP_DATA_DIR: l2Dir, AAP_STATE_DB: path.join(l2Dir, 'state', 'aap.db') };
+  const l2Kernel = openStateKernel({ env: l2Env });
+  t.after(() => { try { l2Kernel.close(); } catch {} });
+  const l2OpId = 'recipe_replay_' + 'b'.repeat(24);
+  l2Kernel.reserveOperation({ operationId: l2OpId, domain: 'browser', target: R4_START, bindingHash: '' });
+  l2Kernel.transitionOperation(l2OpId, { state: 'unknown', effect: 'unknown' });
+  let l2Ran = 0;
+  const l2Result = await runCheckedBrowserTask(
+    l2Dir,
+    async () => { l2Ran += 1; return { structuredContent: { ok: true } }; },
+    { goal: 'Submit p1b order', startUrl: R4_START, operation: { id: l2OpId } },
+    new AbortController().signal,
+    {},
+    { dbPath: l2Env.AAP_STATE_DB, leasesDir: path.join(l2Dir, 'leases'), env: l2Env },
+  );
+  assert.equal(l2Ran, 0, 'unknown prior state must not execute L2');
+  assert.equal(l2Result.isError, true);
+  assert.equal(l2Result.structuredContent.error.code, 'RECONCILIATION_REQUIRED');
+  const l2Row = l2Kernel.getOperation(l2OpId);
+  assert.equal(l2Row.state, 'unknown');
+  assert.equal(l2Row.effect, 'unknown', 'unknown row must not be laundered to applied');
+});
+
+test('P1-C recipe locator with advanced.steps never bypasses the recipe ledger', async t => {
+  const { kernel } = await withTempAapEnv(t, 'aap-r4-p1c-');
+  const calls = [];
+  let batch = r4UnknownBatch;
+  const hub = createR4Hub({ kernel, calls, batch: a => batch(a), l2: r4OkL2 });
+  t.after(async () => { await hub.close(); });
+  await r4SaveWrite(hub, 'p1c-r', 'Submit p1c order');
+  const first = await hub.callTool('browser_task', { goal: 'Submit p1c order', startUrl: R4_START, advanced: { recipe: 'p1c-r', recipeParams: { name: 'Ann' } } });
+  const opId = first.structuredContent.operationId;
+  const callsAfterFirst = calls.length;
+
+  // Explicit recipe + advanced.steps: must hit the unknown ledger, never the batch fast path or L2.
+  const withStepsUnknown = await hub.callTool('browser_task', {
+    goal: 'Submit p1c order', startUrl: R4_START,
+    advanced: { recipe: 'p1c-r', recipeParams: { name: 'Ann' }, steps: [{ op: 'click', selector: '#submit' }], fallbackToL2: true },
+  });
+  assert.equal(withStepsUnknown.isError, true);
+  assert.equal(withStepsUnknown.structuredContent.error.code, 'RECONCILIATION_REQUIRED');
+  assert.equal(withStepsUnknown.structuredContent.operationId, opId);
+  assert.equal(calls.length, callsAfterFirst);
+
+  // Applied ledger wins over the same conflicting options.
+  await hub.callTool('aap_resume', { op: 'reconcile_confirm', operationId: opId, confirmedEffect: 'applied' });
+  const withStepsApplied = await hub.callTool('browser_task', {
+    goal: 'Submit p1c order', startUrl: R4_START,
+    advanced: { recipe: 'p1c-r', recipeParams: { name: 'Ann' }, steps: [{ op: 'click', selector: '#submit' }], fallbackToL2: true },
+  });
+  assert.equal(withStepsApplied.isError, true);
+  assert.equal(withStepsApplied.structuredContent.error.code, 'OPERATION_ALREADY_APPLIED');
+  assert.equal(calls.length, callsAfterFirst);
+
+  // Fresh intent with conflicting steps + fallbackToL2:false -> structured rejection, zero dispatch.
+  const fresh = await hub.callTool('browser_task', {
+    goal: 'Submit p1c order', startUrl: R4_START,
+    advanced: { recipe: 'p1c-r', recipeParams: { name: 'Ben' }, steps: [{ op: 'click', selector: '#submit' }], fallbackToL2: false },
+  });
+  assert.equal(fresh.isError, true);
+  assert.equal(fresh.structuredContent.error.code, 'RECIPE_OPTIONS_INCOMPATIBLE');
+  assert.equal(fresh.structuredContent.effect, 'not_dispatched');
+  assert.equal(calls.length, callsAfterFirst);
+
+  // Advanced.steps on a recipe-locator request must not hit tryBrowserDirectFastPath for a fresh valid recipe.
+  batch = r4OkBatch;
+  const freshOk = await hub.callTool('browser_task', {
+    goal: 'Submit p1c order', startUrl: R4_START,
+    advanced: { recipe: 'p1c-r', recipeParams: { name: 'Ben' }, steps: [{ op: 'click', selector: '#submit' }], fallbackToL2: true },
+  });
+  // Either rejected as incompatible or transferred to L2 with the derived ledger; never the direct batch fast path with raw steps.
+  assert.notEqual(freshOk.structuredContent?.executionPath, 'browser_batch');
+});
+
+test('P1-D R2 legacy plain-object replay id stays authoritative across the R3 null-prototype upgrade', async t => {
+  const { kernel } = await withTempAapEnv(t, 'aap-r4-p1d-');
+  const { createHash } = await import('node:crypto');
+  const calls = [];
+  const hub = createR4Hub({ kernel, calls, batch: r4OkBatch, l2: r4OkL2 });
+  t.after(async () => { await hub.close(); });
+  await hub.callTool('aap_recipe', {
+    op: 'save', name: 'p1d-proto', domain: 'browser', description: 'Fill proto parameter',
+    steps: [{ op: 'fill', selector: '#name', value: '{{__proto__}}' }, { op: 'click', selector: '#submit' }],
+  });
+  // R2 hashed params with a plain {} so every {__proto__: value} collapsed to params: {}.
+  const r2Id = name => `recipe_replay_${createHash('sha256').update(JSON.stringify({
+    v: 1, recipe: name, params: {}, startUrl: R4_START, sessionId: '', attachTab: null,
+  }), 'utf8').digest('hex').slice(0, 24)}`;
+  const call = (name, value) => hub.callTool('browser_task', {
+    goal: `Fill proto parameter ${name}`, startUrl: R4_START,
+    advanced: { recipe: name, recipeParams: JSON.parse(`{"__proto__":${JSON.stringify(value)}}`), fallbackToL2: false },
+  });
+
+  const legacyApplied = r2Id('p1d-proto');
+  kernel.reserveOperation({ operationId: legacyApplied, domain: 'browser', target: R4_START, bindingHash: '' });
+  kernel.transitionOperation(legacyApplied, { state: 'applied', effect: 'applied' });
+  const blockedApplied = await call('p1d-proto', 'alpha');
+  assert.equal(blockedApplied.isError, true, JSON.stringify(blockedApplied.structuredContent));
+  assert.equal(blockedApplied.structuredContent.error.code, 'OPERATION_ALREADY_APPLIED');
+  assert.equal(blockedApplied.structuredContent.operationId, legacyApplied);
+  assert.equal(calls.length, 0);
+
+  await hub.callTool('aap_recipe', {
+    op: 'save', name: 'p1d-proto-unknown', domain: 'browser', description: 'Fill proto parameter p1d-proto-unknown',
+    steps: [{ op: 'fill', selector: '#name', value: '{{__proto__}}' }, { op: 'click', selector: '#submit' }],
+  });
+  const legacyUnknown = r2Id('p1d-proto-unknown');
+  kernel.reserveOperation({ operationId: legacyUnknown, domain: 'browser', target: R4_START, bindingHash: '' });
+  kernel.transitionOperation(legacyUnknown, { state: 'unknown', effect: 'unknown' });
+  const blockedUnknown = await call('p1d-proto-unknown', 'beta');
+  assert.equal(blockedUnknown.isError, true, JSON.stringify(blockedUnknown.structuredContent));
+  assert.equal(blockedUnknown.structuredContent.error.code, 'RECONCILIATION_REQUIRED');
+  assert.equal(blockedUnknown.structuredContent.operationId, legacyUnknown);
+  assert.equal(calls.length, 0);
+
+  // A fresh recipe with no legacy row executes and mints a distinct R3-safe null-prototype id.
+  await hub.callTool('aap_recipe', {
+    op: 'save', name: 'p1d-proto-fresh', domain: 'browser', description: 'Fill proto parameter p1d-proto-fresh',
+    steps: [{ op: 'fill', selector: '#name', value: '{{__proto__}}' }, { op: 'click', selector: '#submit' }],
+  });
+  const fresh = await call('p1d-proto-fresh', 'gamma');
+  assert.equal(fresh.isError, undefined, JSON.stringify(fresh.structuredContent));
+  assert.notEqual(fresh.structuredContent.operationId, legacyApplied);
+  assert.notEqual(fresh.structuredContent.operationId, legacyUnknown);
+  assert.equal(calls.length, 1);
+});
+
+test('P1-E isolated L2 fallback binds the derived recipe operationId so a later normal path is blocked', async t => {
+  const { kernel } = await withTempAapEnv(t, 'aap-r4-p1e-');
+  const calls = [];
+  let l2 = async args => {
+    const payload = { ok: true, completed: true, answer: 'L2 isolated', sources: [args.startUrl] };
+    return { content: [{ type: 'text', text: JSON.stringify(payload) }], structuredContent: payload };
+  };
+  const hub = createR4Hub({ kernel, calls, batch: r4OkBatch, l2: args => l2(args) });
+  t.after(async () => { await hub.close(); });
+  await r4SaveWrite(hub, 'p1e-r', 'Submit p1e order');
+
+  // 1) session:"isolated" falls back to L2 carrying the derived operationId; L2 success settles applied.
+  const isolated = await hub.callTool('browser_task', {
+    goal: 'Submit p1e order', startUrl: R4_START,
+    advanced: { recipe: 'p1e-r', recipeParams: { name: 'Ann' }, session: 'isolated' },
+  });
+  assert.equal(isolated.isError, undefined, JSON.stringify(isolated.structuredContent));
+  assert.equal(isolated.structuredContent.executionPath, 'l2_after_recipe_fallback');
+  const derivedId = isolated.structuredContent.recipeFallback.operationId;
+  assert.match(derivedId, /^recipe_replay_[a-f0-9]{24}$/);
+  assert.equal(isolated.structuredContent.operationId, derivedId);
+  const l2Call = calls.find(call => call.toolName === 'browser_task');
+  assert.equal(l2Call.args.operation.id, derivedId, 'L2 RPC must carry the derived operationId');
+  assert.equal(calls.filter(call => call.toolName === 'browser_batch').length, 0);
+  const row = kernel.getOperation(derivedId);
+  assert.equal(row.state, 'applied');
+  assert.equal(row.effect, 'applied');
+
+  // 2) Dropping session:"isolated" and taking the normal fast path must be blocked by that same row.
+  const callsBefore = calls.length;
+  const normal = await hub.callTool('browser_task', {
+    goal: 'Submit p1e order', startUrl: R4_START,
+    advanced: { recipe: 'p1e-r', recipeParams: { name: 'Ann' }, fallbackToL2: false },
+  });
+  assert.equal(normal.isError, true, JSON.stringify(normal.structuredContent));
+  assert.equal(normal.structuredContent.error.code, 'OPERATION_ALREADY_APPLIED');
+  assert.equal(normal.structuredContent.operationId, derivedId);
+  assert.equal(calls.length, callsBefore);
+
+  // 3) L2 throwing marks unknown under the same row; retry on normal path requires reconciliation.
+  l2 = async () => { throw new Error('L2 transport dropped'); };
+  const thrown = await hub.callTool('browser_task', {
+    goal: 'Submit p1e order', startUrl: R4_START,
+    advanced: { recipe: 'p1e-r', recipeParams: { name: 'Bob' }, session: 'isolated' },
+  });
+  assert.equal(thrown.isError, true, JSON.stringify(thrown.structuredContent));
+  assert.equal(thrown.structuredContent.error.code, 'RECONCILIATION_REQUIRED');
+  assert.equal(thrown.structuredContent.effect, 'unknown');
+  const bobId = thrown.structuredContent.operationId;
+  assert.match(bobId, /^recipe_replay_[a-f0-9]{24}$/);
+  assert.equal(kernel.getOperation(bobId).state, 'unknown');
+  assert.equal(kernel.getOperation(bobId).effect, 'unknown');
+  const callsBeforeRetry = calls.length;
+  const retryNormal = await hub.callTool('browser_task', {
+    goal: 'Submit p1e order', startUrl: R4_START,
+    advanced: { recipe: 'p1e-r', recipeParams: { name: 'Bob' }, fallbackToL2: false },
+  });
+  assert.equal(retryNormal.isError, true, JSON.stringify(retryNormal.structuredContent));
+  assert.equal(retryNormal.structuredContent.error.code, 'RECONCILIATION_REQUIRED');
+  assert.equal(retryNormal.structuredContent.operationId, bobId);
+  assert.equal(calls.length, callsBeforeRetry);
+});
+
+test('P2-H invalid or missing startUrl for goal+useRecipe returns a structured rejection with no uncaught TypeError', async t => {
+  const { kernel } = await withTempAapEnv(t, 'aap-r4-p2h-');
+  const calls = [];
+  const hub = createR4Hub({ kernel, calls, batch: r4OkBatch, l2: r4OkL2 });
+  t.after(async () => { await hub.close(); });
+  await r4SaveWrite(hub, 'p2h-r', 'Submit p2h order');
+
+  for (const startUrl of [undefined, '', 'not a url', 'ftp://app.example.test/orders']) {
+    const base = { goal: 'Submit p2h order', advanced: { useRecipe: true, recipeParams: { name: 'Ann' }, fallbackToL2: false } };
+    const res = await hub.callTool('browser_task', startUrl === undefined ? base : { ...base, startUrl });
+    assert.equal(res.isError, true, JSON.stringify(res.structuredContent));
+    assert.equal(res.structuredContent.error.code, 'RECIPE_NOT_FOUND');
+    assert.equal(res.structuredContent.effect, 'not_dispatched');
+    assert.equal(res.structuredContent.reason, 'INVALID_START_URL');
+    assert.equal(res.structuredContent.candidates, 0);
+  }
+  assert.equal(calls.length, 0, 'invalid startUrl with useRecipe must dispatch nothing');
+
+  // fallbackToL2 allowed: missing/invalid startUrl is an empty candidate set -> L2 path, no crash.
+  const fallback = await hub.callTool('browser_task', { goal: 'Submit p2h order', startUrl: '', advanced: { useRecipe: true, recipeParams: { name: 'Ann' } } });
+  assert.equal(fallback.isError, undefined, JSON.stringify(fallback.structuredContent));
+  assert.equal(calls.filter(call => call.toolName === 'browser_task').length, 1);
+});
+
+test('P1-F and P3-N parameter validation precedes every fallback branch and survives hostile JS values', async t => {
+  const { kernel } = await withTempAapEnv(t, 'aap-r4-p1f-');
+  const calls = [];
+  let batch = r4OkBatch;
+  const hub = createR4Hub({ kernel, calls, batch: a => batch(a), l2: r4OkL2 });
+  t.after(async () => { await hub.close(); });
+  await r4SaveWrite(hub, 'p1f-r', 'Submit p1f order');
+
+  // Put an applied ledger on {name:'Ann'} so any ordering bug that checks the ledger before
+  // params would return OPERATION_ALREADY_APPLIED instead of the parameter rejection.
+  const applied = await hub.callTool('browser_task', { goal: 'Submit p1f order', startUrl: R4_START, advanced: { recipe: 'p1f-r', recipeParams: { name: 'Ann' }, fallbackToL2: false } });
+  assert.equal(applied.isError, undefined, JSON.stringify(applied.structuredContent));
+  const callsBefore = calls.length;
+
+  // P3-N: explicit extra: undefined on an applied-intent-shaped request reports RECIPE_PARAM_UNKNOWN.
+  const unknownUndef = await hub.callTool('browser_task', {
+    goal: 'Submit p1f order', startUrl: R4_START,
+    advanced: { recipe: 'p1f-r', recipeParams: { name: 'Ann', extra: undefined }, fallbackToL2: true },
+  });
+  assert.equal(unknownUndef.isError, true, JSON.stringify(unknownUndef.structuredContent));
+  assert.equal(unknownUndef.structuredContent.error.code, 'RECIPE_PARAM_UNKNOWN');
+  assert.equal(unknownUndef.structuredContent.effect, 'not_dispatched');
+
+  // P1-F: each fallback-shaped branch (isolated, mockRoutes, disabled, readonly, fallbackToL2 false, useRecipe)
+  // still validates parameters first and names the recipe version with zero dispatch.
+  const branches = [
+    { session: 'isolated' },
+    { mockRoutes: [{ urlPattern: '**/api/*' }] },
+    { steps: [{ op: 'click', selector: '#submit' }] },
+  ];
+  for (const extra of branches) {
+    const missing = await hub.callTool('browser_task', { goal: 'Submit p1f order', startUrl: R4_START, advanced: { recipe: 'p1f-r', fallbackToL2: true, ...extra } });
+    assert.equal(missing.isError, true, JSON.stringify(missing.structuredContent));
+    assert.equal(missing.structuredContent.error.code, 'RECIPE_PARAM_MISSING', `branch ${Object.keys(extra)[0]} must validate first`);
+    assert.equal(missing.structuredContent.recipeVersion, 1);
+    assert.equal(missing.structuredContent.effect, 'not_dispatched');
+
+    const badType = await hub.callTool('browser_task', { goal: 'Submit p1f order', startUrl: R4_START, advanced: { recipe: 'p1f-r', recipeParams: { name: { nested: 1 } }, fallbackToL2: true, ...extra } });
+    assert.equal(badType.isError, true);
+    assert.equal(badType.structuredContent.error.code, 'RECIPE_PARAM_INVALID');
+    assert.equal(badType.structuredContent.recipeVersion, 1);
+  }
+  // Disabled recipe branch: parameters still validated before RECIPE_DISABLED.
+  kernel.recordRecipeOutcome('p1f-r', false);
+  kernel.recordRecipeOutcome('p1f-r', false);
+  kernel.recordRecipeOutcome('p1f-r', false);
+  assert.equal(kernel.getRecipe('p1f-r').disabled, true);
+  const disabledMissing = await hub.callTool('browser_task', { goal: 'Submit p1f order', startUrl: R4_START, advanced: { recipe: 'p1f-r', fallbackToL2: true } });
+  assert.equal(disabledMissing.structuredContent.error.code, 'RECIPE_PARAM_MISSING');
+  assert.equal(disabledMissing.structuredContent.effect, 'not_dispatched');
+  const disabledExtra = await hub.callTool('browser_task', { goal: 'Submit p1f order', startUrl: R4_START, advanced: { recipe: 'p1f-r', recipeParams: { name: 'Zed', note: 'x' }, fallbackToL2: false } });
+  assert.equal(disabledExtra.structuredContent.error.code, 'RECIPE_PARAM_UNKNOWN');
+  const autoMissing = await hub.callTool('browser_task', { goal: 'Submit p1f order', startUrl: R4_START, advanced: { useRecipe: true, fallbackToL2: false } });
+  assert.equal(autoMissing.structuredContent.error.code, 'RECIPE_PARAM_MISSING');
+  assert.equal(autoMissing.structuredContent.effect, 'not_dispatched');
+  assert.equal(calls.length, callsBefore, 'all parameter rejections must dispatch nothing');
+
+  // P3-N hostile JS values: BigInt, circular object, throwing getter -> structured RECIPE_PARAM_INVALID, never throw.
+  const bigintRes = await hub.callTool('browser_task', { goal: 'Submit p1f order', startUrl: R4_START, advanced: { recipe: 'p1f-r', recipeParams: { name: 1n }, fallbackToL2: true } });
+  assert.equal(bigintRes.isError, true);
+  assert.equal(bigintRes.structuredContent.error.code, 'RECIPE_PARAM_INVALID');
+  assert.equal(bigintRes.structuredContent.effect, 'not_dispatched');
+  assert.deepEqual(bigintRes.structuredContent.invalidParams, ['name']);
+
+  const circular = {};
+  circular.name = circular;
+  const circularRes = await hub.callTool('browser_task', { goal: 'Submit p1f order', startUrl: R4_START, advanced: { recipe: 'p1f-r', recipeParams: circular, fallbackToL2: true } });
+  assert.equal(circularRes.isError, true);
+  assert.equal(circularRes.structuredContent.error.code, 'RECIPE_PARAM_INVALID');
+  assert.equal(circularRes.structuredContent.effect, 'not_dispatched');
+
+  const throwing = {};
+  Object.defineProperty(throwing, 'name', { enumerable: true, get() { throw new Error('getter exploded'); } });
+  const getterRes = await hub.callTool('browser_task', { goal: 'Submit p1f order', startUrl: R4_START, advanced: { recipe: 'p1f-r', recipeParams: throwing, fallbackToL2: true } });
+  assert.equal(getterRes.isError, true);
+  assert.equal(getterRes.structuredContent.error.code, 'RECIPE_PARAM_INVALID');
+  assert.equal(getterRes.structuredContent.effect, 'not_dispatched');
+  assert.equal(getterRes.structuredContent.recipeVersion, 1);
+  assert.equal(calls.length, callsBefore, 'hostile parameter values must dispatch nothing');
+});
+
+test('P2-M read-only disabled recipe fallback keeps recipeFallback when L2 returns plain text or throws', async t => {
+  const { kernel } = await withTempAapEnv(t, 'aap-r4-p2m-');
+  const calls = [];
+  let l2 = async () => ({ content: [{ type: 'text', text: 'L2 plain answer' }] });
+  const hub = createR4Hub({ kernel, calls, batch: r4OkBatch, l2: args => l2(args) });
+  t.after(async () => { await hub.close(); });
+  await hub.callTool('aap_recipe', {
+    op: 'save', name: 'p2m-ro', domain: 'browser', description: 'Read-only status lookup',
+    steps: [{ op: 'extract', selector: '#status', name: 'status' }],
+  });
+  for (let i = 0; i < 3; i += 1) kernel.recordRecipeOutcome('p2m-ro', false);
+  assert.equal(kernel.getRecipe('p2m-ro').disabled, true);
+
+  const textRes = await hub.callTool('browser_task', { goal: 'Read-only status lookup', startUrl: R4_START, advanced: { recipe: 'p2m-ro', fallbackToL2: true } });
+  assert.equal(textRes.isError, undefined, JSON.stringify(textRes.structuredContent));
+  assert.ok(textRes.structuredContent, 'plain-text L2 result must still carry structured context');
+  assert.equal(textRes.structuredContent.recipeFallback.recipe, 'p2m-ro');
+  assert.equal(textRes.structuredContent.recipeFallback.reason, 'RECIPE_DISABLED');
+  assert.equal(textRes.structuredContent.recipeFallback.effect, 'not_dispatched');
+  assert.equal(textRes.structuredContent.effect, 'applied');
+
+  l2 = async () => { throw new Error('L2 link dropped'); };
+  const throwRes = await hub.callTool('browser_task', { goal: 'Read-only status lookup', startUrl: R4_START, advanced: { recipe: 'p2m-ro', fallbackToL2: true } });
+  assert.equal(throwRes.isError, true, JSON.stringify(throwRes.structuredContent));
+  assert.equal(throwRes.structuredContent.effect, 'unknown');
+  assert.equal(throwRes.structuredContent.recipeFallback.recipe, 'p2m-ro');
+  assert.equal(throwRes.structuredContent.recipeFallback.reason, 'RECIPE_DISABLED');
+  assert.equal(calls.filter(call => call.toolName === 'browser_task').length, 2);
+});
+
+test('P2-N unknown ledger with trusted statusUrl queries GET first: not_applied unlocks retry, applied suppresses, all other outcomes stay locked', async t => {
+  const hits = [];
+  const status = { mode: 'unknown', expectedId: '', redirectTo: '' };
+  const server = await startLoopbackServer((req, res) => {
+    const url = new URL(req.url, 'http://127.0.0.1');
+    if (req.method !== 'GET' || url.pathname !== '/api/status') {
+      json(res, 404, { ok: false });
+      return;
+    }
+    hits.push({ mode: status.mode, expectedId: status.expectedId });
+    if (status.mode === 'http500') return json(res, 500, { ok: false });
+    if (status.mode === 'html') {
+      res.writeHead(200, { 'content-type': 'text/html' });
+      res.end('<html>ok</html>');
+      return;
+    }
+    if (status.mode === 'redirect') {
+      res.writeHead(302, { location: status.redirectTo || '/api/elsewhere' });
+      res.end();
+      return;
+    }
+    if (status.mode === 'wrongid') return json(res, 200, { operationId: 'recipe_replay_ffffffffffffffffffffffff', state: 'not_applied' });
+    if (status.mode === 'badstate') return json(res, 200, { operationId: status.expectedId, state: 'done' });
+    return json(res, 200, { operationId: status.expectedId, state: status.mode });
+  });
+  t.after(async () => { await server.close(); });
+  const startUrl = `${server.baseUrl}/orders`;
+  const statusUrl = `${server.baseUrl}/api/status`;
+  const { kernel } = await withTempAapEnv(t, 'aap-r4-p2n-');
+  const calls = [];
+  let batch = r4UnknownBatch;
+  const hub = createR4Hub({ kernel, calls, batch: a => batch(a), l2: r4OkL2 });
+  t.after(async () => { await hub.close(); });
+  await r4SaveWrite(hub, 'p2n-r', 'Submit p2n order');
+  const call = () => hub.callTool('browser_task', {
+    goal: 'Submit p2n order', startUrl,
+    advanced: { recipe: 'p2n-r', recipeParams: { name: 'Nora' }, operation: { statusUrl } },
+  });
+
+  // 1) Unknown outcome without statusUrl still blocks immediately with zero status GET and zero dispatch.
+  const first = await hub.callTool('browser_task', { goal: 'Submit p2n order', startUrl, advanced: { recipe: 'p2n-r', recipeParams: { name: 'Nora' } } });
+  assert.equal(first.isError, true, JSON.stringify(first.structuredContent));
+  assert.equal(first.structuredContent.effect, 'unknown');
+  const opId = first.structuredContent.operationId;
+  assert.equal(kernel.getOperation(opId).state, 'unknown');
+  assert.match(opId, /^recipe_replay_[a-f0-9]{24}$/);
+  assert.equal(hits.length, 0);
+  status.expectedId = opId;
+
+  // 2) Non-authoritative status outcomes keep the operation locked and dispatch nothing.
+  for (const mode of ['unknown', 'badstate', 'http500', 'html', 'redirect', 'wrongid']) {
+    status.mode = mode;
+    const dispatchesBefore = calls.length;
+    const res = await call();
+    assert.equal(res.isError, true, `${mode}: ${JSON.stringify(res.structuredContent)}`);
+    assert.equal(res.structuredContent.error.code, 'RECONCILIATION_REQUIRED', mode);
+    assert.equal(res.structuredContent.operationId, opId, mode);
+    assert.equal(res.structuredContent.effect, 'unknown', mode);
+    assert.equal(calls.length, dispatchesBefore, `${mode} must dispatch nothing`);
+    assert.equal(kernel.getOperation(opId).state, 'unknown', `${mode} must not launder the ledger`);
+    assert.equal(hits.at(-1)?.mode, mode, `${mode} must have queried the status endpoint`);
+  }
+
+  // 3) Untrusted status URLs are never fetched and stay locked.
+  const hitsBeforeUntrusted = hits.length;
+  for (const badUrl of ['http://127.0.0.1:1/api/status', `${statusUrl}#frag`, `${statusUrl.replace('http://', 'http://user:pass@')}`, 'file:///tmp/status.json', 'not-a-url']) {
+    const res = await hub.callTool('browser_task', {
+      goal: 'Submit p2n order', startUrl,
+      advanced: { recipe: 'p2n-r', recipeParams: { name: 'Nora' }, operation: { statusUrl: badUrl } },
+    });
+    assert.equal(res.isError, true, badUrl);
+    assert.equal(res.structuredContent.error.code, 'RECONCILIATION_REQUIRED');
+    assert.equal(calls.length, 1, `untrusted ${badUrl} must dispatch nothing`);
+  }
+  assert.equal(hits.length, hitsBeforeUntrusted, 'untrusted status URLs must not be fetched');
+
+  // 4) Authoritative not_applied unlocks the same-parameter retry and preserves the operationId.
+  // Blocked probes above count as recipe outcomes; reset the breaker so the explicit retry is runnable.
+  kernel.recordRecipeOutcome('p2n-r', true);
+  assert.equal(kernel.getRecipe('p2n-r').disabled, false);
+  for (let i = 0; i < 6; i += 1) kernel.recordRecipeOutcome('p2n-r', true);
+  assert.ok(kernel.getRecipe('p2n-r').healthScore >= 60, JSON.stringify(kernel.getRecipe('p2n-r')));
+  status.mode = 'not_applied';
+  batch = r4OkBatch;
+  const dispatchesBeforeRetry = calls.length;
+  const retried = await hub.callTool('browser_task', {
+    goal: 'Submit p2n order', startUrl,
+    advanced: { recipe: 'p2n-r', recipeParams: { name: 'Nora' }, fallbackToL2: false, operation: { statusUrl } },
+  });
+  assert.equal(retried.isError, undefined, JSON.stringify(retried.structuredContent));
+  assert.equal(retried.structuredContent.operationId, opId);
+  assert.equal(retried.structuredContent.executionPath, 'recipe_fast_path');
+  assert.equal(calls.length, dispatchesBeforeRetry + 1);
+  assert.equal(kernel.getOperation(opId).state, 'applied');
+  const retriedReplay = await call();
+  assert.equal(retriedReplay.isError, true);
+  assert.equal(retriedReplay.structuredContent.error.code, 'OPERATION_ALREADY_APPLIED');
+  assert.equal(calls.length, dispatchesBeforeRetry + 1);
+
+  // 4b) Auto-match (useRecipe) on a healthy recipe also unlocks after authoritative not_applied.
+  batch = r4UnknownBatch;
+  await r4SaveWrite(hub, 'p2n-auto', 'Submit p2n auto order');
+  const autoFirst = await hub.callTool('browser_task', { goal: 'Submit p2n auto order', startUrl, advanced: { useRecipe: true, recipeParams: { name: 'Quinn' }, fallbackToL2: false } });
+  assert.equal(autoFirst.isError, true, JSON.stringify(autoFirst.structuredContent));
+  assert.equal(autoFirst.structuredContent.effect, 'unknown');
+  const autoOp = autoFirst.structuredContent.operationId;
+  for (let i = 0; i < 6; i += 1) kernel.recordRecipeOutcome('p2n-auto', true);
+  assert.ok(kernel.getRecipe('p2n-auto').healthScore >= 60, JSON.stringify(kernel.getRecipe('p2n-auto')));
+  batch = r4OkBatch;
+  status.expectedId = autoOp;
+  status.mode = 'not_applied';
+  const autoRetried = await hub.callTool('browser_task', {
+    goal: 'Submit p2n auto order', startUrl,
+    advanced: { useRecipe: true, recipeParams: { name: 'Quinn' }, fallbackToL2: false, operation: { statusUrl } },
+  });
+  assert.equal(autoRetried.isError, undefined, JSON.stringify(autoRetried.structuredContent));
+  assert.equal(autoRetried.structuredContent.operationId, autoOp);
+  assert.equal(autoRetried.structuredContent.executionPath, 'recipe_fast_path');
+  assert.equal(kernel.getOperation(autoOp).state, 'applied');
+  status.expectedId = opId;
+
+  // 5) Authoritative applied on a separate unknown row suppresses replay with zero dispatch.
+  batch = r4UnknownBatch;
+  await r4SaveWrite(hub, 'p2n-applied', 'Submit p2n applied order');
+  const appliedFirst = await hub.callTool('browser_task', { goal: 'Submit p2n applied order', startUrl, advanced: { recipe: 'p2n-applied', recipeParams: { name: 'Owen' } } });
+  assert.equal(appliedFirst.structuredContent.effect, 'unknown');
+  const appliedOp = appliedFirst.structuredContent.operationId;
+  status.expectedId = appliedOp;
+  status.mode = 'applied';
+  const dispatchesBeforeApplied = calls.length;
+  const appliedRes = await hub.callTool('browser_task', {
+    goal: 'Submit p2n applied order', startUrl,
+    advanced: { recipe: 'p2n-applied', recipeParams: { name: 'Owen' }, operation: { statusUrl } },
+  });
+  assert.equal(appliedRes.isError, true, JSON.stringify(appliedRes.structuredContent));
+  assert.equal(appliedRes.structuredContent.error.code, 'OPERATION_ALREADY_APPLIED');
+  assert.equal(appliedRes.structuredContent.operationId, appliedOp);
+  assert.equal(appliedRes.structuredContent.effect, 'applied');
+  assert.equal(calls.length, dispatchesBeforeApplied);
+  assert.equal(kernel.getOperation(appliedOp).state, 'applied');
+
+  // 5b) A cleanup_unverified row only accepts positive applied proof; not_applied keeps it locked.
+  const cleanupOp = 'recipe_replay_' + 'd'.repeat(24);
+  kernel.reserveOperation({ operationId: cleanupOp, domain: 'browser', target: startUrl, bindingHash: '' });
+  kernel.transitionOperation(cleanupOp, { state: 'cleanup_unverified', effect: 'unknown' });
+  status.expectedId = cleanupOp;
+  status.mode = 'not_applied';
+  const cleanupLocked = await hub.callTool('browser_task', {
+    goal: 'Submit p2n cleanup order', startUrl, operationId: cleanupOp,
+    advanced: { recipe: 'p2n-r', recipeParams: { name: 'Cleo' }, operation: { statusUrl } },
+  });
+  assert.equal(cleanupLocked.isError, true, JSON.stringify(cleanupLocked.structuredContent));
+  assert.equal(cleanupLocked.structuredContent.error.code, 'RECONCILIATION_REQUIRED');
+  assert.equal(cleanupLocked.structuredContent.statusReason, 'CLEANUP_NOT_CONFIRMED');
+  assert.equal(kernel.getOperation(cleanupOp).state, 'cleanup_unverified');
+  status.mode = 'applied';
+  const cleanupApplied = await hub.callTool('browser_task', {
+    goal: 'Submit p2n cleanup order', startUrl, operationId: cleanupOp,
+    advanced: { recipe: 'p2n-r', recipeParams: { name: 'Cleo' }, operation: { statusUrl } },
+  });
+  assert.equal(cleanupApplied.isError, true, JSON.stringify(cleanupApplied.structuredContent));
+  assert.equal(cleanupApplied.structuredContent.error.code, 'OPERATION_ALREADY_APPLIED');
+  assert.equal(kernel.getOperation(cleanupOp).state, 'applied');
+
+  // 6) Explicit recipe_replay_* operationId without a recipe locator also honors trusted statusUrl before L2.
+  batch = r4UnknownBatch;
+  await r4SaveWrite(hub, 'p2n-explicit', 'Submit p2n explicit order');
+  const explicitFirst = await hub.callTool('browser_task', { goal: 'Submit p2n explicit order', startUrl, advanced: { recipe: 'p2n-explicit', recipeParams: { name: 'Pia' } } });
+  assert.equal(explicitFirst.isError, true, JSON.stringify(explicitFirst.structuredContent));
+  const explicitOp = explicitFirst.structuredContent.operationId;
+  status.expectedId = explicitOp;
+  status.mode = 'not_applied';
+  const l2Before = calls.filter(c => c.toolName === 'browser_task').length;
+  const explicitRes = await hub.callTool('browser_task', {
+    goal: 'Submit p2n explicit order', startUrl, operationId: explicitOp,
+    advanced: { operation: { statusUrl } },
+  });
+  assert.equal(explicitRes.isError, undefined, JSON.stringify(explicitRes.structuredContent));
+  assert.equal(calls.filter(c => c.toolName === 'browser_task').length, l2Before + 1);
+  assert.notEqual(kernel.getOperation(explicitOp).state, 'unknown');
+
+  // 6b) Authoritative not_applied unlocks the recipe->L2 fallback branch (incompatible option) with the same operationId.
+  batch = r4UnknownBatch;
+  await r4SaveWrite(hub, 'p2n-fallback', 'Submit p2n fallback order');
+  const fallbackFirst = await hub.callTool('browser_task', { goal: 'Submit p2n fallback order', startUrl, advanced: { recipe: 'p2n-fallback', recipeParams: { name: 'Rae' } } });
+  assert.equal(fallbackFirst.isError, true, JSON.stringify(fallbackFirst.structuredContent));
+  const fallbackOp = fallbackFirst.structuredContent.operationId;
+  batch = r4OkBatch;
+  const fallbackBlocked = await hub.callTool('browser_task', {
+    goal: 'Submit p2n fallback order', startUrl,
+    advanced: { recipe: 'p2n-fallback', recipeParams: { name: 'Rae' }, session: 'isolated' },
+  });
+  assert.equal(fallbackBlocked.isError, true, JSON.stringify(fallbackBlocked.structuredContent));
+  assert.equal(fallbackBlocked.structuredContent.error.code, 'RECONCILIATION_REQUIRED');
+  status.expectedId = fallbackOp;
+  status.mode = 'not_applied';
+  const l2FallbackBefore = calls.filter(c => c.toolName === 'browser_task').length;
+  const fallbackRetried = await hub.callTool('browser_task', {
+    goal: 'Submit p2n fallback order', startUrl,
+    advanced: { recipe: 'p2n-fallback', recipeParams: { name: 'Rae' }, session: 'isolated', operation: { statusUrl } },
+  });
+  assert.equal(fallbackRetried.isError, undefined, JSON.stringify(fallbackRetried.structuredContent));
+  assert.equal(fallbackRetried.structuredContent.executionPath, 'l2_after_recipe_fallback');
+  assert.equal(fallbackRetried.structuredContent.operationId, fallbackOp);
+  assert.equal(calls.filter(c => c.toolName === 'browser_task').length, l2FallbackBefore + 1);
+  const fallbackL2Call = calls.filter(c => c.toolName === 'browser_task').at(-1);
+  assert.equal(fallbackL2Call.args.operation.id, fallbackOp);
+  assert.equal(kernel.getOperation(fallbackOp).state, 'applied');
+
+  // 7) L2 runCheckedBrowserTask unknown row with trusted statusUrl: GET decides; non-authoritative stays locked.
+  const { runCheckedBrowserTask } = await import('./browser-task-execution.mjs');
+  const l2Dir = await mkdtemp(path.join(tmpdir(), 'aap-r4-p2n-l2-'));
+  t.after(async () => { await rm(l2Dir, { recursive: true, force: true }); });
+  const l2Env = { AAP_DATA_DIR: l2Dir, AAP_STATE_DB: path.join(l2Dir, 'state', 'aap.db') };
+  const l2Kernel = openStateKernel({ env: l2Env });
+  t.after(() => { try { l2Kernel.close(); } catch {} });
+  const l2OpId = 'recipe_replay_' + 'c'.repeat(24);
+  l2Kernel.reserveOperation({ operationId: l2OpId, domain: 'browser', target: startUrl, bindingHash: '' });
+  l2Kernel.transitionOperation(l2OpId, { state: 'unknown', effect: 'unknown' });
+  let l2Ran = 0;
+  const l2Args = { goal: 'Submit p2n order', startUrl, operation: { id: l2OpId, statusUrl } };
+  status.expectedId = l2OpId;
+  status.mode = 'unknown';
+  const l2Locked = await runCheckedBrowserTask(
+    l2Dir, async () => { l2Ran += 1; return { structuredContent: { ok: true } }; }, l2Args,
+    new AbortController().signal, {}, { dbPath: l2Env.AAP_STATE_DB, leasesDir: path.join(l2Dir, 'leases'), env: l2Env },
+  );
+  assert.equal(l2Ran, 0, 'unknown status must keep L2 locked');
+  assert.equal(l2Locked.structuredContent.error.code, 'RECONCILIATION_REQUIRED');
+  assert.equal(l2Kernel.getOperation(l2OpId).state, 'unknown');
+  status.mode = 'not_applied';
+  const l2Retried = await runCheckedBrowserTask(
+    l2Dir, async () => { l2Ran += 1; return { structuredContent: { ok: true } }; }, l2Args,
+    new AbortController().signal, {}, { dbPath: l2Env.AAP_STATE_DB, leasesDir: path.join(l2Dir, 'leases'), env: l2Env },
+  );
+  assert.equal(l2Ran, 1, 'authoritative not_applied must let L2 run once');
+  assert.notEqual(l2Retried.structuredContent.error?.code, 'RECONCILIATION_REQUIRED');
+  assert.notEqual(l2Kernel.getOperation(l2OpId).state, 'unknown');
 });

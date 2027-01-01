@@ -1744,22 +1744,24 @@ test('hub & hub-stdio P0/P1: fast-path guards, query-aware goto remap, desktop_i
 
   // 4d. Unsupported advanced params (mockRoutes / manual recordVideo) skip fast path
   calls.length = 0;
-  await hub.callTool('browser_task', {
+  const mockFastRes = await hub.callTool('browser_task', {
     goal: 'Search customer orders',
     startUrl: 'https://portal.test/orders?tab=active',
-    advanced: { recipe: 'search-orders', recipeParams: { q: '123' }, mockRoutes: [{ urlPattern: '**/api/*' }] },
+    advanced: { recipe: 'search-orders', recipeParams: { q: '4d-mock' }, mockRoutes: [{ urlPattern: '**/api/*' }] },
   });
   assert.equal(calls.length, 1);
   assert.equal(calls[0].toolName, 'browser_task');
+  assert.match(mockFastRes.structuredContent.operationId, /^recipe_replay_[0-9a-f]{24}$/);
 
   calls.length = 0;
-  await hub.callTool('browser_task', {
+  const videoFastRes = await hub.callTool('browser_task', {
     goal: 'Search customer orders',
     startUrl: 'https://portal.test/orders?tab=active',
-    advanced: { recipe: 'search-orders', recipeParams: { q: '123' }, recordVideo: { mode: 'manual' } },
+    advanced: { recipe: 'search-orders', recipeParams: { q: '4d-video' }, recordVideo: { mode: 'manual' } },
   });
   assert.equal(calls.length, 1);
   assert.equal(calls[0].toolName, 'browser_task');
+  assert.match(videoFastRes.structuredContent.operationId, /^recipe_replay_[0-9a-f]{24}$/);
 
   // 4e. Different query string does NOT strip leading goto; assertions aligned to 3 steps pass; same query DOES strip & remaps assertions -1
   calls.length = 0;
@@ -1775,7 +1777,7 @@ test('hub & hub-stdio P0/P1: fast-path guards, query-aware goto remap, desktop_i
   const diffQueryRes = await hub.callTool('browser_task', {
     goal: 'Search customer orders',
     startUrl: 'https://portal.test/orders?tab=archived',
-    advanced: { recipe: 'search-orders', recipeParams: { q: '123' } },
+    advanced: { recipe: 'search-orders', recipeParams: { q: '4e-diff' } },
   });
   assert.equal(diffQueryRes.isError, undefined);
   assert.equal(calls[0].args.steps.length, 3, 'different query string must keep leading goto');
@@ -1785,7 +1787,7 @@ test('hub & hub-stdio P0/P1: fast-path guards, query-aware goto remap, desktop_i
   const sameQueryRes = await hub.callTool('browser_task', {
     goal: 'Search customer orders',
     startUrl: 'https://portal.test/orders?tab=active',
-    advanced: { recipe: 'search-orders', recipeParams: { q: '123' } },
+    advanced: { recipe: 'search-orders', recipeParams: { q: '4e-same' } },
   });
   assert.equal(sameQueryRes.isError, undefined);
   assert.equal(calls[0].args.steps.length, 2, 'identical origin+path+search strips leading goto and remaps assertions -1');
