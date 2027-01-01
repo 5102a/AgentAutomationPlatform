@@ -1444,12 +1444,27 @@ test('W1-06 R4 P2 B5-A/B：协议错误 effect 归一化与矛盾组合保守优
     { command: 'synthetic-noop', args: [] },
     { timers: { setTimeout: () => ({ unref() {} }), clearTimeout() {} } },
   );
+  // 假子进程必须遵守 ChildProcess 契约：stdin.end()/kill() 后异步发出 exit/close，
+  // 否则 _terminateChild 只能等待 unref 的兜底定时器，Node 22 事件循环排空时会取消测试。
+  const childHandlers = new Map();
+  const emitChildEvent = event => {
+    const handler = childHandlers.get(event);
+    childHandlers.delete(event);
+    handler?.();
+  };
+  const exitOnNextTurn = () => queueMicrotask(() => {
+    emitChildEvent('exit');
+    emitChildEvent('close');
+  });
   client.ensureStarted = async () => {
     client.child = {
       exitCode: null,
       signalCode: null,
-      stdin: { write() { return true; }, on() {}, end() {} },
-      on() {}, once() {}, off() {}, kill() {},
+      stdin: { write() { return true; }, on() {}, end: exitOnNextTurn },
+      on() {},
+      once(event, cb) { childHandlers.set(event, cb); },
+      off(event) { childHandlers.delete(event); },
+      kill: exitOnNextTurn,
     };
   };
   const pending = client.call('perform_action', params).catch(err => err);

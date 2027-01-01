@@ -320,6 +320,8 @@ export class HelperClient {
       if (process.platform !== 'win32') {
         try { child.kill('SIGTERM'); } catch {}
       }
+      // 子进程若已在 kill/stdin.end 期间同步发出 exit/close，finish 已完成，绝不再挂起兜底定时器。
+      if (done) return;
       const effectiveForceDelay = process.platform === 'win32' ? Math.max(250, Math.min(forceDelayMs, 600)) : forceDelayMs;
       forceTimer = setTimeout(() => {
         // Node.js 中调用 kill('SIGTERM') 后 child.killed 会立即变为 true；必须检查 exitCode 与 signalCode 确认仍存活
