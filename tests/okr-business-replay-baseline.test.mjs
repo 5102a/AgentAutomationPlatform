@@ -89,7 +89,9 @@ test('baseline script produces fail-closed evidence and --analyze rejects tamper
   assert.equal(doc.schemaVersion, 2);
   assert.equal(doc.taskId, BASELINE_TASK_ID);
   assert.match(doc.commit, /^[0-9a-f]{40}$/);
+  assert.match(doc.base, /^[0-9a-f]{40}$/);
   assert.equal(doc.commitInfo.sha, doc.commit);
+  assert.equal(doc.commitInfo.base, doc.base);
   assert.equal(doc.environment.syntheticOnly, true);
   assert.equal(doc.environment.externalNetworkRequests, 0);
   assert.equal(doc.environment.modelRequests, 0);
@@ -498,6 +500,10 @@ test('R4 cross-field tampering: recomputed dispatch deltas, order totals, interc
     const res = runCli(['--analyze', p]);
     assert.equal(res.status, 2, `analyze ${id} must exit 2`);
   };
+
+  await assertRejected('base-missing', d => { delete d.base; });
+  await assertRejected('base-invalid', d => { d.base = 'deadbeef'; });
+  await assertRejected('commitInfo-base-mismatch', d => { d.commitInfo.base = 'deadbeef'; });
 
   // P1-G: tampering dispatch counts to 99 must fail even when still > 0.
   await assertRejected('order-batch-99', d => {

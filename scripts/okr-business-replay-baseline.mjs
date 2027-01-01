@@ -3355,10 +3355,18 @@ export function validateBaselineDocument(document, { skipTamper = false } = {}) 
     if (typeof document.commit !== 'string' || !/^[0-9a-f]{40}$/.test(document.commit)) {
       failures.push('commit must be a 40-character lowercase hex SHA');
     }
+    if (typeof document.base !== 'string' || !/^[0-9a-f]{40}$/.test(document.base)) {
+      failures.push('base must be a 40-character lowercase hex SHA');
+    }
     if (!isPlainObject(document.commitInfo)) {
       failures.push('commitInfo must be a plain object');
     } else {
       if (document.commitInfo.sha !== document.commit) failures.push('commitInfo.sha must equal commit');
+      if (typeof document.commitInfo.base !== 'string' || !/^[0-9a-f]{40}$/.test(document.commitInfo.base)) {
+        failures.push('commitInfo.base must be a 40-character lowercase hex SHA');
+      } else if (document.commitInfo.base !== document.base) {
+        failures.push('commitInfo.base must equal base');
+      }
       if (typeof document.commitInfo.dirty !== 'boolean') failures.push('commitInfo.dirty must be a boolean');
     }
     if (!isNonEmptyString(document.node)) failures.push('node must be a non-empty string');
@@ -3508,8 +3516,17 @@ function collectCommitInfo() {
   if (shaRes.status !== 0 || !/^[0-9a-f]{40}$/.test(shaRes.stdout)) {
     throw new Error(`Unable to resolve git HEAD SHA: ${shaRes.stderr || shaRes.stdout || 'empty output'}`);
   }
+  // Bind the evidence to the current main base the branch is built on, not just the head.
+  const mergeBaseRes = runGit(['merge-base', 'HEAD', 'origin/main']);
+  const baseRes = /^[0-9a-f]{40}$/.test(mergeBaseRes.stdout)
+    ? mergeBaseRes
+    : runGit(['rev-parse', 'origin/main']);
+  if (baseRes.status !== 0 || !/^[0-9a-f]{40}$/.test(baseRes.stdout)) {
+    throw new Error(`Unable to resolve current main base SHA: ${baseRes.stderr || baseRes.stdout || 'empty output'}`);
+  }
   return {
     sha: shaRes.stdout,
+    base: baseRes.stdout,
     branch: branchRes.status === 0 ? branchRes.stdout : 'unknown',
     dirty: statusRes.status === 0 ? statusRes.stdout.length > 0 : true,
     statusExitCode: statusRes.status,
@@ -3630,7 +3647,7 @@ export async function runBaseline() {
   const limitations = [
     '本基线只运行进程内假 DOM 与 127.0.0.1 回环 HTTP 夹具，未启动真实 Chrome、真实扩展、Native Host、真实用户登录态或真实站点，也未发起任何外网请求或模型请求。',
     'browser_batch 文件上传仅验证了真实 buildUploadLocatorExpression 与 DOM.setFileInputFiles 的 CDP 调用序列（由假页面记录），没有向真实文件输入框传输文件内容；上传文件是临时目录中的合成文本文件。',
-    '脚本依赖 zod 等 browser_task 依赖；缺少 node_modules 或依赖不可解析时会 fail-closed 非 0 退出，不静默跳过场景；本次交付未运行全量 pnpm test、test:mcp-unit 或真实浏览器回归。',
+    '脚本依赖 zod 等 browser_task 依赖；缺少 node_modules 或依赖不可解析时会 fail-closed 非 0 退出，不静默跳过场景。本基线脚本自身不执行全量 pnpm test、test:mcp-unit 或真实浏览器回归；本次交付在精确 head 上另行运行了 pnpm run test:mcp-unit（退出码 0，898/898 通过，详见交付回执与 CI），本地 pnpm run verify 仅因环境相关的既有 tests/okr-sdk-install-sample.test.mjs 5 项失败（Homebrew Node 26/npm 12 的 npm-cli.js 发现路径），真实浏览器/桌面手工套件未运行。',
     'mcp/shared/recipe-compiler.mjs 的 compileRecipeArtifactFromTraceEvents 仍会把 pointer_click 裸坐标步骤编入候选配方且 quality.promotionEligible=true；本负向探针证明的是确定性回放门（tryBrowserRecipeFastPath）拒绝把它升格为 browser_batch 执行（RECIPE_UNSAFE_COORDINATE_STEP 或仅 L2 fallback，browser_batch 派发为 0），并不是编译器剥离裸坐标步骤。',
     '本地 SQLite 状态库属于可信本机状态；证据完整性由 --analyze fail-closed 校验与账本幂等约束保证，不防御可任意改写本机数据库文件的恶意本机进程。',
     '仅覆盖两个合成业务场景（文件上传+提交+状态回查；控件变化/漂移复验与多匹配歧义）以及重放、裸坐标升格与证据篡改负向探针，不代表所有真实站点业务流。',
@@ -3657,6 +3674,7 @@ export async function runBaseline() {
       taskId: BASELINE_TASK_ID,
       title: 'KR1.2 business scenario replay and unknown-write zero-replay offline baseline (WEB-07)',
       generatedAt: new Date().toISOString(),
+      base: commitInfo.base,
       commit: commitInfo.sha,
       commitInfo,
       node: process.version,

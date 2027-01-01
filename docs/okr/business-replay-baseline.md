@@ -83,12 +83,13 @@ node --test tests/okr-business-replay-baseline.test.mjs mcp/browser_task/browser
 - `--out` 必填且必须解析到仓库外；仓库内路径、缺值、未知参数、`--analyze` 与 `--out` 同用均按 `UsageError` 返回退出码 2。
 - 门禁失败（任一场景检查、负向探针或 `validateBaselineDocument` 校验失败）时脚本以退出码 1 结束，并且**不写**证据文件。
 - `--analyze` 只读校验已有证据；文件不可读、非 JSON 或校验失败返回退出码 2，对篡改/样本缺失/畸形输入 fail-closed。
-- `gate.ok=true` 且校验通过后才通过 `mkdir` + `writeFile` 写入证据 JSON（含 `schemaVersion: 2`、`taskId`、`generatedAt`、`commit`/`commitInfo`、`environment`、`scenarios`、`fixedReplay`、`negativeProbes`、`summary`、`cleanup`、`gate` 与 `limitations`）。
+- `gate.ok=true` 且校验通过后才通过 `mkdir` + `writeFile` 写入证据 JSON（含 `schemaVersion: 2`、`taskId`、`generatedAt`、`base`、`commit`/`commitInfo`、`environment`、`scenarios`、`fixedReplay`、`negativeProbes`、`summary`、`cleanup`、`gate` 与 `limitations`）。
 - 校验器拒绝 `schemaVersion` 非 2、时间戳/提交号非法、`fixedReplay` 缺失、尝试编号伪造/交换、非有限延迟、P50/P95 与 `summary` 不一致、`l2FallbackCalls`/`modelRequests` 非 0、`backendOrders` 不守恒、`timingScope` 缺失或被改写、以及跨字段矛盾（如派发数/订单数被改但仍 >0、数组绑定被移动、阻断重放记录被清空、未知账本被洗成 `not_dispatched`、探针 `firstFailure` 重复/占位等）。
 
 ## 关键校验不变量
 
-- `commit` 为 40 位小写十六进制且等于 `commitInfo.sha`；`commitInfo.dirty` 如实记录运行工作树状态。
+- `base` 为 40 位小写十六进制，取 `git merge-base HEAD origin/main`（无结果时回退 `git rev-parse origin/main`），绑定证据运行时所基于的当前 `main`；`commit` 为 40 位小写十六进制且等于 `commitInfo.sha`，`commitInfo.base` 等于 `base`；`commitInfo.dirty` 如实记录运行工作树状态。
+- 证据 `limitations` 如实披露基线脚本自身不执行全量 `pnpm test` / `test:mcp-unit`，并记录交付时在精确 head 上另行运行的 `pnpm run test:mcp-unit` 退出码与通过数（与交付回执、PR 正文一致）；本地 `pnpm run verify` 的环境相关既有失败与真实浏览器/桌面手工套件未运行单独列明。
 - 回执丢失响应的 `lostReceipt.errorCode` 固定为 `null`（真实 `browser_batch` 传输中断分支不携带分类错误码），validator 明确要求该字段为 `null`，防止伪造错误码混入。
 - `environment.syntheticOnly=true`、`externalNetworkRequests=0`、`modelRequests=0`、`realBrowserUsed=false`、`realChromeExtensionUsed=false`、`realModelUsed=false`、`loopbackOnly=true`、`loopbackServersClosed=true`、`realFileContentTransferred=false`。
 - 两个场景的 `autoReplayCount` 与 `summary.autoReplayCount` 必须为 0；每个重放/未知写入的副作用计数与派发计数必须守恒；`driftFailure.orderCountAfter === orderCountBefore`；所有阻断重放记录必须与观测计数绑定。
