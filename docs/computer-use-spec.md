@@ -121,7 +121,7 @@
 **AX 树缓存与 generation 失效语义**：helper 以 `(pid, windowId)` 维护最多 8 个 LRU 的 AX 快照（保留 AXUIElement 引用与归一化元素元数据）。每次 `accessibility_tree` 扫描分配全局单调递增 `generation` 并替换该窗口快照；元素 `id=e1..eN`、语义字段、`windowId`、`generation` 都来自同一快照。`ax_*` 动作解析目标时：
 1. 若调用方提供 `generation`：必须存在该窗口缓存且 `generation` 等于请求值，否则 `A11Y_TARGET_STALE`（不重扫、不猜元素）。`desktop_act` 的 `generation` 参数与 `desktop_task` 观察到的 generation 均走此严格路径。
 2. 每次从缓存取元素执行动作前都重新校验 AX 元素身份：原生角色、subrole、bounds（±1px）与 title/description 必须与快照一致；不一致立即作废该窗口快照并返回 `A11Y_TARGET_STALE`（若未携带 `generation` 则回退一次全新扫描定位 `e#`）。缓存元素从不作为观察结果返回，`accessibility_tree` 每次都是全新扫描。
-3. 缓存缺失、动作未携带 `generation` 或元素身份失效后，按 `windowId`/`pid`/`appName`/前台窗口重新解析目标并整树扫描，返回新的 `generation`；动作回执 `note` 末尾附带 `[gen=…, windowId=…, cache=hit|fresh]` 供诊断与指标统计。
+3. 缓存缺失、动作未携带 `generation` 或元素身份失效后，按 `windowId`/`pid`/`appName`/前台窗口重新解析目标并整树扫描，返回新的 `generation`；动作回执 `note` 末尾附带 `[gen=…, windowId=…, cache=hit|fresh]` 供诊断与指标统计。真机证据（2027-01-03）：未先观察的新窗口 `ax_set_value` 返回 `[gen=2, windowId=24611, cache=fresh]` 并生效，随后同窗动作 `[gen=2, cache=hit]`；M13 验证 generation 推进后旧 generation 返回 `A11Y_TARGET_STALE`。`metrics.axCache` 的 `fresh=0` 仅因计分动作前均有 `accessibility_tree` 预热，采样路径未走 fresh。
 4. 动作可能改变 UI：后续同 generation 动作仅在元素身份仍匹配时复用缓存（同一 AX 对象仍有效），否则失效并报 `A11Y_TARGET_STALE` 要求重新观察；任何新的 `accessibility_tree` 都会推进 generation 使旧 generation 必然失效。该语义与 Windows helper 的 `A11Y_TARGET_STALE` generation 锁一致。
 
 **多实例前台切换（复核结论：第 2 批记为「待复核」的现象是真实缺陷，已修复）**：真机在 `activate(options: [.activateAllWindows, .activateIgnoringOtherApps])` 返回 `true` 后前台仍停留在另一实例（现代 macOS 协作式激活忽略该标志）。现 `focus_pid` 依次尝试 `NSRunningApplication` 激活 → 设置目标进程 AX `AXFrontmost=true`（真机可靠）→ System Events 兜底，并轮询 `frontmostPid` 校验，失败返回 `FOCUS_FAILED`；`focus_app({windowId})` 先聚焦所属 pid，再对目标窗口（含 `AXSheet` 子窗口）设置 `AXMain`/`AXFocusedWindow` 并 `AXRaise`，校验 `focusedWindowId` 等于请求窗口，否则 `FOCUS_FAILED`。`focus_app({appName})` 保持按应用名启动/聚焦（同可执行多实例按名无法区分实例，精确切换用 `focus_pid` 或 `focus_app({windowId})`，已记录为限制）。
@@ -157,7 +157,7 @@ macOS 的窗口定向 AX 读取和动作覆盖同一遍历深度。显式窗口�
 | 平台 | Helper 实现 | 前置条件 | 当前验收状态 |
 | --- | --- | --- | --- |
 | Windows（保持稳健可用与无黑框基线） | `helper-win/DesktopHelper.cs`（内置 `.NET 4.x csc.exe` 零依赖编译） | 已解锁的交互式桌面会话；操作提权窗口需匹配权限 | Helper 编译、NDJSON 协议、离线全工具 E2E（含录屏/标注/剪贴板/窗口管理/Trace 索引）与 65 条原生 WinForms 真机基准已实机验收 |
-| macOS（第一优先平台） | `helper/` Rust 二进制（CoreGraphics / AXUIElement / Vision OCR） | 系统「辅助功能」与「屏幕录制」授权 | 基础协议、A11y 统一错误码与剪贴板已实现；第 2 批真机验收基线、指标基线与 12 题最小原生题集已跑通；第 3 批完成 AX 语义字段、角色归一化、六动作语义驱动、AX 树缓存/generation、`ownerWindowId` sheet 跟随、多实例前台切换与 CGEvent 前焦点复查（见下节与 [macOS 真机验收基线](#macos-真机验收基线)）；窗口管理/标注叠加/region+OCR/非文本剪贴板保护/敏感名单扩展待第 4–5 批补齐 |
+| macOS（第一优先平台） | `helper/` Rust 二进制（CoreGraphics / AXUIElement / Vision OCR） | 系统「辅助功能」与「屏幕录制」授权 | 基础协议、A11y 统一错误码与剪贴板已实现；第 2 批真机验收基线、指标基线与 12 题最小原生题集已跑通；第 3 批扩至 14 题并完成 AX 语义字段、角色归一化、六动作语义驱动、AX 树缓存/generation、`ownerWindowId` sheet 跟随、多实例前台切换与 CGEvent 前焦点复查（见下节与 [macOS 真机验收基线](#macos-真机验收基线)）；窗口管理/标注叠加/region+OCR/非文本剪贴板保护/敏感名单扩展待第 4–5 批补齐 |
 | Linux（桌面显式声明未实现） | 预留同协议 `DesktopBackend` | X11 / Wayland 桌面会话与 AT-SPI | 未实现；待实现与实机验收 |
 
 ## 5. 分层端到端基准套件（`mcp/computer_use/benchmarks/`）
@@ -182,7 +182,7 @@ macOS 的窗口定向 AX 读取和动作覆盖同一遍历深度。显式窗口�
 
 ### 原生窗口与观测契约
 
-Windows Helper 可通过窗口条目的可选字段 `ownerWindowId` 报告实际的窗口所属关系。任务在同一进程的所属模态窗口取得焦点后观察该窗口，关闭后回到原窗口。未报告归属时沿用显式窗口绑定。macOS 的辅助功能及窗口截图由现有原生后端提供，Linux 后端当前仍返回不支持能力，均不借用未经证实的窗口关系。
+Windows Helper 可通过窗口条目的可选字段 `ownerWindowId` 报告实际的窗口所属关系；macOS Helper 对前台多窗进程通过 `AXWindow` 子节点中的 `AXSheet`/`AXDialog`/`AXSystemDialog` 与实际 CGWindow 的唯一匹配解析 `ownerWindowId`（第 3 批真机验证，`strictAppScope` 可沿该归属从父窗口跟随到所属 sheet），未匹配或非 sheet 的同级窗口保持省略。任务在同一进程的所属模态窗口取得焦点后观察该窗口，关闭后回到原窗口。未报告归属时沿用显式窗口绑定。macOS 的辅助功能及窗口截图由现有原生后端提供，Linux 后端当前仍返回不支持能力，均不借用未经证实的窗口关系。
 
 模型观察的历史控件清单随对应旧截图折叠，同一响应中的最新观察和各动作回执仍保留。动作或观察用尽步骤预算后，只允许根据已有证据调用一次完成确认。
 
@@ -226,7 +226,7 @@ node mcp/computer_use/benchmarks/macos/metrics.mjs --update-baseline --write-sum
 
 2027-01-03 本机（darwin/arm64，Node 26.15.1，第 3 批）真实基线：
 - Smoke：14 PASS + 1 `known-gap`（`type_text` 后非文本剪贴板未保持），退出码 0。新检查 `ax_semantic_actions`、`owner_window_sheet`、`focus_multi_instance`、`foreground_focus_recheck` 全部通过（详见基线 JSON）。
-- AX 语义与缓存：角色归一化率 `1.00`（10 种归一化角色，字段缺失 `[]`）；采样 checkbox `toggleState=off`、slider `rangeValue={value:25,min:0,max:100}`、outline row `isSelected=false/expandCollapseState=collapsed`；generation 真机推进（M13 `gen=10→11`，旧 generation 拒绝 `A11Y_TARGET_STALE`，不可展开 slider 返回 `A11Y_ACTION_UNSUPPORTED`）；AX 缓存命中率 `1.00`（hit=30，fresh=0）。
+- AX 语义与缓存：角色归一化率 `1.00`（10 种归一化角色，字段缺失 `[]`）；采样 checkbox `toggleState=off`、slider `rangeValue={value:25,min:0,max:100}`、outline row `isSelected=false/expandCollapseState=collapsed`；generation 真机推进（M13 `gen=10→11`，旧 generation 拒绝 `A11Y_TARGET_STALE`，不可展开 slider 返回 `A11Y_ACTION_UNSUPPORTED`）；AX 缓存命中率 `1.00`（hit=30，fresh=0）；写入类真机证据：未先观察的新窗口直接 `ax_set_value`（不带 generation）走 fresh 整树扫描并生效（`[gen=2, windowId=…, cache=fresh]`），随后同窗动作复用缓存（`[gen=2, cache=hit]`）；M13 真机验证 generation 推进后旧 generation 动作返回 `A11Y_TARGET_STALE`。指标中 `fresh=0` 是因为计分的 30 次 AX 动作前都有 `accessibility_tree` 预热，采样路径未触发 fresh，不代表 fresh 路径未验证。
 - sheet / 焦点护栏：`ownerWindowId` 解析为父窗口（`resolved=true`），`strictAppScope` 父→sheet 跟随 `true`（`same_pid_window`）；输入前焦点复查中止 `true`（`FOREGROUND_FOCUS_MISMATCH`）且零副作用 `true`；多实例 `focus_pid` 切换 A→A 窗口、`focus_app(windowId)` 切换 B 并复核前台 pid 与 focusedWindowId 均通过。
 - 指标：AX 命中率 `1.00`（15/15）；动作成功率 `1.00`（50/50，retries=0）；零干扰前台焦点不变化率 `1.00`（5/5，disturbed=0，剪贴板不变、后台动作生效）；OCR 回退率 `1.00`（3/3）、OCR 点击成功率 `1.00`（3/3）；`region+includeOcr` 支持率 `0`；剪贴板一致性 `0.50`（文本 `1.00`，非文本 `0.00`）；隔离安装/启动/签名/授权 `1/1/1/1`。
 - 单步延迟 p50/p95（ms，括号内为第 2 批）：`observe_ax` 24.24/26.99（18.38/30.71，角色门控后仅对可交互角色额外读取语义属性，p50 +5.9ms/p95 -3.7ms）；`observe_screenshot` 104.93/153.2；`observe_ocr` 276.19/437.53；`ax_press` 128.08/130.7（172.82/177.91，缓存命中后 p50 -25.9%）；`ax_set_value` 26.93/30.16（58.95/64.56，p50 -54.3%）；`click` 67.81/70.05；`type_text` 189.16/200.42；`wait_for_settle` 1554.22/1567.64。
