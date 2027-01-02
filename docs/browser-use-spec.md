@@ -1,6 +1,6 @@
 # AAP Browser Use 能力规格与演进标准
 
-`aap_browser_use` 是 AAP 面向主 Agent 的**“目标驱动、受控、零干扰、可自愈”浏览器执行子系统**，服务于前端端到端回归、UI 视觉走查、跨页取证与受控业务操作。
+`aap_browser_use` 是 AAP 面向主 Agent 的**“目标驱动、受控、零干扰、可自愈”浏览器执行子系统**，与 `aap_computer_use` 同等重要，服务于前端端到端回归、UI 视觉走查、跨页取证与受控业务操作。
 
 桌面与手机模式可在同一会话切换。设备实测、触摸操作、用户标注及原位复验见[网页走查与接管](web-review.md)。
 
@@ -10,6 +10,7 @@
 - **职责边界**：
   - 有现成 API / CLI 时优先直调接口，不走浏览器；
   - 浏览器外原生桌面应用归 `aap_computer_use`；
+  - **浏览器插件配合**：MV3 扩展（`mcp/browser_task/stagehand-extension/`，AAP Stagehand Runtime）经 Native Messaging Host 配对，把真实登录态 Chrome 标签页以 CDP 暴露给 `aap_browser_use`；未配对时可走隔离无头路径。插件同时承载配对面板、Header Profile 与接口 Mock 配置。
   - 严禁破解验证码或绕过登录/MFA/站点权限控制，遇到访问门禁必须结构化升级人工。
 
 ## 二、六大核心能力支柱

@@ -24,6 +24,8 @@ MCP 服务标识为 `aap_browser_use`，源码在 [browser_task](browser_task/mc
 
 支持 Windows、macOS 与 Linux，按不同浏览器使用场景提供八个工具。
 
+**浏览器插件（配合 Browser Use）**：MV3 扩展位于 [stagehand-extension](browser_task/stagehand-extension/manifest.json)（AAP Stagehand Runtime），经 Native Messaging Host 配对，把真实登录态 Chrome 标签页以 CDP 暴露给 `aap_browser_use`；同时提供配对面板、Header Profile 与接口 Mock 配置。未配对时 Browser Use 走隔离无头路径。
+
 | 工具 | 内部子模型 | 典型耗时 | 适用场景 | 使用边界 |
 | --- | --- | --- | --- | --- |
 | `browser_profiles` | 无 | `< 50ms` | 查询本机 Chrome Profile，读取已登记项的默认项与实时在线状态 | 纯只读，不打开网页、不改配置 |
@@ -127,12 +129,12 @@ node mcp/browser_task/manage-stagehand-native.mjs reassign <providerName> "<Prof
 
 ## AAP Computer Use
 
-MCP 服务标识为 `aap_computer_use`，源码在 [computer_use](computer_use/mcp.json)，完整能力规格与端到端桌面评测库见 [Computer Use 能力规格](../docs/computer-use-spec.md)。面向本机桌面原生应用与跨应用界面操作，与 `aap_browser_use` 互补（浏览器任务仍走 `aap_browser_use`）。
+MCP 服务标识为 `aap_computer_use`，源码在 [computer_use](computer_use/mcp.json)，完整能力规格与端到端桌面评测库见 [Computer Use 能力规格](../docs/computer-use-spec.md)。面向本机桌面原生应用与跨应用界面操作，与 `aap_browser_use` 同等重要（浏览器任务仍走 `aap_browser_use`）；macOS 为第一优先平台，Windows 保持稳健可用与无黑框基线，Linux 桌面显式声明未实现。
 
 底层采用 **Node.js MCP 协议层 + 原生桌面 Helper**（NDJSON over stdio 常驻子进程，无 `node-gyp` 原生编译依赖）：
 - **macOS**：Rust 后端（[helper/Cargo.toml](computer_use/helper/Cargo.toml)，CoreGraphics / ScreenCapture / `AXUIElement` / `CGEvent` / Vision OCR）。
 - **Windows**：零外部工具链的原生 .NET Framework 4.x Helper（[DesktopHelper.cs](computer_use/helper-win/DesktopHelper.cs)，Win32 `SendInput` + `BitBlt`/`PrintWindow` + `UIAutomationClient` + 剪贴板/窗口管理/标注与录屏叠加 + Per-Monitor DPI 感知；由 Windows 自带 `csc.exe` 编译，运行 `aap mcp install aap_computer_use` 或 `node mcp/computer_use/setup-windows.mjs` 自动构建）。前置条件：需要已解锁的交互式 Windows 桌面会话；操作管理员提权（UAC）窗口需匹配权限级别。
-- **Linux**：按同一 `DesktopBackend` trait 预留。
+- **Linux**：桌面控制显式声明未实现，仅按同一 `DesktopBackend` trait 预留。
 
 | 工具 | 内部子模型 | 适用场景 | 使用边界 |
 | --- | --- | --- | --- |

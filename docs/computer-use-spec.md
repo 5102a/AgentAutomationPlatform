@@ -4,9 +4,9 @@
 
 ## 1. 定位与边界
 
-`aap_computer_use`（源码位于 [mcp/computer_use](../mcp/computer_use/mcp.json)）面向**本机原生桌面应用与跨应用 GUI 自动化**，与面向浏览器的 `aap_browser_use` 互补。
+`aap_computer_use`（源码位于 [mcp/computer_use](../mcp/computer_use/mcp.json)）面向**本机原生桌面应用与跨应用 GUI 自动化**，与面向浏览器的 `aap_browser_use` 同等重要；**macOS 为 Computer Use 第一优先平台**，Windows 保持稳健可用与无黑框基线，Linux 桌面显式声明未实现。
 
-核心设计原则（对齐 Browser Use 演进路线）：
+核心设计原则（与 Browser Use 同等重要的独立演进路线）：
 1. **无头/零编译工具链原生后端**：Node.js MCP 协议层 + 常驻 NDJSON over stdio 原生 Helper（Windows 使用内置 `.NET Framework 4.x csc.exe` 编译 [DesktopHelper.cs](../mcp/computer_use/helper-win/DesktopHelper.cs)；macOS 使用 Rust Helper [protocol.rs](../mcp/computer_use/helper/src/protocol.rs)；Linux 沿用同一协议契约）。
 2. **后台优先、语义优先**：优先基于 UI Automation / Accessibility 语义树读取控件状态（`toggleState`、`isSelected`、`expandCollapseState`、`rangeValue`、`automationId`）并用 `ax_press` / `ax_set_value`（含 `RangeValuePattern`）静默驱动；需要物理键鼠的前台动作仅在显式前台模式执行，严格后台模式不回退而是 fail-closed。
 3. **平台感知**：自动识别 `win32` / `darwin` / `linux`，在系统提示词与快捷键示例上区分 `ctrl` 与 `cmd`。
@@ -99,13 +99,15 @@
 
 ## 4. 三端适配与验收状态
 
+平台优先级：macOS 为 Computer Use 第一优先平台，优先打磨原生能力；Windows 保持现有稳健可用与无黑框基线；Linux 桌面显式声明未实现。
+
 macOS 的窗口定向 AX 读取和动作覆盖同一遍历深度。显式窗口输入以 AX 焦点和可验证的窗口归属为准，同进程的工具栏或其他窗口不能替代目标窗口。
 
 | 平台 | Helper 实现 | 前置条件 | 当前验收状态 |
 | --- | --- | --- | --- |
-| Windows | `helper-win/DesktopHelper.cs`（内置 `.NET 4.x csc.exe` 零依赖编译） | 已解锁的交互式桌面会话；操作提权窗口需匹配权限 | Helper 编译、NDJSON 协议、离线全工具 E2E（含录屏/标注/剪贴板/窗口管理/Trace 索引）与 65 条原生 WinForms 真机基准已实机验收 |
-| macOS | `helper/` Rust 二进制（CoreGraphics / AXUIElement / Vision OCR） | 系统「辅助功能」与「屏幕录制」授权 | 基础协议、A11y 统一错误码与剪贴板已实现；窗口管理/标注叠加待 macOS 实机补齐与验收 |
-| Linux | 预留同协议 `DesktopBackend` | X11 / Wayland 桌面会话与 AT-SPI | 待实现与实机验收 |
+| Windows（保持稳健可用与无黑框基线） | `helper-win/DesktopHelper.cs`（内置 `.NET 4.x csc.exe` 零依赖编译） | 已解锁的交互式桌面会话；操作提权窗口需匹配权限 | Helper 编译、NDJSON 协议、离线全工具 E2E（含录屏/标注/剪贴板/窗口管理/Trace 索引）与 65 条原生 WinForms 真机基准已实机验收 |
+| macOS（第一优先平台） | `helper/` Rust 二进制（CoreGraphics / AXUIElement / Vision OCR） | 系统「辅助功能」与「屏幕录制」授权 | 基础协议、A11y 统一错误码与剪贴板已实现；窗口管理/标注叠加待 macOS 实机补齐与验收 |
+| Linux（桌面显式声明未实现） | 预留同协议 `DesktopBackend` | X11 / Wayland 桌面会话与 AT-SPI | 未实现；待实现与实机验收 |
 
 ## 5. 分层端到端基准套件（`mcp/computer_use/benchmarks/`）
 

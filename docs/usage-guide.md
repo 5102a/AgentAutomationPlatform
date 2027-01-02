@@ -2,7 +2,7 @@
 
 [项目首页](../README.md) · [项目知识库](README.md) · [CLI 命令速查](cli.md) · [操作手册](operations.md)
 
-AAP 是面向任意 Personal Agent（Claude Code、Codex、T3 Code、Pi、OMP、Antigravity 等）的**跨宿主物理外骨骼**：无需启动后台服务或 PostgreSQL，开箱即用真实登录态浏览器操作、原生桌面控制、零模型确定性配方回放与副作用安全护栏。
+AAP 是面向任意 Personal Agent（Claude Code、Codex、T3 Code、Pi、OMP、Antigravity 等）的**跨宿主物理外骨骼**：无需启动后台服务或 PostgreSQL，开箱即用真实登录态浏览器操作（配合 MV3 浏览器插件配对）、原生桌面控制（Computer Use 以 macOS 为第一优先平台）、零模型确定性配方回放与副作用安全护栏；Browser Use 与 Computer Use 同等重要。
 
 ---
 
