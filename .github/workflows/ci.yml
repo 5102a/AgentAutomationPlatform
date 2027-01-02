@@ -125,7 +125,8 @@ jobs:
 
   macos-helper:
     name: macOS desktop helper build & cargo tests
-    runs-on: macos-15
+    # 公共仓库的 macos-15（arm64）池容量受限时排队会被取消；Intel runner 同样执行完整 cargo test/build 与 App Bundle 签名校验。
+    runs-on: macos-15-intel
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
