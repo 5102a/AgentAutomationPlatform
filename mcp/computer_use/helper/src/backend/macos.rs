@@ -1,3 +1,4 @@
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::fs;
@@ -5,7 +6,7 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
@@ -15,11 +16,47 @@ use image::{GenericImageView, ImageFormat};
 use crate::backend::DesktopBackend;
 use crate::protocol::{
     A11yElement, A11yParams, A11yResult, ActionParams, ActionResult, CaptureParams, CaptureResult,
-    DisplayInfo, HealthResult, HelperError, ListWindowsResult, OcrElement, Point, Rect,
+    DisplayInfo, HealthResult, HelperError, ListWindowsResult, OcrElement, Point, RangeValue, Rect,
     RequestPermissionsParams, WindowInfo,
 };
 
-pub struct MacosBackend;
+/// Bounded per-(pid, windowId) accessibility snapshot cache used to resolve e# actions without
+/// rescanning the whole AX tree on every call.
+struct AxNode {
+    element: A11yElement,
+    node: CfGuard,
+}
+
+struct AxSnapshot {
+    generation: u64,
+    window_id: Option<u64>,
+    pid: i32,
+    app_name: Option<String>,
+    window_title: Option<String>,
+    window_bounds: Option<Rect>,
+    truncated: bool,
+    nodes: Vec<AxNode>,
+}
+
+pub struct MacosBackend {
+    ax_cache: RefCell<Vec<AxSnapshot>>,
+    generation: Cell<u64>,
+}
+
+impl MacosBackend {
+    pub fn new() -> Self {
+        Self {
+            ax_cache: RefCell::new(Vec::new()),
+            generation: Cell::new(0),
+        }
+    }
+
+    fn next_generation(&self) -> u64 {
+        let next = self.generation.get() + 1;
+        self.generation.set(next);
+        next
+    }
+}
 
 // ---------- Minimal CoreFoundation / CoreGraphics / ApplicationServices FFI ----------
 
@@ -91,6 +128,7 @@ const K_CG_EVENT_FLAG_MASK_COMMAND: u64 = 0x0010_0000;
 extern "C" {
     fn aap_macos_frontmost_pid() -> i32;
     static kCFBooleanTrue: CFTypeRef;
+    static kCFBooleanFalse: CFTypeRef;
     static kCFTypeDictionaryKeyCallBacks: c_void;
     static kCFTypeDictionaryValueCallBacks: c_void;
     fn CFRetain(cf: CFTypeRef) -> CFTypeRef;
@@ -449,6 +487,195 @@ fn cf_to_bool(ptr: CFTypeRef) -> Option<bool> {
     None
 }
 
+fn ax_copy_bool(elem: AXUIElementRef, attr: &str) -> Option<bool> {
+    ax_copy_attr(elem, attr).and_then(|value| cf_to_bool(value.as_ptr()))
+}
+
+fn ax_copy_f64(elem: AXUIElementRef, attr: &str) -> Option<f64> {
+    ax_copy_attr(elem, attr).and_then(|value| cf_to_f64(value.as_ptr()))
+}
+
+fn round3(value: f64) -> f64 {
+    (value * 1000.0).round() / 1000.0
+}
+
+/// Deterministic fallback for native roles not covered by the explicit contract mapping table:
+/// drop the `AX` prefix, split camel-case words and lowercase ASCII, non-alphanumerics become `_`.
+pub fn role_fallback_snake(raw: &str) -> String {
+    let trimmed = raw.strip_prefix("AX").unwrap_or(raw);
+    let chars: Vec<char> = trimmed.chars().collect();
+    let mut out = String::new();
+    for (idx, ch) in chars.iter().enumerate() {
+        if ch.is_ascii_uppercase() {
+            let prev_lower_or_digit = idx > 0
+                && (chars[idx - 1].is_ascii_lowercase() || chars[idx - 1].is_ascii_digit());
+            let next_lower = idx + 1 < chars.len() && chars[idx + 1].is_ascii_lowercase();
+            if !out.is_empty() && (prev_lower_or_digit || next_lower) && !out.ends_with('_') {
+                out.push('_');
+            }
+            out.push(ch.to_ascii_lowercase());
+        } else if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+        } else if !out.is_empty() && !out.ends_with('_') {
+            out.push('_');
+        }
+    }
+    let cleaned = out.trim_matches('_').to_string();
+    if cleaned.is_empty() {
+        "unknown".to_string()
+    } else {
+        cleaned
+    }
+}
+
+/// Normalize a native macOS AX role into the cross-platform contract role name (snake_case).
+/// The explicit table is the complete, auditable mapping; unknown roles use `role_fallback_snake`.
+pub fn normalize_ax_role(role: &str, subrole: Option<&str>) -> String {
+    let mapped = match role {
+        "AXButton" => "button",
+        "AXTextField" => "text_field",
+        "AXTextArea" => "text_area",
+        "AXSecureTextField" => "text_field",
+        "AXCheckBox" => "check_box",
+        "AXRadioButton" => "radio_button",
+        "AXPopUpButton" => "pop_up_button",
+        "AXComboBox" => "combo_box",
+        "AXMenuItem" => "menu_item",
+        "AXMenu" => "menu",
+        "AXMenuBar" => "menu_bar",
+        "AXMenuBarItem" => "menu_bar_item",
+        "AXMenuButton" => "menu_button",
+        "AXLink" => "link",
+        "AXStaticText" => "static_text",
+        "AXSlider" => "slider",
+        "AXScrollBar" => "scroll_bar",
+        "AXScrollArea" => "scroll_area",
+        "AXWindow" => "window",
+        "AXSheet" => "sheet",
+        "AXDialog" => "dialog",
+        "AXTabGroup" => "tab_group",
+        "AXTab" => "tab",
+        "AXRow" => {
+            if subrole == Some("AXOutlineRow") {
+                "tree_item"
+            } else {
+                "list_item"
+            }
+        }
+        "AXOutline" => "tree",
+        "AXTable" => "table",
+        "AXCell" => "cell",
+        "AXColumn" => "column",
+        "AXDisclosureTriangle" => "disclosure_triangle",
+        "AXToolbar" => "toolbar",
+        "AXSegmentedControl" => "segmented_control",
+        "AXSearchField" => "search_field",
+        "AXGroup" => "group",
+        "AXPane" => "pane",
+        "AXImage" => "image",
+        "AXProgressIndicator" => "progress_bar",
+        "AXProgressBar" => "progress_bar",
+        "AXValueIndicator" => "value_indicator",
+        "AXSplitGroup" => "split_group",
+        "AXSplitter" => "splitter",
+        "AXIncrementor" => "incrementor",
+        "AXColorWell" => "color_well",
+        "AXDateField" => "date_field",
+        "AXTimeField" => "time_field",
+        "AXHeading" => "heading",
+        "AXWebArea" => "web_area",
+        "AXList" => "list",
+        "AXHelpTag" => "help_tag",
+        "AXLayoutArea" => "layout_area",
+        "AXLayoutItem" => "layout_item",
+        "AXGrowArea" => "grow_area",
+        "AXRuler" => "ruler",
+        "AXBusyIndicator" => "busy_indicator",
+        "AXLevelIndicator" => "level_indicator",
+        "AXRelevanceIndicator" => "relevance_indicator",
+        "AXHandle" => "handle",
+        "AXUnknown" => "unknown",
+        _ => return role_fallback_snake(role),
+    };
+    mapped.to_string()
+}
+
+/// Extract only AX attributes that actually exist on the element; never fabricate defaults.
+fn extract_semantic_fields(
+    node: AXUIElementRef,
+    native_role: &str,
+    sensitive: bool,
+) -> (
+    Option<String>,
+    Option<bool>,
+    Option<String>,
+    Option<RangeValue>,
+) {
+    // Only query attributes that are meaningful for the native role: AX round-trips per element
+    // dominate observe latency, so unrelated attributes must not be fetched speculatively.
+    let numeric_role = matches!(
+        native_role,
+        "AXCheckBox" | "AXRadioButton" | "AXSlider" | "AXScrollBar" | "AXProgressIndicator"
+            | "AXDisclosureTriangle"
+    );
+    let numeric_value = if sensitive || !numeric_role {
+        None
+    } else {
+        ax_copy_f64(node, "AXValue").filter(|value| value.is_finite())
+    };
+    let toggle_state = match native_role {
+        "AXCheckBox" | "AXRadioButton" => {
+            numeric_value.map(|value| ax_toggle_state_from_value(value).to_string())
+        }
+        _ => None,
+    };
+    let expandable_role = matches!(
+        native_role,
+        "AXRow" | "AXCell" | "AXOutline" | "AXPopUpButton" | "AXComboBox" | "AXMenuButton"
+            | "AXTabGroup"
+    );
+    let expand_collapse_state = if native_role == "AXDisclosureTriangle" {
+        numeric_value.map(|value| {
+            if value >= 0.5 { "expanded" } else { "collapsed" }.to_string()
+        })
+    } else if expandable_role {
+        ax_copy_bool(node, "AXExpanded")
+            .map(|expanded| if expanded { "expanded" } else { "collapsed" }.to_string())
+            .or_else(|| {
+                ax_copy_bool(node, "AXDisclosing")
+                    .map(|disclosing| if disclosing { "expanded" } else { "collapsed" }.to_string())
+            })
+    } else {
+        None
+    };
+    let selectable_role = matches!(
+        native_role,
+        "AXRow" | "AXCell" | "AXTab" | "AXMenuItem" | "AXColumn" | "AXOutline" | "AXList"
+    );
+    let is_selected = if selectable_role {
+        ax_copy_bool(node, "AXSelected")
+    } else {
+        None
+    };
+    let range_value = if matches!(native_role, "AXSlider" | "AXScrollBar" | "AXProgressIndicator") {
+        match (
+            numeric_value,
+            ax_copy_f64(node, "AXMinValue").filter(|v| v.is_finite()),
+            ax_copy_f64(node, "AXMaxValue").filter(|v| v.is_finite()),
+        ) {
+            (Some(value), Some(min), Some(max)) => Some(RangeValue {
+                value: round3(value),
+                min: round3(min),
+                max: round3(max),
+            }),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    (toggle_state, is_selected, expand_collapse_state, range_value)
+}
+
 fn dict_get(dict: CFDictionaryRef, key: &str) -> CFTypeRef {
     let Some(k) = cf_str(key) else {
         return std::ptr::null();
@@ -538,6 +765,51 @@ fn unique_window_match<T: Copy>(
     matches.next().is_none().then_some(first)
 }
 
+/// Collect AX windows plus attached AXSheet/AXDialog children. AppKit exposes sheets as a child
+/// of the parent AXWindow rather than as an entry in AXWindows, so targeting a sheet windowId
+/// requires walking the window children as well.
+fn collect_ax_window_candidates(
+    app_elem: AXUIElementRef,
+    holders: &mut Vec<CfGuard>,
+) -> Vec<(AXUIElementRef, Rect, String)> {
+    let Some(windows) = ax_copy_attr(app_elem, "AXWindows") else {
+        return Vec::new();
+    };
+    let windows_ptr = windows.as_ptr();
+    let count = unsafe { CFArrayGetCount(windows_ptr) };
+    holders.push(windows);
+    let mut candidates: Vec<(AXUIElementRef, Rect, String)> = Vec::new();
+    for i in 0..count {
+        let window = unsafe { CFArrayGetValueAtIndex(windows_ptr, i) };
+        if window.is_null() {
+            continue;
+        }
+        if let Some(bounds) = ax_bounds(window) {
+            candidates.push((window, bounds, ax_title(window)));
+        }
+        if let Some(children) = ax_copy_attr(window, "AXChildren") {
+            let child_count = unsafe { CFArrayGetCount(children.as_ptr()) };
+            let arr_ptr = children.as_ptr();
+            for j in 0..child_count.min(64) {
+                let child = unsafe { CFArrayGetValueAtIndex(arr_ptr, j) };
+                if child.is_null() {
+                    continue;
+                }
+                let role = ax_copy_attr(child, "AXRole")
+                    .and_then(|g| cf_to_string(g.as_ptr()))
+                    .unwrap_or_default();
+                if role == "AXSheet" || role == "AXDialog" || role == "AXSystemDialog" {
+                    if let Some(bounds) = ax_bounds(child) {
+                        candidates.push((child, bounds, ax_title(child)));
+                    }
+                }
+            }
+            holders.push(children);
+        }
+    }
+    candidates
+}
+
 fn resolve_ax_window(
     app_elem: AXUIElementRef,
     target: Option<&WindowInfo>,
@@ -545,17 +817,12 @@ fn resolve_ax_window(
     let Some(target) = target else {
         return ax_copy_attr(app_elem, "AXFocusedWindow");
     };
-    let windows = ax_copy_attr(app_elem, "AXWindows")?;
-    let count = unsafe { CFArrayGetCount(windows.as_ptr()) };
-    let candidates = (0..count).filter_map(|i| {
-        let window = unsafe { CFArrayGetValueAtIndex(windows.as_ptr(), i) };
-        if window.is_null() {
-            return None;
-        }
-        Some((window, ax_bounds(window)?, ax_title(window)))
-    });
+    let mut holders: Vec<CfGuard> = Vec::new();
+    let candidates = collect_ax_window_candidates(app_elem, &mut holders);
     let matched = unique_window_match(target.bounds, &target.title, candidates)?;
-    CfGuard::new(unsafe { CFRetain(matched) })
+    let retained = CfGuard::new(unsafe { CFRetain(matched) });
+    drop(holders);
+    retained
 }
 
 fn focused_app_via_ax() -> Option<(i32, CfGuard)> {
@@ -942,6 +1209,99 @@ fn is_interesting_role(role: &str) -> bool {
     )
 }
 
+/// Resolve `ownerWindowId` for attached sheets/dialogs by matching AXSheet/AXDialog children
+/// (exposed under their parent AXWindow's AXChildren) to visible CGWindow entries of the same pid.
+/// Only scans pids that currently expose more than one visible window; unmatched windows stay None.
+fn assign_owner_window_ids(windows: &mut [WindowInfo], focused_pid: Option<i32>) {
+    if !unsafe { AXIsProcessTrusted() } {
+        return;
+    }
+    let Some(focused_pid) = focused_pid else {
+        return;
+    };
+    let mut groups: Vec<(i32, Vec<usize>)> = Vec::new();
+    for (idx, window) in windows.iter().enumerate() {
+        if let Some((_, list)) = groups.iter_mut().find(|(pid, _)| *pid == window.pid) {
+            list.push(idx);
+        } else {
+            groups.push((window.pid, vec![idx]));
+        }
+    }
+    // Only the foreground application can own an attached sheet the caller is following; this
+    // avoids paying AX round-trips for every multi-window background application on each call.
+    for (pid, indices) in groups {
+        if pid != focused_pid || indices.len() < 2 {
+            continue;
+        }
+        let Some(app_elem) = CfGuard::new(unsafe { AXUIElementCreateApplication(pid) }) else {
+            continue;
+        };
+        let mut holders: Vec<CfGuard> = Vec::new();
+        let Some(ax_windows) = ax_copy_attr(app_elem.as_ptr(), "AXWindows") else {
+            continue;
+        };
+        let ax_windows_ptr = ax_windows.as_ptr();
+        let ax_window_count = unsafe { CFArrayGetCount(ax_windows_ptr) };
+        holders.push(ax_windows);
+        let mut pairs: Vec<(u64, u64)> = Vec::new();
+        for i in 0..ax_window_count {
+            let ax_win = unsafe { CFArrayGetValueAtIndex(ax_windows_ptr, i) };
+            if ax_win.is_null() {
+                continue;
+            }
+            let Some(parent_bounds) = ax_bounds(ax_win) else {
+                continue;
+            };
+            let parent_title = ax_title(ax_win);
+            let parent_candidates = indices.iter().map(|&idx| {
+                (windows[idx].window_id, windows[idx].bounds, windows[idx].title.clone())
+            });
+            let Some(parent_cg) = unique_window_match(parent_bounds, &parent_title, parent_candidates) else {
+                continue;
+            };
+            let Some(children) = ax_copy_attr(ax_win, "AXChildren") else {
+                continue;
+            };
+            let children_ptr = children.as_ptr();
+            let child_count = unsafe { CFArrayGetCount(children_ptr) };
+            let mut sheets: Vec<(Rect, String)> = Vec::new();
+            for j in 0..child_count.min(64) {
+                let child = unsafe { CFArrayGetValueAtIndex(children_ptr, j) };
+                if child.is_null() {
+                    continue;
+                }
+                let role = ax_copy_attr(child, "AXRole")
+                    .and_then(|g| cf_to_string(g.as_ptr()))
+                    .unwrap_or_default();
+                if role == "AXSheet" || role == "AXDialog" || role == "AXSystemDialog" {
+                    if let Some(bounds) = ax_bounds(child) {
+                        sheets.push((bounds, ax_title(child)));
+                    }
+                }
+            }
+            holders.push(children);
+            for (sheet_bounds, sheet_title) in sheets {
+                let candidates = indices.iter()
+                    .filter(|&&idx| windows[idx].window_id != parent_cg && windows[idx].owner_window_id.is_none())
+                    .map(|&idx| {
+                        (windows[idx].window_id, windows[idx].bounds, windows[idx].title.clone())
+                    });
+                if let Some(sheet_cg) = unique_window_match(sheet_bounds, &sheet_title, candidates) {
+                    pairs.push((sheet_cg, parent_cg));
+                }
+            }
+        }
+        drop(holders);
+        for (sheet_cg, parent_cg) in pairs {
+            if let Some(window) = windows.iter_mut().find(|w| w.window_id == sheet_cg) {
+                if window.owner_window_id.is_none() {
+                    window.owner_window_id = Some(parent_cg);
+                }
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Permission {
     Accessibility,
@@ -989,6 +1349,944 @@ impl Permission {
             }
             Self::ScreenRecording => {
                 unsafe { CGRequestScreenCaptureAccess() };
+            }
+        }
+        Ok(())
+    }
+}
+
+fn select_target_window(
+    list: &ListWindowsResult,
+    window_id: Option<u64>,
+    pid: Option<i32>,
+    app_name: Option<&str>,
+) -> Option<WindowInfo> {
+    if let Some(wid) = window_id {
+        return list.windows.iter().find(|w| w.window_id == wid).cloned();
+    }
+    if let Some(pid) = pid {
+        if let Some(found) = list.windows.iter().find(|w| w.pid == pid) {
+            return Some(found.clone());
+        }
+    }
+    if let Some(app) = app_name {
+        let lower = app.to_ascii_lowercase();
+        if let Some(found) = list
+            .windows
+            .iter()
+            .find(|w| w.app_name.to_ascii_lowercase() == lower)
+            .or_else(|| list.windows.iter().find(|w| w.app_name.to_ascii_lowercase().contains(&lower)))
+        {
+            return Some(found.clone());
+        }
+    }
+    list.windows
+        .iter()
+        .find(|w| w.focused)
+        .or_else(|| list.windows.first())
+        .cloned()
+}
+
+fn ax_perform_named_action(node: AXUIElementRef, action_name: &str) -> i32 {
+    let Some(action) = cf_str(action_name) else {
+        return -1;
+    };
+    unsafe { AXUIElementPerformAction(node, action.as_ptr()) }
+}
+
+fn ax_set_bool_attribute(node: AXUIElementRef, attribute: &str, value: bool) -> i32 {
+    let Some(attr) = cf_str(attribute) else {
+        return -1;
+    };
+    let cf_value = unsafe { if value { kCFBooleanTrue } else { kCFBooleanFalse } };
+    unsafe { AXUIElementSetAttributeValue(node, attr.as_ptr(), cf_value) }
+}
+
+fn find_descendant_with_role(
+    root: AXUIElementRef,
+    role_name: &str,
+    max_depth: usize,
+) -> Option<CfGuard> {
+    let mut holders: Vec<CfGuard> = Vec::new();
+    let mut queue: VecDeque<(AXUIElementRef, usize)> = VecDeque::new();
+    if let Some(children) = ax_copy_attr(root, "AXChildren") {
+        let arr_ptr = children.as_ptr();
+        let count = unsafe { CFArrayGetCount(arr_ptr) };
+        for i in 0..count.min(32) {
+            let child = unsafe { CFArrayGetValueAtIndex(arr_ptr, i) };
+            if !child.is_null() {
+                queue.push_back((child, 1));
+            }
+        }
+        holders.push(children);
+    }
+    while let Some((node, depth)) = queue.pop_front() {
+        let node_role = ax_copy_attr(node, "AXRole")
+            .and_then(|g| cf_to_string(g.as_ptr()))
+            .unwrap_or_default();
+        if node_role == role_name {
+            let retained = CfGuard::new(unsafe { CFRetain(node) });
+            drop(holders);
+            return retained;
+        }
+        if depth < max_depth {
+            if let Some(children) = ax_copy_attr(node, "AXChildren") {
+                let arr_ptr = children.as_ptr();
+                let count = unsafe { CFArrayGetCount(arr_ptr) };
+                for i in 0..count.min(32) {
+                    let child = unsafe { CFArrayGetValueAtIndex(arr_ptr, i) };
+                    if !child.is_null() {
+                        queue.push_back((child, depth + 1));
+                    }
+                }
+                holders.push(children);
+            }
+        }
+    }
+    drop(holders);
+    None
+}
+
+/// Revalidate a cached AX node before using it: role, subrole, label and bounds must still match
+/// the snapshot metadata. A mismatch means the cached tree is stale and must not be acted on.
+fn cached_node_matches(node: AXUIElementRef, element: &A11yElement) -> bool {
+    let Some(role) = ax_copy_attr(node, "AXRole").and_then(|g| cf_to_string(g.as_ptr())) else {
+        return false;
+    };
+    if element.native_role.as_deref() != Some(role.as_str()) {
+        return false;
+    }
+    let subrole = ax_copy_attr(node, "AXSubrole").and_then(|g| cf_to_string(g.as_ptr()));
+    if subrole != element.subrole {
+        return false;
+    }
+    let Some(bounds) = ax_bounds(node) else {
+        return false;
+    };
+    let cached = element.bounds;
+    if (bounds.x - cached.x).abs() > 1.0
+        || (bounds.y - cached.y).abs() > 1.0
+        || (bounds.width - cached.width).abs() > 1.0
+        || (bounds.height - cached.height).abs() > 1.0
+    {
+        return false;
+    }
+    let title = ax_copy_attr(node, "AXTitle")
+        .and_then(|g| cf_to_string(g.as_ptr()))
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| truncate_str(s, 80));
+    if title != element.title {
+        return false;
+    }
+    let description = ax_copy_attr(node, "AXDescription")
+        .and_then(|g| cf_to_string(g.as_ptr()))
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| truncate_str(s, 80));
+    if description != element.description {
+        return false;
+    }
+    true
+}
+
+fn stale_generation_error(requested: Option<u64>, current: Option<u64>, detail: &str) -> HelperError {
+    HelperError {
+        code: "A11Y_TARGET_STALE".to_string(),
+        message: format!(
+            "Accessibility snapshot generation is stale (requested {:?}, current {:?}): {detail}. Call accessibility_tree/desktop_inspect again before retrying.",
+            requested, current
+        ),
+    }
+}
+
+fn current_frontmost_pid() -> Option<i32> {
+    if let Some((pid, _)) = focused_app_via_ax() {
+        if pid > 0 {
+            return Some(pid);
+        }
+    }
+    let pid = unsafe { aap_macos_frontmost_pid() };
+    (pid > 0).then_some(pid)
+}
+
+fn wait_until_frontmost(pid: i32, timeout_ms: u64) -> bool {
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    loop {
+        if current_frontmost_pid() == Some(pid) {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
+fn focus_application_pid(pid: i32) -> bool {
+    // 1. NSRunningApplication activation (works for ordinary app switching).
+    if activate_pid_native(pid) && wait_until_frontmost(pid, 220) {
+        return true;
+    }
+    // 2. Accessibility AXFrontmost: the reliable path for same-executable multi-instance and
+    //    cooperative activation on modern macOS where activate(ignoringOtherApps:) is ignored.
+    if let Some(app_elem) = CfGuard::new(unsafe { AXUIElementCreateApplication(pid) }) {
+        if let Some(attr) = cf_str("AXFrontmost") {
+            let err = unsafe { AXUIElementSetAttributeValue(app_elem.as_ptr(), attr.as_ptr(), kCFBooleanTrue) };
+            if err == 0 && wait_until_frontmost(pid, 320) {
+                return true;
+            }
+        }
+    }
+    // 3. System Events fallback (requires Automation permission; best effort).
+    let script = format!(
+        "tell application \"System Events\" to set frontmost of first process whose unix id is {} to true",
+        pid
+    );
+    let _ = Command::new("/usr/bin/osascript")
+        .arg("-e")
+        .arg(&script)
+        .status();
+    wait_until_frontmost(pid, 250)
+}
+
+fn raise_application_window(pid: i32, target_win: &WindowInfo) -> bool {
+    let Some(app_elem) = CfGuard::new(unsafe { AXUIElementCreateApplication(pid) }) else {
+        return false;
+    };
+    enable_manual_accessibility(app_elem.as_ptr());
+    let Some(root_win) = resolve_ax_window(app_elem.as_ptr(), Some(target_win)) else {
+        return false;
+    };
+    if let Some(main_attr) = cf_str("AXMain") {
+        let _ = unsafe { AXUIElementSetAttributeValue(root_win.as_ptr(), main_attr.as_ptr(), kCFBooleanTrue) };
+    }
+    if let Some(focused_attr) = cf_str("AXFocusedWindow") {
+        let _ = unsafe { AXUIElementSetAttributeValue(app_elem.as_ptr(), focused_attr.as_ptr(), root_win.as_ptr()) };
+    }
+    ax_perform_named_action(root_win.as_ptr(), "AXRaise") == 0
+}
+
+fn ax_toggle_state_from_value(value: f64) -> &'static str {
+    let rounded = value.round();
+    if rounded == 1.0 {
+        "on"
+    } else if rounded == 0.0 {
+        "off"
+    } else {
+        "indeterminate"
+    }
+}
+
+fn perform_ax_expand_collapse(
+    node: AXUIElementRef,
+    native_role: &str,
+    expand: bool,
+) -> Result<String, HelperError> {
+    let desired_state = if expand { "expanded" } else { "collapsed" };
+    let action_label = if expand { "ax_expand" } else { "ax_collapse" };
+    if native_role == "AXDisclosureTriangle" {
+        let current = ax_copy_f64(node, "AXValue").map(|v| v >= 0.5);
+        if current == Some(expand) {
+            return Ok(format!("already {desired_state}"));
+        }
+        let err = ax_perform_named_action(node, "AXPress");
+        thread::sleep(Duration::from_millis(35));
+        if err == 0 {
+            let after = ax_copy_f64(node, "AXValue").map(|v| v >= 0.5);
+            if after == Some(expand) {
+                return Ok(format!("{action_label} via AXPress"));
+            }
+        }
+        return Err(HelperError {
+            code: "A11Y_ACTION_UNSUPPORTED".to_string(),
+            message: format!(
+                "{action_label} on disclosure triangle did not reach {desired_state} (AXPress AXError {err})."
+            ),
+        });
+    }
+    let attempts: [(&str, fn(AXUIElementRef, &str) -> Option<bool>); 2] = [
+        ("AXExpanded", ax_copy_bool),
+        ("AXDisclosing", ax_copy_bool),
+    ];
+    for (attr, reader) in attempts {
+        if ax_copy_attr(node, attr).is_none() {
+            continue;
+        }
+        if reader(node, attr) == Some(expand) {
+            return Ok(format!("already {desired_state}"));
+        }
+        let err = ax_set_bool_attribute(node, attr, expand);
+        if err == 0 {
+            thread::sleep(Duration::from_millis(35));
+            if reader(node, attr) == Some(expand) {
+                return Ok(format!("{action_label} via {attr}"));
+            }
+        }
+    }
+    let std_action = if expand { "AXExpand" } else { "AXCollapse" };
+    let std_err = ax_perform_named_action(node, std_action);
+    if std_err == 0 {
+        thread::sleep(Duration::from_millis(35));
+        return Ok(format!("{action_label} via {std_action}"));
+    }
+    if let Some(triangle) = find_descendant_with_role(node, "AXDisclosureTriangle", 2) {
+        let current = ax_copy_f64(triangle.as_ptr(), "AXValue").map(|v| v >= 0.5);
+        if current == Some(expand) {
+            return Ok(format!("already {desired_state}"));
+        }
+        let err = ax_perform_named_action(triangle.as_ptr(), "AXPress");
+        thread::sleep(Duration::from_millis(35));
+        if err == 0 && ax_copy_f64(triangle.as_ptr(), "AXValue").map(|v| v >= 0.5) == Some(expand) {
+            return Ok(format!("{action_label} via descendant disclosure triangle AXPress"));
+        }
+    }
+    Err(HelperError {
+        code: "A11Y_ACTION_UNSUPPORTED".to_string(),
+        message: format!(
+            "{action_label} is not supported for role {native_role}: no settable AXExpanded/AXDisclosing attribute, no disclosure triangle, and {std_action} returned AXError {std_err}."
+        ),
+    })
+}
+
+fn perform_ax_toggle(
+    node: AXUIElementRef,
+    native_role: &str,
+    target_state: Option<&str>,
+) -> Result<String, HelperError> {
+    let desired: Option<bool> = match target_state.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        None | Some("") => None,
+        Some("on") => Some(true),
+        Some("off") => Some(false),
+        Some(other) => {
+            return Err(HelperError {
+                code: "INVALID_PARAMS".to_string(),
+                message: format!("targetState must be \"on\" or \"off\" for ax_toggle, got \"{other}\"."),
+            });
+        }
+    };
+    let current_value = ax_copy_f64(node, "AXValue");
+    if matches!(native_role, "AXCheckBox" | "AXRadioButton") {
+        let Some(current) = current_value else {
+            return Err(HelperError {
+                code: "A11Y_ACTION_UNSUPPORTED".to_string(),
+                message: format!("ax_toggle is not supported for {native_role} without a numeric AXValue toggle state."),
+            });
+        };
+        let current_on = current.round() == 1.0;
+        if let Some(want) = desired {
+            if current_on == want {
+                return Ok(format!("already {}", if want { "on" } else { "off" }));
+            }
+        }
+        let err = ax_perform_named_action(node, "AXPress");
+        if err != 0 {
+            return Err(HelperError {
+                code: "A11Y_ACTION_UNSUPPORTED".to_string(),
+                message: format!("ax_toggle AXPress failed on {native_role} (AXError {err})."),
+            });
+        }
+        thread::sleep(Duration::from_millis(40));
+        let want_after = desired.unwrap_or(!current_on);
+        let after = ax_copy_f64(node, "AXValue").map(|v| v.round() == 1.0);
+        if after == Some(want_after) {
+            return Ok(format!("toggled to {}", if want_after { "on" } else { "off" }));
+        }
+        return Err(HelperError {
+            code: "A11Y_ACTION_UNSUPPORTED".to_string(),
+            message: format!(
+                "ax_toggle did not reach the requested state on {native_role} (AXValue after AXPress: {:?}).",
+                after
+            ),
+        });
+    }
+    if native_role == "AXDisclosureTriangle" {
+        let current = current_value.map(|v| v >= 0.5);
+        if let (Some(current_expanded), Some(want)) = (current, desired) {
+            if current_expanded == want {
+                return Ok(format!("already {}", if want { "expanded" } else { "collapsed" }));
+            }
+        }
+        let err = ax_perform_named_action(node, "AXPress");
+        thread::sleep(Duration::from_millis(35));
+        let after = ax_copy_f64(node, "AXValue").map(|v| v >= 0.5);
+        let ok = if err == 0 {
+            match (after, desired) {
+                (Some(state), Some(want)) => state == want,
+                (Some(state), None) => Some(state) != current,
+                _ => false,
+            }
+        } else {
+            false
+        };
+        if ok {
+            return Ok(format!(
+                "toggled disclosure triangle to {}",
+                if after == Some(true) { "expanded" } else { "collapsed" }
+            ));
+        }
+        return Err(HelperError {
+            code: "A11Y_ACTION_UNSUPPORTED".to_string(),
+            message: format!("ax_toggle on disclosure triangle failed (AXPress AXError {err}, AXValue after {:?}).", after),
+        });
+    }
+    Err(HelperError {
+        code: "A11Y_ACTION_UNSUPPORTED".to_string(),
+        message: format!(
+            "ax_toggle is not supported for role {native_role}: element exposes no toggle semantics (numeric AXValue)."
+        ),
+    })
+}
+
+fn perform_ax_select(node: AXUIElementRef, native_role: &str) -> Result<String, HelperError> {
+    let attr = cf_str("AXSelected").ok_or_else(|| HelperError {
+        code: "A11Y_ACTION_FAILED".to_string(),
+        message: "Failed to construct AXSelected attribute name.".to_string(),
+    })?;
+    let err = unsafe { AXUIElementSetAttributeValue(node, attr.as_ptr(), kCFBooleanTrue) };
+    if err == 0 {
+        thread::sleep(Duration::from_millis(25));
+        if ax_copy_bool(node, "AXSelected") == Some(true) {
+            return Ok("selected via AXSelected=true".to_string());
+        }
+    }
+    let selectable_role = matches!(
+        native_role,
+        "AXRow" | "AXCell" | "AXTab" | "AXMenuItem" | "AXColumn"
+    );
+    if selectable_role {
+        let press_err = ax_perform_named_action(node, "AXPress");
+        if press_err == 0 {
+            thread::sleep(Duration::from_millis(35));
+            if ax_copy_bool(node, "AXSelected") == Some(true) {
+                return Ok("selected via AXPress".to_string());
+            }
+            return Ok("AXPress dispatched for selection (element exposes no AXSelected to verify)".to_string());
+        }
+        return Err(HelperError {
+            code: "A11Y_ACTION_UNSUPPORTED".to_string(),
+            message: format!(
+                "ax_select is not supported for {native_role}: AXSelected set returned AXError {err} and AXPress returned AXError {press_err}."
+            ),
+        });
+    }
+    Err(HelperError {
+        code: "A11Y_ACTION_UNSUPPORTED".to_string(),
+        message: format!("ax_select is not supported for role {native_role}: AXSelected is not settable (AXError {err})."),
+    })
+}
+
+impl MacosBackend {
+    fn scan_ax_snapshot(
+        &self,
+        pid: i32,
+        target_win: Option<&WindowInfo>,
+        max_depth: usize,
+        max_nodes: usize,
+    ) -> Result<AxSnapshot, HelperError> {
+        let app_elem = CfGuard::new(unsafe { AXUIElementCreateApplication(pid) }).ok_or_else(|| HelperError {
+            code: "AX_APP_FAILED".to_string(),
+            message: format!("Failed to create AXUIElement for pid {pid}."),
+        })?;
+        enable_manual_accessibility(app_elem.as_ptr());
+        let root_win = resolve_ax_window(app_elem.as_ptr(), target_win);
+        if target_win.is_some() && root_win.is_none() {
+            return Err(HelperError {
+                code: "A11Y_WINDOW_NOT_FOUND".to_string(),
+                message: "Could not uniquely match the requested window to an AX window.".to_string(),
+            });
+        }
+        let root_ptr = root_win
+            .as_ref()
+            .map(|g| g.as_ptr())
+            .unwrap_or_else(|| app_elem.as_ptr());
+
+        let win_pos = ax_point(root_ptr, "AXPosition");
+        let win_sz = ax_size(root_ptr, "AXSize");
+        let window_bounds = match (win_pos, win_sz) {
+            (Some(p), Some(s)) if s.width > 0.0 && s.height > 0.0 => Some(Rect {
+                x: p.x,
+                y: p.y,
+                width: s.width,
+                height: s.height,
+            }),
+            _ => target_win.map(|w| w.bounds),
+        };
+        let norm_ref = window_bounds.unwrap_or(Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 1440.0,
+            height: 900.0,
+        });
+        let window_title = ax_copy_attr(root_ptr, "AXTitle")
+            .and_then(|g| cf_to_string(g.as_ptr()))
+            .or_else(|| target_win.map(|w| w.title.clone()));
+
+        let max_depth = max_depth.clamp(1, MAX_AX_DEPTH);
+        let max_nodes = max_nodes.clamp(10, 300);
+        let generation = self.next_generation();
+        let window_id = target_win.map(|w| w.window_id);
+        let mut nodes: Vec<AxNode> = Vec::new();
+        let mut truncated = false;
+        let mut visited = 0usize;
+        let max_visited = max_nodes * 12;
+
+        let mut owned_holders: Vec<CfGuard> = Vec::new();
+        let mut queue: VecDeque<(AXUIElementRef, usize)> = VecDeque::new();
+        queue.push_back((root_ptr, 0));
+
+        while let Some((node, depth)) = queue.pop_front() {
+            if nodes.len() >= max_nodes || visited >= max_visited {
+                truncated = true;
+                break;
+            }
+            visited += 1;
+
+            let native_role = ax_copy_attr(node, "AXRole")
+                .and_then(|g| cf_to_string(g.as_ptr()))
+                .unwrap_or_default();
+            let subrole = ax_copy_attr(node, "AXSubrole").and_then(|g| cf_to_string(g.as_ptr()));
+            let sensitive = native_role == "AXSecureTextField"
+                || subrole.as_deref() == Some("AXSecureTextField");
+
+            if depth > 0 && is_interesting_role(&native_role) {
+                if let (Some(pos), Some(sz)) = (ax_point(node, "AXPosition"), ax_size(node, "AXSize")) {
+                    if sz.width >= 4.0 && sz.height >= 4.0 {
+                        let title = ax_copy_attr(node, "AXTitle")
+                            .and_then(|g| cf_to_string(g.as_ptr()))
+                            .filter(|s| !s.trim().is_empty())
+                            .map(|s| truncate_str(s, 80));
+                        let description = ax_copy_attr(node, "AXDescription")
+                            .and_then(|g| cf_to_string(g.as_ptr()))
+                            .filter(|s| !s.trim().is_empty())
+                            .map(|s| truncate_str(s, 80));
+                        let value = if sensitive {
+                            None
+                        } else {
+                            ax_copy_attr(node, "AXValue")
+                                .and_then(|g| cf_to_string(g.as_ptr()))
+                                .filter(|s| !s.trim().is_empty())
+                                .map(|s| truncate_str(s, 80))
+                        };
+                        let enabled = ax_copy_attr(node, "AXEnabled")
+                            .and_then(|g| cf_to_bool(g.as_ptr()))
+                            .unwrap_or(true);
+                        let focused = ax_copy_attr(node, "AXFocused")
+                            .and_then(|g| cf_to_bool(g.as_ptr()))
+                            .unwrap_or(false);
+                        let has_label = title.is_some() || description.is_some() || value.is_some();
+                        if has_label || native_role != "AXStaticText" {
+                            let (toggle_state, is_selected, expand_collapse_state, range_value) =
+                                extract_semantic_fields(node, &native_role, sensitive);
+                            let cx = pos.x + sz.width / 2.0;
+                            let cy = pos.y + sz.height / 2.0;
+                            let id = format!("e{}", nodes.len() + 1);
+                            let element = A11yElement {
+                                id,
+                                role: normalize_ax_role(&native_role, subrole.as_deref()),
+                                native_role: Some(native_role),
+                                subrole,
+                                title,
+                                description,
+                                value,
+                                toggle_state,
+                                is_selected,
+                                expand_collapse_state,
+                                range_value,
+                                window_id,
+                                generation: Some(generation),
+                                bounds: Rect {
+                                    x: pos.x,
+                                    y: pos.y,
+                                    width: sz.width,
+                                    height: sz.height,
+                                },
+                                center: Point {
+                                    x: (cx * 10.0).round() / 10.0,
+                                    y: (cy * 10.0).round() / 10.0,
+                                },
+                                norm_x: normalize_coord(cx, norm_ref.x, norm_ref.width),
+                                norm_y: normalize_coord(cy, norm_ref.y, norm_ref.height),
+                                enabled,
+                                focused,
+                                sensitive,
+                            };
+                            let Some(retained) = CfGuard::new(unsafe { CFRetain(node) }) else {
+                                continue;
+                            };
+                            nodes.push(AxNode {
+                                element,
+                                node: retained,
+                            });
+                        }
+                    }
+                }
+            }
+
+            if depth < max_depth {
+                if let Some(children) = ax_copy_attr(node, "AXChildren") {
+                    let count = unsafe { CFArrayGetCount(children.as_ptr()) };
+                    let arr_ptr = children.as_ptr();
+                    owned_holders.push(children);
+                    for i in 0..count.min(128) {
+                        let child = unsafe { CFArrayGetValueAtIndex(arr_ptr, i) };
+                        if !child.is_null() {
+                            queue.push_back((child, depth + 1));
+                        }
+                    }
+                }
+            }
+        }
+        drop(owned_holders);
+
+        Ok(AxSnapshot {
+            generation,
+            window_id,
+            pid,
+            app_name: target_win.map(|w| w.app_name.clone()),
+            window_title,
+            window_bounds,
+            truncated,
+            nodes,
+        })
+    }
+
+    fn store_ax_snapshot(&self, snapshot: AxSnapshot) -> u64 {
+        let generation = snapshot.generation;
+        let Some(window_id) = snapshot.window_id else {
+            return generation;
+        };
+        let mut cache = self.ax_cache.borrow_mut();
+        cache.retain(|entry| !(entry.window_id == Some(window_id) && entry.pid == snapshot.pid));
+        cache.push(snapshot);
+        while cache.len() > 8 {
+            cache.remove(0);
+        }
+        generation
+    }
+
+    fn invalidate_ax_snapshot(&self, pid: Option<i32>, window_id: u64) {
+        let mut cache = self.ax_cache.borrow_mut();
+        cache.retain(|entry| !(entry.window_id == Some(window_id) && pid.map_or(true, |p| entry.pid == p)));
+    }
+
+    fn resolve_ax_action_target(
+        &self,
+        params: &ActionParams,
+        element_id: &str,
+    ) -> Result<(CfGuard, A11yElement, u64, u64, bool), HelperError> {
+        let requested_gen = params.generation;
+        let window_id = params.window_id;
+        let pid_hint = params.pid;
+        if let Some(wid) = window_id {
+            let cached = {
+                let cache = self.ax_cache.borrow();
+                cache
+                    .iter()
+                    .position(|entry| entry.window_id == Some(wid) && pid_hint.map_or(true, |p| entry.pid == p))
+            };
+            if let Some(pos) = cached {
+                let (gen_val, pid_val, outcome) = {
+                    let cache = self.ax_cache.borrow();
+                    let snapshot = &cache[pos];
+                    if let Some(g) = requested_gen {
+                        if g != snapshot.generation {
+                            return Err(stale_generation_error(
+                                requested_gen,
+                                Some(snapshot.generation),
+                                &format!("cached snapshot for window {wid} has a different generation"),
+                            ));
+                        }
+                    }
+                    let found = snapshot
+                        .nodes
+                        .iter()
+                        .position(|node| node.element.id == element_id)
+                        .map(|idx| {
+                            let element = snapshot.nodes[idx].element.clone();
+                            let node_ptr = snapshot.nodes[idx].node.as_ptr();
+                            let matches = cached_node_matches(node_ptr, &element);
+                            (element, node_ptr, matches)
+                        });
+                    (snapshot.generation, snapshot.pid, found)
+                };
+                match outcome {
+                    Some((element, node_ptr, true)) => {
+                        if element.sensitive {
+                            return Err(HelperError {
+                                code: "SENSITIVE_ELEMENT_BLOCKED".to_string(),
+                                message: format!("Refusing to automate sensitive element {element_id}."),
+                            });
+                        }
+                        let Some(retained) = CfGuard::new(unsafe { CFRetain(node_ptr) }) else {
+                            return Err(HelperError {
+                                code: "A11Y_TARGET_STALE".to_string(),
+                                message: format!("Cached element {element_id} could not be retained."),
+                            });
+                        };
+                        return Ok((retained, element, wid, gen_val, true));
+                    }
+                    Some((_, _, false)) => {
+                        self.invalidate_ax_snapshot(pid_hint.or(Some(pid_val)), wid);
+                        if requested_gen.is_some() {
+                            return Err(stale_generation_error(
+                                requested_gen,
+                                Some(gen_val),
+                                &format!("element {element_id} no longer matches the cached snapshot identity/bounds"),
+                            ));
+                        }
+                    }
+                    None => {
+                        if requested_gen.is_some() {
+                            return Err(stale_generation_error(
+                                requested_gen,
+                                Some(gen_val),
+                                &format!("element {element_id} is not part of the cached snapshot for window {wid}"),
+                            ));
+                        }
+                    }
+                }
+            } else if requested_gen.is_some() {
+                return Err(stale_generation_error(
+                    requested_gen,
+                    None,
+                    &format!("no cached accessibility snapshot exists for window {wid}"),
+                ));
+            }
+        } else if let Some(g) = requested_gen {
+            // No explicit windowId: locate the cached snapshot carrying the requested generation.
+            let cache = self.ax_cache.borrow();
+            let hit = cache.iter().position(|entry| entry.generation == g && pid_hint.map_or(true, |p| entry.pid == p));
+            let Some(pos) = hit else {
+                return Err(stale_generation_error(Some(g), None, "no cached accessibility snapshot carries this generation"));
+            };
+            let snapshot = &cache[pos];
+            let found = snapshot
+                .nodes
+                .iter()
+                .position(|node| node.element.id == element_id)
+                .map(|idx| {
+                    let element = snapshot.nodes[idx].element.clone();
+                    let node_ptr = snapshot.nodes[idx].node.as_ptr();
+                    let matches = cached_node_matches(node_ptr, &element);
+                    (element, node_ptr, matches)
+                });
+            let wid = snapshot.window_id.unwrap_or(0);
+            let gen_val = snapshot.generation;
+            let pid_val = snapshot.pid;
+            match found {
+                Some((element, node_ptr, true)) => {
+                    if element.sensitive {
+                        return Err(HelperError {
+                            code: "SENSITIVE_ELEMENT_BLOCKED".to_string(),
+                            message: format!("Refusing to automate sensitive element {element_id}."),
+                        });
+                    }
+                    let Some(retained) = CfGuard::new(unsafe { CFRetain(node_ptr) }) else {
+                        return Err(HelperError {
+                            code: "A11Y_TARGET_STALE".to_string(),
+                            message: format!("Cached element {element_id} could not be retained."),
+                        });
+                    };
+                    drop(cache);
+                    return Ok((retained, element, wid, gen_val, true));
+                }
+                Some((_, _, false)) => {
+                    drop(cache);
+                    self.invalidate_ax_snapshot(Some(pid_val), wid);
+                    return Err(stale_generation_error(
+                        requested_gen,
+                        Some(gen_val),
+                        &format!("element {element_id} no longer matches the cached snapshot identity/bounds"),
+                    ));
+                }
+                None => {
+                    return Err(stale_generation_error(
+                        requested_gen,
+                        Some(gen_val),
+                        &format!("element {element_id} is not part of the cached snapshot"),
+                    ));
+                }
+            }
+        }
+
+        // No usable cache (or no generation pin): fresh scan via current window list.
+        let list = self.list_windows()?;
+        let Some(target_win) = select_target_window(&list, window_id, pid_hint, params.app_name.as_deref()) else {
+            return Err(HelperError {
+                code: "NO_TARGET_WINDOW".to_string(),
+                message: "The requested accessibility window is no longer visible.".to_string(),
+            });
+        };
+        let pid = target_win.pid;
+        let snapshot = self.scan_ax_snapshot(pid, Some(&target_win), MAX_AX_DEPTH, 150)?;
+        let generation = snapshot.generation;
+        let wid = target_win.window_id;
+        let found = snapshot.nodes.iter().position(|node| node.element.id == element_id).map(|idx| {
+            let element = snapshot.nodes[idx].element.clone();
+            let node_ptr = snapshot.nodes[idx].node.as_ptr();
+            let retained = CfGuard::new(unsafe { CFRetain(node_ptr) });
+            (element, retained)
+        });
+        self.store_ax_snapshot(snapshot);
+        let Some((element, maybe_retained)) = found else {
+            return Err(HelperError {
+                code: "A11Y_ELEMENT_NOT_FOUND".to_string(),
+                message: format!("Accessibility element {element_id} was not found."),
+            });
+        };
+        if element.sensitive {
+            return Err(HelperError {
+                code: "SENSITIVE_ELEMENT_BLOCKED".to_string(),
+                message: format!("Refusing to automate sensitive element {element_id}."),
+            });
+        }
+        let retained = maybe_retained.ok_or_else(|| HelperError {
+            code: "A11Y_TARGET_STALE".to_string(),
+            message: format!("Accessibility element {element_id} could not be retained."),
+        })?;
+        Ok((retained, element, wid, generation, false))
+    }
+
+    fn perform_ax_action(&self, params: &ActionParams) -> Result<ActionResult, HelperError> {
+        let action = params.action.as_str();
+        if !unsafe { AXIsProcessTrusted() } {
+            return Err(HelperError {
+                code: "ACCESSIBILITY_NOT_TRUSTED".to_string(),
+                message: "Accessibility permission is required for background AX actions.".to_string(),
+            });
+        }
+        let target_elem_id = params.element_id.clone().ok_or_else(|| HelperError {
+            code: "INVALID_PARAMS".to_string(),
+            message: format!("elementId is required for {action}."),
+        })?;
+        let (node_guard, element, window_id, generation, cache_hit) =
+            self.resolve_ax_action_target(params, &target_elem_id)?;
+        let node = node_guard.as_ptr();
+        let native_role = element
+            .native_role
+            .clone()
+            .or_else(|| ax_copy_attr(node, "AXRole").and_then(|g| cf_to_string(g.as_ptr())))
+            .unwrap_or_default();
+
+        let note = match action {
+            "ax_press" => {
+                let err = ax_perform_named_action(node, "AXPress");
+                if err != 0 {
+                    return Err(HelperError {
+                        code: "A11Y_ACTION_UNSUPPORTED".to_string(),
+                        message: format!(
+                            "AXPress on {target_elem_id} returned AXError {err}; fallback to physical click."
+                        ),
+                    });
+                }
+                thread::sleep(Duration::from_millis(20));
+                format!("background AXPress on {target_elem_id}")
+            }
+            "ax_set_value" => {
+                let text = params.text.clone().ok_or_else(|| HelperError {
+                    code: "INVALID_PARAMS".to_string(),
+                    message: "text is required for ax_set_value.".to_string(),
+                })?;
+                let attr = cf_str("AXValue").ok_or_else(|| HelperError {
+                    code: "AX_ACTION_FAILED".to_string(),
+                    message: "Failed to construct AXValue string.".to_string(),
+                })?;
+                let val = cf_str(&text).ok_or_else(|| HelperError {
+                    code: "AX_ACTION_FAILED".to_string(),
+                    message: "Failed to construct CFString for text.".to_string(),
+                })?;
+                let err = unsafe { AXUIElementSetAttributeValue(node, attr.as_ptr(), val.as_ptr()) };
+                if err != 0 {
+                    return Err(HelperError {
+                        code: "A11Y_ACTION_UNSUPPORTED".to_string(),
+                        message: format!(
+                            "AXSetValue on {target_elem_id} returned AXError {err}; fallback to physical input."
+                        ),
+                    });
+                }
+                thread::sleep(Duration::from_millis(20));
+                format!(
+                    "background AXSetValue ({} chars) on {target_elem_id}",
+                    text.chars().count()
+                )
+            }
+            "ax_expand" => {
+                let detail = perform_ax_expand_collapse(node, &native_role, true)?;
+                thread::sleep(Duration::from_millis(20));
+                format!("background ax_expand on {target_elem_id} ({detail})")
+            }
+            "ax_collapse" => {
+                let detail = perform_ax_expand_collapse(node, &native_role, false)?;
+                thread::sleep(Duration::from_millis(20));
+                format!("background ax_collapse on {target_elem_id} ({detail})")
+            }
+            "ax_toggle" => {
+                let detail = perform_ax_toggle(node, &native_role, params.target_state.as_deref())?;
+                thread::sleep(Duration::from_millis(20));
+                format!("background ax_toggle on {target_elem_id} ({detail})")
+            }
+            "ax_select" => {
+                let detail = perform_ax_select(node, &native_role)?;
+                thread::sleep(Duration::from_millis(20));
+                format!("background ax_select on {target_elem_id} ({detail})")
+            }
+            other => {
+                return Err(HelperError {
+                    code: "UNKNOWN_ACTION".to_string(),
+                    message: format!("Unsupported AX action: {other}"),
+                });
+            }
+        };
+        drop(node_guard);
+        // The action may have mutated the tree. Cached refs are never returned as observations
+        // and every later AX action revalidates role/subrole/bounds/label before use; a mismatch
+        // invalidates the snapshot and fails with A11Y_TARGET_STALE.
+        Ok(ActionResult {
+            action: action.to_string(),
+            cursor: current_cursor_internal(),
+            text: None,
+            note: Some(format!(
+                "{note} [gen={generation}, windowId={window_id}, cache={}]",
+                if cache_hit { "hit" } else { "fresh" }
+            )),
+        })
+    }
+
+    fn verify_foreground_before_input(&self, action: &str, params: &ActionParams) -> Result<(), HelperError> {
+        let expected_window = params.expected_window_id.or(params.window_id);
+        let expected_pid = params.expected_pid;
+        let expected_app = params.expected_app_name.as_deref();
+        if expected_window.is_none() && expected_pid.is_none() && expected_app.is_none() {
+            return Ok(());
+        }
+        let list = self.list_windows()?;
+        let mismatch = |detail: String| HelperError {
+            code: "FOREGROUND_FOCUS_MISMATCH".to_string(),
+            message: format!(
+                "Refusing to dispatch {action}: foreground focus does not match the expected target ({detail}). No input event was posted."
+            ),
+        };
+        if let Some(wid) = expected_window {
+            if list.focused_window_id != Some(wid) {
+                return Err(mismatch(format!(
+                    "expected focusedWindowId={wid}, actual focusedWindowId={:?} focusedApp={:?}",
+                    list.focused_window_id, list.focused_app
+                )));
+            }
+        }
+        if let Some(pid) = expected_pid {
+            if list.focused_pid != Some(pid) {
+                return Err(mismatch(format!(
+                    "expected focusedPid={pid}, actual focusedPid={:?}",
+                    list.focused_pid
+                )));
+            }
+        }
+        if let Some(app) = expected_app {
+            let actual = list.focused_app.clone().unwrap_or_default();
+            if !actual.eq_ignore_ascii_case(app) {
+                return Err(mismatch(format!(
+                    "expected focusedApp={app}, actual focusedApp={actual:?}"
+                )));
             }
         }
         Ok(())
@@ -1140,6 +2438,7 @@ impl DesktopBackend for MacosBackend {
                 sensitive,
             });
         }
+        assign_owner_window_ids(&mut windows, focused_pid);
 
         let focused_window_id = focused_ax.and_then(|(pid, app)| {
             let window = ax_copy_attr(app.as_ptr(), "AXFocusedWindow")?;
@@ -1430,7 +2729,9 @@ impl DesktopBackend for MacosBackend {
                 .cloned()
         };
 
-        let pid = target_win.as_ref().map(|w| w.pid)
+        let pid = target_win
+            .as_ref()
+            .map(|w| w.pid)
             .or(params.pid)
             .or(list.focused_pid)
             .ok_or_else(|| HelperError {
@@ -1439,165 +2740,36 @@ impl DesktopBackend for MacosBackend {
                     .to_string(),
             })?;
 
-        let app_elem = CfGuard::new(unsafe { AXUIElementCreateApplication(pid) }).ok_or_else(
-            || HelperError {
-                code: "AX_APP_FAILED".to_string(),
-                message: format!("Failed to create AXUIElement for pid {pid}."),
-            },
-        )?;
-        enable_manual_accessibility(app_elem.as_ptr());
-
-        let root_win = resolve_ax_window(app_elem.as_ptr(), target_win.as_ref());
-        if params.window_id.is_some() && root_win.is_none() {
-            return Err(HelperError {
-                code: "A11Y_WINDOW_NOT_FOUND".to_string(),
-                message: "Could not uniquely match the requested window to an AX window.".to_string(),
-            });
-        }
-
-        let root_ptr = root_win
-            .as_ref()
-            .map(|g| g.as_ptr())
-            .unwrap_or_else(|| app_elem.as_ptr());
-
-        let win_pos = ax_point(root_ptr, "AXPosition");
-        let win_sz = ax_size(root_ptr, "AXSize");
-        let window_bounds = match (win_pos, win_sz) {
-            (Some(p), Some(s)) if s.width > 0.0 && s.height > 0.0 => Some(Rect {
-                x: p.x,
-                y: p.y,
-                width: s.width,
-                height: s.height,
-            }),
-            _ => target_win.as_ref().map(|w| w.bounds),
-        };
-        let norm_ref = window_bounds.unwrap_or(Rect {
-            x: 0.0,
-            y: 0.0,
-            width: 1440.0,
-            height: 900.0,
-        });
-        let window_title = ax_copy_attr(root_ptr, "AXTitle")
-            .and_then(|g| cf_to_string(g.as_ptr()))
-            .or_else(|| target_win.as_ref().map(|w| w.title.clone()));
-
         let max_depth = params.max_depth.clamp(1, MAX_AX_DEPTH);
         let max_nodes = params.max_nodes.clamp(10, 300);
-
-        let mut elements = Vec::new();
-        let mut truncated = false;
-        let mut visited = 0usize;
-        let max_visited = max_nodes * 12;
-
-        // BFS using owned retained children arrays kept alive in a Vec
-        let mut owned_holders: Vec<CfGuard> = Vec::new();
-        let mut queue: VecDeque<(AXUIElementRef, usize)> = VecDeque::new();
-        queue.push_back((root_ptr, 0));
-
-        while let Some((node, depth)) = queue.pop_front() {
-            if elements.len() >= max_nodes || visited >= max_visited {
-                truncated = true;
-                break;
-            }
-            visited += 1;
-
-            let role = ax_copy_attr(node, "AXRole")
-                .and_then(|g| cf_to_string(g.as_ptr()))
-                .unwrap_or_default();
-            let subrole = ax_copy_attr(node, "AXSubrole").and_then(|g| cf_to_string(g.as_ptr()));
-            let sensitive = role == "AXSecureTextField"
-                || subrole.as_deref() == Some("AXSecureTextField");
-
-            if depth > 0 && is_interesting_role(&role) {
-                if let (Some(pos), Some(sz)) = (ax_point(node, "AXPosition"), ax_size(node, "AXSize"))
-                {
-                    if sz.width >= 4.0 && sz.height >= 4.0 {
-                        let title = ax_copy_attr(node, "AXTitle")
-                            .and_then(|g| cf_to_string(g.as_ptr()))
-                            .filter(|s| !s.trim().is_empty())
-                            .map(|s| truncate_str(s, 80));
-                        let description = ax_copy_attr(node, "AXDescription")
-                            .and_then(|g| cf_to_string(g.as_ptr()))
-                            .filter(|s| !s.trim().is_empty())
-                            .map(|s| truncate_str(s, 80));
-                        let value = if sensitive {
-                            None
-                        } else {
-                            ax_copy_attr(node, "AXValue")
-                                .and_then(|g| cf_to_string(g.as_ptr()))
-                                .filter(|s| !s.trim().is_empty())
-                                .map(|s| truncate_str(s, 80))
-                        };
-                        let enabled = ax_copy_attr(node, "AXEnabled")
-                            .and_then(|g| cf_to_bool(g.as_ptr()))
-                            .unwrap_or(true);
-                        let focused = ax_copy_attr(node, "AXFocused")
-                            .and_then(|g| cf_to_bool(g.as_ptr()))
-                            .unwrap_or(false);
-
-                        let has_label =
-                            title.is_some() || description.is_some() || value.is_some();
-                        if has_label || role != "AXStaticText" {
-                            let cx = pos.x + sz.width / 2.0;
-                            let cy = pos.y + sz.height / 2.0;
-                            let id = format!("e{}", elements.len() + 1);
-                            elements.push(A11yElement {
-                                id,
-                                role,
-                                subrole,
-                                title,
-                                description,
-                                value,
-                                bounds: Rect {
-                                    x: pos.x,
-                                    y: pos.y,
-                                    width: sz.width,
-                                    height: sz.height,
-                                },
-                                center: Point {
-                                    x: (cx * 10.0).round() / 10.0,
-                                    y: (cy * 10.0).round() / 10.0,
-                                },
-                                norm_x: normalize_coord(cx, norm_ref.x, norm_ref.width),
-                                norm_y: normalize_coord(cy, norm_ref.y, norm_ref.height),
-                                enabled,
-                                focused,
-                                sensitive,
-                            });
-                        }
-                    }
-                }
-            }
-
-            if depth < max_depth {
-                if let Some(children) = ax_copy_attr(node, "AXChildren") {
-                    let count = unsafe { CFArrayGetCount(children.as_ptr()) };
-                    let arr_ptr = children.as_ptr();
-                    owned_holders.push(children);
-                    for i in 0..count.min(128) {
-                        let child = unsafe { CFArrayGetValueAtIndex(arr_ptr, i) };
-                        if !child.is_null() {
-                            queue.push_back((child, depth + 1));
-                        }
-                    }
-                }
-            }
-        }
-
-        drop(owned_holders);
-
-        Ok(A11yResult {
+        let snapshot = self.scan_ax_snapshot(pid, target_win.as_ref(), max_depth, max_nodes)?;
+        let elements = snapshot.nodes.iter().map(|node| node.element.clone()).collect();
+        let result = A11yResult {
             pid,
-            app_name: target_win.map(|w| w.app_name),
-            window_title,
-            window_bounds,
-            truncated,
+            window_id: snapshot.window_id,
+            generation: Some(snapshot.generation),
+            app_name: snapshot.app_name.clone(),
+            window_title: snapshot.window_title.clone(),
+            window_bounds: snapshot.window_bounds,
+            truncated: snapshot.truncated,
             elements,
-        })
+        };
+        self.store_ax_snapshot(snapshot);
+        Ok(result)
     }
 
     fn perform_action(&self, params: ActionParams) -> Result<ActionResult, HelperError> {
         let action = params.action.as_str();
+        // Every physical CGEvent input rechecks that the foreground focus still matches the
+        // intended target immediately before posting the first event; mismatch aborts with
+        // FOREGROUND_FOCUS_MISMATCH and posts nothing.
+        if matches!(
+            action,
+            "move" | "click" | "double_click" | "right_click" | "drag" | "scroll"
+                | "key_press" | "hotkey" | "type_text"
+        ) {
+            self.verify_foreground_before_input(action, &params)?;
+        }
         match action {
             "move" => {
                 let pt = CGPoint {
@@ -1865,10 +3037,80 @@ impl DesktopBackend for MacosBackend {
                 })
             }
             "focus_app" | "open_app" => {
+                if let Some(wid) = params.window_id {
+                    let list = self.list_windows()?;
+                    let win = list
+                        .windows
+                        .iter()
+                        .find(|w| w.window_id == wid)
+                        .cloned()
+                        .ok_or_else(|| HelperError {
+                            code: "WINDOW_NOT_FOUND".to_string(),
+                            message: format!("Window {wid} was not found among visible windows."),
+                        })?;
+                    if !focus_application_pid(win.pid) {
+                        return Err(HelperError {
+                            code: "FOCUS_FAILED".to_string(),
+                            message: format!(
+                                "focus_app({wid}) could not make pid {} frontmost (frontmostPid={:?}).",
+                                win.pid,
+                                current_frontmost_pid()
+                            ),
+                        });
+                    }
+                    raise_application_window(win.pid, &win);
+                    let deadline = Instant::now() + Duration::from_millis(280);
+                    let mut focused_wid = self.list_windows()?.focused_window_id;
+                    while focused_wid != Some(wid) && Instant::now() < deadline {
+                        thread::sleep(Duration::from_millis(30));
+                        focused_wid = self.list_windows()?.focused_window_id;
+                    }
+                    if focused_wid != Some(wid) {
+                        return Err(HelperError {
+                            code: "FOCUS_FAILED".to_string(),
+                            message: format!(
+                                "focus_app({wid}) did not focus the requested window (focusedWindowId={focused_wid:?})."
+                            ),
+                        });
+                    }
+                    return Ok(ActionResult {
+                        action: action.to_string(),
+                        cursor: current_cursor_internal(),
+                        text: None,
+                        note: Some(format!("focused {} window {wid}", win.app_name)),
+                    });
+                }
                 let app_name = params.app_name.ok_or_else(|| HelperError {
                     code: "INVALID_PARAMS".to_string(),
-                    message: "appName is required for focus_app/open_app".to_string(),
+                    message: "appName or windowId is required for focus_app/open_app".to_string(),
                 })?;
+                let list_before = self.list_windows()?;
+                let lower = app_name.to_ascii_lowercase();
+                let running = list_before
+                    .windows
+                    .iter()
+                    .find(|w| w.app_name.to_ascii_lowercase() == lower)
+                    .or_else(|| {
+                        list_before
+                            .windows
+                            .iter()
+                            .find(|w| w.app_name.to_ascii_lowercase().contains(&lower))
+                    })
+                    .cloned();
+                if action == "focus_app" {
+                    if let Some(win) = running.as_ref() {
+                        if focus_application_pid(win.pid) {
+                            raise_application_window(win.pid, win);
+                            thread::sleep(Duration::from_millis(80));
+                            return Ok(ActionResult {
+                                action: action.to_string(),
+                                cursor: current_cursor_internal(),
+                                text: None,
+                                note: Some(format!("focused running app {app_name} (pid {})", win.pid)),
+                            });
+                        }
+                    }
+                }
                 let open_ok = Command::new("/usr/bin/open")
                     .arg("-a")
                     .arg(&app_name)
@@ -1876,35 +3118,52 @@ impl DesktopBackend for MacosBackend {
                     .map(|s| s.success())
                     .unwrap_or(false);
                 if !open_ok {
-                    // Fallback: match localized running window appName and activate by PID via System Events
-                    let list = self.list_windows()?;
-                    let lower = app_name.to_ascii_lowercase();
-                    let matched = list
-                        .windows
-                        .iter()
-                        .find(|w| w.app_name.to_ascii_lowercase() == lower)
-                        .or_else(|| {
-                            list.windows
-                                .iter()
-                                .find(|w| w.app_name.to_ascii_lowercase().contains(&lower))
-                        });
-                    if let Some(win) = matched {
-                        let script = format!(
-                            "tell application \"System Events\" to set frontmost of first process whose unix id is {} to true",
-                            win.pid
-                        );
-                        let _ = Command::new("/usr/bin/osascript")
-                            .arg("-e")
-                            .arg(&script)
-                            .status();
-                    } else {
+                    let Some(win) = running else {
                         return Err(HelperError {
                             code: "OPEN_APP_FAILED".to_string(),
                             message: format!("Failed to open or focus app '{app_name}'."),
                         });
+                    };
+                    if !focus_application_pid(win.pid) {
+                        return Err(HelperError {
+                            code: "FOCUS_FAILED".to_string(),
+                            message: format!(
+                                "Failed to focus app '{app_name}' pid {} (frontmostPid={:?}).",
+                                win.pid,
+                                current_frontmost_pid()
+                            ),
+                        });
+                    }
+                    raise_application_window(win.pid, &win);
+                } else {
+                    let deadline = Instant::now() + Duration::from_millis(800);
+                    let mut matched = false;
+                    let expected_base = lower.trim_end_matches(".app").to_string();
+                    while !matched && Instant::now() < deadline {
+                        if let Ok(list) = self.list_windows() {
+                            matched = list.windows.iter().any(|w| {
+                                w.focused
+                                    && (w.app_name.to_ascii_lowercase() == lower
+                                        || w.app_name.to_ascii_lowercase().contains(&lower))
+                            }) || list
+                                .focused_app
+                                .as_deref()
+                                .map(|app| app.to_ascii_lowercase().contains(&expected_base))
+                                .unwrap_or(false);
+                        }
+                        if !matched {
+                            thread::sleep(Duration::from_millis(40));
+                        }
+                    }
+                    if !matched {
+                        if let Some(win) = running.as_ref() {
+                            if focus_application_pid(win.pid) {
+                                raise_application_window(win.pid, win);
+                            }
+                        }
                     }
                 }
-                thread::sleep(Duration::from_millis(350));
+                thread::sleep(Duration::from_millis(120));
                 Ok(ActionResult {
                     action: action.to_string(),
                     cursor: current_cursor_internal(),
@@ -1912,219 +3171,38 @@ impl DesktopBackend for MacosBackend {
                     note: Some(format!("activated {app_name}")),
                 })
             }
-            "ax_press" | "ax_set_value" => {
-                if !unsafe { AXIsProcessTrusted() } {
-                    return Err(HelperError {
-                        code: "ACCESSIBILITY_NOT_TRUSTED".to_string(),
-                        message: "Accessibility permission is required for background AX actions.".to_string(),
-                    });
-                }
-                let target_elem_id = params.element_id.ok_or_else(|| HelperError {
-                    code: "INVALID_PARAMS".to_string(),
-                    message: "elementId is required for ax_press/ax_set_value.".to_string(),
-                })?;
-                let list = self.list_windows()?;
-                let target_win = if let Some(wid) = params.window_id {
-                    list.windows.iter().find(|w| w.window_id == wid).cloned()
-                } else if let Some(pid) = params.pid {
-                    list.windows.iter().find(|w| w.pid == pid).cloned()
-                } else if let Some(ref app) = params.app_name {
-                    let lower = app.to_ascii_lowercase();
-                    list.windows
-                        .iter()
-                        .find(|w| w.app_name.to_ascii_lowercase() == lower)
-                        .or_else(|| {
-                            list.windows
-                                .iter()
-                                .find(|w| w.app_name.to_ascii_lowercase().contains(&lower))
-                        })
-                        .cloned()
-                } else {
-                    list.windows.iter().find(|w| w.focused).cloned()
-                };
-                if params.window_id.is_some() && target_win.is_none() {
-                    return Err(HelperError {
-                        code: "NO_TARGET_WINDOW".to_string(),
-                        message: "The requested accessibility window is no longer visible.".to_string(),
-                    });
-                }
-                let pid = target_win.as_ref().map(|w| w.pid)
-                    .or(params.pid)
-                    .ok_or_else(|| HelperError {
-                        code: "NO_TARGET_WINDOW".to_string(),
-                        message: "No matching window found for background AX action.".to_string(),
-                    })?;
-
-                let app_elem = CfGuard::new(unsafe { AXUIElementCreateApplication(pid) }).ok_or_else(
-                    || HelperError {
-                        code: "AX_APP_FAILED".to_string(),
-                        message: format!("Failed to create AXUIElement for pid {pid}."),
-                    },
-                )?;
-                let root_win = resolve_ax_window(app_elem.as_ptr(), target_win.as_ref());
-                if params.window_id.is_some() && root_win.is_none() {
-                    return Err(HelperError {
-                        code: "A11Y_WINDOW_NOT_FOUND".to_string(),
-                        message: "Could not uniquely match the requested window to an AX window.".to_string(),
-                    });
-                }
-                let root_ptr = root_win
-                    .as_ref()
-                    .map(|g| g.as_ptr())
-                    .unwrap_or_else(|| app_elem.as_ptr());
-
-                let mut owned_holders: Vec<CfGuard> = Vec::new();
-                let mut queue: VecDeque<(AXUIElementRef, usize)> = VecDeque::new();
-                queue.push_back((root_ptr, 0));
-                let mut elem_idx = 0usize;
-                let mut visited = 0usize;
-                let mut found_node: Option<AXUIElementRef> = None;
-
-                while let Some((node, depth)) = queue.pop_front() {
-                    if elem_idx >= 150 || visited >= 1800 {
-                        break;
-                    }
-                    visited += 1;
-                    let role = ax_copy_attr(node, "AXRole")
-                        .and_then(|g| cf_to_string(g.as_ptr()))
-                        .unwrap_or_default();
-                    let subrole = ax_copy_attr(node, "AXSubrole")
-                        .and_then(|g| cf_to_string(g.as_ptr()));
-                    let sensitive = role == "AXSecureTextField"
-                        || subrole.as_deref() == Some("AXSecureTextField");
-
-                    if depth > 0 && is_interesting_role(&role) {
-                        if let (Some(_pos), Some(sz)) =
-                            (ax_point(node, "AXPosition"), ax_size(node, "AXSize"))
-                        {
-                            if sz.width >= 4.0 && sz.height >= 4.0 {
-                                let has_title = ax_copy_attr(node, "AXTitle")
-                                    .and_then(|g| cf_to_string(g.as_ptr()))
-                                    .map(|s| !s.trim().is_empty())
-                                    .unwrap_or(false);
-                                let has_desc = ax_copy_attr(node, "AXDescription")
-                                    .and_then(|g| cf_to_string(g.as_ptr()))
-                                    .map(|s| !s.trim().is_empty())
-                                    .unwrap_or(false);
-                                let has_val = !sensitive
-                                    && ax_copy_attr(node, "AXValue")
-                                        .and_then(|g| cf_to_string(g.as_ptr()))
-                                        .map(|s| !s.trim().is_empty())
-                                        .unwrap_or(false);
-                                if has_title || has_desc || has_val || role != "AXStaticText" {
-                                    elem_idx += 1;
-                                    if format!("e{elem_idx}") == target_elem_id {
-                                        if sensitive {
-                                            return Err(HelperError {
-                                                code: "SENSITIVE_ELEMENT_BLOCKED".to_string(),
-                                                message: format!(
-                                                    "Refusing to automate sensitive element {target_elem_id}."
-                                                ),
-                                            });
-                                        }
-                                        found_node = Some(node);
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    if depth < MAX_AX_DEPTH {
-                        if let Some(children) = ax_copy_attr(node, "AXChildren") {
-                            let count = unsafe { CFArrayGetCount(children.as_ptr()) };
-                            let arr_ptr = children.as_ptr();
-                            owned_holders.push(children);
-                            for i in 0..count.min(128) {
-                                let child = unsafe { CFArrayGetValueAtIndex(arr_ptr, i) };
-                                if !child.is_null() {
-                                    queue.push_back((child, depth + 1));
-                                }
-                            }
-                        }
-                    }
-                }
-
-                let node = found_node.ok_or_else(|| HelperError {
-                    code: "A11Y_ELEMENT_NOT_FOUND".to_string(),
-                    message: format!("Accessibility element {target_elem_id} was not found."),
-                })?;
-
-                if action == "ax_press" {
-                    let act = cf_str("AXPress").ok_or_else(|| HelperError {
-                        code: "AX_ACTION_FAILED".to_string(),
-                        message: "Failed to construct AXPress string.".to_string(),
-                    })?;
-                    let err = unsafe { AXUIElementPerformAction(node, act.as_ptr()) };
-                    drop(owned_holders);
-                    if err != 0 {
-                        return Err(HelperError {
-                            code: "A11Y_ACTION_UNSUPPORTED".to_string(),
-                            message: format!(
-                                "AXPress on {target_elem_id} returned AXError {err}; fallback to physical click."
-                            ),
-                        });
-                    }
-                    thread::sleep(Duration::from_millis(60));
-                    Ok(ActionResult {
-                        action: action.to_string(),
-                        cursor: current_cursor_internal(),
-                        text: None,
-                        note: Some(format!("background AXPress on {target_elem_id}")),
-                    })
-                } else {
-                    let text = params.text.ok_or_else(|| HelperError {
-                        code: "INVALID_PARAMS".to_string(),
-                        message: "text is required for ax_set_value.".to_string(),
-                    })?;
-                    let attr = cf_str("AXValue").ok_or_else(|| HelperError {
-                        code: "AX_ACTION_FAILED".to_string(),
-                        message: "Failed to construct AXValue string.".to_string(),
-                    })?;
-                    let val = cf_str(&text).ok_or_else(|| HelperError {
-                        code: "AX_ACTION_FAILED".to_string(),
-                        message: "Failed to construct CFString for text.".to_string(),
-                    })?;
-                    let err = unsafe { AXUIElementSetAttributeValue(node, attr.as_ptr(), val.as_ptr()) };
-                    drop(owned_holders);
-                    if err != 0 {
-                        return Err(HelperError {
-                            code: "A11Y_ACTION_UNSUPPORTED".to_string(),
-                            message: format!(
-                                "AXSetValue on {target_elem_id} returned AXError {err}; fallback to physical input."
-                            ),
-                        });
-                    }
-                    thread::sleep(Duration::from_millis(50));
-                    Ok(ActionResult {
-                        action: action.to_string(),
-                        cursor: current_cursor_internal(),
-                        text: None,
-                        note: Some(format!("background AXSetValue ({} chars) on {target_elem_id}", text.chars().count())),
-                    })
-                }
-            }
+            "ax_press" | "ax_set_value" | "ax_expand" | "ax_collapse" | "ax_toggle"
+            | "ax_select" => self.perform_ax_action(&params),
             "focus_pid" => {
                 let pid = params.pid.ok_or_else(|| HelperError {
                     code: "INVALID_PARAMS".to_string(),
                     message: "pid is required for focus_pid".to_string(),
                 })?;
-                if !activate_pid_native(pid) {
-                    let script = format!(
-                        "tell application \"System Events\" to set frontmost of first process whose unix id is {} to true",
-                        pid
-                    );
-                    let _ = Command::new("/usr/bin/osascript")
-                        .arg("-e")
-                        .arg(&script)
-                        .status();
+                if !focus_application_pid(pid) {
+                    return Err(HelperError {
+                        code: "FOCUS_FAILED".to_string(),
+                        message: format!(
+                            "focus_pid({pid}) could not change the foreground application (frontmostPid={:?}).",
+                            current_frontmost_pid()
+                        ),
+                    });
                 }
-                thread::sleep(Duration::from_millis(20));
+                if let Some(wid) = params.window_id {
+                    if let Ok(list) = self.list_windows() {
+                        if let Some(win) = list.windows.iter().find(|w| w.window_id == wid).cloned() {
+                            raise_application_window(win.pid, &win);
+                            thread::sleep(Duration::from_millis(70));
+                        }
+                    }
+                }
                 Ok(ActionResult {
                     action: action.to_string(),
                     cursor: current_cursor_internal(),
                     text: None,
-                    note: Some(format!("focused pid {pid} (native)")),
+                    note: Some(format!(
+                        "focused pid {pid} (frontmost verified; frontmostPid={:?})",
+                        current_frontmost_pid()
+                    )),
                 })
             }
             "wait_for_settle" => {
@@ -2253,5 +3331,43 @@ mod tests {
         assert!(is_sensitive_window("SecurityAgent", ""));
         assert!(is_sensitive_window("Safari", "Enter Password"));
         assert!(!is_sensitive_window("Calculator", "Calculator"));
+    }
+
+    #[test]
+    fn normalizes_ax_roles_to_contract_names_with_deterministic_fallback() {
+        assert_eq!(normalize_ax_role("AXTextField", None), "text_field");
+        assert_eq!(normalize_ax_role("AXTextArea", None), "text_area");
+        assert_eq!(normalize_ax_role("AXButton", None), "button");
+        assert_eq!(normalize_ax_role("AXCheckBox", None), "check_box");
+        assert_eq!(normalize_ax_role("AXRadioButton", None), "radio_button");
+        assert_eq!(normalize_ax_role("AXPopUpButton", None), "pop_up_button");
+        assert_eq!(normalize_ax_role("AXStaticText", None), "static_text");
+        assert_eq!(normalize_ax_role("AXSlider", None), "slider");
+        assert_eq!(normalize_ax_role("AXScrollBar", None), "scroll_bar");
+        assert_eq!(normalize_ax_role("AXDisclosureTriangle", None), "disclosure_triangle");
+        assert_eq!(normalize_ax_role("AXTabGroup", None), "tab_group");
+        assert_eq!(normalize_ax_role("AXRow", Some("AXOutlineRow")), "tree_item");
+        assert_eq!(normalize_ax_role("AXRow", Some("AXTableRow")), "list_item");
+        assert_eq!(normalize_ax_role("AXRow", None), "list_item");
+        // Unknown native roles use the deterministic snake_case fallback, never the raw AX name.
+        assert_eq!(normalize_ax_role("AXFancyWidget", None), "fancy_widget");
+        assert_eq!(normalize_ax_role("AXSome-New Role", None), "some_new_role");
+        assert_eq!(normalize_ax_role("CustomThing", None), "custom_thing");
+        assert_eq!(normalize_ax_role("", None), "unknown");
+        for raw in ["AXTextField", "AXButton", "AXFancyWidget"] {
+            let normalized = normalize_ax_role(raw, None);
+            assert!(!normalized.starts_with("AX"), "{raw} must not leak raw AX role");
+            assert_eq!(normalized, normalized.to_ascii_lowercase());
+        }
+    }
+
+    #[test]
+    fn maps_toggle_state_and_generation_error_codes() {
+        assert_eq!(ax_toggle_state_from_value(0.0), "off");
+        assert_eq!(ax_toggle_state_from_value(1.0), "on");
+        assert_eq!(ax_toggle_state_from_value(2.0), "indeterminate");
+        let err = stale_generation_error(Some(3), Some(7), "generation mismatch");
+        assert_eq!(err.code, "A11Y_TARGET_STALE");
+        assert!(err.message.contains("Some(3)") && err.message.contains("Some(7)"));
     }
 }

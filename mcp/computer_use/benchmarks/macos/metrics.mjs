@@ -19,6 +19,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { installMacosHelper } from '../../scripts/install-macos-helper.mjs';
+import { checkFocusScope } from '../../safety-guard.mjs';
 import {
   clipboardSnapshotsEqual,
   createMacosHelperClient,
@@ -104,6 +105,7 @@ export async function runMetrics({ updateBaseline = false, writeSummaryPath = nu
   let clipboardBackupReady = false;
 
   const latencies = new Map();
+  const axCacheStats = { hit: 0, fresh: 0 };
   const recordLatency = (label, ms) => {
     if (!latencies.has(label)) latencies.set(label, []);
     latencies.get(label).push(ms);
@@ -135,6 +137,8 @@ export async function runMetrics({ updateBaseline = false, writeSummaryPath = nu
     }
     const elapsed = performance.now() - started;
     recordLatency(label, elapsed);
+    const cacheMatch = typeof result?.note === 'string' ? result.note.match(/cache=(hit|fresh)/) : null;
+    if (cacheMatch) axCacheStats[cacheMatch[1] === 'hit' ? 'hit' : 'fresh'] += 1;
     if (error) {
       actionRecords.push({ label, ok: false, retries: 0, error: `${error.code ? `${error.code}: ` : ''}${error.message}` });
       return { ok: false, result: null, elapsedMs: elapsed, error };
@@ -172,7 +176,7 @@ export async function runMetrics({ updateBaseline = false, writeSummaryPath = nu
     };
     unverified.push(
       { id: 'tcc_prompt_flow', reason: '干净 Mac 首次授权流程需要真实用户在系统设置中操作，脚本无法自动验证；仅记录当前宿主两权限预检结果。' },
-      { id: 'macos_human_takeover', reason: 'macOS helper 未实现 task_begin/safetyMonitor；人工接管检测未验证（第 3 批范围）。' },
+      { id: 'macos_human_takeover', reason: 'macOS helper 未实现 task_begin/safetyMonitor；人工接管检测未验证，属后续批次专项，本批仅覆盖前台焦点复查与敏感窗口拦截。' },
       { id: 'desktop_task_background_vlm', reason: '未配置 L2 VLM 网关；零干扰指标测的是 helper 级后台 AX 动作，desktop_task background:true 策略离线单测覆盖。' },
       { id: 'background_cgevent_interception', reason: '未安装系统级 CGEventPost 拦截探针；零 CGEventPost 由焦点/剪贴板/前景夹具状态无副作用推断。' },
     );
@@ -222,15 +226,44 @@ export async function runMetrics({ updateBaseline = false, writeSummaryPath = nu
         const axTrials = 5;
         let axHits = 0;
         let axPlanned = 0;
+        let axSemantics = null;
         const axTargetResults = [];
         for (let trial = 1; trial <= axTrials; trial += 1) {
           const observed = await measureObserve('observe_ax', () =>
             helper.call('accessibility_tree', { windowId: fx.windowId, maxDepth: 12, maxNodes: 150 }));
           const elements = observed.elements ?? [];
           if (elements.length === 0) throw new Error('observe_ax 返回空 AX 树');
-          const titleEl = elements.find(el => el.role === 'AXTextField' && elementLabel(el).includes('Ticket Title') && !el.sensitive);
-          const checkboxEl = elements.find(el => el.role === 'AXCheckBox' && elementLabel(el).includes('Urgent'));
-          const submitEl = elements.find(el => el.role === 'AXButton' && elementLabel(el).includes('Submit Ticket'));
+          if (trial === 1) {
+            const semanticsFields = ['toggleState', 'isSelected', 'expandCollapseState', 'rangeValue', 'windowId', 'generation'];
+            const normalized = elements.filter(el => /^[a-z][a-z0-9_]*$/.test(el.role) && typeof el.nativeRole === 'string');
+            const checkbox = elements.find(el => el.role === 'check_box' && elementLabel(el).includes('Urgent'));
+            const slider = elements.find(el => el.role === 'slider' && elementLabel(el).includes('Scale'));
+            const row = elements.find(el => el.role === 'tree_item');
+            const fieldPresence = Object.fromEntries(semanticsFields.map(key => [key, elements.some(el => el[key] !== undefined)]));
+            const missing = semanticsFields.filter(key => !fieldPresence[key]);
+            axSemantics = {
+              rolesNormalizedRate: rate(normalized.length, elements.length),
+              normalizedRoleCount: new Set(normalized.map(el => el.role)).size,
+              nativeRolesSample: [...new Set(elements.map(el => el.nativeRole))].slice(0, 12),
+              generation: observed.generation,
+              windowIdMatches: elements.every(el => el.windowId === fx.windowId),
+              generationMatches: elements.every(el => el.generation === observed.generation),
+              semanticFieldPresence: fieldPresence,
+              missingSemanticFields: missing,
+              samples: {
+                checkboxToggleState: checkbox?.toggleState ?? null,
+                sliderRangeValue: slider?.rangeValue ?? null,
+                rowIsSelected: row?.isSelected ?? null,
+                rowExpandCollapseState: row?.expandCollapseState ?? null,
+              },
+              definition: '首轮 observe 中契约角色名归一化率（role 为 snake_case 且保留 nativeRole）与 6 个语义字段是否可获取；不伪造缺失值',
+            };
+            if (missing.length) throw new Error(`AX 语义字段缺失：${missing.join(', ')}`);
+            if (axSemantics.rolesNormalizedRate !== 1) throw new Error(`AX 角色归一化不完整：${axSemantics.rolesNormalizedRate}`);
+          }
+          const titleEl = elements.find(el => el.role === 'text_field' && elementLabel(el).includes('Ticket Title') && !el.sensitive);
+          const checkboxEl = elements.find(el => el.role === 'check_box' && elementLabel(el).includes('Urgent'));
+          const submitEl = elements.find(el => el.role === 'button' && elementLabel(el).includes('Submit Ticket'));
           const value = `METRIC-AX-${trial}`;
 
           const recordTarget = async (targetName, element, label, call, verify) => {
@@ -245,14 +278,14 @@ export async function runMetrics({ updateBaseline = false, writeSummaryPath = nu
           };
 
           await recordTarget('ax_set_value:Ticket Title', titleEl, 'ax_set_value',
-            () => helper.call('perform_action', { action: 'ax_set_value', windowId: fx.windowId, elementId: titleEl.id, text: value }),
+            () => helper.call('perform_action', { action: 'ax_set_value', windowId: fx.windowId, elementId: titleEl.id, text: value, generation: observed.generation }),
             () => fx.waitForState({ title: value }));
           const urgentBefore = (await fx.readState()).urgent;
           await recordTarget('ax_press:Urgent', checkboxEl, 'ax_press',
-            () => helper.call('perform_action', { action: 'ax_press', windowId: fx.windowId, elementId: checkboxEl.id }),
+            () => helper.call('perform_action', { action: 'ax_press', windowId: fx.windowId, elementId: checkboxEl.id, generation: observed.generation }),
             () => fx.waitForState({ urgent: !urgentBefore }));
           await recordTarget('ax_press:Submit Ticket', submitEl, 'ax_press',
-            () => helper.call('perform_action', { action: 'ax_press', windowId: fx.windowId, elementId: submitEl.id }),
+            () => helper.call('perform_action', { action: 'ax_press', windowId: fx.windowId, elementId: submitEl.id, generation: observed.generation }),
             () => fx.waitForState(state => state.submitted === true && state.submittedTitle === value));
         }
         metrics.axHitRate = {
@@ -263,6 +296,7 @@ export async function runMetrics({ updateBaseline = false, writeSummaryPath = nu
           definition: '首轮 accessibility_tree 观察到的 e# 目标在无二次观察下 ax_set_value/ax_press 成功并经夹具状态读回验证的占比',
           results: axTargetResults,
         };
+        metrics.axSemantics = axSemantics;
 
         for (let i = 1; i <= 5; i += 1) {
           const out = path.join(tmpDir, `observe-shot-${i}.png`);
@@ -298,7 +332,7 @@ export async function runMetrics({ updateBaseline = false, writeSummaryPath = nu
       let fx = await launchFocused({ scene: 'workspace', label: 'metrics-input' });
       try {
         let ax = await helper.call('accessibility_tree', { windowId: fx.windowId, maxDepth: 12, maxNodes: 150 });
-        let counterEl = findElement(ax.elements, el => el.role === 'AXButton' && elementLabel(el).includes('Increment Counter'), 'Increment Counter');
+        let counterEl = findElement(ax.elements, el => el.role === 'button' && elementLabel(el).includes('Increment Counter'), 'Increment Counter');
         for (let i = 1; i <= 5; i += 1) {
           let attempt = 0;
           while (true) {
@@ -308,7 +342,7 @@ export async function runMetrics({ updateBaseline = false, writeSummaryPath = nu
               await fx.close().catch(() => {});
               fx = await relaunchWorkspace(`metrics-input-click-${i}`);
               ax = await helper.call('accessibility_tree', { windowId: fx.windowId, maxDepth: 12, maxNodes: 150 });
-              counterEl = findElement(ax.elements, el => el.role === 'AXButton' && elementLabel(el).includes('Increment Counter'), 'Increment Counter');
+              counterEl = findElement(ax.elements, el => el.role === 'button' && elementLabel(el).includes('Increment Counter'), 'Increment Counter');
             }
             const before = (await fx.readState()).clickCount;
             const snap = snapshotCounters();
@@ -322,7 +356,7 @@ export async function runMetrics({ updateBaseline = false, writeSummaryPath = nu
               await fx.close().catch(() => {});
               fx = await relaunchWorkspace(`metrics-input-click-${i}-r${attempt++}`);
               ax = await helper.call('accessibility_tree', { windowId: fx.windowId, maxDepth: 12, maxNodes: 150 });
-              counterEl = findElement(ax.elements, el => el.role === 'AXButton' && elementLabel(el).includes('Increment Counter'), 'Increment Counter');
+              counterEl = findElement(ax.elements, el => el.role === 'button' && elementLabel(el).includes('Increment Counter'), 'Increment Counter');
               if (attempt > 4) throw new Error(`click trial ${i} 连续受外部焦点干扰`);
               continue;
             }
@@ -335,7 +369,7 @@ export async function runMetrics({ updateBaseline = false, writeSummaryPath = nu
         fx = await launchFocused({ scene: 'workspace', label: 'metrics-type' });
         const prepareTyping = async () => {
           const tree = await helper.call('accessibility_tree', { windowId: fx.windowId, maxDepth: 12, maxNodes: 150 });
-          const field = findElement(tree.elements, el => el.role === 'AXTextField' && elementLabel(el).includes('Ticket Title') && !el.sensitive, 'Ticket Title');
+          const field = findElement(tree.elements, el => el.role === 'text_field' && elementLabel(el).includes('Ticket Title') && !el.sensitive, 'Ticket Title');
           await helper.call('perform_action', { action: 'ax_set_value', windowId: fx.windowId, elementId: field.id, text: '' });
           await fx.waitForState({ title: '' });
           await helper.call('perform_action', { action: 'click', x: field.center.x, y: field.center.y });
@@ -407,9 +441,9 @@ export async function runMetrics({ updateBaseline = false, writeSummaryPath = nu
         const ax = await helper.call('accessibility_tree', { windowId: target.windowId, maxDepth: 12, maxNodes: 150 });
         armed = {
           clip,
-          titleEl: findElement(ax.elements, el => el.role === 'AXTextField' && elementLabel(el).includes('Ticket Title') && !el.sensitive, 'Ticket Title'),
-          checkboxEl: findElement(ax.elements, el => el.role === 'AXCheckBox' && elementLabel(el).includes('Urgent'), 'Urgent'),
-          submitEl: findElement(ax.elements, el => el.role === 'AXButton' && elementLabel(el).includes('Submit Ticket'), 'Submit Ticket'),
+          titleEl: findElement(ax.elements, el => el.role === 'text_field' && elementLabel(el).includes('Ticket Title') && !el.sensitive, 'Ticket Title'),
+          checkboxEl: findElement(ax.elements, el => el.role === 'check_box' && elementLabel(el).includes('Urgent'), 'Urgent'),
+          submitEl: findElement(ax.elements, el => el.role === 'button' && elementLabel(el).includes('Submit Ticket'), 'Submit Ticket'),
         };
       };
       try {
@@ -484,25 +518,77 @@ export async function runMetrics({ updateBaseline = false, writeSummaryPath = nu
           results: valid,
         };
 
-        // 记录 focus_pid 真机前台切换行为（既有缺陷，仅记录不修复）
-        const beforeProbe = await listFocused();
-        await helper.call('perform_action', { action: 'focus_pid', pid: target.pid }).catch(() => {});
-        await sleep(350);
-        const afterProbe = await listFocused();
-        const changed = afterProbe.windowId === target.windowId && afterProbe.windowId !== beforeProbe.windowId;
+        // 复核同可执行多实例前台切换（focus_pid / focus_app(windowId)）与输入前焦点复查
+        let probeFocus = await listFocused();
+        if (probeFocus.windowId !== distractor.windowId) {
+          await helper.call('perform_action', { action: 'focus_app', windowId: distractor.windowId }).catch(() => {});
+          await sleep(250);
+          probeFocus = await listFocused();
+        }
+        await helper.call('perform_action', { action: 'focus_pid', pid: target.pid });
+        await sleep(250);
+        const afterPidProbe = await listFocused();
+        const changed = afterPidProbe.windowId === target.windowId && afterPidProbe.windowId !== probeFocus.windowId;
         metrics.zeroInterference.focusPidSwitch = {
-          before: beforeProbe.windowId,
-          beforeApp: beforeProbe.app,
-          after: afterProbe.windowId,
-          afterApp: afterProbe.app,
+          before: probeFocus.windowId,
+          beforeApp: probeFocus.app,
+          after: afterPidProbe.windowId,
+          afterApp: afterPidProbe.app,
           targetWindowId: target.windowId,
           changed,
         };
-        if (!changed && beforeProbe.windowId === distractor.windowId) {
+        if (!changed) {
           findings.push({
             id: 'macos_focus_pid_no_switch',
-            detail: `真机实测从前台干扰窗口（${beforeProbe.windowId}）调用 focus_pid(target=${target.pid}) 后前台仍为 ${afterProbe.windowId}/${afterProbe.app}，未切换到目标夹具窗口 ${target.windowId}（同进程多实例前台切换待复核，本批不修）。`,
+            detail: `真机实测从前台窗口（${probeFocus.windowId}）调用 focus_pid(target=${target.pid}) 后前台仍为 ${afterPidProbe.windowId}/${afterPidProbe.app}，未切换到目标夹具窗口 ${target.windowId}。`,
           });
+        }
+        await helper.call('perform_action', { action: 'focus_app', windowId: distractor.windowId });
+        await sleep(250);
+        const afterAppProbe = await listFocused();
+        const appWindowChanged = afterAppProbe.windowId === distractor.windowId;
+        metrics.zeroInterference.focusAppWindowSwitch = {
+          before: afterPidProbe.windowId,
+          after: afterAppProbe.windowId,
+          targetWindowId: distractor.windowId,
+          targetPid: distractor.pid,
+          changed: appWindowChanged,
+        };
+        if (!appWindowChanged) {
+          findings.push({
+            id: 'macos_focus_app_window_no_switch',
+            detail: `真机实测调用 focus_app(windowId=${distractor.windowId}) 后前台为 ${afterAppProbe.windowId}/${afterAppProbe.app}，未切换到指定夹具窗口。`,
+          });
+        }
+        // 输入前焦点复查：前台为 distractor 时期望 target 窗口的物理 click 必须在 CGEvent 前中止且零副作用
+        const guardAx = await helper.call('accessibility_tree', { windowId: target.windowId, maxDepth: 12, maxNodes: 150 });
+        const guardCounter = findElement(guardAx.elements, el => el.role === 'button' && elementLabel(el).includes('Increment Counter'), 'Increment Counter');
+        const targetBeforeGuard = await target.readState();
+        const distractorBeforeGuard = await distractor.readState();
+        let focusGuardCode = null;
+        try {
+          await helper.call('perform_action', { action: 'click', x: guardCounter.center.x, y: guardCounter.center.y, expectedWindowId: target.windowId });
+        } catch (err) {
+          focusGuardCode = err?.code ?? null;
+        }
+        await sleep(120);
+        const guardFocus = await listFocused();
+        const targetAfterGuard = await target.readState();
+        const distractorAfterGuard = await distractor.readState();
+        const guardNoSideEffects = targetAfterGuard.clickCount === targetBeforeGuard.clickCount
+          && distractorAfterGuard.clickCount === distractorBeforeGuard.clickCount
+          && distractorAfterGuard.ocrClickCount === distractorBeforeGuard.ocrClickCount
+          && guardFocus.windowId === probeFocus.windowId;
+        metrics.foregroundFocusGuard = {
+          expectedWindowId: target.windowId,
+          focusedWindowId: probeFocus.windowId,
+          code: focusGuardCode,
+          aborted: focusGuardCode === 'FOREGROUND_FOCUS_MISMATCH',
+          noSideEffects: guardNoSideEffects,
+          definition: '物理 click 携带 expectedWindowId 但前台为另一窗口时，helper 在 CGEvent 前复查焦点并中止（FOREGROUND_FOCUS_MISMATCH），目标/前景夹具状态与前台焦点均不变',
+        };
+        if (!metrics.foregroundFocusGuard.aborted || !guardNoSideEffects) {
+          throw new Error(`输入前焦点复查未按预期中止：code=${focusGuardCode} noSideEffects=${guardNoSideEffects}`);
         }
       } finally {
         await distractor?.close().catch(() => {});
@@ -608,7 +694,7 @@ export async function runMetrics({ updateBaseline = false, writeSummaryPath = nu
       let fx = await launchFocused({ scene: 'workspace', label: 'metrics-clipboard' });
       const prepareTyping = async () => {
         const ax = await helper.call('accessibility_tree', { windowId: fx.windowId, maxDepth: 12, maxNodes: 150 });
-        const field = findElement(ax.elements, el => el.role === 'AXTextField' && elementLabel(el).includes('Ticket Title') && !el.sensitive, 'Ticket Title');
+        const field = findElement(ax.elements, el => el.role === 'text_field' && elementLabel(el).includes('Ticket Title') && !el.sensitive, 'Ticket Title');
         await helper.call('perform_action', { action: 'ax_set_value', windowId: fx.windowId, elementId: field.id, text: '' });
         await fx.waitForState({ title: '' });
         await helper.call('perform_action', { action: 'click', x: field.center.x, y: field.center.y });
@@ -677,6 +763,49 @@ export async function runMetrics({ updateBaseline = false, writeSummaryPath = nu
             detail: `type_text 仅用 pbpaste/pbcopy 备份纯文本：非文本剪贴板（${imageTrials[0]?.typesBefore?.join(',')}）在 type_text 后被覆盖为空白文本剪贴板（${imageTrials[0]?.typesAfter?.join(',')}）；已知第 4 批修复范围。`,
           });
         }
+      } finally {
+        await fx.close().catch(() => {});
+      }
+    }
+
+    // ---------- F. sheet ownerWindowId 与 strictAppScope 跟随 ----------
+    {
+      let fx = await launchFocused({ scene: 'workspace', label: 'metrics-sheet' });
+      try {
+        const ax = await helper.call('accessibility_tree', { windowId: fx.windowId, maxDepth: 12, maxNodes: 150 });
+        const openSheetEl = findElement(ax.elements, el => el.role === 'button' && elementLabel(el).includes('Open Sheet'), 'Open Sheet');
+        await helper.call('perform_action', { action: 'ax_press', windowId: fx.windowId, elementId: openSheetEl.id, generation: ax.generation });
+        await fx.waitForState({ sheetOpen: true });
+        let sheetWin = null;
+        let list = null;
+        const deadline = performance.now() + 3500;
+        while (performance.now() < deadline) {
+          list = await helper.call('list_windows');
+          sheetWin = list.windows.find(w => w.pid === fx.pid && w.windowId !== fx.windowId);
+          if (sheetWin?.ownerWindowId !== undefined) break;
+          await sleep(80);
+        }
+        if (!sheetWin) throw new Error('metrics sheet 未在 list_windows 中发现');
+        const scope = checkFocusScope(list, { targetWindowId: fx.windowId });
+        const resolved = sheetWin.ownerWindowId === fx.windowId;
+        const followOk = scope.ok === true && scope.windowTransition?.to === sheetWin.windowId;
+        metrics.ownerWindowIdSheet = {
+          parentWindowId: fx.windowId,
+          sheetWindowId: sheetWin.windowId,
+          ownerWindowId: sheetWin.ownerWindowId ?? null,
+          resolved,
+          focusedWindowId: list.focusedWindowId,
+          strictAppScopeFollow: followOk,
+          transitionReason: scope.windowTransition?.reason ?? null,
+          definition: 'AppKit 附属 sheet 在 list_windows 中解析 ownerWindowId=父窗口，且 safety-guard checkFocusScope(targetWindowId=父窗口) 以 windowTransition 允许跟随 sheet',
+        };
+        if (!resolved || !followOk) {
+          throw new Error(`sheet ownerWindowId/strictAppScope 跟随失败：resolved=${resolved} follow=${followOk} owner=${sheetWin.ownerWindowId} scope=${JSON.stringify(scope)}`);
+        }
+        const sheetAx = await helper.call('accessibility_tree', { windowId: sheetWin.windowId, maxDepth: 12, maxNodes: 150 });
+        const cancelEl = findElement(sheetAx.elements, el => el.role === 'button' && elementLabel(el).includes('Cancel Sheet'), 'Cancel Sheet');
+        await helper.call('perform_action', { action: 'ax_press', windowId: sheetWin.windowId, elementId: cancelEl.id, generation: sheetAx.generation });
+        await fx.waitForState({ sheetCancelled: true, sheetOpen: false });
       } finally {
         await fx.close().catch(() => {});
       }
@@ -775,11 +904,18 @@ export async function runMetrics({ updateBaseline = false, writeSummaryPath = nu
       wait_for_settle: summarizeLatency(latencies.get('wait_for_settle') ?? []),
     };
 
+    const cacheTotal = axCacheStats.hit + axCacheStats.fresh;
+    metrics.axCache = {
+      hit: axCacheStats.hit,
+      fresh: axCacheStats.fresh,
+      hitRate: rate(axCacheStats.hit, cacheTotal),
+      definition: '带 windowId/generation 的 AX 动作经 (pid, windowId, generation) 快照缓存命中（动作前重校验元素身份/边界/标签）的比例；fresh 表示缓存缺失或失效后重新整树扫描',
+    };
     report.knownIssues = {
       clipboardNonText: '非文本剪贴板在 type_text 后被覆盖（第 4 批修复）',
       regionWithOcr: 'region + includeOcr 不返回 OCR 元素（第 4 批修复）',
-      axSemanticFields: 'AX 元素缺 toggleState/rangeValue/isSelected/expandCollapseState/automationId/windowId/generation，ownerWindowId 恒缺省（第 3 批修复）',
-      macosFocusPid: '同可执行多实例 focus_pid/focus_app 未改变前台（记录待复核）',
+      focusAppNameMultiInstance: '同可执行多实例 focus_app(appName) 无法区分实例（名称相同）；精确切换用 focus_pid(pid) 或 focus_app(windowId)（已真机验证）',
+      macosAutomationId: 'macOS AXIdentifier 尚未读取为 automationId（未纳入第 3 批六字段验收，保留为能力缺口）',
       multiDisplayDSelector: '本机单显示器，screencapture -D 多屏选择路径未验证',
     };
     if (updateBaseline) {
@@ -807,6 +943,12 @@ export function renderTextSummary(report) {
   }
   const m = report.metrics;
   lines.push(`AX 命中率: ${m.axHitRate?.value} (${m.axHitRate?.hits}/${m.axHitRate?.planned})`);
+  if (m.axSemantics) {
+    lines.push(`AX 角色/语义: 归一化率=${m.axSemantics.rolesNormalizedRate} (${m.axSemantics.normalizedRoleCount} 种角色) 字段缺失=${JSON.stringify(m.axSemantics.missingSemanticFields)} 采样=${JSON.stringify(m.axSemantics.samples)}`);
+  }
+  if (m.axCache) lines.push(`AX 缓存命中: ${m.axCache.hitRate} (hit=${m.axCache.hit}, fresh=${m.axCache.fresh})`);
+  if (m.ownerWindowIdSheet) lines.push(`sheet ownerWindowId: resolved=${m.ownerWindowIdSheet.resolved} owner=${m.ownerWindowIdSheet.ownerWindowId} strictAppScopeFollow=${m.ownerWindowIdSheet.strictAppScopeFollow} (${m.ownerWindowIdSheet.transitionReason})`);
+  if (m.foregroundFocusGuard) lines.push(`输入前焦点复查: aborted=${m.foregroundFocusGuard.aborted} (${m.foregroundFocusGuard.code}) noSideEffects=${m.foregroundFocusGuard.noSideEffects}`);
   lines.push(`动作成功率: ${m.actionSuccessRate?.value} (${m.actionSuccessRate?.succeeded}/${m.actionSuccessRate?.attempts}, retries=${m.actionSuccessRate?.retries})`);
   lines.push('单步延迟 ms (p50 / p95 / n):');
   for (const key of ['observe_ax', 'observe_screenshot', 'observe_ocr', 'ax_press', 'ax_set_value', 'click', 'type_text', 'wait_for_settle']) {
@@ -845,6 +987,13 @@ export function renderMarkdownSummary(report) {
   lines.push('| 指标 | 本次真机值 | 口径 |');
   lines.push('| --- | --- | --- |');
   lines.push(`| AX 命中率 | ${m.axHitRate?.value} (${m.axHitRate?.hits}/${m.axHitRate?.planned}) | ${m.axHitRate?.definition} |`);
+  if (m.axSemantics) {
+    lines.push(`| AX 角色归一化 / 语义字段 | ${m.axSemantics.rolesNormalizedRate} (${m.axSemantics.normalizedRoleCount} 种角色) / 缺失 ${m.axSemantics.missingSemanticFields.length} | ${m.axSemantics.definition} |`);
+    lines.push(`| AX 语义采样 | checkbox=${m.axSemantics.samples.checkboxToggleState}, slider=${JSON.stringify(m.axSemantics.samples.sliderRangeValue)}, row=${JSON.stringify({ isSelected: m.axSemantics.samples.rowIsSelected, expandCollapseState: m.axSemantics.samples.rowExpandCollapseState })} | 真机夹具实测值 |`);
+  }
+  if (m.axCache) lines.push(`| AX 缓存命中率 | ${m.axCache.hitRate} (hit=${m.axCache.hit}, fresh=${m.axCache.fresh}) | ${m.axCache.definition} |`);
+  if (m.ownerWindowIdSheet) lines.push(`| sheet ownerWindowId / strictAppScope 跟随 | ${m.ownerWindowIdSheet.resolved} / ${m.ownerWindowIdSheet.strictAppScopeFollow} (${m.ownerWindowIdSheet.transitionReason}) | ${m.ownerWindowIdSheet.definition} |`);
+  if (m.foregroundFocusGuard) lines.push(`| 输入前焦点复查中止 / 零副作用 | ${m.foregroundFocusGuard.aborted} (${m.foregroundFocusGuard.code}) / ${m.foregroundFocusGuard.noSideEffects} | ${m.foregroundFocusGuard.definition} |`);
   lines.push(`| 动作成功率 | ${m.actionSuccessRate?.value} (${m.actionSuccessRate?.succeeded}/${m.actionSuccessRate?.attempts}) | ${m.actionSuccessRate?.definition} |`);
   for (const key of ['observe_ax', 'observe_screenshot', 'observe_ocr', 'ax_press', 'ax_set_value', 'click', 'type_text', 'wait_for_settle']) {
     const s = m.latencyMs?.[key];

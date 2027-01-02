@@ -258,7 +258,13 @@ const WINDOWS_APP_ALIASES_CI = new Map([...WINDOWS_APP_ALIASES.entries()].map(([
  * Desktop helper RPC boundary. Marks dispatch only after scope/argument checks pass,
  * and in strict background mode rejects non-background perform_action calls fail-closed.
  */
-export function createDesktopHelperFacade(client, { background = false, onBeforeFirstMutation } = {}) {
+const PHYSICAL_INPUT_ACTIONS = new Set([
+  'move', 'click', 'double_click', 'right_click', 'drag', 'drag_path',
+  'scroll', 'key_press', 'key_down', 'key_up', 'key_hold', 'hotkey', 'type_text',
+  'mouse_down', 'mouse_up', 'mouse_move_relative',
+]);
+
+export function createDesktopHelperFacade(client, { background = false, onBeforeFirstMutation, getExpectedFocusWindowId } = {}) {
   let dispatchStarted = false;
   return {
     get dispatchStarted() { return dispatchStarted; },
@@ -280,7 +286,19 @@ export function createDesktopHelperFacade(client, { background = false, onBefore
         onBeforeFirstMutation?.();
         dispatchStarted = true;
       }
-      return client.call(method, params, options);
+      // Foreground mode only: attach the currently authorized target window so the native helper
+      // rechecks focus immediately before any physical CGEvent input and aborts on mismatch.
+      let dispatchedParams = params;
+      if (!background && method === 'perform_action' && params && typeof params === 'object'
+        && PHYSICAL_INPUT_ACTIONS.has(params.action)
+        && params.expectedWindowId === undefined && params.expectedPid === undefined
+        && typeof getExpectedFocusWindowId === 'function') {
+        const expected = getExpectedFocusWindowId();
+        if (typeof expected === 'number' && Number.isFinite(expected)) {
+          dispatchedParams = { ...params, expectedWindowId: expected };
+        }
+      }
+      return client.call(method, dispatchedParams, options);
     },
   };
 }
@@ -351,7 +369,11 @@ export async function runDesktopAgentTask({
   };
 
   // Move the ledger to dispatching only after scope and argument checks, at the helper boundary.
-  const helper = createDesktopHelperFacade(client, { background, onBeforeFirstMutation });
+  const helper = createDesktopHelperFacade(client, {
+    background,
+    onBeforeFirstMutation,
+    getExpectedFocusWindowId: () => effectiveWindowId ?? latestWinSnap?.focusedWindowId,
+  });
 
   const recConfig = normalizeDesktopRecordVideo(
     recordVideo,

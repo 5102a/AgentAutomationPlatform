@@ -138,7 +138,7 @@ MCP 服务标识为 `aap_computer_use`，源码在 [computer_use](computer_use/m
 
 | 工具 | 内部子模型 | 适用场景 | 使用边界 |
 | --- | --- | --- | --- |
-| `desktop_windows` | 无 | 查询显示器、DPI 缩放、可见窗口、前景应用与系统权限状态。Windows 所属窗口可带 `ownerWindowId` | 纯只读，不截图、不触发键鼠 |
+| `desktop_windows` | 无 | 查询显示器、DPI 缩放、可见窗口、前景应用与系统权限状态。Windows 所属窗口及 macOS 前台 `AXSheet`/`AXDialog` 可带 `ownerWindowId`（未匹配或其他窗口保持省略） | 纯只读，不截图、不触发键鼠 |
 | `desktop_inspect` | 无 | 截取全屏、指定窗口或 `region` 局部区域 PNG/JPEG，支持 `annotations` 编号 UI 缺陷标注 + 提取含 `toggleState`/`isSelected`/`rangeValue` 的语义无障碍控件树 | 单次只读检查与验收标注，不做交互 |
 | `desktop_act` | 无 | 执行单步确定性键鼠、滚动、快捷键、剪贴板读写（`clipboard_read`/`clipboard_write`）、窗口生命周期（`move/resize/minimize/maximize/restore/close_window`）或后台 UIA 动作（支持窗口焦点锁、策略护栏与敏感弹窗拦截） | 供上层 Agent 精确单步驱动 |
 | `desktop_batch` | 无 | 按给定步骤或命名配方（`aap recipe`）批量执行确定性桌面动作，首错即停，零 VLM 往返 | 确定性重复步骤 |

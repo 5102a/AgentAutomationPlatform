@@ -331,6 +331,43 @@ test('background helper facade rejects foreground perform_action before calling 
   assert.equal(helper.dispatchStarted, true);
 });
 
+test('foreground helper facade attaches expectedWindowId only to physical perform_action calls', async () => {
+  const calls = [];
+  const fakeClient = {
+    onEvent: () => () => {},
+    async call(method, params) {
+      calls.push({ method, params: { ...params } });
+      return { ok: true };
+    },
+  };
+  let expected = 42;
+  const helper = createDesktopHelperFacade(fakeClient, {
+    background: false,
+    getExpectedFocusWindowId: () => expected,
+  });
+  await helper.call('perform_action', { action: 'click', x: 10, y: 20 });
+  await helper.call('perform_action', { action: 'type_text', text: 'hello' });
+  await helper.call('perform_action', { action: 'ax_press', elementId: 'e1', windowId: 7 });
+  await helper.call('perform_action', { action: 'wait', durationMs: 10 });
+  await helper.call('perform_action', { action: 'click', x: 10, y: 20, expectedWindowId: 99 });
+  assert.equal(calls[0].params.expectedWindowId, 42);
+  assert.equal(calls[1].params.expectedWindowId, 42);
+  assert.equal(calls[2].params.expectedWindowId, undefined);
+  assert.equal(calls[3].params.expectedWindowId, undefined);
+  assert.equal(calls[4].params.expectedWindowId, 99, 'explicit expectedWindowId must not be overwritten');
+  expected = undefined;
+  await helper.call('perform_action', { action: 'hotkey', keys: ['cmd', 'k'] });
+  assert.equal(calls[5].params.expectedWindowId, undefined, 'no expected window when unknown');
+
+  const backgroundCalls = [];
+  const backgroundHelper = createDesktopHelperFacade({
+    onEvent: () => () => {},
+    async call(method, params) { backgroundCalls.push({ method, params: { ...params } }); return { ok: true }; },
+  }, { background: true, getExpectedFocusWindowId: () => 42 });
+  await backgroundHelper.call('perform_action', { action: 'ax_press', elementId: 'e1', windowId: 7 });
+  assert.equal(backgroundCalls[0].params.expectedWindowId, undefined, 'background AX actions must never carry a foreground focus pin');
+});
+
 test('background mode system prompt explicitly declares foreground-only restrictions', () => {
   for (const prompt of [
     buildDesktopSystemPrompt({ background: true, platform: 'win32' }),
@@ -411,6 +448,21 @@ test('background click on a non-pressable static text element fails closed inste
   assert.equal(scenario.performActions.filter(p => p.action !== 'wait').length, 0, `static text click must not fall back physically: ${JSON.stringify(scenario.performActions)}`);
   assert.equal(scenario.helper.state.focusedWindowId, 10);
   assert.ok(scenario.gateway.toolTexts().some(text => text.includes('BACKGROUND_FOREGROUND_REQUIRED')));
+});
+
+test('background click on macOS-normalized contract roles (text_field) is blocked by the role guard', async t => {
+  const scenario = await runScenario(t, {
+    script: [
+      { name: 'click', input: { elementId: 'e2' } },
+      { name: 'finish', input: { completed: false, answer: 'blocked' } },
+    ],
+  });
+  assert.equal(scenario.thrown, null);
+  assert.equal(scenario.performActions.filter(p => p.action !== 'wait').length, 0, `text_field click must not fall back physically: ${JSON.stringify(scenario.performActions)}`);
+  assert.equal(scenario.helper.state.focusedWindowId, 10);
+  const texts = scenario.gateway.toolTexts();
+  assert.ok(texts.some(text => text.includes('BACKGROUND_FOREGROUND_REQUIRED')));
+  assert.ok(texts.some(text => text.includes('text_field')), `role guard must identify normalized text_field: ${texts.join('\n').slice(0, 800)}`);
 });
 
 test('background raw text entry and submit text entry fail closed without physical keyboard injection', async t => {

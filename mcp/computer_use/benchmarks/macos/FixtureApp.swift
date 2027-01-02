@@ -146,7 +146,18 @@ final class CanvasView: NSView {
     }
 }
 
-final class FixtureAppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, NSTextViewDelegate, NSWindowDelegate {
+final class OutlineNode: NSObject {
+    let title: String
+    let children: [OutlineNode]
+
+    init(_ title: String, children: [OutlineNode] = []) {
+        self.title = title
+        self.children = children
+        super.init()
+    }
+}
+
+final class FixtureAppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, NSTextViewDelegate, NSWindowDelegate, NSOutlineViewDataSource, NSOutlineViewDelegate {
     let args: [String]
     let scene: String
     let stateFile: String
@@ -171,6 +182,13 @@ final class FixtureAppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDele
     var secureField: NSSecureTextField?
     var statusLabel: NSTextField?
     var canvasView: CanvasView?
+    var sheetWindow: NSWindow?
+    var sheetField: NSTextField?
+    var outlineView: NSOutlineView?
+    let outlineRoots: [OutlineNode] = [
+        OutlineNode("Groups", children: [OutlineNode("Alpha"), OutlineNode("Beta")]),
+        OutlineNode("Loose"),
+    ]
 
     let initialNotes: String = (1...36).map {
         String(format: "AAP scroll line %02d 滚动验收文本", $0)
@@ -212,6 +230,15 @@ final class FixtureAppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDele
             state["notesViewportHeight"] = Double(round(scroll.contentView.bounds.height * 10) / 10)
             state["notesDocumentHeight"] = Double(round((notesView?.frame.height ?? 0) * 10) / 10)
         }
+        if let outline = outlineView {
+            state["outlineExpanded"] = outline.isItemExpanded(outlineRoots[0])
+            let row = outline.selectedRow
+            if row >= 0, let item = outline.item(atRow: row) as? OutlineNode {
+                state["outlineSelected"] = item.title
+            } else {
+                state["outlineSelected"] = ""
+            }
+        }
         if let window {
             state["firstResponder"] = window.firstResponder.map { String(describing: type(of: $0)) } ?? ""
             state["isKeyWindow"] = window.isKeyWindow
@@ -246,6 +273,12 @@ final class FixtureAppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDele
             "dialogOpen": false,
             "dialogConfirmed": false,
             "dialogCancelled": false,
+            "sheetOpen": false,
+            "sheetSaved": false,
+            "sheetCancelled": false,
+            "sheetText": "",
+            "outlineExpanded": false,
+            "outlineSelected": "",
             "scrollY": 0,
             "clickCount": 0,
             "ocrClickCount": 0,
@@ -445,6 +478,81 @@ final class FixtureAppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDele
         counter.bezelStyle = .rounded
         counter.setAccessibilityLabel("Increment Counter")
         content.addSubview(counter)
+
+        let sheetButton = NSButton(title: "Open Sheet", target: self, action: #selector(openSheetAction(_:)))
+        sheetButton.frame = NSRect(x: 510, y: 12, width: 140, height: 34)
+        sheetButton.bezelStyle = .rounded
+        sheetButton.setAccessibilityLabel("Open Sheet")
+        content.addSubview(sheetButton)
+
+        let outlineLabel = NSTextField(labelWithString: "Outline")
+        outlineLabel.frame = NSRect(x: 492, y: 238, width: 80, height: 20)
+        content.addSubview(outlineLabel)
+
+        let outlineScroll = NSScrollView(frame: NSRect(x: 492, y: 56, width: 264, height: 176))
+        outlineScroll.hasVerticalScroller = true
+        outlineScroll.borderType = .bezelBorder
+        let outline = NSOutlineView(frame: NSRect(origin: .zero, size: outlineScroll.frame.size))
+        let outlineColumn = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("outline"))
+        outlineColumn.width = 220
+        outline.addTableColumn(outlineColumn)
+        outline.outlineTableColumn = outlineColumn
+        outline.headerView = nil
+        outline.columnAutoresizingStyle = .lastColumnOnlyAutoresizingStyle
+        outline.dataSource = self
+        outline.delegate = self
+        outline.setAccessibilityLabel("Outline")
+        outline.reloadData()
+        outlineScroll.documentView = outline
+        content.addSubview(outlineScroll)
+        outlineView = outline
+    }
+
+    // ---------- Outline view (AXDisclosing / AXSelected fixtures) ----------
+
+    func outlineView(_ outlineView: NSOutlineView, numberOfChildrenOfItem item: Any?) -> Int {
+        guard let node = item as? OutlineNode else { return outlineRoots.count }
+        return node.children.count
+    }
+
+    func outlineView(_ outlineView: NSOutlineView, isItemExpandable item: Any) -> Bool {
+        ((item as? OutlineNode)?.children.count ?? 0) > 0
+    }
+
+    func outlineView(_ outlineView: NSOutlineView, child index: Int, ofItem item: Any?) -> Any {
+        guard let node = item as? OutlineNode else { return outlineRoots[index] }
+        return node.children[index]
+    }
+
+    func outlineView(_ outlineView: NSOutlineView, viewFor tableColumn: NSTableColumn?, item: Any) -> NSView? {
+        guard let node = item as? OutlineNode else { return nil }
+        let identifier = NSUserInterfaceItemIdentifier("OutlineCell")
+        let cell: NSTableCellView
+        if let reused = outlineView.makeView(withIdentifier: identifier, owner: self) as? NSTableCellView {
+            cell = reused
+        } else {
+            cell = NSTableCellView()
+            cell.identifier = identifier
+            let text = NSTextField(labelWithString: "")
+            text.frame = NSRect(x: 2, y: 0, width: 200, height: 18)
+            text.autoresizingMask = [.width]
+            cell.addSubview(text)
+            cell.textField = text
+        }
+        cell.textField?.stringValue = node.title
+        return cell
+    }
+
+    func outlineViewSelectionDidChange(_ notification: Notification) {
+        syncFromControls()
+    }
+
+    func outlineViewItemDidExpand(_ notification: Notification) {
+        syncFromControls()
+    }
+
+    func outlineViewItemDidCollapse(_ notification: Notification) {
+        syncFromControls()
     }
 
     func buildVisualScene(win: NSWindow) {
@@ -530,6 +638,10 @@ final class FixtureAppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDele
         saveState()
     }
 
+    @objc func openSheetAction(_ sender: Any?) {
+        openSheet()
+    }
+
     @objc func incrementCounter(_ sender: Any?) {
         state["clickCount"] = (state["clickCount"] as? Int ?? 0) + 1
         saveState()
@@ -600,6 +712,74 @@ final class FixtureAppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDele
         state["dialogOpen"] = false
         saveState()
         dialogWindow?.orderOut(nil)
+    }
+
+    func openSheet() {
+        if sheetWindow == nil {
+            let sheet = NSWindow(
+                contentRect: NSRect(x: 0, y: 0, width: 460, height: 150),
+                styleMask: [.titled],
+                backing: .buffered,
+                defer: false
+            )
+            sheet.title = "AAP Sheet Dialog"
+            sheet.isReleasedWhenClosed = false
+            if let content = sheet.contentView {
+                let label = NSTextField(labelWithString: "Sheet Note")
+                label.frame = NSRect(x: 24, y: content.bounds.height - 42, width: 110, height: 20)
+                content.addSubview(label)
+                let field = NSTextField(frame: NSRect(x: 140, y: content.bounds.height - 48, width: 290, height: 26))
+                field.isEditable = true
+                field.isSelectable = true
+                field.isBordered = true
+                field.bezelStyle = .squareBezel
+                field.stringValue = "sheet-default"
+                field.setAccessibilityLabel("Sheet Note")
+                content.addSubview(field)
+                sheetField = field
+                let save = NSButton(title: "Save Sheet", target: self, action: #selector(sheetSave(_:)))
+                save.frame = NSRect(x: 230, y: 20, width: 100, height: 32)
+                save.bezelStyle = .rounded
+                save.setAccessibilityLabel("Save Sheet")
+                content.addSubview(save)
+                let cancel = NSButton(title: "Cancel Sheet", target: self, action: #selector(sheetCancel(_:)))
+                cancel.frame = NSRect(x: 340, y: 20, width: 100, height: 32)
+                cancel.bezelStyle = .rounded
+                cancel.setAccessibilityLabel("Cancel Sheet")
+                content.addSubview(cancel)
+            }
+            sheetWindow = sheet
+        }
+        guard let parent = window, let sheet = sheetWindow else { return }
+        state["sheetOpen"] = true
+        state["sheetSaved"] = false
+        state["sheetCancelled"] = false
+        saveState()
+        parent.beginSheet(sheet) { [weak self] _ in
+            self?.state["sheetOpen"] = false
+            self?.saveState()
+        }
+        sheetField?.window?.makeFirstResponder(sheetField)
+    }
+
+    @objc func sheetSave(_ sender: Any?) {
+        state["sheetSaved"] = true
+        state["sheetText"] = sheetField?.stringValue ?? ""
+        state["sheetOpen"] = false
+        saveState()
+        endSheet(returnCode: .OK)
+    }
+
+    @objc func sheetCancel(_ sender: Any?) {
+        state["sheetCancelled"] = true
+        state["sheetOpen"] = false
+        saveState()
+        endSheet(returnCode: .cancel)
+    }
+
+    func endSheet(returnCode: NSApplication.ModalResponse) {
+        guard let parent = window, let sheet = sheetWindow else { return }
+        parent.endSheet(sheet, returnCode: returnCode)
     }
 
     func windowWillClose(_ notification: Notification) {

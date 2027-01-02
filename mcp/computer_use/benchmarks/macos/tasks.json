@@ -1,7 +1,7 @@
 {
   "version": "1.0",
   "platform": "darwin",
-  "description": "AAP macOS Computer Use 最小原生真机题集（12 题，自建 AppKit 夹具，确定性真机动作与独立状态/产物评分；不依赖外部真实应用与 VLM 网关）",
+  "description": "AAP macOS Computer Use 最小原生真机题集（14 题，自建 AppKit 夹具，确定性真机动作与独立状态/产物评分；不依赖外部真实应用与 VLM 网关）",
   "tasks": [
     {
       "id": "M01",
@@ -158,6 +158,32 @@
       "title": "darwin 未实现能力显式平台门禁",
       "goal": "调用 desktop_act 窗口管理动作与 desktop_inspect 标注，确认返回 CAPABILITY_UNSUPPORTED 且 effect=not_dispatched，窗口状态不变。",
       "expectErrorCode": "CAPABILITY_UNSUPPORTED"
+    },
+    {
+      "id": "M13",
+      "majorCategory": "forms_controls",
+      "category": "atomic_ax",
+      "subcategory": "forms",
+      "complexity": "medium",
+      "representative": false,
+      "kind": "macos_ax_semantic_actions",
+      "scene": "workspace",
+      "title": "AX 语义动作与 generation 缓存：展开、选择、切换、折叠及过期拒绝",
+      "goal": "通过 desktop_inspect 读取归一化角色、语义字段与 generation，在同一 generation 下用 desktop_act 执行 ax_expand、ax_select、ax_toggle、ax_collapse 并读回夹具状态，再用新观察推进后的旧 generation 确认返回 A11Y_TARGET_STALE。",
+      "assertState": { "outlineExpanded": false, "outlineSelected": "Groups", "urgent": true }
+    },
+    {
+      "id": "M14",
+      "majorCategory": "resilience_wait",
+      "category": "modal_dialog",
+      "subcategory": "modal",
+      "complexity": "medium",
+      "representative": false,
+      "kind": "macos_sheet_strict_follow",
+      "scene": "workspace",
+      "title": "sheet 保存对话框：ownerWindowId 解析与 strictAppScope 跟随",
+      "goal": "ax_press 打开 Open Sheet，确认 desktop_windows 中 sheet 的 ownerWindowId 指向父窗口且为焦点窗口，在 strictAppScope=true、targetWindowId=父窗口 下向 sheet 写入文本并点击 Save Sheet，验证 sheetSaved、sheetText 与 sheetOpen。",
+      "assertState": { "sheetSaved": true, "sheetText": "TASK-M14-SHEET", "sheetOpen": false }
     }
   ],
   "taxonomy": {

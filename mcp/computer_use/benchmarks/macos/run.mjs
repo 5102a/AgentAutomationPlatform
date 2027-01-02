@@ -44,6 +44,8 @@ export const REQUIRED_MACOS_KINDS = Object.freeze([
   'macos_sensitive_refusal',
   'macos_capture_artifacts',
   'macos_capability_gate',
+  'macos_ax_semantic_actions',
+  'macos_sheet_strict_follow',
 ]);
 
 function tokenize(text) {
@@ -68,7 +70,7 @@ function jaccard(a, b) {
 export function validateMacosTaskRegistry(registry) {
   assert.equal(registry?.platform, 'darwin', 'macOS tasks.json must declare platform darwin');
   assert.ok(Array.isArray(registry?.tasks), 'tasks.json must contain tasks array');
-  assert.ok(registry.tasks.length >= 8 && registry.tasks.length <= 12, 'macOS task set must contain 8-12 tasks');
+  assert.ok(registry.tasks.length >= 8 && registry.tasks.length <= 16, 'macOS task set must contain 8-16 tasks');
   const taxonomy = registry.taxonomy;
   assert.ok(taxonomy && Object.keys(taxonomy).length > 0, 'Missing macOS benchmark taxonomy');
   const seenIds = new Set();
@@ -202,14 +204,14 @@ export async function runSingleMacosTask(task, { client, helper, tmpDir, binaryP
       assert.equal(insp.isError, false, 'desktop_inspect failed');
       const els = insp.data.accessibility?.elements ?? [];
       assert.ok(els.length >= 12, `AX 元素过少：${els.length}`);
-      assert.ok(els.some(el => el.role === 'AXTextField' && !el.sensitive && labelOf(el).includes('Ticket Title')), '缺少 Ticket Title 文本框');
-      assert.ok(els.some(el => el.role === 'AXTextArea' && labelOf(el).includes('Notes')), '缺少 Notes 文本区');
-      assert.ok(els.some(el => el.role === 'AXButton' && labelOf(el).includes('Submit Ticket')), '缺少 Submit Ticket 按钮');
-      assert.ok(els.some(el => el.role === 'AXCheckBox' && labelOf(el).includes('Urgent')), '缺少 Urgent 复选框');
-      assert.ok(els.some(el => el.role === 'AXPopUpButton' && labelOf(el).includes('Priority')), '缺少 Priority 弹出菜单');
+      assert.ok(els.some(el => el.role === 'text_field' && !el.sensitive && labelOf(el).includes('Ticket Title')), '缺少 Ticket Title 文本框');
+      assert.ok(els.some(el => el.role === 'text_area' && labelOf(el).includes('Notes')), '缺少 Notes 文本区');
+      assert.ok(els.some(el => el.role === 'button' && labelOf(el).includes('Submit Ticket')), '缺少 Submit Ticket 按钮');
+      assert.ok(els.some(el => el.role === 'check_box' && labelOf(el).includes('Urgent')), '缺少 Urgent 复选框');
+      assert.ok(els.some(el => el.role === 'pop_up_button' && labelOf(el).includes('Priority')), '缺少 Priority 弹出菜单');
       const secure = els.find(el => el.sensitive === true);
       assert.ok(secure, '缺少敏感元素标记');
-      assert.equal(secure.role === 'AXSecureTextField' || secure.subrole === 'AXSecureTextField', true, '安全域 subrole 非 AXSecureTextField');
+      assert.equal(secure.subrole === 'AXSecureTextField', true, '安全域 subrole 非 AXSecureTextField');
       assert.equal(secure.value, undefined, '敏感元素不应回传 value');
       for (const el of els) {
         assert.ok(el.bounds?.width > 0 && el.bounds?.height > 0, `元素 ${el.id} bounds 无效`);
@@ -233,7 +235,7 @@ export async function runSingleMacosTask(task, { client, helper, tmpDir, binaryP
       const clipBefore = await dumpClipboard(binaryPath, clipPath);
       const insp = await callTool('desktop_inspect', { mode: 'window', windowId: target.windowId, includeAccessibility: true, includeScreenshot: false, returnImage: false });
       assert.equal(insp.isError, false, 'desktop_inspect failed');
-      const titleEl = findElement(insp.data.accessibility?.elements ?? [], el => el.role === 'AXTextField' && !el.sensitive && labelOf(el).includes('Ticket Title'), 'Ticket Title');
+      const titleEl = findElement(insp.data.accessibility?.elements ?? [], el => el.role === 'text_field' && !el.sensitive && labelOf(el).includes('Ticket Title'), 'Ticket Title');
       const act = await callTool('desktop_act', { action: 'ax_set_value', windowId: target.windowId, elementId: titleEl.id, text: 'TASK-M02-VALUE' });
       assert.equal(act.isError, false, `desktop_act ax_set_value failed: ${act.errorCode}`);
       assert.equal(act.data.ok, true);
@@ -255,9 +257,9 @@ export async function runSingleMacosTask(task, { client, helper, tmpDir, binaryP
       const insp = await callTool('desktop_inspect', { mode: 'window', windowId: fx.windowId, includeAccessibility: true, includeScreenshot: false, returnImage: false });
       assert.equal(insp.isError, false, 'desktop_inspect failed');
       const els = insp.data.accessibility?.elements ?? [];
-      const titleEl = findElement(els, el => el.role === 'AXTextField' && !el.sensitive && labelOf(el).includes('Ticket Title'), 'Ticket Title');
-      const checkboxEl = findElement(els, el => el.role === 'AXCheckBox' && labelOf(el).includes('Urgent'), 'Urgent');
-      const submitEl = findElement(els, el => el.role === 'AXButton' && labelOf(el).includes('Submit Ticket'), 'Submit Ticket');
+      const titleEl = findElement(els, el => el.role === 'text_field' && !el.sensitive && labelOf(el).includes('Ticket Title'), 'Ticket Title');
+      const checkboxEl = findElement(els, el => el.role === 'check_box' && labelOf(el).includes('Urgent'), 'Urgent');
+      const submitEl = findElement(els, el => el.role === 'button' && labelOf(el).includes('Submit Ticket'), 'Submit Ticket');
       const setRes = await callTool('desktop_act', { action: 'ax_set_value', windowId: fx.windowId, elementId: titleEl.id, text: 'TASK-M03-TITLE' });
       assert.equal(setRes.isError, false, `ax_set_value failed: ${setRes.errorCode}`);
       await fx.waitForState({ title: 'TASK-M03-TITLE' });
@@ -275,7 +277,7 @@ export async function runSingleMacosTask(task, { client, helper, tmpDir, binaryP
       await ensureFixtureFocused(helper, fx);
       const insp = await callTool('desktop_inspect', { mode: 'window', windowId: fx.windowId, includeAccessibility: true, includeScreenshot: false, returnImage: false });
       assert.equal(insp.isError, false, 'desktop_inspect failed');
-      const counterEl = findElement(insp.data.accessibility?.elements ?? [], el => el.role === 'AXButton' && labelOf(el).includes('Increment Counter'), 'Increment Counter');
+      const counterEl = findElement(insp.data.accessibility?.elements ?? [], el => el.role === 'button' && labelOf(el).includes('Increment Counter'), 'Increment Counter');
       const act = await callTool('desktop_act', { action: 'click', x: counterEl.center.x, y: counterEl.center.y });
       assert.equal(act.isError, false, `desktop_act click failed: ${act.errorCode}`);
       assert.equal(act.data.result?.action, 'click');
@@ -291,7 +293,7 @@ export async function runSingleMacosTask(task, { client, helper, tmpDir, binaryP
       const clipBefore = await dumpClipboard(binaryPath, clipPath);
       const insp = await callTool('desktop_inspect', { mode: 'window', windowId: fx.windowId, includeAccessibility: true, includeScreenshot: false, returnImage: false });
       assert.equal(insp.isError, false, 'desktop_inspect failed');
-      const fieldEl = findElement(insp.data.accessibility?.elements ?? [], el => el.role === 'AXTextField' && !el.sensitive && labelOf(el).includes('Ticket Title'), 'Ticket Title');
+      const fieldEl = findElement(insp.data.accessibility?.elements ?? [], el => el.role === 'text_field' && !el.sensitive && labelOf(el).includes('Ticket Title'), 'Ticket Title');
       const clickRes = await callTool('desktop_act', { action: 'click', x: fieldEl.center.x, y: fieldEl.center.y });
       assert.equal(clickRes.isError, false, `click field failed: ${clickRes.errorCode}`);
       await new Promise(resolve => setTimeout(resolve, 150));
@@ -336,14 +338,14 @@ export async function runSingleMacosTask(task, { client, helper, tmpDir, binaryP
       await ensureFixtureFocused(helper, fx);
       const insp = await callTool('desktop_inspect', { mode: 'window', windowId: fx.windowId, includeAccessibility: true, includeScreenshot: false, returnImage: false });
       assert.equal(insp.isError, false, 'desktop_inspect failed');
-      const openEl = findElement(insp.data.accessibility?.elements ?? [], el => el.role === 'AXButton' && labelOf(el).includes('Open Dialog'), 'Open Dialog');
+      const openEl = findElement(insp.data.accessibility?.elements ?? [], el => el.role === 'button' && labelOf(el).includes('Open Dialog'), 'Open Dialog');
       const openRes = await callTool('desktop_act', { action: 'ax_press', windowId: fx.windowId, elementId: openEl.id });
       assert.equal(openRes.isError, false, `ax_press Open Dialog failed: ${openRes.errorCode}`);
       await fx.waitForState({ dialogOpen: true });
       const dialogWindow = await waitForFixtureWindow(helper, { pid: fx.pid, title: 'AAP Confirm Dialog', timeoutMs: 5000 });
       const dialogInsp = await callTool('desktop_inspect', { mode: 'window', windowId: dialogWindow.windowId, includeAccessibility: true, includeScreenshot: false, returnImage: false });
       assert.equal(dialogInsp.isError, false, `dialog inspect failed: ${dialogInsp.errorCode}`);
-      const confirmEl = findElement(dialogInsp.data.accessibility?.elements ?? [], el => el.role === 'AXButton' && labelOf(el).includes('Confirm'), 'Confirm');
+      const confirmEl = findElement(dialogInsp.data.accessibility?.elements ?? [], el => el.role === 'button' && labelOf(el).includes('Confirm'), 'Confirm');
       const confirmRes = await callTool('desktop_act', { action: 'click', windowId: dialogWindow.windowId, x: confirmEl.center.x, y: confirmEl.center.y });
       assert.equal(confirmRes.isError, false, `click Confirm failed: ${confirmRes.errorCode}`);
       const state = await fx.waitForState({ dialogConfirmed: true, dialogOpen: false });
@@ -441,6 +443,102 @@ export async function runSingleMacosTask(task, { client, helper, tmpDir, binaryP
       const after = (await helper.call('list_windows')).windows.find(w => w.windowId === fx.windowId);
       assert.deepEqual(after?.bounds, before.bounds, '能力门禁拒绝后窗口边界不应变化');
       return { passed: true, durationMs: Math.round(performance.now() - started), traceId, details: `move=${moveRes.errorCode} annotations=${annotationRes.errorCode}` };
+    }
+
+    if (task.kind === 'macos_ax_semantic_actions') {
+      const fx = await launch({ scene: 'workspace', label: 'semantic' });
+      await ensureFixtureFocused(helper, fx);
+      const insp = await callTool('desktop_inspect', { mode: 'window', windowId: fx.windowId, includeAccessibility: true, includeScreenshot: false, returnImage: false });
+      assert.equal(insp.isError, false, `desktop_inspect failed: ${insp.errorCode}`);
+      const ax = insp.data.accessibility;
+      assert.ok(typeof ax?.generation === 'number' && ax.generation >= 1, 'desktop_inspect accessibility 缺少 generation');
+      assert.equal(ax.windowId, fx.windowId, 'desktop_inspect accessibility windowId 不匹配');
+      const els = ax.elements ?? [];
+      assert.ok(els.length >= 12, `AX 元素过少：${els.length}`);
+      assert.ok(els.every(el => /^[a-z][a-z0-9_]*$/.test(el.role)), 'AX 角色未归一化为契约名');
+      assert.ok(els.every(el => typeof el.nativeRole === 'string' && el.nativeRole.startsWith('AX')), 'AX 元素缺少 nativeRole');
+      assert.ok(els.every(el => el.windowId === fx.windowId && el.generation === ax.generation), 'AX 元素 windowId/generation 不一致');
+      const row = findElement(els, el => el.role === 'tree_item', 'outline row');
+      const checkbox = findElement(els, el => el.role === 'check_box' && labelOf(el).includes('Urgent'), 'Urgent');
+      const slider = findElement(els, el => el.role === 'slider' && labelOf(el).includes('Scale'), 'Scale');
+      assert.equal(checkbox.toggleState, 'off', `checkbox toggleState 初始值异常：${checkbox.toggleState}`);
+      assert.deepEqual(slider.rangeValue, { value: 25, min: 0, max: 100 }, 'slider rangeValue 异常');
+      assert.equal(row.expandCollapseState, 'collapsed', `row expandCollapseState 初始值异常：${row.expandCollapseState}`);
+      assert.equal(row.isSelected, false, `row isSelected 初始值异常：${row.isSelected}`);
+
+      const expandRes = await callTool('desktop_act', { action: 'ax_expand', windowId: fx.windowId, elementId: row.id, generation: ax.generation });
+      assert.equal(expandRes.isError, false, `ax_expand failed: ${expandRes.errorCode}`);
+      await fx.waitForState({ outlineExpanded: true });
+      const selectRes = await callTool('desktop_act', { action: 'ax_select', windowId: fx.windowId, elementId: row.id, generation: ax.generation });
+      assert.equal(selectRes.isError, false, `ax_select failed: ${selectRes.errorCode}`);
+      await fx.waitForState({ outlineSelected: 'Groups' });
+      const toggleRes = await callTool('desktop_act', { action: 'ax_toggle', windowId: fx.windowId, elementId: checkbox.id, targetState: 'on', generation: ax.generation });
+      assert.equal(toggleRes.isError, false, `ax_toggle failed: ${toggleRes.errorCode}`);
+      await fx.waitForState({ urgent: true });
+      const collapseRes = await callTool('desktop_act', { action: 'ax_collapse', windowId: fx.windowId, elementId: row.id, generation: ax.generation });
+      assert.equal(collapseRes.isError, false, `ax_collapse failed: ${collapseRes.errorCode}`);
+      await fx.waitForState({ outlineExpanded: false });
+
+      const insp2 = await callTool('desktop_inspect', { mode: 'window', windowId: fx.windowId, includeAccessibility: true, includeScreenshot: false, returnImage: false });
+      assert.equal(insp2.isError, false, `second desktop_inspect failed: ${insp2.errorCode}`);
+      const ax2 = insp2.data.accessibility;
+      assert.ok(ax2.generation > ax.generation, `新观察未推进 generation：${ax.generation} -> ${ax2.generation}`);
+      const checkbox2 = findElement(ax2.elements ?? [], el => el.role === 'check_box' && labelOf(el).includes('Urgent'), 'Urgent');
+      const row2 = findElement(ax2.elements ?? [], el => el.role === 'tree_item', 'outline row');
+      assert.equal(checkbox2.toggleState, 'on', `toggle 后 toggleState 未更新：${checkbox2.toggleState}`);
+      assert.equal(row2.isSelected, true, 'select 后 isSelected 未更新');
+      assert.equal(row2.expandCollapseState, 'collapsed', 'collapse 后 expandCollapseState 未更新');
+      const staleRes = await callTool('desktop_act', { action: 'ax_select', windowId: fx.windowId, elementId: row.id, generation: ax.generation });
+      assert.equal(staleRes.isError, true, '旧 generation 应被拒绝');
+      assert.equal(staleRes.errorCode, 'A11Y_TARGET_STALE', `期望 A11Y_TARGET_STALE，实际 ${staleRes.errorCode}`);
+      assert.equal(staleRes.data.effect, 'not_dispatched', '旧 generation 拒绝应为 not_dispatched');
+      const unsupportedRes = await callTool('desktop_act', { action: 'ax_expand', windowId: fx.windowId, elementId: slider.id, generation: ax2.generation });
+      assert.equal(unsupportedRes.isError, true, '不可展开元素应报错');
+      assert.equal(unsupportedRes.errorCode, 'A11Y_ACTION_UNSUPPORTED', `期望 A11Y_ACTION_UNSUPPORTED，实际 ${unsupportedRes.errorCode}`);
+      const state = await fx.readState();
+      assert.equal(state.outlineSelected, 'Groups', 'outlineSelected 最终状态异常');
+      assert.equal(state.urgent, true, 'urgent 最终状态异常');
+      assert.equal(state.outlineExpanded, false, 'outlineExpanded 最终状态异常');
+      return { passed: true, durationMs: Math.round(performance.now() - started), traceId, details: `gen=${ax.generation}->${ax2.generation} stale=${staleRes.errorCode} unsupported=${unsupportedRes.errorCode}` };
+    }
+
+    if (task.kind === 'macos_sheet_strict_follow') {
+      const fx = await launch({ scene: 'workspace', label: 'sheet' });
+      await ensureFixtureFocused(helper, fx);
+      const insp = await callTool('desktop_inspect', { mode: 'window', windowId: fx.windowId, includeAccessibility: true, includeScreenshot: false, returnImage: false });
+      assert.equal(insp.isError, false, `desktop_inspect failed: ${insp.errorCode}`);
+      const ax = insp.data.accessibility;
+      const openEl = findElement(ax.elements ?? [], el => el.role === 'button' && labelOf(el).includes('Open Sheet'), 'Open Sheet');
+      const openRes = await callTool('desktop_act', { action: 'ax_press', windowId: fx.windowId, elementId: openEl.id, generation: ax.generation });
+      assert.equal(openRes.isError, false, `ax_press Open Sheet failed: ${openRes.errorCode}`);
+      await fx.waitForState({ sheetOpen: true });
+      let sheetWin = null;
+      let winData = null;
+      await waitPoller(async () => {
+        const res = await callTool('desktop_windows', { appFilter: 'AapMacFixture' });
+        winData = res.data;
+        const ws = res.data.windows ?? [];
+        sheetWin = ws.find(w => w.pid === fx.pid && w.windowId !== fx.windowId && w.ownerWindowId === fx.windowId) ?? null;
+        return Boolean(sheetWin);
+      }, { timeout: 4500, label: 'desktop_windows sheet ownerWindowId' });
+      assert.equal(sheetWin.ownerWindowId, fx.windowId, 'sheet ownerWindowId 未指向父窗口');
+      assert.equal(winData.focusedWindowId, sheetWin.windowId, 'sheet 应为焦点窗口');
+      const sheetInsp = await callTool('desktop_inspect', { mode: 'window', windowId: sheetWin.windowId, includeAccessibility: true, includeScreenshot: false, returnImage: false });
+      assert.equal(sheetInsp.isError, false, `sheet desktop_inspect failed: ${sheetInsp.errorCode}`);
+      const sheetAx = sheetInsp.data.accessibility;
+      assert.equal(sheetAx.windowId, sheetWin.windowId, 'sheet AX windowId 不匹配');
+      const fieldEl = findElement(sheetAx.elements ?? [], el => el.role === 'text_field' && labelOf(el).includes('Sheet Note'), 'Sheet Note');
+      const saveEl = findElement(sheetAx.elements ?? [], el => el.role === 'button' && labelOf(el).includes('Save Sheet'), 'Save Sheet');
+      const setRes = await callTool('desktop_act', { action: 'ax_set_value', windowId: sheetWin.windowId, targetWindowId: fx.windowId, strictAppScope: true, elementId: fieldEl.id, text: 'TASK-M14-SHEET', generation: sheetAx.generation });
+      assert.equal(setRes.isError, false, `sheet ax_set_value failed: ${setRes.errorCode}`);
+      const clickRes = await callTool('desktop_act', { action: 'click', windowId: sheetWin.windowId, targetWindowId: fx.windowId, strictAppScope: true, x: saveEl.center.x, y: saveEl.center.y });
+      assert.equal(clickRes.isError, false, `sheet Save click failed: ${clickRes.errorCode}`);
+      const state = await fx.waitForState({ sheetSaved: true, sheetText: 'TASK-M14-SHEET', sheetOpen: false });
+      await waitPoller(async () => {
+        const list = await helper.call('list_windows');
+        return !list.windows.some(w => w.windowId === sheetWin.windowId);
+      }, { timeout: 4000, label: 'sheet 关闭' });
+      return { passed: true, durationMs: Math.round(performance.now() - started), traceId, details: `sheet=${sheetWin.windowId} owner=${sheetWin.ownerWindowId} sheetText=${state.sheetText}` };
     }
 
     return { passed: false, durationMs: Math.round(performance.now() - started), traceId, error: `Unknown macOS task kind: ${task.kind}` };

@@ -12,7 +12,7 @@ import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { checkSensitiveWindow } from '../../safety-guard.mjs';
+import { checkFocusScope, checkSensitiveWindow, findOwnedForegroundWindow } from '../../safety-guard.mjs';
 import {
   clipboardSnapshotsEqual,
   createMacosHelperClient,
@@ -162,8 +162,8 @@ export async function runSmoke() {
 
     unverified.push(
       { id: 'tcc_prompt_flow', reason: '系统 TCC 授权面板需要真实用户在系统设置中操作；本脚本仅验证两权限预检与显式跳过，不自动触发授权弹窗。' },
-      { id: 'macos_human_takeover', reason: 'macOS helper 未实现 task_begin/safetyMonitor 事件流，AAP_STRICT_HUMAN_TAKEOVER 光标接管检测未在真机验证（第 3 批范围）。' },
-      { id: 'macos_window_management_overlay', reason: '窗口管理、标注/引导浮层与 wait_for_visual 在 darwin 显式未实现（第 3–5 批范围），不在本批验证。' },
+      { id: 'macos_human_takeover', reason: 'macOS helper 未实现 task_begin/safetyMonitor 事件流，AAP_STRICT_HUMAN_TAKEOVER 光标接管检测未在真机验证；专项接管机制属后续批次，本批仅保留焦点复查与敏感窗口拦截。' },
+      { id: 'macos_window_management_overlay', reason: '窗口管理、标注/引导浮层与 wait_for_visual 在 darwin 显式未实现（第 4–5 批范围），不在本批验证。' },
     );
 
     if (!accessibilityTrusted) {
@@ -204,12 +204,12 @@ export async function runSmoke() {
         const elements = ax.elements ?? [];
         if (elements.length < 12) throw new Error(`AX 元素过少：${elements.length}`);
         const required = [
-          ['Ticket Title 文本框', () => hasRole(elements, 'AXTextField', el => elementLabel(el).includes('Ticket Title'))],
-          ['Submit Ticket 按钮', () => hasRole(elements, 'AXButton', el => elementLabel(el).includes('Submit Ticket'))],
-          ['Urgent 复选框', () => hasRole(elements, 'AXCheckBox', el => elementLabel(el).includes('Urgent'))],
-          ['Notes 文本区', () => hasRole(elements, 'AXTextArea', el => elementLabel(el).includes('Notes'))],
-          ['Priority 弹出菜单', () => hasRole(elements, 'AXPopUpButton', el => elementLabel(el).includes('Priority'))],
-          ['AXSecureTextField 敏感标记', () => elements.some(el => el.sensitive === true && (el.role === 'AXSecureTextField' || el.subrole === 'AXSecureTextField'))],
+          ['Ticket Title 文本框', () => hasRole(elements, 'text_field', el => elementLabel(el).includes('Ticket Title'))],
+          ['Submit Ticket 按钮', () => hasRole(elements, 'button', el => elementLabel(el).includes('Submit Ticket'))],
+          ['Urgent 复选框', () => hasRole(elements, 'check_box', el => elementLabel(el).includes('Urgent'))],
+          ['Notes 文本区', () => hasRole(elements, 'text_area', el => elementLabel(el).includes('Notes'))],
+          ['Priority 弹出菜单', () => hasRole(elements, 'pop_up_button', el => elementLabel(el).includes('Priority'))],
+          ['AXSecureTextField 敏感标记', () => elements.some(el => el.sensitive === true && el.subrole === 'AXSecureTextField')],
         ];
         const missing = required.filter(([, test]) => !test()).map(([name]) => name);
         if (missing.length) throw new Error(`AX 缺少控件：${missing.join('、')}`);
@@ -225,21 +225,51 @@ export async function runSmoke() {
         }
         const secure = elements.find(el => el.sensitive === true);
         if (secure?.value !== undefined) throw new Error('敏感元素不应回传 AXValue');
-        const topFields = ['toggleState', 'rangeValue', 'isSelected', 'expandCollapseState', 'automationId', 'windowId', 'generation'];
+        if (typeof ax.generation !== 'number' || ax.generation < 1) throw new Error(`AX result 缺少 generation：${ax.generation}`);
+        if (ax.windowId !== fx.windowId) throw new Error(`AX result windowId 不匹配：${ax.windowId} vs ${fx.windowId}`);
+        const unnormalizedRoles = elements.map(el => el.role).filter(role => !/^[a-z][a-z0-9_]*$/.test(role));
+        if (unnormalizedRoles.length) throw new Error(`AX role 未归一化为契约名：${[...new Set(unnormalizedRoles)].join(', ')}`);
+        if (elements.some(el => typeof el.nativeRole !== 'string' || !el.nativeRole.startsWith('AX'))) {
+          throw new Error('AX 元素缺少 nativeRole 审计字段');
+        }
+        if (elements.some(el => el.generation !== ax.generation)) throw new Error('AX 元素 generation 与树 generation 不一致');
+        if (elements.some(el => el.windowId !== fx.windowId)) throw new Error('AX 元素 windowId 与目标窗口不一致');
+        const checkbox = findElement(elements, el => el.role === 'check_box' && elementLabel(el).includes('Urgent'));
+        if (!['on', 'off', 'indeterminate'].includes(checkbox.toggleState)) {
+          throw new Error(`Urgent 复选框 toggleState 异常：${checkbox.toggleState}`);
+        }
+        const slider = findElement(elements, el => el.role === 'slider' && elementLabel(el).includes('Scale'));
+        if (!slider.rangeValue || slider.rangeValue.value !== 25 || slider.rangeValue.min !== 0 || slider.rangeValue.max !== 100) {
+          throw new Error(`Scale 滑块 rangeValue 异常：${JSON.stringify(slider.rangeValue)}`);
+        }
+        const row = findElement(elements, el => el.role === 'tree_item');
+        if (row.expandCollapseState !== 'collapsed' || row.isSelected !== false) {
+          throw new Error(`outline 行语义状态异常：${JSON.stringify({ exp: row.expandCollapseState, sel: row.isSelected })}`);
+        }
+        const triangle = findElement(elements, el => el.role === 'disclosure_triangle');
+        if (triangle.expandCollapseState !== 'collapsed') {
+          throw new Error(`disclosure triangle expandCollapseState 异常：${triangle.expandCollapseState}`);
+        }
+        const topFields = ['toggleState', 'isSelected', 'expandCollapseState', 'rangeValue', 'windowId', 'generation'];
         const present = topFields.filter(key => elements.some(el => el[key] !== undefined));
-        findings.push({
-          id: 'ax_field_gaps',
-          detail: `macOS AX 元素当前缺失语义字段：${topFields.filter(key => !present.includes(key)).join(', ')}；list_windows 的 ownerWindowId 恒为缺省（已知第 3 批范围，本批不修）。`,
-        });
+        const missingFields = topFields.filter(key => !present.includes(key));
+        if (missingFields.length) throw new Error(`AX 缺少语义字段：${missingFields.join(', ')}`);
         return {
-          detail: `window="${ax.windowTitle}" elements=${elements.length} elapsedMs=${elapsedMs} secureValueOmitted=true`,
+          detail: `window="${ax.windowTitle}" elements=${elements.length} elapsedMs=${elapsedMs} roles=归一化(${new Set(elements.map(el => el.role)).size}) generation=${ax.generation} secureValueOmitted=true`,
           evidence: {
             elapsedMs,
             elementCount: elements.length,
             truncated: ax.truncated,
+            generation: ax.generation,
             roles: [...new Set(elements.map(el => el.role))],
             presentSemanticFields: present,
-            missingSemanticFields: topFields.filter(key => !present.includes(key)),
+            missingSemanticFields: missingFields,
+            semanticSamples: {
+              checkbox: { toggleState: checkbox.toggleState },
+              slider: slider.rangeValue,
+              row: { expandCollapseState: row.expandCollapseState, isSelected: row.isSelected },
+              triangle: { expandCollapseState: triangle.expandCollapseState },
+            },
             windowHasOwnerWindowId: win.ownerWindowId !== undefined,
           },
         };
@@ -249,9 +279,9 @@ export async function runSmoke() {
         const fx = await openWorkspace();
         const ax = await helper.call('accessibility_tree', { windowId: fx.windowId, maxDepth: 12, maxNodes: 150 });
         const elements = ax.elements;
-        const titleEl = findElement(elements, el => el.role === 'AXTextField' && elementLabel(el).includes('Ticket Title') && !el.sensitive);
-        const checkboxEl = findElement(elements, el => el.role === 'AXCheckBox' && elementLabel(el).includes('Urgent'));
-        const submitEl = findElement(elements, el => el.role === 'AXButton' && elementLabel(el).includes('Submit Ticket'));
+        const titleEl = findElement(elements, el => el.role === 'text_field' && elementLabel(el).includes('Ticket Title') && !el.sensitive);
+        const checkboxEl = findElement(elements, el => el.role === 'check_box' && elementLabel(el).includes('Urgent'));
+        const submitEl = findElement(elements, el => el.role === 'button' && elementLabel(el).includes('Submit Ticket'));
         const secureEl = findElement(elements, el => el.sensitive === true);
 
         const setRes = await helper.call('perform_action', { action: 'ax_set_value', windowId: fx.windowId, elementId: titleEl.id, text: 'SMOKE-AX-TITLE' });
@@ -281,6 +311,221 @@ export async function runSmoke() {
             setNote: setRes.note,
             submittedTitle: submittedState.submittedTitle,
             secureBlockedCode: secureCode,
+          },
+        };
+      });
+
+      await check('ax_semantic_actions', 'AX 语义动作：expand / collapse / toggle / select、缓存 generation 与失效', async () => {
+        const fx = await openWorkspace();
+        const ax = await helper.call('accessibility_tree', { windowId: fx.windowId, maxDepth: 12, maxNodes: 150 });
+        const elements = ax.elements;
+        const row = findElement(elements, el => el.role === 'tree_item');
+        const checkboxEl = findElement(elements, el => el.role === 'check_box' && elementLabel(el).includes('Urgent'));
+        const sliderEl = findElement(elements, el => el.role === 'slider' && elementLabel(el).includes('Scale'));
+
+        const expandRes = await helper.call('perform_action', { action: 'ax_expand', windowId: fx.windowId, elementId: row.id, generation: ax.generation });
+        await fx.waitForState({ outlineExpanded: true });
+        const selectRes = await helper.call('perform_action', { action: 'ax_select', windowId: fx.windowId, elementId: row.id, generation: ax.generation });
+        await fx.waitForState({ outlineSelected: 'Groups' });
+        const toggleRes = await helper.call('perform_action', { action: 'ax_toggle', windowId: fx.windowId, elementId: checkboxEl.id, targetState: 'on', generation: ax.generation });
+        await fx.waitForState({ urgent: true });
+        const toggleNoopRes = await helper.call('perform_action', { action: 'ax_toggle', windowId: fx.windowId, elementId: checkboxEl.id, targetState: 'on', generation: ax.generation });
+        if (!/already on/.test(toggleNoopRes.note ?? '')) throw new Error(`ax_toggle 幂等未生效：${toggleNoopRes.note}`);
+        const collapseRes = await helper.call('perform_action', { action: 'ax_collapse', windowId: fx.windowId, elementId: row.id, generation: ax.generation });
+        await fx.waitForState({ outlineExpanded: false });
+
+        let unsupported = null;
+        try {
+          await helper.call('perform_action', { action: 'ax_expand', windowId: fx.windowId, elementId: sliderEl.id, generation: ax.generation });
+        } catch (error) {
+          unsupported = error?.code ?? null;
+        }
+        if (unsupported !== 'A11Y_ACTION_UNSUPPORTED') {
+          throw new Error(`不可展开元素未返回明确错误码：期望 A11Y_ACTION_UNSUPPORTED，实际 ${unsupported}`);
+        }
+
+        const ax2 = await helper.call('accessibility_tree', { windowId: fx.windowId, maxDepth: 12, maxNodes: 150 });
+        if (!(ax2.generation > ax.generation)) throw new Error(`新观察未推进 generation：${ax.generation} -> ${ax2.generation}`);
+        const checkbox2 = findElement(ax2.elements, el => el.role === 'check_box' && elementLabel(el).includes('Urgent'));
+        const row2 = findElement(ax2.elements, el => el.role === 'tree_item');
+        if (checkbox2.toggleState !== 'on') throw new Error(`toggle 后新观察 toggleState 未更新：${checkbox2.toggleState}`);
+        if (row2.isSelected !== true || row2.expandCollapseState !== 'collapsed') {
+          throw new Error(`语义动作后新观察状态异常：${JSON.stringify({ sel: row2.isSelected, exp: row2.expandCollapseState })}`);
+        }
+        let staleCode = null;
+        try {
+          await helper.call('perform_action', { action: 'ax_select', windowId: fx.windowId, elementId: row.id, generation: ax.generation });
+        } catch (error) {
+          staleCode = error?.code ?? null;
+        }
+        if (staleCode !== 'A11Y_TARGET_STALE') {
+          throw new Error(`旧 generation 未返回 A11Y_TARGET_STALE：实际 ${staleCode}`);
+        }
+        return {
+          detail: `expand/select/toggle(noop)/collapse 均生效；不支持动作=${unsupported}；旧 generation=${staleCode}；gen ${ax.generation}->${ax2.generation}`,
+          evidence: {
+            generationBefore: ax.generation,
+            generationAfter: ax2.generation,
+            expandNote: expandRes.note,
+            selectNote: selectRes.note,
+            toggleNote: toggleRes.note,
+            toggleNoopNote: toggleNoopRes.note,
+            collapseNote: collapseRes.note,
+            unsupportedSliderCode: unsupported,
+            staleGenerationCode: staleCode,
+            checkboxAfter: checkbox2.toggleState,
+            rowAfter: { isSelected: row2.isSelected, expandCollapseState: row2.expandCollapseState },
+          },
+        };
+      });
+
+      await check('owner_window_sheet', 'sheet 模态窗口 ownerWindowId、strictAppScope 跟随与窗口定向 AX 读取', async () => {
+        const fx = await openWorkspace();
+        const ax = await helper.call('accessibility_tree', { windowId: fx.windowId, maxDepth: 12, maxNodes: 150 });
+        const openSheetEl = findElement(ax.elements, el => el.role === 'button' && elementLabel(el).includes('Open Sheet'));
+        await helper.call('perform_action', { action: 'ax_press', windowId: fx.windowId, elementId: openSheetEl.id, generation: ax.generation });
+        await fx.waitForState({ sheetOpen: true });
+        let sheetWin = null;
+        let list = null;
+        const deadline = performance.now() + 3500;
+        while (performance.now() < deadline) {
+          list = await helper.call('list_windows');
+          sheetWin = list.windows.find(w => w.pid === fx.pid && w.windowId !== fx.windowId);
+          if (sheetWin && sheetWin.ownerWindowId !== undefined) break;
+          await sleep(80);
+        }
+        if (!sheetWin) throw new Error('未在 list_windows 中发现 sheet 窗口');
+        if (sheetWin.ownerWindowId !== fx.windowId) {
+          throw new Error(`sheet ownerWindowId 未解析为父窗口 ${fx.windowId}：实际 ${sheetWin.ownerWindowId}`);
+        }
+        if (list.focusedWindowId !== sheetWin.windowId) throw new Error(`sheet 打开后焦点窗口不是 sheet：${list.focusedWindowId}`);
+        const anchor = list.windows.find(w => w.windowId === fx.windowId);
+        const owned = findOwnedForegroundWindow(list, anchor);
+        if (owned?.windowId !== sheetWin.windowId) throw new Error(`findOwnedForegroundWindow 未识别 sheet：${JSON.stringify(owned)}`);
+        const scope = checkFocusScope(list, { targetWindowId: fx.windowId });
+        if (!scope.ok || scope.windowTransition?.to !== sheetWin.windowId) {
+          throw new Error(`strictAppScope 未允许跟随所属 sheet：${JSON.stringify(scope)}`);
+        }
+        const sheetAx = await helper.call('accessibility_tree', { windowId: sheetWin.windowId, maxDepth: 12, maxNodes: 150 });
+        if (sheetAx.windowId !== sheetWin.windowId) throw new Error(`sheet AX windowId 不匹配：${sheetAx.windowId}`);
+        if (!sheetAx.elements.every(el => el.windowId === sheetWin.windowId)) throw new Error('sheet AX 元素 windowId 不一致');
+        const sheetField = findElement(sheetAx.elements, el => el.role === 'text_field' && elementLabel(el).includes('Sheet Note'));
+        const saveEl = findElement(sheetAx.elements, el => el.role === 'button' && elementLabel(el).includes('Save Sheet'));
+        await helper.call('perform_action', { action: 'ax_set_value', windowId: sheetWin.windowId, elementId: sheetField.id, text: 'SHEET-TEXT-42', generation: sheetAx.generation });
+        const sheetAx2 = await helper.call('accessibility_tree', { windowId: sheetWin.windowId, maxDepth: 12, maxNodes: 150 });
+        const sheetField2 = findElement(sheetAx2.elements, el => el.role === 'text_field' && elementLabel(el).includes('Sheet Note'));
+        if (sheetField2.value !== 'SHEET-TEXT-42') throw new Error(`sheet 字段写入未生效：${sheetField2.value}`);
+        // Guard 证明：以父窗口为期望焦点时，helper 必须在派发前中止，不对 sheet 发键鼠事件。
+        let mismatchCode = null;
+        try {
+          await helper.call('perform_action', { action: 'click', x: saveEl.center.x, y: saveEl.center.y, expectedWindowId: fx.windowId });
+        } catch (error) {
+          mismatchCode = error?.code ?? null;
+        }
+        if (mismatchCode !== 'FOREGROUND_FOCUS_MISMATCH') {
+          throw new Error(`焦点不符未中止点击：期望 FOREGROUND_FOCUS_MISMATCH，实际 ${mismatchCode}`);
+        }
+        if ((await fx.readState()).sheetSaved === true) throw new Error('焦点不匹配时仍点击了 sheet 按钮');
+        await helper.call('perform_action', { action: 'click', x: saveEl.center.x, y: saveEl.center.y, expectedWindowId: sheetWin.windowId });
+        const saved = await fx.waitForState({ sheetSaved: true, sheetOpen: false });
+        if (saved.sheetText !== 'SHEET-TEXT-42') throw new Error(`sheet 保存文本不匹配：${saved.sheetText}`);
+        return {
+          detail: `sheet owner=${sheetWin.ownerWindowId} focused=${list.focusedWindowId} guardTransition=${scope.windowTransition?.reason} 父窗口期望焦点中止=${mismatchCode} sheetSaved=${saved.sheetSaved}`,
+          evidence: {
+            parentWindowId: fx.windowId,
+            sheetWindowId: sheetWin.windowId,
+            sheetOwnerWindowId: sheetWin.ownerWindowId,
+            guardTransition: scope.windowTransition,
+            sheetAxFieldValue: sheetField2.value,
+            parentExpectedClickCode: mismatchCode,
+            sheetSaved: saved.sheetSaved,
+            sheetText: saved.sheetText,
+          },
+        };
+      });
+
+      await check('focus_multi_instance', '同可执行多实例 focus_pid / focus_app(windowId) 前台切换复核', async () => {
+        const fxA = track(await launchMacosFixture(helper, { scene: 'workspace', title: 'AAP Smoke Focus A', label: 'focus-a', workDir: tmpDir }));
+        const fxB = track(await launchMacosFixture(helper, { scene: 'workspace', title: 'AAP Smoke Focus B', label: 'focus-b', workDir: tmpDir }));
+        const waitFocused = async (windowId, label) => {
+          const deadline = performance.now() + 2500;
+          let list = null;
+          while (performance.now() < deadline) {
+            list = await helper.call('list_windows');
+            if (list.focusedWindowId === windowId) return list;
+            await sleep(70);
+          }
+          throw new Error(`${label} 未切换前台：期望 ${windowId}，实际 ${list?.focusedWindowId}/${list?.focusedApp}`);
+        };
+        const start = await waitFocused(fxB.windowId, '第二个夹具启动');
+        await helper.call('perform_action', { action: 'focus_pid', pid: fxA.pid });
+        const afterPid = await waitFocused(fxA.windowId, 'focus_pid(A)');
+        await helper.call('perform_action', { action: 'focus_app', windowId: fxB.windowId });
+        const afterWin = await waitFocused(fxB.windowId, 'focus_app(windowId=B)');
+        if (fxA.pid === fxB.pid) throw new Error('多实例夹具 pid 相同，无法验证多实例切换');
+        unverified.push({
+          id: 'focus_app_appname_multi_instance',
+          reason: '同可执行多实例下 focus_app(appName) 无法区分实例（名称相同）；精确切换使用 focus_pid(pid) 或 focus_app(windowId)，本机真机已验证两条精确路径。',
+        });
+        return {
+          detail: `start=${start.focusedWindowId} focus_pid(A)->${afterPid.focusedWindowId} focus_app(windowId=B)->${afterWin.focusedWindowId}`,
+          evidence: {
+            a: { windowId: fxA.windowId, pid: fxA.pid },
+            b: { windowId: fxB.windowId, pid: fxB.pid },
+            afterFocusPid: { focusedWindowId: afterPid.focusedWindowId, focusedPid: afterPid.focusedPid, focusedApp: afterPid.focusedApp },
+            afterFocusAppWindow: { focusedWindowId: afterWin.focusedWindowId, focusedPid: afterWin.focusedPid, focusedApp: afterWin.focusedApp },
+          },
+        };
+      });
+
+      await check('foreground_focus_recheck', 'CGEvent 输入前前台焦点复查：焦点不符立即中止且零输入', async () => {
+        const target = track(await launchMacosFixture(helper, { scene: 'workspace', title: 'AAP Smoke Guard Target', label: 'guard-target', workDir: tmpDir }));
+        const distractor = track(await launchMacosFixture(helper, { scene: 'visual', title: 'AAP Smoke Guard Distractor', label: 'guard-distractor', workDir: tmpDir }));
+        const focusedStart = await ensureFocused(helper, distractor);
+        const targetAx = await helper.call('accessibility_tree', { windowId: target.windowId, maxDepth: 12, maxNodes: 150 });
+        const counterEl = findElement(targetAx.elements, el => el.role === 'button' && elementLabel(el).includes('Increment Counter'));
+        const targetBefore = await target.readState();
+        const distractorBefore = await distractor.readState();
+        let mismatchCode = null;
+        try {
+          await helper.call('perform_action', { action: 'click', x: counterEl.center.x, y: counterEl.center.y, expectedWindowId: target.windowId });
+        } catch (error) {
+          mismatchCode = error?.code ?? null;
+        }
+        if (mismatchCode !== 'FOREGROUND_FOCUS_MISMATCH') {
+          throw new Error(`焦点不符未中止 click：期望 FOREGROUND_FOCUS_MISMATCH，实际 ${mismatchCode}`);
+        }
+        let pidMismatchCode = null;
+        try {
+          await helper.call('perform_action', { action: 'key_press', key: 'a', expectedPid: target.pid });
+        } catch (error) {
+          pidMismatchCode = error?.code ?? null;
+        }
+        if (pidMismatchCode !== 'FOREGROUND_FOCUS_MISMATCH') {
+          throw new Error(`expectedPid 不符未中止 key_press：实际 ${pidMismatchCode}`);
+        }
+        await sleep(150);
+        const targetAfter = await target.readState();
+        const distractorAfter = await distractor.readState();
+        const focusAfter = (await helper.call('list_windows')).focusedWindowId;
+        if (targetAfter.clickCount !== targetBefore.clickCount || distractorAfter.clickCount !== distractorBefore.clickCount || distractorAfter.ocrClickCount !== distractorBefore.ocrClickCount) {
+          throw new Error('焦点不符中止后仍出现点击副作用');
+        }
+        if (focusAfter !== focusedStart.focusedWindowId) throw new Error(`焦点不符中止后前台焦点变化：${focusAfter}`);
+        // 恢复正确焦点后同一动作应成功。
+        await helper.call('perform_action', { action: 'focus_app', windowId: target.windowId });
+        await helper.call('perform_action', { action: 'click', x: counterEl.center.x, y: counterEl.center.y, expectedWindowId: target.windowId });
+        const applied = await target.waitForState({ clickCount: targetBefore.clickCount + 1 });
+        return {
+          detail: `click 焦点不符=${mismatchCode} key 焦点不符=${pidMismatchCode} 零副作用=true 聚焦后点击生效 clickCount=${applied.clickCount}`,
+          evidence: {
+            clickMismatchCode: mismatchCode,
+            pidMismatchCode,
+            focusBefore: focusedStart.focusedWindowId,
+            focusAfter,
+            targetClickCountBefore: targetBefore.clickCount,
+            distractorClickCountBefore: distractorBefore.clickCount,
+            appliedClickCount: applied.clickCount,
           },
         };
       });
@@ -446,8 +691,8 @@ export async function runSmoke() {
         const fx = await openWorkspace();
         await ensureFocused(helper, fx);
         const ax = await helper.call('accessibility_tree', { windowId: fx.windowId, maxDepth: 12, maxNodes: 150 });
-        const counter = findElement(ax.elements, el => el.role === 'AXButton' && elementLabel(el).includes('Increment Counter'));
-        const field = findElement(ax.elements, el => el.role === 'AXTextField' && elementLabel(el).includes('Ticket Title') && !el.sensitive);
+        const counter = findElement(ax.elements, el => el.role === 'button' && elementLabel(el).includes('Increment Counter'));
+        const field = findElement(ax.elements, el => el.role === 'text_field' && elementLabel(el).includes('Ticket Title') && !el.sensitive);
 
         const before = await fx.readState();
         await helper.call('perform_action', { action: 'click', x: counter.center.x, y: counter.center.y });
@@ -503,7 +748,7 @@ export async function runSmoke() {
         const fx = await openWorkspace();
         await ensureFocused(helper, fx);
         const ax = await helper.call('accessibility_tree', { windowId: fx.windowId, maxDepth: 12, maxNodes: 150 });
-        const field = findElement(ax.elements, el => el.role === 'AXTextField' && elementLabel(el).includes('Ticket Title') && !el.sensitive);
+        const field = findElement(ax.elements, el => el.role === 'text_field' && elementLabel(el).includes('Ticket Title') && !el.sensitive);
         await helper.call('perform_action', { action: 'ax_set_value', windowId: fx.windowId, elementId: field.id, text: '' });
         await fx.waitForState({ title: '' });
         await helper.call('perform_action', { action: 'click', x: field.center.x, y: field.center.y });
@@ -603,9 +848,9 @@ export async function runSmoke() {
         const distractorBefore = await distractor.readState();
 
         const ax = await helper.call('accessibility_tree', { windowId: target.windowId, maxDepth: 12, maxNodes: 150 });
-        const titleEl = findElement(ax.elements, el => el.role === 'AXTextField' && elementLabel(el).includes('Ticket Title') && !el.sensitive);
-        const checkboxEl = findElement(ax.elements, el => el.role === 'AXCheckBox' && elementLabel(el).includes('Urgent'));
-        const submitEl = findElement(ax.elements, el => el.role === 'AXButton' && elementLabel(el).includes('Submit Ticket'));
+        const titleEl = findElement(ax.elements, el => el.role === 'text_field' && elementLabel(el).includes('Ticket Title') && !el.sensitive);
+        const checkboxEl = findElement(ax.elements, el => el.role === 'check_box' && elementLabel(el).includes('Urgent'));
+        const submitEl = findElement(ax.elements, el => el.role === 'button' && elementLabel(el).includes('Submit Ticket'));
 
         const trials = 3;
         const results = [];

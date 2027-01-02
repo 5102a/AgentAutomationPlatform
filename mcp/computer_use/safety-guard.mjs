@@ -1216,10 +1216,12 @@ export const WINDOWS_BACKGROUND_STATUS_CODES = Object.freeze({
  */
 export const BACKGROUND_NOT_DISPATCHED_CODES = Object.freeze([
   'A11Y_ELEMENT_NOT_FOUND',
+  'A11Y_TARGET_STALE',
   'UIA_PATTERN_UNAVAILABLE',
   'UIA_ELEMENT_STALE',
   'UIPI_BLOCKED',
   'UIPI_ELEVATED_WINDOW',
+  'FOREGROUND_FOCUS_MISMATCH',
 ]);
 
 const pureNotDispatchedEffect = value => value === 'not_dispatched';

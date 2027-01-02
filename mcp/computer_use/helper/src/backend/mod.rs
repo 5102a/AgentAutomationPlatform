@@ -24,7 +24,7 @@ mod linux;
 pub fn create_backend() -> Box<dyn DesktopBackend> {
     #[cfg(target_os = "macos")]
     {
-        Box::new(macos::MacosBackend)
+        Box::new(macos::MacosBackend::new())
     }
     #[cfg(target_os = "linux")]
     {

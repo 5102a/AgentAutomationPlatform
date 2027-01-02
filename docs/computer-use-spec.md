@@ -8,7 +8,7 @@
 
 核心设计原则（与 Browser Use 同等重要的独立演进路线）：
 1. **无头/零编译工具链原生后端**：Node.js MCP 协议层 + 常驻 NDJSON over stdio 原生 Helper（Windows 使用内置 `.NET Framework 4.x csc.exe` 编译 [DesktopHelper.cs](../mcp/computer_use/helper-win/DesktopHelper.cs)；macOS 使用 Rust Helper [protocol.rs](../mcp/computer_use/helper/src/protocol.rs)；Linux 沿用同一协议契约）。
-2. **后台优先、语义优先**：优先基于 UI Automation / Accessibility 语义树读取控件状态（`toggleState`、`isSelected`、`expandCollapseState`、`rangeValue`、`automationId`）并用 `ax_press` / `ax_set_value`（含 `RangeValuePattern`）静默驱动；需要物理键鼠的前台动作仅在显式前台模式执行，严格后台模式不回退而是 fail-closed。
+2. **后台优先、语义优先**：优先基于 UI Automation / Accessibility 语义树读取控件状态（`toggleState`、`isSelected`、`expandCollapseState`、`rangeValue`、`automationId`，macOS 另含 `nativeRole`/`windowId`/`generation`），角色统一归一为 snake_case 契约名（如 `text_field`/`button`/`check_box`），并用 `ax_press` / `ax_set_value` / `ax_expand` / `ax_collapse` / `ax_toggle` / `ax_select` 静默驱动；需要物理键鼠的前台动作仅在显式前台模式执行，严格后台模式不回退而是 fail-closed。
 3. **平台感知**：自动识别 `win32` / `darwin` / `linux`，在系统提示词与快捷键示例上区分 `ctrl` 与 `cmd`。
 4. **验收产物齐备**：支持 `desktop_inspect` / `annotate` 编号 UI 缺陷标注 PNG、归一化 `region` ROI 局部裁剪，以及 `recordVideo` 窗口/区域动态录屏（整段恒定倍速 MP4/HTML 回放 + 同帧同步虚拟光标/点击光圈 + 可配置操作/按键 HUD）。
 5. **全链路统一 Trace 回捞**：`desktop_windows`、`desktop_inspect`、`desktop_act`、`desktop_batch`、`desktop_task`、`desktop_guide` 统一落盘明细 `.jsonl` 并通过 `mcp/shared/trace-index.mjs` 追加写入 `traces/index.jsonl`，支持 `desktop_trace` 按 `traceId` 读取或省略 `traceId` 按工具/失败筛选回捞。
@@ -53,7 +53,7 @@
 - **允许的动作**：只读观察/等待/标注工具（`list_windows`、`observe`、`wait`、`wait_for`、`switch_display`、`annotate` 保存本地标注图；其中 `observe` 内部可按需调用只读 helper 方法 `accessibility_tree`/`capture`，二者不是 `desktop_task` 工具名），以及针对**已存在可见窗口**的后台无障碍语义动作：`click` / `type_text` 必须带 `e#` 形式的 Accessibility `elementId`（`click` 仅单击左键，走 UIA `ax_press`；`type_text` 不得 `submit: true`，走 UIA `ax_set_value`；`axAction` 支持 `expand`/`collapse`/`toggle`/`select`），`act_batch` 中的 `ax_expand` / `ax_collapse` / `ax_toggle` / `ax_select` 与等价 `click` / `type_text` 同样允许。
 - **前台专属动作显式拒绝（fail-closed）**：物理输入（裸坐标或 OCR `t#` 点击、双击/右键/中键、无 `e#` 或 `submit:true` 的 `type_text`、`hotkey`、`scroll`、`drag`、`drag_path`、`key_hold`、`mouse_move_relative`、`key_press`）、焦点/启动（`focus_app`、`focus_pid`、`open_app`）、共享剪贴板（`clipboard_read`、`clipboard_write`）、窗口管理（`window_manage`）、`show_desktop`，以及 `guideMode` 浮层与 `recordVideo` 录屏，均以稳定错误码 `BACKGROUND_FOREGROUND_REQUIRED` 拒绝；返回信息声明未派发动作（`No action was dispatched.`），`act_batch` 在首个被拒动作处停止且不执行其余步骤。`background:true` 下即使传入 `showIndicator:true` 也不会显示顶部状态浮窗，`targetApp` 没有现存可见窗口时也不会自动启动/聚焦应用。
 - **无静默物理回退**：后台 `ax_*` / `ax_press` / `ax_set_value` 遇到 `A11Y_ACTION_UNSUPPORTED` 或 `A11Y_ELEMENT_NOT_FOUND` 时不再回退物理鼠标/键盘，而是返回 `BACKGROUND_FOREGROUND_REQUIRED`。Node Helper 客户端边界另有防御性白名单，仅放行后台 `perform_action` 允许集合。
-- **与 `desktop_act` / `desktop_batch` 的边界**：当前入口的 AX 支持集不同：`desktop_act` 的 action enum 与 `desktop_batch` 的 step enum 仅接受 `ax_press` / `ax_set_value`（其余 `ax_expand`/`ax_collapse`/`ax_toggle`/`ax_select` 会被 Zod 拒绝）；`desktop_task` 的 `act_batch` 才支持 `ax_expand` / `ax_collapse` / `ax_toggle` / `ax_select` 及 `click` / `type_text`。`desktop_act`/`desktop_batch` 的这两个显式 AX 动作走后台 UIA 路径、绕过自动焦点守卫且不自动 `focus_app`；其余物理、剪贴板、窗口管理、`show_desktop` 等动作属于显式前台能力（带可见副作用），由调用方自行选择，不在 `desktop_task background:true` 的零干扰保证内。
+- **与 `desktop_act` / `desktop_batch` 的边界**：`desktop_act` 的 action enum 与 `desktop_batch` 的 step enum 均接受 `ax_press` / `ax_set_value` / `ax_expand` / `ax_collapse` / `ax_toggle` / `ax_select`（`ax_toggle` 可带 `targetState: "on" | "off"`，`desktop_act` 可带 `generation` 强制匹配最新观察快照）；`desktop_task` 的 `act_batch` 同样支持六个 AX 动作及 `click` / `type_text`。这些显式 AX 动作按 `backgroundAx` 平台能力门禁暴露，走后台语义路径、绕过自动焦点守卫且不自动 `focus_app`；其余物理、剪贴板、窗口管理、`show_desktop` 等动作属于显式前台能力（带可见副作用），由调用方自行选择，不在 `desktop_task background:true` 的零干扰保证内。
 - **残余风险与真机边界**：后台 UIA 模式不是安全沙箱；目标应用自身的回调副作用（例如触发新窗口或修改自身内容）不由本契约约束。Windows `DesktopHelper.Input.cs` 的 `ax_*` 分支不调用前台聚焦、`SendInput`、剪贴板、窗口激活或应用启动 API；其中 `ax_toggle` 在 UIA TogglePattern 不可用时的兜底仅为向目标窗口 `hostHwnd` 发送 `PostMessage` 的 `VK_SPACE` 窗口消息（非全局物理 `SendInput`）。合成测试覆盖 Node 策略、后台动作路径与 Windows Helper 源码静态边界；真实桌面 Helper 与原生 UIA/截图可用性仍需在 Windows 交互式桌面做真机回归，不在离线合成测试内执行。
 
 ### 控件与视觉操作、前台受限与人工接管（DESK-04 / DESK-05）
@@ -76,6 +76,57 @@
   ```
   合成夹具见 [mcp/computer_use/test/desktop-controls-harness.mjs](../mcp/computer_use/test/desktop-controls-harness.mjs)。执行记录与聚合口径在 [mcp/computer_use/agent-loop.mjs](../mcp/computer_use/agent-loop.mjs) 与 [mcp/shared/trace-engine.mjs](../mcp/shared/trace-engine.mjs)。
 - **未验证缺口与残余风险**：上述 DESK-04/05 验收全部为合成离线验证，未在 Windows 真实交互式桌面验证真实 UIA 控件、前台物理输入、真实标注 PNG 绘制、真实 Helper 接管信号、像素级虚拟光标/HUD 与真实引导浮层；DESK-02/03 的 macOS 原生实现与真机验证、DESK-01 的 65 题真实 WinForms 基准仍为阻塞项。合成测试不覆盖 Helper 自身崩溃/重启竞态与跨进程真实输入抢占的细微时序。
+
+### macOS AX 语义、角色归一化、缓存与焦点护栏（第 3 批）
+
+2027-01-03 落地，真机证据见 [macOS 真机验收基线](#macos-真机验收基线)。Windows 行为与 `benchmarks/baseline.json` 不变。
+
+**角色归一化**：macOS helper 在 `normalize_ax_role`（`helper/src/backend/macos.rs`）把原生 AX 角色映射为跨平台契约 snake_case 角色名，原角色保留在可选 `nativeRole` 字段供审计；未知角色走确定性兜底 `role_fallback_snake`（去掉 `AX` 前缀、驼峰转 `_` 并小写、非字母数字转 `_`，空值回落 `unknown`），绝不透传 `AX…` 原生名。后台零干扰角色守卫（`agent-loop.mjs` 的 `AX_NON_PRESSABLE_ROLES`）因此对 macOS 恢复生效：后台 `click` 命中 `text_field`/`text_area`/`static_text` 等非可按角色时 fail-closed 返回 `BACKGROUND_FOREGROUND_REQUIRED`（原因 `non_pressable_role`）。
+
+| 原生 AX 角色 | 契约角色 | 原生 AX 角色 | 契约角色 |
+| --- | --- | --- | --- |
+| `AXButton` | `button` | `AXTextField` / `AXSecureTextField` | `text_field`（敏感域另标 `sensitive` + `subrole=AXSecureTextField`） |
+| `AXTextArea` | `text_area` | `AXCheckBox` | `check_box` |
+| `AXRadioButton` | `radio_button` | `AXPopUpButton` | `pop_up_button` |
+| `AXComboBox` | `combo_box` | `AXMenuButton` | `menu_button` |
+| `AXMenuItem` | `menu_item` | `AXMenu` / `AXMenuBar` / `AXMenuBarItem` | `menu` / `menu_bar` / `menu_bar_item` |
+| `AXStaticText` | `static_text` | `AXLink` | `link` |
+| `AXSlider` | `slider` | `AXScrollBar` / `AXScrollArea` | `scroll_bar` / `scroll_area` |
+| `AXRow`（`subrole=AXOutlineRow`） | `tree_item` | `AXRow`（其他） | `list_item` |
+| `AXOutline` / `AXTable` / `AXColumn` | `tree` / `table` / `column` | `AXCell` | `cell` |
+| `AXDisclosureTriangle` | `disclosure_triangle` | `AXTabGroup` / `AXTab` | `tab_group` / `tab` |
+| `AXWindow` / `AXSheet` / `AXDialog` | `window` / `sheet` / `dialog` | `AXToolbar` / `AXSegmentedControl` / `AXSearchField` | `toolbar` / `segmented_control` / `search_field` |
+| `AXGroup` / `AXPane` / `AXImage` | `group` / `pane` / `image` | `AXProgressIndicator` / `AXProgressBar` / `AXValueIndicator` | `progress_bar` / `progress_bar` / `value_indicator` |
+| `AXSplitGroup` / `AXSplitter` / `AXIncrementor` | `split_group` / `splitter` / `incrementor` | `AXColorWell` / `AXDateField` / `AXTimeField` | `color_well` / `date_field` / `time_field` |
+| `AXHeading` / `AXWebArea` / `AXList` | `heading` / `web_area` / `list` | `AXHelpTag` / `AXLayoutArea` / `AXLayoutItem` | `help_tag` / `layout_area` / `layout_item` |
+| `AXGrowArea` / `AXRuler` / `AXBusyIndicator` | `grow_area` / `ruler` / `busy_indicator` | `AXLevelIndicator` / `AXRelevanceIndicator` / `AXHandle` / `AXUnknown` | `level_indicator` / `relevance_indicator` / `handle` / `unknown` |
+
+**AX 语义字段（真实取值，缺失明确省略）**：`desktop_inspect` 的 `accessibility` 结果与 `desktop_task` 观察元素现携带：
+- `toggleState`：`AXCheckBox`/`AXRadioButton` 的数值 `AXValue` 实测值，`0→off`、`1→on`、其他→`indeterminate`；无该属性则省略。
+- `isSelected`：`AXRow`/`AXCell`/`AXTab`/`AXMenuItem`/`AXColumn`/`AXOutline`/`AXList` 的 `AXSelected` 布尔实测值；无该属性则省略（不会伪造 `false`）。
+- `expandCollapseState`：`AXDisclosureTriangle` 由数值 `AXValue`（≥0.5→`expanded`）推导；`AXRow`/`AXCell`/`AXOutline`/`AXPopUpButton`/`AXComboBox`/`AXMenuButton`/`AXTabGroup` 读取 `AXExpanded` 或 `AXDisclosing` 布尔值；无属性则省略。
+- `rangeValue`：`AXSlider`/`AXScrollBar`/`AXProgressIndicator` 同时具备数值 `AXValue` 与 `AXMinValue`/`AXMaxValue` 时返回 `{ value, min, max }`（保留 3 位小数），缺任一属性则省略。
+- `windowId`：元素所属可见 CGWindow 的 `windowId`（由 `list_windows` 目标窗口解析；无目标窗口时省略），每元素与 `accessibility` 顶层同时携带。
+- `generation`：本次 AX 快照的代次（每元素与顶层同值）；`nativeRole` 始终为原始 AX 角色。
+- `ownerWindowId`（`list_windows` 窗口条目）：仅对当前前台进程且可见窗口数 ≥2 时，把 `AXWindow` 子节点中的 `AXSheet`/`AXDialog`/`AXSystemDialog` 与同进程 CGWindow 按 bounds 唯一匹配，解析为父窗口 `windowId`；AppKit sheet 不出现在 `AXWindows` 中而是父 `AXWindow` 的 `AXChild`，因此 `resolve_ax_window`、`accessibility_tree`、`desktop_inspect` 与 AX 动作均可按 sheet 的 `windowId` 定向读取/操作。未匹配或非 sheet 同级窗口保持省略。`strictAppScope` 下 `checkFocusScope` 通过 `findOwnedForegroundWindow` 沿 `ownerWindowId` 链允许父→子 sheet 的受控焦点切换（`windowTransition.reason="same_pid_window"`），M14 真机题验证。
+
+**AX 语义动作（`desktop_act` / `desktop_batch` / `desktop_task` 均按 `backgroundAx` 能力门禁暴露）**：
+- `ax_press`：`AXPress`；失败返回 `A11Y_ACTION_UNSUPPORTED`（不报 `UNKNOWN_ACTION`）。
+- `ax_set_value`：设置 `AXValue` 字符串。
+- `ax_expand` / `ax_collapse`：优先设置 `AXExpanded`/`AXDisclosing` 布尔属性（含回读校验）；`AXDisclosureTriangle` 用数值 `AXValue` 判断状态并 `AXPress` 切换；随后尝试标准 `AXExpand`/`AXCollapse` 动作与后代 disclosure triangle 兜底。角色不支持（如 slider）返回 `A11Y_ACTION_UNSUPPORTED` 并附角色与 AXError。
+- `ax_toggle`：`AXCheckBox`/`AXRadioButton` 读取数值 `AXValue`，`targetState: "on" | "off"` 与当前一致时幂等返回 `already …`，否则 `AXPress` 并回读校验（未达目标状态返回 `A11Y_ACTION_UNSUPPORTED`）；`AXDisclosureTriangle` 以 `on`=展开、`off`=折叠切换；其他角色无 toggle 语义时返回 `A11Y_ACTION_UNSUPPORTED`。
+- `ax_select`：设置 `AXSelected=true` 并回读；`AXRow`/`AXCell`/`AXTab`/`AXMenuItem`/`AXColumn` 在不可直接设置时回退 `AXPress`；其他角色返回 `A11Y_ACTION_UNSUPPORTED`。
+- 错误码固定：`A11Y_ELEMENT_NOT_FOUND`、`A11Y_TARGET_STALE`、`A11Y_ACTION_UNSUPPORTED`、`SENSITIVE_ELEMENT_BLOCKED`；`A11Y_TARGET_STALE` 与 `FOREGROUND_FOCUS_MISMATCH` 在 `safety-guard.mjs` 的 `BACKGROUND_NOT_DISPATCHED_CODES` 白名单内并映射 `effect=not_dispatched`。
+
+**AX 树缓存与 generation 失效语义**：helper 以 `(pid, windowId)` 维护最多 8 个 LRU 的 AX 快照（保留 AXUIElement 引用与归一化元素元数据）。每次 `accessibility_tree` 扫描分配全局单调递增 `generation` 并替换该窗口快照；元素 `id=e1..eN`、语义字段、`windowId`、`generation` 都来自同一快照。`ax_*` 动作解析目标时：
+1. 若调用方提供 `generation`：必须存在该窗口缓存且 `generation` 等于请求值，否则 `A11Y_TARGET_STALE`（不重扫、不猜元素）。`desktop_act` 的 `generation` 参数与 `desktop_task` 观察到的 generation 均走此严格路径。
+2. 每次从缓存取元素执行动作前都重新校验 AX 元素身份：原生角色、subrole、bounds（±1px）与 title/description 必须与快照一致；不一致立即作废该窗口快照并返回 `A11Y_TARGET_STALE`（若未携带 `generation` 则回退一次全新扫描定位 `e#`）。缓存元素从不作为观察结果返回，`accessibility_tree` 每次都是全新扫描。
+3. 缓存缺失、动作未携带 `generation` 或元素身份失效后，按 `windowId`/`pid`/`appName`/前台窗口重新解析目标并整树扫描，返回新的 `generation`；动作回执 `note` 末尾附带 `[gen=…, windowId=…, cache=hit|fresh]` 供诊断与指标统计。真机证据（2027-01-03）：未先观察的新窗口 `ax_set_value` 返回 `[gen=2, windowId=24611, cache=fresh]` 并生效，随后同窗动作 `[gen=2, cache=hit]`；M13 验证 generation 推进后旧 generation 返回 `A11Y_TARGET_STALE`。`metrics.axCache` 的 `fresh=0` 仅因计分动作前均有 `accessibility_tree` 预热，采样路径未走 fresh。
+4. 动作可能改变 UI：后续同 generation 动作仅在元素身份仍匹配时复用缓存（同一 AX 对象仍有效），否则失效并报 `A11Y_TARGET_STALE` 要求重新观察；任何新的 `accessibility_tree` 都会推进 generation 使旧 generation 必然失效。该语义与 Windows helper 的 `A11Y_TARGET_STALE` generation 锁一致。
+
+**多实例前台切换（复核结论：第 2 批记为「待复核」的现象是真实缺陷，已修复）**：真机在 `activate(options: [.activateAllWindows, .activateIgnoringOtherApps])` 返回 `true` 后前台仍停留在另一实例（现代 macOS 协作式激活忽略该标志）。现 `focus_pid` 依次尝试 `NSRunningApplication` 激活 → 设置目标进程 AX `AXFrontmost=true`（真机可靠）→ System Events 兜底，并轮询 `frontmostPid` 校验，失败返回 `FOCUS_FAILED`；`focus_app({windowId})` 先聚焦所属 pid，再对目标窗口（含 `AXSheet` 子窗口）设置 `AXMain`/`AXFocusedWindow` 并 `AXRaise`，校验 `focusedWindowId` 等于请求窗口，否则 `FOCUS_FAILED`。`focus_app({appName})` 保持按应用名启动/聚焦（同可执行多实例按名无法区分实例，精确切换用 `focus_pid` 或 `focus_app({windowId})`，已记录为限制）。
+
+**CGEvent 输入前焦点复查**：helper 对所有物理输入动作（`move`/`click`/`double_click`/`right_click`/`drag`/`scroll`/`key_press`/`hotkey`/`type_text`）在创建首个 CGEvent 之前重新读取 `list_windows` 并校验 `expectedWindowId` / `expectedPid` / `expectedAppName`；任一不符立即返回 `FOREGROUND_FOCUS_MISMATCH`，零事件派发，`effect=not_dispatched`。`desktop_act` 与 `desktop_batch` 为物理步骤注入期望焦点：显式 `windowId` 优先，否则使用派发前最新 `focusedWindowId`（`strictAppScope` 已通过时含受控所属 sheet）；`desktop_task` 前台物理动作由 helper facade 注入 `effectiveWindowId ?? latestWinSnap.focusedWindowId`，后台模式不注入也不执行物理动作。整屏无目标窗口的动作同样以决策时前台窗口为期望值，任何中途焦点切换都会中止。残余风险：不安装系统级 CGEventPost 拦截探针，零事件由焦点/状态读回与 helper 源码边界共同证明。
 
 ### macOS 桌面权限
 
@@ -106,7 +157,7 @@ macOS 的窗口定向 AX 读取和动作覆盖同一遍历深度。显式窗口�
 | 平台 | Helper 实现 | 前置条件 | 当前验收状态 |
 | --- | --- | --- | --- |
 | Windows（保持稳健可用与无黑框基线） | `helper-win/DesktopHelper.cs`（内置 `.NET 4.x csc.exe` 零依赖编译） | 已解锁的交互式桌面会话；操作提权窗口需匹配权限 | Helper 编译、NDJSON 协议、离线全工具 E2E（含录屏/标注/剪贴板/窗口管理/Trace 索引）与 65 条原生 WinForms 真机基准已实机验收 |
-| macOS（第一优先平台） | `helper/` Rust 二进制（CoreGraphics / AXUIElement / Vision OCR） | 系统「辅助功能」与「屏幕录制」授权 | 基础协议、A11y 统一错误码与剪贴板已实现；第 2 批真机验收基线、指标基线与 12 题最小原生题集已实机跑通（见 [macOS 真机验收基线](#macos-真机验收基线)）；窗口管理/标注叠加/AX 语义字段/region+OCR/非文本剪贴板保护待第 3–5 批补齐 |
+| macOS（第一优先平台） | `helper/` Rust 二进制（CoreGraphics / AXUIElement / Vision OCR） | 系统「辅助功能」与「屏幕录制」授权 | 基础协议、A11y 统一错误码与剪贴板已实现；第 2 批真机验收基线、指标基线与 12 题最小原生题集已跑通；第 3 批扩至 14 题并完成 AX 语义字段、角色归一化、六动作语义驱动、AX 树缓存/generation、`ownerWindowId` sheet 跟随、多实例前台切换与 CGEvent 前焦点复查（见下节与 [macOS 真机验收基线](#macos-真机验收基线)）；窗口管理/标注叠加/region+OCR/非文本剪贴板保护/敏感名单扩展待第 4–5 批补齐 |
 | Linux（桌面显式声明未实现） | 预留同协议 `DesktopBackend` | X11 / Wayland 桌面会话与 AT-SPI | 未实现；待实现与实机验收 |
 
 ## 5. 分层端到端基准套件（`mcp/computer_use/benchmarks/`）
@@ -131,7 +182,7 @@ macOS 的窗口定向 AX 读取和动作覆盖同一遍历深度。显式窗口�
 
 ### 原生窗口与观测契约
 
-Windows Helper 可通过窗口条目的可选字段 `ownerWindowId` 报告实际的窗口所属关系。任务在同一进程的所属模态窗口取得焦点后观察该窗口，关闭后回到原窗口。未报告归属时沿用显式窗口绑定。macOS 的辅助功能及窗口截图由现有原生后端提供，Linux 后端当前仍返回不支持能力，均不借用未经证实的窗口关系。
+Windows Helper 可通过窗口条目的可选字段 `ownerWindowId` 报告实际的窗口所属关系；macOS Helper 对前台多窗进程通过 `AXWindow` 子节点中的 `AXSheet`/`AXDialog`/`AXSystemDialog` 与实际 CGWindow 的唯一匹配解析 `ownerWindowId`（第 3 批真机验证，`strictAppScope` 可沿该归属从父窗口跟随到所属 sheet），未匹配或非 sheet 的同级窗口保持省略。任务在同一进程的所属模态窗口取得焦点后观察该窗口，关闭后回到原窗口。未报告归属时沿用显式窗口绑定。macOS 的辅助功能及窗口截图由现有原生后端提供，Linux 后端当前仍返回不支持能力，均不借用未经证实的窗口关系。
 
 模型观察的历史控件清单随对应旧截图折叠，同一响应中的最新观察和各动作回执仍保留。动作或观察用尽步骤预算后，只允许根据已有证据调用一次完成确认。
 
@@ -149,14 +200,14 @@ node mcp/computer_use/benchmarks/run.mjs --pass-k 1 --check-baseline
 
 ### macOS 真机验收基线
 
-第 2 批建立 macOS 真机验收基线与最小原生题集，仅使用自建 AppKit 夹具与合成数据，不依赖外部真实应用、账号或用户数据；运行期间通过夹具二进制快照备份并在结束时恢复用户剪贴板，临时窗口/文件全部清理。
+第 2 批建立 macOS 真机验收基线与最小原生题集，第 3 批扩展 AX 语义/角色归一化/缓存/焦点护栏覆盖；仅使用自建 AppKit 夹具与合成数据，不依赖外部真实应用、账号或用户数据；运行期间通过夹具二进制快照备份并在结束时恢复用户剪贴板，临时窗口/文件全部清理。
 
 产物入口：
 - [FixtureApp.swift](../mcp/computer_use/benchmarks/macos/FixtureApp.swift)：自建原生夹具（`workspace` / `visual` / `sensitive` 场景与无 GUI 剪贴板快照工具）。
 - [fixtures.mjs](../mcp/computer_use/benchmarks/macos/fixtures.mjs)：`swiftc` 编译缓存、启动/窗口/状态读回、剪贴板备份恢复与 helper 解析。
-- [smoke.mjs](../mcp/computer_use/benchmarks/macos/smoke.mjs)：真机 smoke，覆盖 TCC 两权限检测、AX 读取与 `ax_press`/`ax_set_value`、单窗 `-l`/全屏/composite/region/网格截图、Vision OCR 中英文本与坐标、CGEvent `click`/`type_text`/`hotkey`/`scroll`/`wait_for_settle`、敏感窗口与敏感 AX 元素拦截、后台零干扰；`--json <path>` 输出报告。缺 TCC 时显式 `skip` 并给出原因，退出码 2；失败退出码 1；已知缺陷以 `known-gap` 与 findings 记录。
-- [metrics.mjs](../mcp/computer_use/benchmarks/macos/metrics.mjs)：可复跑指标采集（JSON + 可读摘要），`--update-baseline` / `--write-summary` / `--check-baseline`。
-- [tasks.json](../mcp/computer_use/benchmarks/macos/tasks.json) 与 [run.mjs](../mcp/computer_use/benchmarks/macos/run.mjs)：12 题最小原生真机题集与评分器（`--validate-only` / `--pass-k` / `--update-baseline` / `--check-baseline`），经真实 Computer Use MCP 工具调用执行并由夹具状态与落盘产物独立评分，不依赖模型自报或 VLM 网关。
+- [smoke.mjs](../mcp/computer_use/benchmarks/macos/smoke.mjs)：真机 smoke，覆盖 TCC 两权限检测、AX 读取（归一化角色、`nativeRole`、`toggleState`/`isSelected`/`expandCollapseState`/`rangeValue`/`windowId`/`generation`）与 `ax_press`/`ax_set_value`、`ax_semantic_actions`（`ax_expand`/`ax_select`/`ax_toggle`/`ax_collapse`、`A11Y_TARGET_STALE`、`A11Y_ACTION_UNSUPPORTED`）、`owner_window_sheet`（sheet `ownerWindowId`、`FOREGROUND_FOCUS_MISMATCH` 与 `strictAppScope` 跟随）、`focus_multi_instance`（`focus_pid`/`focus_app(windowId)`）、`foreground_focus_recheck`（输入前焦点不符中止且零副作用）、单窗 `-l`/全屏/composite/region/网格截图、Vision OCR 中英文本与坐标、CGEvent `click`/`type_text`/`hotkey`/`scroll`/`wait_for_settle`、敏感窗口与敏感 AX 元素拦截、后台零干扰；`--json <path>` 输出报告。缺 TCC 时显式 `skip` 并给出原因，退出码 2；失败退出码 1；已知缺陷以 `known-gap` 与 findings 记录。
+- [metrics.mjs](../mcp/computer_use/benchmarks/macos/metrics.mjs)：可复跑指标采集（JSON + 可读摘要），新增 `axSemantics`（角色归一化率、语义字段缺失、采样值）、`axCache`（hit/fresh）、`ownerWindowIdSheet`、`foregroundFocusGuard`；`--update-baseline` / `--write-summary` / `--check-baseline`。
+- [tasks.json](../mcp/computer_use/benchmarks/macos/tasks.json) 与 [run.mjs](../mcp/computer_use/benchmarks/macos/run.mjs)：14 题最小原生真机题集与评分器（`--validate-only` / `--pass-k` / `--update-baseline` / `--check-baseline`），经真实 Computer Use MCP 工具调用执行并由夹具状态与落盘产物独立评分，不依赖模型自报或 VLM 网关。
 - 基线记录：[metrics-baseline.json](../mcp/computer_use/benchmarks/macos/metrics-baseline.json)、[metrics-baseline.md](../mcp/computer_use/benchmarks/macos/metrics-baseline.md)、[tasks-baseline.json](../mcp/computer_use/benchmarks/macos/tasks-baseline.json)。Windows 的 [baseline.json](../mcp/computer_use/benchmarks/baseline.json) 保持不变。
 
 复跑命令（需在已授权辅助功能 + 屏幕录制的 macOS 桌面）：
@@ -173,6 +224,14 @@ node mcp/computer_use/benchmarks/macos/metrics.mjs --update-baseline --write-sum
 - 单步延迟 p50/p95（ms）：`observe_ax` 18.38/30.71；`observe_screenshot` 119.94/136.63；`observe_ocr` 291.36/390.52；`ax_press` 172.82/177.91；`ax_set_value` 58.95/64.56；`click` 66/67.99；`type_text` 184.42/196；`wait_for_settle` 1542.71/1996.96。口径：单次 helper 调用墙钟毫秒，p50/p95 为线性插值百分位；`observe_*` 使用单窗读取；外部焦点干扰尝试回滚重测并计入 `environment.focusDisturbances`。
 - 题集：12 题（读取/后台 ax/表单提交/点击/输入/快捷键菜单/滚动/对话框/OCR 回退/敏感拒绝/截图证据/能力门禁）pass@1 与 pass@1Rate 均为 `1`（12/12，`model=deterministic-oracle`）。
 
+2027-01-03 本机（darwin/arm64，Node 26.15.1，第 3 批）真实基线：
+- Smoke：14 PASS + 1 `known-gap`（`type_text` 后非文本剪贴板未保持），退出码 0。新检查 `ax_semantic_actions`、`owner_window_sheet`、`focus_multi_instance`、`foreground_focus_recheck` 全部通过（详见基线 JSON）。
+- AX 语义与缓存：角色归一化率 `1.00`（10 种归一化角色，字段缺失 `[]`）；采样 checkbox `toggleState=off`、slider `rangeValue={value:25,min:0,max:100}`、outline row `isSelected=false/expandCollapseState=collapsed`；generation 真机推进（M13 `gen=10→11`，旧 generation 拒绝 `A11Y_TARGET_STALE`，不可展开 slider 返回 `A11Y_ACTION_UNSUPPORTED`）；AX 缓存命中率 `1.00`（hit=30，fresh=0）；写入类真机证据：未先观察的新窗口直接 `ax_set_value`（不带 generation）走 fresh 整树扫描并生效（`[gen=2, windowId=…, cache=fresh]`），随后同窗动作复用缓存（`[gen=2, cache=hit]`）；M13 真机验证 generation 推进后旧 generation 动作返回 `A11Y_TARGET_STALE`。指标中 `fresh=0` 是因为计分的 30 次 AX 动作前都有 `accessibility_tree` 预热，采样路径未触发 fresh，不代表 fresh 路径未验证。
+- sheet / 焦点护栏：`ownerWindowId` 解析为父窗口（`resolved=true`），`strictAppScope` 父→sheet 跟随 `true`（`same_pid_window`）；输入前焦点复查中止 `true`（`FOREGROUND_FOCUS_MISMATCH`）且零副作用 `true`；多实例 `focus_pid` 切换 A→A 窗口、`focus_app(windowId)` 切换 B 并复核前台 pid 与 focusedWindowId 均通过。
+- 指标：AX 命中率 `1.00`（15/15）；动作成功率 `1.00`（50/50，retries=0）；零干扰前台焦点不变化率 `1.00`（5/5，disturbed=0，剪贴板不变、后台动作生效）；OCR 回退率 `1.00`（3/3）、OCR 点击成功率 `1.00`（3/3）；`region+includeOcr` 支持率 `0`；剪贴板一致性 `0.50`（文本 `1.00`，非文本 `0.00`）；隔离安装/启动/签名/授权 `1/1/1/1`。
+- 单步延迟 p50/p95（ms，括号内为第 2 批）：`observe_ax` 24.24/26.99（18.38/30.71，角色门控后仅对可交互角色额外读取语义属性，p50 +5.9ms/p95 -3.7ms）；`observe_screenshot` 104.93/153.2；`observe_ocr` 276.19/437.53；`ax_press` 128.08/130.7（172.82/177.91，缓存命中后 p50 -25.9%）；`ax_set_value` 26.93/30.16（58.95/64.56，p50 -54.3%）；`click` 67.81/70.05；`type_text` 189.16/200.42；`wait_for_settle` 1554.22/1567.64。
+- 题集：14 题（原 12 题 + M13 `macos_ax_semantic_actions` + M14 `macos_sheet_strict_follow`）pass@1 与 pass@1Rate 均为 `1`（14/14，`model=deterministic-oracle`）；`--pass-k 1 --check-baseline` 与 `metrics.mjs --check-baseline` 均通过。
+
 CI 分工：macOS job 执行 `cargo test`/`cargo build --release`/App Bundle 签名、`node --test mcp/computer_use/test/background-zero-interference.test.mjs`（darwin installer 用例不再被 ubuntu skip）、`pnpm run test:computer-mcp`（设 `AAP_MACOS_SKIP_UI=1`，含 `macos-helper.test.mjs` 的 Swift 夹具编译、helper 健康/协议、未授权时显式 `ACCESSIBILITY_NOT_TRUSTED`/`CAPTURE_FAILED` 拒绝、题集注册表与指标聚合纯函数；不启动 AppKit UI 夹具）以及 `run.mjs --validate-only`。需要 TCC 的真机 smoke、指标采集与题集执行只在已授权 macOS 桌面手动运行；本地不带 `AAP_MACOS_SKIP_UI=1` 运行 `test:computer-mcp` 时会额外执行 AppKit 夹具 UI 集成用例。
 
-真机发现（本批不修，详见指标基线）：`region+includeOcr` 不返回 OCR 元素（第 4 批）；`type_text` 仅恢复文本剪贴板，非文本被覆盖（第 4 批）；AX 元素缺 `toggleState`/`rangeValue`/`isSelected`/`expandCollapseState`/`automationId`/`windowId`/`generation` 且 `ownerWindowId` 恒缺省（第 3 批）；同可执行多实例的 `focus_pid`/`focus_app` 真机未切换前台（记录待复核）；`scroll deltaY` 正值使内容向下滚动（调用方按平台适配，未改契约）；单显示器主机上 helper 不向 `screencapture` 传 `-D`，多屏选择路径未验证。未验证项：干净 Mac 首次 TCC 授权交互、人工接管 `safetyMonitor`、`desktop_task background:true` 真机 VLM 循环（无网关，策略由离线单测覆盖）、系统级 `CGEventPost` 拦截探针（由零副作用推断）、按应用名匹配的敏感窗口名单（由 Rust 单测覆盖）。
+真机发现（第 3 批复核后仍未修，详见指标基线）：`region+includeOcr` 不返回 OCR 元素（第 4 批）；`type_text` 仅恢复文本剪贴板，非文本被覆盖（第 4 批）；`scroll deltaY` 正值使内容向下滚动（调用方按平台适配，未改契约，第 4 批能力矩阵统一）；单显示器主机上 helper 不向 `screencapture` 传 `-D`，多屏选择路径未验证；同可执行多实例 `focus_app(appName)` 按名称无法区分实例（精确切换用 `focus_pid` 或 `focus_app(windowId)`，已真机验证）。第 3 批已修复项：`toggleState`/`isSelected`/`expandCollapseState`/`rangeValue`/`windowId`/`generation` 缺失与角色未归一化、`ownerWindowId` 恒缺省（sheets）、多实例 `focus_pid`/`focus_app` 未切换前台（为真实缺陷，改为 AX `AXFrontmost`/`AXRaise` + 回读校验）、CGEvent 前缺少焦点复查。仍开放：`automationId`（macOS `AXIdentifier` 尚未读取，未纳入本批六字段验收，保留为能力缺口）。未验证项：干净 Mac 首次 TCC 授权交互、人工接管 `safetyMonitor`（第 5 批）、`desktop_task background:true` 真机 VLM 循环（无网关，策略由离线单测覆盖）、系统级 `CGEventPost` 拦截探针（由零副作用推断）、按应用名匹配的敏感窗口名单（由 Rust 单测覆盖）、同进程非 sheet 同级窗口的 `ownerWindowId` 解析（仅匹配 `AXSheet`/`AXDialog` 子窗口，未匹配保持省略）。

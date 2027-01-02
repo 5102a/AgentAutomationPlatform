@@ -152,8 +152,8 @@ rl.on('line', line => {
       windowBounds: { x: 100, y: 100, width: 320, height: 420 },
       truncated: false,
       elements: [
-        { id: 'e1', role: 'AXButton', title: '7', bounds: { x: 120, y: 200, width: 50, height: 50 }, center: { x: 145, y: 225 }, normX: 140, normY: 298, enabled: true, focused: false, sensitive: false },
-        { id: 'e2', role: 'AXStaticText', title: 'Display', value: state.displayValue.slice(0, 120), bounds: { x: 120, y: 120, width: 280, height: 40 }, center: { x: 260, y: 140 }, normX: 500, normY: 95, enabled: true, focused: false, sensitive: false },
+        { id: 'e1', role: 'button', title: '7', bounds: { x: 120, y: 200, width: 50, height: 50 }, center: { x: 145, y: 225 }, normX: 140, normY: 298, enabled: true, focused: false, sensitive: false },
+        { id: 'e2', role: 'static_text', title: 'Display', value: state.displayValue.slice(0, 120), bounds: { x: 120, y: 120, width: 280, height: 40 }, center: { x: 260, y: 140 }, normX: 500, normY: 95, enabled: true, focused: false, sensitive: false },
       ],
     };
   } else if (req.method === 'perform_action') {
@@ -1439,7 +1439,7 @@ for await (const line of rl) {
     process.stdout.write(JSON.stringify({ id, ok: true, result: {
       pid: 101,
       windowBounds: { x: 10, y: 10, width: 320, height: 420 },
-      elements: [{ id: 'e1', role: 'AXButton', title: '1', bounds: { x: 20, y: 20, width: 40, height: 40 } }],
+      elements: [{ id: 'e1', role: 'button', title: '1', bounds: { x: 20, y: 20, width: 40, height: 40 } }],
     } }) + '\\n');
     continue;
   }

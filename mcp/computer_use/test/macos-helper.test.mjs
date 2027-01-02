@@ -25,13 +25,13 @@ import {
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const MACOS_DIR = path.resolve(HERE, '..', 'benchmarks', 'macos');
 
-test('macOS 最小题集注册表校验：12 题结构、去重与读写/输入/菜单/对话框/OCR/安全覆盖', async () => {
+test('macOS 最小题集注册表校验：14 题结构、去重与读写/输入/菜单/对话框/OCR/安全/AX 语义/sheet 覆盖', async () => {
   const registry = JSON.parse(await readFile(path.join(MACOS_DIR, 'tasks.json'), 'utf8'));
   const summary = validateMacosTaskRegistry(registry);
-  assert.equal(summary.total, 12);
+  assert.equal(summary.total, 14);
   assert.equal(summary.representativeCount >= 1, true);
   assert.deepEqual(summary.kinds, [...REQUIRED_MACOS_KINDS].sort());
-  assert.equal(summary.complexities.low + summary.complexities.medium + summary.complexities.high, 12);
+  assert.equal(summary.complexities.low + summary.complexities.medium + summary.complexities.high, 14);
 
   const duplicate = { ...registry, tasks: registry.tasks.map((task, index) => (index === registry.tasks.length - 1 ? { ...task, id: registry.tasks[0].id } : task)) };
   assert.throws(() => validateMacosTaskRegistry(duplicate), /Duplicate or missing task id/);
@@ -42,7 +42,7 @@ test('macOS 最小题集注册表校验：12 题结构、去重与读写/输入/
   };
   assert.throws(() => validateMacosTaskRegistry(missingKind), /Missing required macOS task kinds/);
   const tooFew = { ...registry, tasks: registry.tasks.slice(0, 5) };
-  assert.throws(() => validateMacosTaskRegistry(tooFew), /8-12 tasks/);
+  assert.throws(() => validateMacosTaskRegistry(tooFew), /8-16 tasks/);
   const unknownSlot = { ...registry, tasks: registry.tasks.map((task, i) => (i === 0 ? { ...task, subcategory: 'nope' } : task)) };
   assert.throws(() => validateMacosTaskRegistry(unknownSlot), /Unknown taxonomy slot/);
 });
@@ -62,8 +62,8 @@ test('macOS 真机指标基线文件包含必需指标与真实字段', async ()
 
   const tasksFile = JSON.parse(await readFile(path.join(MACOS_DIR, 'tasks-baseline.json'), 'utf8'));
   assert.equal(tasksFile.platform, 'darwin');
-  assert.equal(tasksFile.total, 12);
-  assert.equal(tasksFile.results.length, 12);
+  assert.equal(tasksFile.total, 14);
+  assert.equal(tasksFile.results.length, 14);
   assert.equal(tasksFile.model, 'deterministic-oracle');
   assert.equal(typeof tasksFile.passAt1Rate, 'number');
 });
@@ -154,6 +154,21 @@ test('macOS 原生 helper 真机夹具：AppKit 编译、窗口探测、AX/captu
       assert.ok(ax.elements.some(el => el.sensitive === true), '缺少敏感元素标记');
       const ids = ax.elements.map(el => el.id);
       assert.equal(new Set(ids).size, ids.length, 'AX 元素 id 必须唯一');
+      // 第 3 批：角色归一化为契约名、语义字段真实取值、windowId/generation 与 generation 单调推进。
+      assert.ok(ax.elements.every(el => /^[a-z][a-z0-9_]*$/.test(el.role)), 'AX role 必须为 snake_case 契约角色名');
+      assert.ok(ax.elements.every(el => typeof el.nativeRole === 'string' && el.nativeRole.startsWith('AX')), 'AX 元素应保留 nativeRole');
+      assert.equal(typeof ax.generation, 'number');
+      assert.equal(ax.windowId, fx.windowId);
+      assert.ok(ax.elements.every(el => el.windowId === fx.windowId && el.generation === ax.generation));
+      const checkbox = ax.elements.find(el => el.role === 'check_box' && (el.title || el.description || '').includes('Urgent'));
+      assert.ok(checkbox, '缺少归一化 check_box 的 Urgent 复选框');
+      assert.equal(checkbox.toggleState, 'off');
+      const slider = ax.elements.find(el => el.role === 'slider' && (el.title || el.description || '').includes('Scale'));
+      assert.ok(slider?.rangeValue && slider.rangeValue.min === 0 && slider.rangeValue.max === 100, 'slider 缺少 rangeValue');
+      const row = ax.elements.find(el => el.role === 'tree_item');
+      assert.ok(row && row.expandCollapseState === 'collapsed' && row.isSelected === false, 'outline 行缺少 expandCollapseState/isSelected');
+      const ax2 = await helper.call('accessibility_tree', { windowId: fx.windowId, maxDepth: 12, maxNodes: 150 });
+      assert.ok(ax2.generation > ax.generation, 'fresh accessibility_tree 必须推进 generation');
     } else {
       await assert.rejects(
         () => helper.call('accessibility_tree', { windowId: fx.windowId }),
