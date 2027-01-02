@@ -195,6 +195,18 @@ function defaultDesktopRecovery(code) {
       action: 'In strict background mode only existing-window Accessibility elementId actions are allowed; rerun desktop_task with background:false for explicit foreground actions.',
     };
   }
+  if (code === 'FOREGROUND_FOCUS_MISMATCH') {
+    return {
+      mode: 'agent',
+      action: 'The foreground focus changed before input dispatch and no event was posted. Inspect desktop_windows or focus_app the intended window, then retry with updated parameters.',
+    };
+  }
+  if (code === 'A11Y_TARGET_STALE') {
+    return {
+      mode: 'agent',
+      action: 'Call desktop_inspect or observe again to obtain a fresh accessibility generation, then retry the element action.',
+    };
+  }
   return {
     mode: 'agent',
     action: 'Inspect desktop_windows or desktop_trace to verify target window state and retry with updated parameters.',
@@ -225,6 +237,19 @@ const VISUAL_WAIT_ACTIONS = new Set(['wait_for_settle', 'wait_for_visual']);
 const CLIPBOARD_ACTIONS = new Set(['clipboard_read', 'clipboard_write']);
 const BACKGROUND_AX_ACTIONS = new Set(BACKGROUND_AX_ACTION_NAMES);
 const REBINDABLE_WINDOW_ERR_CODES = new Set(['WINDOW_NOT_FOUND', 'NO_TARGET_WINDOW', 'A11Y_WINDOW_NOT_FOUND']);
+// Actions that post physical mouse/keyboard CGEvent input; the helper rechecks foreground focus
+// immediately before the first event and aborts with FOREGROUND_FOCUS_MISMATCH when it differs.
+const CG_EVENT_INPUT_ACTIONS = new Set([
+  'move', 'click', 'double_click', 'right_click', 'drag', 'drag_path',
+  'mouse_down', 'mouse_up', 'mouse_move_relative', 'scroll',
+  'key_press', 'key_down', 'key_up', 'key_hold', 'hotkey', 'type_text',
+]);
+const HELPER_PRE_DISPATCH_REJECT_CODES = new Set(['FOREGROUND_FOCUS_MISMATCH', 'A11Y_TARGET_STALE']);
+function resolveExpectedFocusWindowId(winSnap, step) {
+  if (step && step.windowId !== undefined && step.windowId !== null) return step.windowId;
+  if (winSnap?.focusedWindowId !== undefined && winSnap?.focusedWindowId !== null) return winSnap.focusedWindowId;
+  return undefined;
+}
 
 function checkPlatformCapability(platform, capKey, featureDesc) {
   const info = getDesktopPlatformCapabilities(platform || process.platform);
@@ -733,10 +758,10 @@ server.registerTool('desktop_inspect', {
   });
 });
 
-// 3. desktop_act: 确定性原子动作（无子模型；支持 ax_press / ax_set_value、剪贴板与窗口管理）
+// 3. desktop_act: 确定性原子动作（无子模型；支持 ax_press / ax_set_value / ax_expand / ax_collapse / ax_toggle / ax_select、剪贴板与窗口管理）
 server.registerTool('desktop_act', {
   title: 'Desktop Atomic Action',
-  description: 'Execute a single deterministic mouse, keyboard, scroll, clipboard, window-management, app-focus, or background Accessibility (ax_press/ax_set_value) action with window focus and sensitive-prompt guards.',
+  description: 'Execute a single deterministic mouse, keyboard, scroll, clipboard, window-management, app-focus, or background Accessibility semantic (ax_press/ax_set_value/ax_expand/ax_collapse/ax_toggle/ax_select) action with window focus and sensitive-prompt guards. Physical input rechecks foreground focus immediately before dispatch and aborts with FOREGROUND_FOCUS_MISMATCH when it differs.',
   inputSchema: {
     action: z.enum([
       'move', 'click', 'double_click', 'right_click', 'drag', 'drag_path',
@@ -745,7 +770,8 @@ server.registerTool('desktop_act', {
       'clipboard_read', 'clipboard_write',
       'focus_app', 'open_app', 'show_desktop',
       'move_window', 'resize_window', 'minimize_window', 'maximize_window', 'restore_window', 'close_window',
-      'ax_press', 'ax_set_value', 'wait', 'wait_for_settle', 'wait_for_visual',
+      'ax_press', 'ax_set_value', 'ax_expand', 'ax_collapse', 'ax_toggle', 'ax_select',
+      'wait', 'wait_for_settle', 'wait_for_visual',
     ]),
     coordinateSpace: z.enum(['logical', 'normalized']).optional().describe('Whether x/y/points are screen logical coordinates (default) or 0-1000 normalized within targetBounds/main display.'),
     x: z.number().optional(),
@@ -769,8 +795,10 @@ server.registerTool('desktop_act', {
     threshold: z.number().min(0.1).max(100).optional().describe('Pixel diff threshold for wait_for_visual.'),
     displayId: z.number().int().optional(),
     appName: z.string().max(120).optional(),
-    elementId: z.string().max(32).optional().describe('Accessibility element ID for background ax_press / ax_set_value.'),
-    windowId: z.number().int().optional().describe('Target windowId for background ax_press / ax_set_value or window management.'),
+    elementId: z.string().max(32).optional().describe('Accessibility element ID for background ax_press / ax_set_value / ax_expand / ax_collapse / ax_toggle / ax_select.'),
+    generation: z.number().int().optional().describe('Optional accessibility snapshot generation from the latest inspect for AX element actions (stale generations return A11Y_TARGET_STALE).'),
+    targetState: z.enum(['on', 'off']).optional().describe('Desired state for ax_toggle ("on" | "off").'),
+    windowId: z.number().int().optional().describe('Target windowId for background AX actions or window management.'),
     targetApp: z.string().max(120).optional().describe('Preferred target application name (soft hint by default; pass strictAppScope=true to enforce strict blocking).'),
     targetWindowId: z.number().int().optional().describe('Preferred target windowId (soft hint by default; pass strictAppScope=true to enforce strict blocking).'),
     strictAppScope: z.boolean().optional().describe('When true, strictly fail with TARGET_WINDOW_CHANGED if foreground differs from targetApp/targetWindowId (default false).'),
@@ -912,6 +940,12 @@ server.registerTool('desktop_act', {
       delete params.operationId;
       delete params.approvalId;
       if (isBackgroundAx && params.windowId === undefined) params.windowId = input.targetWindowId;
+      if (CG_EVENT_INPUT_ACTIONS.has(input.action)) {
+        // Explicit windowId must be the foreground window; without one, recheck that the focus
+        // observed right before dispatch is still the same window when the helper posts input.
+        const expected = input.windowId ?? resolveExpectedFocusWindowId(winSnap, null);
+        if (expected !== undefined && expected !== null) params.expectedWindowId = expected;
+      }
 
       if (input.coordinateSpace === 'normalized') {
         const refBounds = resolveNormalizedBounds(winSnap, {
@@ -978,7 +1012,9 @@ server.registerTool('desktop_act', {
     });
   } catch (err) {
     const elapsedMs = Math.round(performance.now() - started);
-    const effect = err.effect || (!dispatched || err.code === 'DESKTOP_BUSY' ? 'not_dispatched' : 'unknown');
+    const effect = HELPER_PRE_DISPATCH_REJECT_CODES.has(err?.code)
+      ? 'not_dispatched'
+      : (err.effect || (!dispatched || err.code === 'DESKTOP_BUSY' ? 'not_dispatched' : 'unknown'));
     if (operationId) upsertDesktopOperation({ operationId, target: input.targetApp || input.action, state: effect === 'not_dispatched' ? 'not_dispatched' : 'unknown', effect, traceId: trace.id });
     await trace.record('atomic_action_error', { code: err.code, message: err.message, effect, elapsedMs }).catch(() => {});
     await appendDesktopTraceIndex(config.traceRoot, {
@@ -1003,9 +1039,12 @@ const desktopBatchStepSchema = z.object({
   action: z.enum([
     'click', 'double_click', 'right_click', 'move', 'drag', 'scroll',
     'type_text', 'hotkey', 'key_hold', 'ax_press', 'ax_set_value',
+    'ax_expand', 'ax_collapse', 'ax_toggle', 'ax_select',
     'focus_app', 'open_app', 'clipboard_read', 'clipboard_write',
     'move_window', 'resize_window', 'wait', 'wait_for_settle',
   ]),
+  targetState: z.enum(['on', 'off']).optional().describe('Desired state for ax_toggle.'),
+  generation: z.number().int().optional().describe('Optional accessibility snapshot generation for AX element actions.'),
   x: z.number().optional(),
   y: z.number().optional(),
   endX: z.number().optional(),
@@ -1165,6 +1204,10 @@ server.registerTool('desktop_batch', {
         if (BACKGROUND_AX_ACTIONS.has(step.action) && params.windowId === undefined && activeTargetWindowId !== undefined) {
           params.windowId = activeTargetWindowId;
         }
+        if (CG_EVENT_INPUT_ACTIONS.has(step.action)) {
+          const expected = resolveExpectedFocusWindowId(winSnap, step);
+          if (expected !== undefined && expected !== null) params.expectedWindowId = expected;
+        }
         let refBounds = resolveNormalizedBounds(winSnap, {
           windowId: params.windowId ?? step.windowId,
           targetWindowId: activeTargetWindowId,
@@ -1228,6 +1271,10 @@ server.registerTool('desktop_batch', {
                   ? { x: refBounds.x, y: refBounds.y, width: refBounds.width, height: refBounds.height }
                   : undefined;
                 stepRebound = true;
+                if (CG_EVENT_INPUT_ACTIONS.has(step.action)) {
+                  const expected = resolveExpectedFocusWindowId(winSnap, step);
+                  if (expected !== undefined && expected !== null) params.expectedWindowId = expected;
+                }
                 await trace.record('window_rebound', {
                   tool: 'desktop_batch',
                   step: i + 1,
@@ -1265,7 +1312,9 @@ server.registerTool('desktop_batch', {
           if (stopOnError) {
             const err = new Error(`Desktop batch failed at step ${i + 1} (${step.action}): ${stepErr.message}`);
             err.code = stepErr.code || 'DESKTOP_BATCH_FAILED';
-            err.effect = stepErr.effect || (receipts.some(r => r.ok) ? 'unknown' : (dispatched ? 'unknown' : 'not_dispatched'));
+            err.effect = HELPER_PRE_DISPATCH_REJECT_CODES.has(stepErr.code) && !receipts.some(r => r.ok)
+              ? 'not_dispatched'
+              : (stepErr.effect || (receipts.some(r => r.ok) ? 'unknown' : (dispatched ? 'unknown' : 'not_dispatched')));
             err.failedStep = i + 1;
             err.completedSteps = receipts.filter(r => r.ok).length;
             throw err;

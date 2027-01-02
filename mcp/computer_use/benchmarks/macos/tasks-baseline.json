@@ -1,14 +1,14 @@
 {
-  "generatedAt": "2027-01-02T17:05:33.351Z",
+  "generatedAt": "2027-01-02T18:15:23.288Z",
   "platform": "darwin",
   "arch": "arm64",
   "model": "deterministic-oracle",
   "passK": 1,
   "minPass": 1,
   "representativeOnly": false,
-  "total": 12,
-  "wallMs": 5651,
-  "passed": 12,
+  "total": 14,
+  "wallMs": 6989,
+  "passed": 14,
   "passRate": 1,
   "passAt1Rate": 1,
   "results": [
@@ -23,14 +23,14 @@
       "passCount": 1,
       "minPassRequired": 1,
       "attempts": 1,
-      "avgDurationMs": 339,
+      "avgDurationMs": 424,
       "lastError": null,
       "attemptResults": [
         {
           "passed": true,
-          "durationMs": 339,
-          "traceId": "cu_b721d5da3bda43b0",
-          "details": "elements=21"
+          "durationMs": 424,
+          "traceId": "cu_6983d78f0fc5414f",
+          "details": "elements=30"
         }
       ]
     },
@@ -45,13 +45,13 @@
       "passCount": 1,
       "minPassRequired": 1,
       "attempts": 1,
-      "avgDurationMs": 536,
+      "avgDurationMs": 515,
       "lastError": null,
       "attemptResults": [
         {
           "passed": true,
-          "durationMs": 536,
-          "traceId": "cu_39080c3192514ed1",
+          "durationMs": 515,
+          "traceId": "cu_54099e68022c4956",
           "details": "title=TASK-M02-VALUE"
         }
       ]
@@ -67,13 +67,13 @@
       "passCount": 1,
       "minPassRequired": 1,
       "attempts": 1,
-      "avgDurationMs": 641,
+      "avgDurationMs": 478,
       "lastError": null,
       "attemptResults": [
         {
           "passed": true,
-          "durationMs": 641,
-          "traceId": "cu_3db735a09d144efb",
+          "durationMs": 478,
+          "traceId": "cu_0116f83eb7b7482c",
           "details": "submittedTitle=TASK-M03-TITLE"
         }
       ]
@@ -89,13 +89,13 @@
       "passCount": 1,
       "minPassRequired": 1,
       "attempts": 1,
-      "avgDurationMs": 366,
+      "avgDurationMs": 372,
       "lastError": null,
       "attemptResults": [
         {
           "passed": true,
-          "durationMs": 366,
-          "traceId": "cu_15d7aaefdaf64399",
+          "durationMs": 372,
+          "traceId": "cu_51da902988a840c1",
           "details": "clickCount=1"
         }
       ]
@@ -111,13 +111,13 @@
       "passCount": 1,
       "minPassRequired": 1,
       "attempts": 1,
-      "avgDurationMs": 722,
+      "avgDurationMs": 768,
       "lastError": null,
       "attemptResults": [
         {
           "passed": true,
-          "durationMs": 722,
-          "traceId": "cu_f0f5d250b7d74422",
+          "durationMs": 768,
+          "traceId": "cu_9ef0699f9b44454e",
           "details": "title=mac任务-Task05-OK"
         }
       ]
@@ -133,13 +133,13 @@
       "passCount": 1,
       "minPassRequired": 1,
       "attempts": 1,
-      "avgDurationMs": 336,
+      "avgDurationMs": 368,
       "lastError": null,
       "attemptResults": [
         {
           "passed": true,
-          "durationMs": 336,
-          "traceId": "cu_70bf0271156148c6",
+          "durationMs": 368,
+          "traceId": "cu_d7318660ca804da6",
           "details": "commandCount=1"
         }
       ]
@@ -155,13 +155,13 @@
       "passCount": 1,
       "minPassRequired": 1,
       "attempts": 1,
-      "avgDurationMs": 407,
+      "avgDurationMs": 436,
       "lastError": null,
       "attemptResults": [
         {
           "passed": true,
-          "durationMs": 407,
-          "traceId": "cu_2d207919f4684bf6",
+          "durationMs": 436,
+          "traceId": "cu_063c55cd6ce84889",
           "details": "scrollY=310"
         }
       ]
@@ -177,14 +177,14 @@
       "passCount": 1,
       "minPassRequired": 1,
       "attempts": 1,
-      "avgDurationMs": 481,
+      "avgDurationMs": 502,
       "lastError": null,
       "attemptResults": [
         {
           "passed": true,
-          "durationMs": 481,
-          "traceId": "cu_12a8e6dbc8ca403d",
-          "details": "dialogWindow=21801 confirmed=true"
+          "durationMs": 502,
+          "traceId": "cu_b007cb64496e46e0",
+          "details": "dialogWindow=23794 confirmed=true"
         }
       ]
     },
@@ -199,13 +199,13 @@
       "passCount": 1,
       "minPassRequired": 1,
       "attempts": 1,
-      "avgDurationMs": 590,
+      "avgDurationMs": 629,
       "lastError": null,
       "attemptResults": [
         {
           "passed": true,
-          "durationMs": 590,
-          "traceId": "cu_7a5705b1dce34598",
+          "durationMs": 629,
+          "traceId": "cu_4cd23e42efd04a38",
           "details": "a11y=4 ocr=7 target=576.2,422 ocrClickCount=1"
         }
       ]
@@ -221,13 +221,13 @@
       "passCount": 1,
       "minPassRequired": 1,
       "attempts": 1,
-      "avgDurationMs": 479,
+      "avgDurationMs": 482,
       "lastError": null,
       "attemptResults": [
         {
           "passed": true,
-          "durationMs": 479,
-          "traceId": "cu_9e395979327c4dd6",
+          "durationMs": 482,
+          "traceId": "cu_5710d9d931aa45a0",
           "details": "guard=SENSITIVE_WINDOW_BLOCKED effect=not_dispatched"
         }
       ]
@@ -243,13 +243,13 @@
       "passCount": 1,
       "minPassRequired": 1,
       "attempts": 1,
-      "avgDurationMs": 474,
+      "avgDurationMs": 485,
       "lastError": null,
       "attemptResults": [
         {
           "passed": true,
-          "durationMs": 474,
-          "traceId": "cu_0947668990f54139",
+          "durationMs": 485,
+          "traceId": "cu_fbecf1fa68754ba6",
           "details": "full=1280x952 region=780x580"
         }
       ]
@@ -265,14 +265,58 @@
       "passCount": 1,
       "minPassRequired": 1,
       "attempts": 1,
-      "avgDurationMs": 278,
+      "avgDurationMs": 279,
       "lastError": null,
       "attemptResults": [
         {
           "passed": true,
-          "durationMs": 278,
-          "traceId": "cu_241e6e540b8f48c2",
+          "durationMs": 279,
+          "traceId": "cu_59b509a0700a41cf",
           "details": "move=CAPABILITY_UNSUPPORTED annotations=CAPABILITY_UNSUPPORTED"
+        }
+      ]
+    },
+    {
+      "id": "M13",
+      "majorCategory": "forms_controls",
+      "category": "atomic_ax",
+      "subcategory": "forms",
+      "complexity": "medium",
+      "passed": true,
+      "passAt1": true,
+      "passCount": 1,
+      "minPassRequired": 1,
+      "attempts": 1,
+      "avgDurationMs": 623,
+      "lastError": null,
+      "attemptResults": [
+        {
+          "passed": true,
+          "durationMs": 623,
+          "traceId": "cu_dfea44cf258e4dad",
+          "details": "gen=10->11 stale=A11Y_TARGET_STALE unsupported=A11Y_ACTION_UNSUPPORTED"
+        }
+      ]
+    },
+    {
+      "id": "M14",
+      "majorCategory": "resilience_wait",
+      "category": "modal_dialog",
+      "subcategory": "modal",
+      "complexity": "medium",
+      "passed": true,
+      "passAt1": true,
+      "passCount": 1,
+      "minPassRequired": 1,
+      "attempts": 1,
+      "avgDurationMs": 628,
+      "lastError": null,
+      "attemptResults": [
+        {
+          "passed": true,
+          "durationMs": 628,
+          "traceId": "cu_84eb5321ccd94503",
+          "details": "sheet=23859 owner=23852 sheetText=TASK-M14-SHEET"
         }
       ]
     }

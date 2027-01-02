@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2027-01-02T17:08:03.523Z",
+  "generatedAt": "2027-01-02T18:21:34.927Z",
   "platform": "darwin",
   "arch": "arm64",
   "node": "v26.15.1",
@@ -132,6 +132,45 @@
         }
       ]
     },
+    "axSemantics": {
+      "rolesNormalizedRate": 1,
+      "normalizedRoleCount": 10,
+      "nativeRolesSample": [
+        "AXStaticText",
+        "AXTextField",
+        "AXCheckBox",
+        "AXPopUpButton",
+        "AXSlider",
+        "AXButton",
+        "AXTextArea",
+        "AXRow",
+        "AXCell",
+        "AXDisclosureTriangle"
+      ],
+      "generation": 1,
+      "windowIdMatches": true,
+      "generationMatches": true,
+      "semanticFieldPresence": {
+        "toggleState": true,
+        "isSelected": true,
+        "expandCollapseState": true,
+        "rangeValue": true,
+        "windowId": true,
+        "generation": true
+      },
+      "missingSemanticFields": [],
+      "samples": {
+        "checkboxToggleState": "off",
+        "sliderRangeValue": {
+          "max": 100,
+          "min": 0,
+          "value": 25
+        },
+        "rowIsSelected": false,
+        "rowExpandCollapseState": "collapsed"
+      },
+      "definition": "首轮 observe 中契约角色名归一化率（role 为 snake_case 且保留 nativeRole）与 6 个语义字段是否可获取；不伪造缺失值"
+    },
     "zeroInterference": {
       "trials": 5,
       "disturbedAttempts": 0,
@@ -146,10 +185,10 @@
       "results": [
         {
           "trial": 1,
-          "focusBefore": 21893,
-          "focusAfter": 21893,
+          "focusBefore": 24278,
+          "focusAfter": 24278,
           "focusAfterApp": "AapMacFixture",
-          "distractorWindowId": 21893,
+          "distractorWindowId": 24278,
           "focusUnchanged": true,
           "clipboardUnchanged": true,
           "targetApplied": true,
@@ -157,10 +196,10 @@
         },
         {
           "trial": 2,
-          "focusBefore": 21893,
-          "focusAfter": 21893,
+          "focusBefore": 24278,
+          "focusAfter": 24278,
           "focusAfterApp": "AapMacFixture",
-          "distractorWindowId": 21893,
+          "distractorWindowId": 24278,
           "focusUnchanged": true,
           "clipboardUnchanged": true,
           "targetApplied": true,
@@ -168,10 +207,10 @@
         },
         {
           "trial": 3,
-          "focusBefore": 21893,
-          "focusAfter": 21893,
+          "focusBefore": 24278,
+          "focusAfter": 24278,
           "focusAfterApp": "AapMacFixture",
-          "distractorWindowId": 21893,
+          "distractorWindowId": 24278,
           "focusUnchanged": true,
           "clipboardUnchanged": true,
           "targetApplied": true,
@@ -179,10 +218,10 @@
         },
         {
           "trial": 4,
-          "focusBefore": 21893,
-          "focusAfter": 21893,
+          "focusBefore": 24278,
+          "focusAfter": 24278,
           "focusAfterApp": "AapMacFixture",
-          "distractorWindowId": 21893,
+          "distractorWindowId": 24278,
           "focusUnchanged": true,
           "clipboardUnchanged": true,
           "targetApplied": true,
@@ -190,10 +229,10 @@
         },
         {
           "trial": 5,
-          "focusBefore": 21893,
-          "focusAfter": 21893,
+          "focusBefore": 24278,
+          "focusAfter": 24278,
           "focusAfterApp": "AapMacFixture",
-          "distractorWindowId": 21893,
+          "distractorWindowId": 24278,
           "focusUnchanged": true,
           "clipboardUnchanged": true,
           "targetApplied": true,
@@ -201,13 +240,28 @@
         }
       ],
       "focusPidSwitch": {
-        "before": 21893,
+        "before": 24278,
         "beforeApp": "AapMacFixture",
-        "after": 21893,
+        "after": 24270,
         "afterApp": "AapMacFixture",
-        "targetWindowId": 21885,
-        "changed": false
+        "targetWindowId": 24270,
+        "changed": true
+      },
+      "focusAppWindowSwitch": {
+        "before": 24270,
+        "after": 24278,
+        "targetWindowId": 24278,
+        "targetPid": 11329,
+        "changed": true
       }
+    },
+    "foregroundFocusGuard": {
+      "expectedWindowId": 24270,
+      "focusedWindowId": 24278,
+      "code": "FOREGROUND_FOCUS_MISMATCH",
+      "aborted": true,
+      "noSideEffects": true,
+      "definition": "物理 click 携带 expectedWindowId 但前台为另一窗口时，helper 在 CGEvent 前复查焦点并中止（FOREGROUND_FOCUS_MISMATCH），目标/前景夹具状态与前台焦点均不变"
     },
     "ocrFallback": {
       "trials": 3,
@@ -342,12 +396,22 @@
         }
       ]
     },
+    "ownerWindowIdSheet": {
+      "parentWindowId": 24309,
+      "sheetWindowId": 24316,
+      "ownerWindowId": 24309,
+      "resolved": true,
+      "focusedWindowId": 24316,
+      "strictAppScopeFollow": true,
+      "transitionReason": "same_pid_window",
+      "definition": "AppKit 附属 sheet 在 list_windows 中解析 ownerWindowId=父窗口，且 safety-guard checkFocusScope(targetWindowId=父窗口) 以 windowTransition 允许跟随 sheet"
+    },
     "installAndAuthorization": {
       "isolatedInstallSuccess": 1,
       "isolatedInstallSuccessRate": 1,
       "installSource": "local-build",
       "installChanged": true,
-      "installElapsedMs": 2402,
+      "installElapsedMs": 726,
       "installedLaunchSuccess": 1,
       "codesignVerifySuccess": 1,
       "installedHealth": {
@@ -404,151 +468,153 @@
       "definition": "单次 helper 调用墙钟毫秒（performance.now），p50/p95 采用线性插值百分位（R-7）",
       "observe_ax": {
         "n": 5,
-        "p50": 18.38,
-        "p95": 30.71,
-        "min": 6.46,
-        "max": 33.02,
+        "p50": 24.24,
+        "p95": 26.99,
+        "min": 12.49,
+        "max": 27.49,
         "samplesMs": [
-          33.02,
-          21.49,
-          16.85,
-          18.38,
-          6.46
+          27.49,
+          18.34,
+          12.49,
+          24.24,
+          25
         ]
       },
       "observe_screenshot": {
         "n": 5,
-        "p50": 119.94,
-        "p95": 136.63,
-        "min": 109.47,
-        "max": 137.55,
+        "p50": 104.93,
+        "p95": 153.2,
+        "min": 95.41,
+        "max": 164.4,
         "samplesMs": [
-          137.55,
-          119.94,
-          132.94,
-          109.66,
-          109.47
+          164.4,
+          108.42,
+          104.93,
+          95.41,
+          99.96
         ]
       },
       "observe_ocr": {
         "n": 5,
-        "p50": 291.36,
-        "p95": 390.52,
-        "min": 289.96,
-        "max": 412.6,
+        "p50": 276.19,
+        "p95": 437.53,
+        "min": 267.29,
+        "max": 476.84,
         "samplesMs": [
-          412.6,
-          289.96,
-          291.36,
-          291.23,
-          302.2
+          476.84,
+          280.29,
+          276.19,
+          267.29,
+          273.48
         ]
       },
       "ax_press": {
         "n": 20,
-        "p50": 172.82,
-        "p95": 177.91,
-        "min": 68.47,
-        "max": 180.15,
+        "p50": 128.08,
+        "p95": 130.7,
+        "min": 70.94,
+        "max": 131.16,
         "samplesMs": [
-          157.9,
-          172.01,
-          122.94,
-          177.79,
-          172.49,
-          180.15,
-          172.79,
-          173.49,
-          165.09,
-          176.71,
-          68.47,
-          170.25,
-          172.85,
-          176.17,
-          177.35,
-          177.42,
-          169.68,
-          175.95,
-          169.83,
-          175.67
+          97.6,
+          70.94,
+          115.64,
+          125.72,
+          130.35,
+          129.9,
+          123.62,
+          125.07,
+          130.65,
+          128.12,
+          126.21,
+          130.68,
+          131.16,
+          129.73,
+          125.65,
+          130.46,
+          130.41,
+          127.24,
+          130.29,
+          128.04
         ]
       },
       "ax_set_value": {
         "n": 10,
-        "p50": 58.95,
-        "p95": 64.56,
-        "min": 57.09,
-        "max": 64.88,
+        "p50": 26.93,
+        "p95": 30.16,
+        "min": 22.32,
+        "max": 30.66,
         "samplesMs": [
-          64.88,
-          58.34,
-          59.55,
-          60.43,
-          57.09,
-          64.16,
-          57.37,
-          57.14,
-          61.63,
-          57.94
+          29.54,
+          22.32,
+          26.53,
+          25.7,
+          27.47,
+          30.66,
+          22.85,
+          26.96,
+          27.14,
+          26.9
         ]
       },
       "click": {
         "n": 8,
-        "p50": 66,
-        "p95": 67.99,
-        "min": 63.03,
-        "max": 68.09,
+        "p50": 67.81,
+        "p95": 70.05,
+        "min": 64.9,
+        "max": 71.11,
         "samplesMs": [
-          68.09,
-          65.02,
-          64.28,
-          67.77,
-          66.68,
-          65.32,
+          71.11,
+          67.49,
+          67.88,
+          67.73,
           67.81,
-          63.03
+          68.09,
+          64.9,
+          67.82
         ]
       },
       "type_text": {
         "n": 9,
-        "p50": 184.42,
-        "p95": 196,
-        "min": 176.72,
-        "max": 197.17,
+        "p50": 189.16,
+        "p95": 200.42,
+        "min": 175.59,
+        "max": 203.5,
         "samplesMs": [
-          184.42,
-          184.86,
-          197.17,
-          194.24,
-          193.37,
-          176.72,
-          179.19,
-          176.91,
-          179.84
+          189.16,
+          195.8,
+          192.98,
+          195.44,
+          203.5,
+          176.18,
+          181.29,
+          175.59,
+          179.62
         ]
       },
       "wait_for_settle": {
         "n": 3,
-        "p50": 1542.71,
-        "p95": 1996.96,
-        "min": 1515.17,
-        "max": 2047.43,
+        "p50": 1554.22,
+        "p95": 1567.64,
+        "min": 1545.66,
+        "max": 1569.13,
         "samplesMs": [
-          1515.17,
-          2047.43,
-          1542.71
+          1545.66,
+          1554.22,
+          1569.13
         ]
       }
+    },
+    "axCache": {
+      "hit": 30,
+      "fresh": 0,
+      "hitRate": 1,
+      "definition": "带 windowId/generation 的 AX 动作经 (pid, windowId, generation) 快照缓存命中（动作前重校验元素身份/边界/标签）的比例；fresh 表示缓存缺失或失效后重新整树扫描"
     }
   },
   "findings": [
     {
       "id": "region_ocr_unsupported",
       "detail": "region 裁剪 + includeOcr 不返回 ocrElements（macos.rs 仅在 region 为空时执行 Vision OCR）。"
-    },
-    {
-      "id": "macos_focus_pid_no_switch",
-      "detail": "真机实测从前台干扰窗口（21893）调用 focus_pid(target=7669) 后前台仍为 21893/AapMacFixture，未切换到目标夹具窗口 21885（同进程多实例前台切换待复核，本批不修）。"
     },
     {
       "id": "clipboard_notext_lost",
@@ -562,7 +628,7 @@
     },
     {
       "id": "macos_human_takeover",
-      "reason": "macOS helper 未实现 task_begin/safetyMonitor；人工接管检测未验证（第 3 批范围）。"
+      "reason": "macOS helper 未实现 task_begin/safetyMonitor；人工接管检测未验证，属后续批次专项，本批仅覆盖前台焦点复查与敏感窗口拦截。"
     },
     {
       "id": "desktop_task_background_vlm",
@@ -576,8 +642,8 @@
   "knownIssues": {
     "clipboardNonText": "非文本剪贴板在 type_text 后被覆盖（第 4 批修复）",
     "regionWithOcr": "region + includeOcr 不返回 OCR 元素（第 4 批修复）",
-    "axSemanticFields": "AX 元素缺 toggleState/rangeValue/isSelected/expandCollapseState/automationId/windowId/generation，ownerWindowId 恒缺省（第 3 批修复）",
-    "macosFocusPid": "同可执行多实例 focus_pid/focus_app 未改变前台（记录待复核）",
+    "focusAppNameMultiInstance": "同可执行多实例 focus_app(appName) 无法区分实例（名称相同）；精确切换用 focus_pid(pid) 或 focus_app(windowId)（已真机验证）",
+    "macosAutomationId": "macOS AXIdentifier 尚未读取为 automationId（未纳入第 3 批六字段验收，保留为能力缺口）",
     "multiDisplayDSelector": "本机单显示器，screencapture -D 多屏选择路径未验证"
   }
 }

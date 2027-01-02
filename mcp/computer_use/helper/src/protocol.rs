@@ -216,9 +216,21 @@ fn default_max_nodes() -> usize {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct RangeValue {
+    pub value: f64,
+    pub min: f64,
+    pub max: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct A11yElement {
     pub id: String,
+    /// Contract role name normalized to snake_case (e.g. text_field / button / check_box).
     pub role: String,
+    /// Native platform role (macOS: raw AX role such as AXTextField) for mapping audit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub native_role: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub subrole: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -227,6 +239,18 @@ pub struct A11yElement {
     pub description: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub value: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub toggle_state: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_selected: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expand_collapse_state: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub range_value: Option<RangeValue>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window_id: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub generation: Option<u64>,
     pub bounds: Rect,
     pub center: Point,
     pub norm_x: i32,
@@ -240,6 +264,11 @@ pub struct A11yElement {
 #[serde(rename_all = "camelCase")]
 pub struct A11yResult {
     pub pid: i32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window_id: Option<u64>,
+    /// Cache snapshot generation. Elements in this result carry the same generation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub generation: Option<u64>,
     pub app_name: Option<String>,
     pub window_title: Option<String>,
     pub window_bounds: Option<Rect>,
@@ -267,6 +296,14 @@ pub struct ActionParams {
     pub window_id: Option<u64>,
     pub element_id: Option<String>,
     pub generation: Option<u64>,
+    /// Desired state for ax_toggle: "on" | "off".
+    pub target_state: Option<String>,
+    /// Foreground window expected before any physical CGEvent input is posted (focus recheck).
+    pub expected_window_id: Option<u64>,
+    /// Foreground process expected before any physical CGEvent input is posted (focus recheck).
+    pub expected_pid: Option<i32>,
+    /// Foreground application name expected before any physical CGEvent input is posted.
+    pub expected_app_name: Option<String>,
     pub duration_ms: Option<u64>,
     /// Immediately restore the user's cursor to its previous logical position after a physical pointer action (<5ms).
     #[serde(default)]
