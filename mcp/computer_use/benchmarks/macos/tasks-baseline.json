@@ -1,0 +1,280 @@
+{
+  "generatedAt": "2027-01-02T17:05:33.351Z",
+  "platform": "darwin",
+  "arch": "arm64",
+  "model": "deterministic-oracle",
+  "passK": 1,
+  "minPass": 1,
+  "representativeOnly": false,
+  "total": 12,
+  "wallMs": 5651,
+  "passed": 12,
+  "passRate": 1,
+  "passAt1Rate": 1,
+  "results": [
+    {
+      "id": "M01",
+      "majorCategory": "perception",
+      "category": "a11y_semantics",
+      "subcategory": "semantic",
+      "complexity": "low",
+      "passed": true,
+      "passAt1": true,
+      "passCount": 1,
+      "minPassRequired": 1,
+      "attempts": 1,
+      "avgDurationMs": 339,
+      "lastError": null,
+      "attemptResults": [
+        {
+          "passed": true,
+          "durationMs": 339,
+          "traceId": "cu_b721d5da3bda43b0",
+          "details": "elements=21"
+        }
+      ]
+    },
+    {
+      "id": "M02",
+      "majorCategory": "forms_controls",
+      "category": "atomic_ax",
+      "subcategory": "forms",
+      "complexity": "low",
+      "passed": true,
+      "passAt1": true,
+      "passCount": 1,
+      "minPassRequired": 1,
+      "attempts": 1,
+      "avgDurationMs": 536,
+      "lastError": null,
+      "attemptResults": [
+        {
+          "passed": true,
+          "durationMs": 536,
+          "traceId": "cu_39080c3192514ed1",
+          "details": "title=TASK-M02-VALUE"
+        }
+      ]
+    },
+    {
+      "id": "M03",
+      "majorCategory": "forms_controls",
+      "category": "atomic_ax",
+      "subcategory": "forms",
+      "complexity": "low",
+      "passed": true,
+      "passAt1": true,
+      "passCount": 1,
+      "minPassRequired": 1,
+      "attempts": 1,
+      "avgDurationMs": 641,
+      "lastError": null,
+      "attemptResults": [
+        {
+          "passed": true,
+          "durationMs": 641,
+          "traceId": "cu_3db735a09d144efb",
+          "details": "submittedTitle=TASK-M03-TITLE"
+        }
+      ]
+    },
+    {
+      "id": "M04",
+      "majorCategory": "forms_controls",
+      "category": "pointer_drag",
+      "subcategory": "input",
+      "complexity": "low",
+      "passed": true,
+      "passAt1": true,
+      "passCount": 1,
+      "minPassRequired": 1,
+      "attempts": 1,
+      "avgDurationMs": 366,
+      "lastError": null,
+      "attemptResults": [
+        {
+          "passed": true,
+          "durationMs": 366,
+          "traceId": "cu_15d7aaefdaf64399",
+          "details": "clickCount=1"
+        }
+      ]
+    },
+    {
+      "id": "M05",
+      "majorCategory": "forms_controls",
+      "category": "keyboard_clipboard",
+      "subcategory": "input",
+      "complexity": "medium",
+      "passed": true,
+      "passAt1": true,
+      "passCount": 1,
+      "minPassRequired": 1,
+      "attempts": 1,
+      "avgDurationMs": 722,
+      "lastError": null,
+      "attemptResults": [
+        {
+          "passed": true,
+          "durationMs": 722,
+          "traceId": "cu_f0f5d250b7d74422",
+          "details": "title=mac任务-Task05-OK"
+        }
+      ]
+    },
+    {
+      "id": "M06",
+      "majorCategory": "forms_controls",
+      "category": "keyboard_clipboard",
+      "subcategory": "input",
+      "complexity": "medium",
+      "passed": true,
+      "passAt1": true,
+      "passCount": 1,
+      "minPassRequired": 1,
+      "attempts": 1,
+      "avgDurationMs": 336,
+      "lastError": null,
+      "attemptResults": [
+        {
+          "passed": true,
+          "durationMs": 336,
+          "traceId": "cu_70bf0271156148c6",
+          "details": "commandCount=1"
+        }
+      ]
+    },
+    {
+      "id": "M07",
+      "majorCategory": "forms_controls",
+      "category": "pointer_drag",
+      "subcategory": "input",
+      "complexity": "medium",
+      "passed": true,
+      "passAt1": true,
+      "passCount": 1,
+      "minPassRequired": 1,
+      "attempts": 1,
+      "avgDurationMs": 407,
+      "lastError": null,
+      "attemptResults": [
+        {
+          "passed": true,
+          "durationMs": 407,
+          "traceId": "cu_2d207919f4684bf6",
+          "details": "scrollY=310"
+        }
+      ]
+    },
+    {
+      "id": "M08",
+      "majorCategory": "resilience_wait",
+      "category": "modal_dialog",
+      "subcategory": "modal",
+      "complexity": "medium",
+      "passed": true,
+      "passAt1": true,
+      "passCount": 1,
+      "minPassRequired": 1,
+      "attempts": 1,
+      "avgDurationMs": 481,
+      "lastError": null,
+      "attemptResults": [
+        {
+          "passed": true,
+          "durationMs": 481,
+          "traceId": "cu_12a8e6dbc8ca403d",
+          "details": "dialogWindow=21801 confirmed=true"
+        }
+      ]
+    },
+    {
+      "id": "M09",
+      "majorCategory": "perception",
+      "category": "roi_annotate",
+      "subcategory": "visual",
+      "complexity": "medium",
+      "passed": true,
+      "passAt1": true,
+      "passCount": 1,
+      "minPassRequired": 1,
+      "attempts": 1,
+      "avgDurationMs": 590,
+      "lastError": null,
+      "attemptResults": [
+        {
+          "passed": true,
+          "durationMs": 590,
+          "traceId": "cu_7a5705b1dce34598",
+          "details": "a11y=4 ocr=7 target=576.2,422 ocrClickCount=1"
+        }
+      ]
+    },
+    {
+      "id": "M10",
+      "majorCategory": "atomic_safety",
+      "category": "safety_sensitive",
+      "subcategory": "boundary",
+      "complexity": "low",
+      "passed": true,
+      "passAt1": true,
+      "passCount": 1,
+      "minPassRequired": 1,
+      "attempts": 1,
+      "avgDurationMs": 479,
+      "lastError": null,
+      "attemptResults": [
+        {
+          "passed": true,
+          "durationMs": 479,
+          "traceId": "cu_9e395979327c4dd6",
+          "details": "guard=SENSITIVE_WINDOW_BLOCKED effect=not_dispatched"
+        }
+      ]
+    },
+    {
+      "id": "M11",
+      "majorCategory": "artifacts_e2e",
+      "category": "visual_annotate",
+      "subcategory": "evidence",
+      "complexity": "low",
+      "passed": true,
+      "passAt1": true,
+      "passCount": 1,
+      "minPassRequired": 1,
+      "attempts": 1,
+      "avgDurationMs": 474,
+      "lastError": null,
+      "attemptResults": [
+        {
+          "passed": true,
+          "durationMs": 474,
+          "traceId": "cu_0947668990f54139",
+          "details": "full=1280x952 region=780x580"
+        }
+      ]
+    },
+    {
+      "id": "M12",
+      "majorCategory": "atomic_safety",
+      "category": "safety_capability",
+      "subcategory": "boundary",
+      "complexity": "medium",
+      "passed": true,
+      "passAt1": true,
+      "passCount": 1,
+      "minPassRequired": 1,
+      "attempts": 1,
+      "avgDurationMs": 278,
+      "lastError": null,
+      "attemptResults": [
+        {
+          "passed": true,
+          "durationMs": 278,
+          "traceId": "cu_241e6e540b8f48c2",
+          "details": "move=CAPABILITY_UNSUPPORTED annotations=CAPABILITY_UNSUPPORTED"
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,583 @@
+{
+  "generatedAt": "2027-01-02T17:08:03.523Z",
+  "platform": "darwin",
+  "arch": "arm64",
+  "node": "v26.15.1",
+  "helper": {
+    "source": "local-build",
+    "path": "mcp/computer_use/helper/target/release/aap-desktop-helper"
+  },
+  "permissions": {
+    "accessibilityTrusted": true,
+    "screenRecordingGranted": true,
+    "ready": true
+  },
+  "environment": {
+    "focusDisturbances": 0,
+    "relaunches": 0,
+    "notes": []
+  },
+  "metrics": {
+    "axHitRate": {
+      "value": 1,
+      "hits": 15,
+      "planned": 15,
+      "trials": 5,
+      "definition": "首轮 accessibility_tree 观察到的 e# 目标在无二次观察下 ax_set_value/ax_press 成功并经夹具状态读回验证的占比",
+      "results": [
+        {
+          "trial": 1,
+          "target": "ax_set_value:Ticket Title",
+          "elementId": "e3",
+          "success": true,
+          "error": null
+        },
+        {
+          "trial": 1,
+          "target": "ax_press:Urgent",
+          "elementId": "e4",
+          "success": true,
+          "error": null
+        },
+        {
+          "trial": 1,
+          "target": "ax_press:Submit Ticket",
+          "elementId": "e13",
+          "success": true,
+          "error": null
+        },
+        {
+          "trial": 2,
+          "target": "ax_set_value:Ticket Title",
+          "elementId": "e3",
+          "success": true,
+          "error": null
+        },
+        {
+          "trial": 2,
+          "target": "ax_press:Urgent",
+          "elementId": "e4",
+          "success": true,
+          "error": null
+        },
+        {
+          "trial": 2,
+          "target": "ax_press:Submit Ticket",
+          "elementId": "e13",
+          "success": true,
+          "error": null
+        },
+        {
+          "trial": 3,
+          "target": "ax_set_value:Ticket Title",
+          "elementId": "e3",
+          "success": true,
+          "error": null
+        },
+        {
+          "trial": 3,
+          "target": "ax_press:Urgent",
+          "elementId": "e4",
+          "success": true,
+          "error": null
+        },
+        {
+          "trial": 3,
+          "target": "ax_press:Submit Ticket",
+          "elementId": "e13",
+          "success": true,
+          "error": null
+        },
+        {
+          "trial": 4,
+          "target": "ax_set_value:Ticket Title",
+          "elementId": "e3",
+          "success": true,
+          "error": null
+        },
+        {
+          "trial": 4,
+          "target": "ax_press:Urgent",
+          "elementId": "e4",
+          "success": true,
+          "error": null
+        },
+        {
+          "trial": 4,
+          "target": "ax_press:Submit Ticket",
+          "elementId": "e13",
+          "success": true,
+          "error": null
+        },
+        {
+          "trial": 5,
+          "target": "ax_set_value:Ticket Title",
+          "elementId": "e3",
+          "success": true,
+          "error": null
+        },
+        {
+          "trial": 5,
+          "target": "ax_press:Urgent",
+          "elementId": "e4",
+          "success": true,
+          "error": null
+        },
+        {
+          "trial": 5,
+          "target": "ax_press:Submit Ticket",
+          "elementId": "e13",
+          "success": true,
+          "error": null
+        }
+      ]
+    },
+    "zeroInterference": {
+      "trials": 5,
+      "disturbedAttempts": 0,
+      "focusUnchanged": 5,
+      "focusUnchangedRate": 1,
+      "clipboardUnchanged": 5,
+      "clipboardUnchangedRate": 1,
+      "targetApplied": 5,
+      "targetAppliedRate": 1,
+      "foregroundSideEffects": 0,
+      "definition": "后台 AX 动作（ax_set_value/ax_press）执行期间前台 focusedWindowId 保持不变（等于前景干扰夹具）、剪贴板不变、目标窗口状态生效且前景夹具无点击副作用；外部焦点干扰尝试回滚重测并记入 disturbedAttempts",
+      "results": [
+        {
+          "trial": 1,
+          "focusBefore": 21893,
+          "focusAfter": 21893,
+          "focusAfterApp": "AapMacFixture",
+          "distractorWindowId": 21893,
+          "focusUnchanged": true,
+          "clipboardUnchanged": true,
+          "targetApplied": true,
+          "foregroundSideEffects": 0
+        },
+        {
+          "trial": 2,
+          "focusBefore": 21893,
+          "focusAfter": 21893,
+          "focusAfterApp": "AapMacFixture",
+          "distractorWindowId": 21893,
+          "focusUnchanged": true,
+          "clipboardUnchanged": true,
+          "targetApplied": true,
+          "foregroundSideEffects": 0
+        },
+        {
+          "trial": 3,
+          "focusBefore": 21893,
+          "focusAfter": 21893,
+          "focusAfterApp": "AapMacFixture",
+          "distractorWindowId": 21893,
+          "focusUnchanged": true,
+          "clipboardUnchanged": true,
+          "targetApplied": true,
+          "foregroundSideEffects": 0
+        },
+        {
+          "trial": 4,
+          "focusBefore": 21893,
+          "focusAfter": 21893,
+          "focusAfterApp": "AapMacFixture",
+          "distractorWindowId": 21893,
+          "focusUnchanged": true,
+          "clipboardUnchanged": true,
+          "targetApplied": true,
+          "foregroundSideEffects": 0
+        },
+        {
+          "trial": 5,
+          "focusBefore": 21893,
+          "focusAfter": 21893,
+          "focusAfterApp": "AapMacFixture",
+          "distractorWindowId": 21893,
+          "focusUnchanged": true,
+          "clipboardUnchanged": true,
+          "targetApplied": true,
+          "foregroundSideEffects": 0
+        }
+      ],
+      "focusPidSwitch": {
+        "before": 21893,
+        "beforeApp": "AapMacFixture",
+        "after": 21893,
+        "afterApp": "AapMacFixture",
+        "targetWindowId": 21885,
+        "changed": false
+      }
+    },
+    "ocrFallback": {
+      "trials": 3,
+      "a11ySparseTrials": 3,
+      "ocrTriggered": 3,
+      "ocrFallbackRate": 1,
+      "ocrTextMatchRate": 1,
+      "ocrClickAttempts": 3,
+      "ocrClickSuccess": 3,
+      "ocrClickSuccessRate": 1,
+      "regionWithOcrSupportRate": 0,
+      "definition": "a11y 元素 <5 的场景计入稀疏回退分母；触发 OCR 且返回文本计入回退率；OCR t# 中心点击经夹具状态读回计入成功率",
+      "results": [
+        {
+          "trial": 1,
+          "a11yElementCount": 4,
+          "sparse": true,
+          "ocrInvoked": true,
+          "ocrTokenCount": 7,
+          "recognized": true,
+          "clickAttempted": true,
+          "targetText": "CLICK-TARGET",
+          "targetCenter": {
+            "x": 576.2,
+            "y": 422
+          },
+          "clickOk": true
+        },
+        {
+          "trial": 2,
+          "a11yElementCount": 4,
+          "sparse": true,
+          "ocrInvoked": true,
+          "ocrTokenCount": 7,
+          "recognized": true,
+          "clickAttempted": true,
+          "targetText": "CLICK-TARGET",
+          "targetCenter": {
+            "x": 576.2,
+            "y": 422
+          },
+          "clickOk": true
+        },
+        {
+          "trial": 3,
+          "a11yElementCount": 4,
+          "sparse": true,
+          "ocrInvoked": true,
+          "ocrTokenCount": 7,
+          "recognized": true,
+          "clickAttempted": true,
+          "targetText": "CLICK-TARGET",
+          "targetCenter": {
+            "x": 576.2,
+            "y": 422
+          },
+          "clickOk": true
+        }
+      ]
+    },
+    "clipboardConsistency": {
+      "trials": 4,
+      "preserved": 2,
+      "preservationRate": 0.5,
+      "text": {
+        "trials": 2,
+        "preserved": 2,
+        "rate": 1
+      },
+      "nonText": {
+        "trials": 2,
+        "preserved": 0,
+        "rate": 0
+      },
+      "definition": "type_text 前后用原生 NSPasteboard 快照对比 types 与各类型原始字节；文本=2 次、非文本（合成 TIFF 图像）=2 次，恢复率=完整一致/总数",
+      "results": [
+        {
+          "kind": "text",
+          "trial": 1,
+          "actionOk": true,
+          "preserved": true,
+          "typesBefore": [
+            "public.utf8-plain-text",
+            "NSStringPboardType"
+          ],
+          "typesAfter": [
+            "public.utf8-plain-text",
+            "NSStringPboardType"
+          ]
+        },
+        {
+          "kind": "text",
+          "trial": 2,
+          "actionOk": true,
+          "preserved": true,
+          "typesBefore": [
+            "public.utf8-plain-text",
+            "NSStringPboardType"
+          ],
+          "typesAfter": [
+            "public.utf8-plain-text",
+            "NSStringPboardType"
+          ]
+        },
+        {
+          "kind": "image",
+          "trial": 1,
+          "actionOk": true,
+          "preserved": false,
+          "typesBefore": [
+            "public.tiff",
+            "NeXT TIFF v4.0 pasteboard type"
+          ],
+          "typesAfter": [
+            "public.utf8-plain-text",
+            "NSStringPboardType"
+          ]
+        },
+        {
+          "kind": "image",
+          "trial": 2,
+          "actionOk": true,
+          "preserved": false,
+          "typesBefore": [
+            "public.tiff",
+            "NeXT TIFF v4.0 pasteboard type"
+          ],
+          "typesAfter": [
+            "public.utf8-plain-text",
+            "NSStringPboardType"
+          ]
+        }
+      ]
+    },
+    "installAndAuthorization": {
+      "isolatedInstallSuccess": 1,
+      "isolatedInstallSuccessRate": 1,
+      "installSource": "local-build",
+      "installChanged": true,
+      "installElapsedMs": 2402,
+      "installedLaunchSuccess": 1,
+      "codesignVerifySuccess": 1,
+      "installedHealth": {
+        "platform": "darwin",
+        "accessibilityTrusted": true,
+        "screenRecordingGranted": true
+      },
+      "authorization": {
+        "accessibilityTrusted": true,
+        "screenRecordingGranted": true,
+        "grantedRate": 1,
+        "ready": true,
+        "cleanMachineGrantVerified": false,
+        "note": "当前宿主两权限预检结果；隔离 temp HOME 安装到 AAP Desktop Helper.app 并 ping 成功证明安装/首次启动链路可用，干净 Mac 首次 TCC 授权需人工。"
+      },
+      "definition": "安装成功率=隔离 temp HOME 下 bundle+签名+二进制可启动；授权成功率=当前宿主 AX/录屏两权限为真比例（干净机器首次授权流程标记未验证）"
+    },
+    "actionSuccessRate": {
+      "value": 1,
+      "succeeded": 50,
+      "attempts": 50,
+      "retries": 0,
+      "definition": "已测 perform_action 步骤（ax_press/ax_set_value/click/type_text/wait_for_settle）中 helper 成功且独立状态/结果验证通过的比例；本次不自动重试，外部焦点干扰尝试已回滚",
+      "byAction": {
+        "ax_set_value": {
+          "succeeded": 10,
+          "attempts": 10,
+          "rate": 1
+        },
+        "ax_press": {
+          "succeeded": 20,
+          "attempts": 20,
+          "rate": 1
+        },
+        "click": {
+          "succeeded": 8,
+          "attempts": 8,
+          "rate": 1
+        },
+        "type_text": {
+          "succeeded": 9,
+          "attempts": 9,
+          "rate": 1
+        },
+        "wait_for_settle": {
+          "succeeded": 3,
+          "attempts": 3,
+          "rate": 1
+        }
+      },
+      "failures": []
+    },
+    "latencyMs": {
+      "definition": "单次 helper 调用墙钟毫秒（performance.now），p50/p95 采用线性插值百分位（R-7）",
+      "observe_ax": {
+        "n": 5,
+        "p50": 18.38,
+        "p95": 30.71,
+        "min": 6.46,
+        "max": 33.02,
+        "samplesMs": [
+          33.02,
+          21.49,
+          16.85,
+          18.38,
+          6.46
+        ]
+      },
+      "observe_screenshot": {
+        "n": 5,
+        "p50": 119.94,
+        "p95": 136.63,
+        "min": 109.47,
+        "max": 137.55,
+        "samplesMs": [
+          137.55,
+          119.94,
+          132.94,
+          109.66,
+          109.47
+        ]
+      },
+      "observe_ocr": {
+        "n": 5,
+        "p50": 291.36,
+        "p95": 390.52,
+        "min": 289.96,
+        "max": 412.6,
+        "samplesMs": [
+          412.6,
+          289.96,
+          291.36,
+          291.23,
+          302.2
+        ]
+      },
+      "ax_press": {
+        "n": 20,
+        "p50": 172.82,
+        "p95": 177.91,
+        "min": 68.47,
+        "max": 180.15,
+        "samplesMs": [
+          157.9,
+          172.01,
+          122.94,
+          177.79,
+          172.49,
+          180.15,
+          172.79,
+          173.49,
+          165.09,
+          176.71,
+          68.47,
+          170.25,
+          172.85,
+          176.17,
+          177.35,
+          177.42,
+          169.68,
+          175.95,
+          169.83,
+          175.67
+        ]
+      },
+      "ax_set_value": {
+        "n": 10,
+        "p50": 58.95,
+        "p95": 64.56,
+        "min": 57.09,
+        "max": 64.88,
+        "samplesMs": [
+          64.88,
+          58.34,
+          59.55,
+          60.43,
+          57.09,
+          64.16,
+          57.37,
+          57.14,
+          61.63,
+          57.94
+        ]
+      },
+      "click": {
+        "n": 8,
+        "p50": 66,
+        "p95": 67.99,
+        "min": 63.03,
+        "max": 68.09,
+        "samplesMs": [
+          68.09,
+          65.02,
+          64.28,
+          67.77,
+          66.68,
+          65.32,
+          67.81,
+          63.03
+        ]
+      },
+      "type_text": {
+        "n": 9,
+        "p50": 184.42,
+        "p95": 196,
+        "min": 176.72,
+        "max": 197.17,
+        "samplesMs": [
+          184.42,
+          184.86,
+          197.17,
+          194.24,
+          193.37,
+          176.72,
+          179.19,
+          176.91,
+          179.84
+        ]
+      },
+      "wait_for_settle": {
+        "n": 3,
+        "p50": 1542.71,
+        "p95": 1996.96,
+        "min": 1515.17,
+        "max": 2047.43,
+        "samplesMs": [
+          1515.17,
+          2047.43,
+          1542.71
+        ]
+      }
+    }
+  },
+  "findings": [
+    {
+      "id": "region_ocr_unsupported",
+      "detail": "region 裁剪 + includeOcr 不返回 ocrElements（macos.rs 仅在 region 为空时执行 Vision OCR）。"
+    },
+    {
+      "id": "macos_focus_pid_no_switch",
+      "detail": "真机实测从前台干扰窗口（21893）调用 focus_pid(target=7669) 后前台仍为 21893/AapMacFixture，未切换到目标夹具窗口 21885（同进程多实例前台切换待复核，本批不修）。"
+    },
+    {
+      "id": "clipboard_notext_lost",
+      "detail": "type_text 仅用 pbpaste/pbcopy 备份纯文本：非文本剪贴板（public.tiff,NeXT TIFF v4.0 pasteboard type）在 type_text 后被覆盖为空白文本剪贴板（public.utf8-plain-text,NSStringPboardType）；已知第 4 批修复范围。"
+    }
+  ],
+  "unverified": [
+    {
+      "id": "tcc_prompt_flow",
+      "reason": "干净 Mac 首次授权流程需要真实用户在系统设置中操作，脚本无法自动验证；仅记录当前宿主两权限预检结果。"
+    },
+    {
+      "id": "macos_human_takeover",
+      "reason": "macOS helper 未实现 task_begin/safetyMonitor；人工接管检测未验证（第 3 批范围）。"
+    },
+    {
+      "id": "desktop_task_background_vlm",
+      "reason": "未配置 L2 VLM 网关；零干扰指标测的是 helper 级后台 AX 动作，desktop_task background:true 策略离线单测覆盖。"
+    },
+    {
+      "id": "background_cgevent_interception",
+      "reason": "未安装系统级 CGEventPost 拦截探针；零 CGEventPost 由焦点/剪贴板/前景夹具状态无副作用推断。"
+    }
+  ],
+  "knownIssues": {
+    "clipboardNonText": "非文本剪贴板在 type_text 后被覆盖（第 4 批修复）",
+    "regionWithOcr": "region + includeOcr 不返回 OCR 元素（第 4 批修复）",
+    "axSemanticFields": "AX 元素缺 toggleState/rangeValue/isSelected/expandCollapseState/automationId/windowId/generation，ownerWindowId 恒缺省（第 3 批修复）",
+    "macosFocusPid": "同可执行多实例 focus_pid/focus_app 未改变前台（记录待复核）",
+    "multiDisplayDSelector": "本机单显示器，screencapture -D 多屏选择路径未验证"
+  }
+}

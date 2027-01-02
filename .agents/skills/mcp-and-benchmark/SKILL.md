@@ -57,7 +57,14 @@ pnpm run check
 node mcp/browser_task/benchmarks/run.mjs --no-clear-locks --pass-k 2/3 --check-baseline
 # --regular fixed 原 65 + 移动 9；all 再加 6 道新题；legacy 原 65；默认 rolling 以 --seed 和 selectedIds 回放。
 node mcp/computer_use/benchmarks/run.mjs --pass-k 3 --check-baseline
+
+# 3. macOS 真机验收基线（需辅助功能 + 录屏 TCC；仅在已授权桌面手动运行，CI 只跑无 TCC 路径）
+node mcp/computer_use/benchmarks/macos/smoke.mjs --json /tmp/aap-macos-smoke.json
+node mcp/computer_use/benchmarks/macos/metrics.mjs --check-baseline
+node mcp/computer_use/benchmarks/macos/run.mjs --pass-k 1 --check-baseline
 ```
+
+macOS 真机夹具为自建 AppKit `FixtureApp.swift`（临时目录自清理、恢复用户剪贴板）；CI macOS job 执行 `cargo test/build`、`node --test mcp/computer_use/test/background-zero-interference.test.mjs`、`pnpm run test:computer-mcp`（`AAP_MACOS_SKIP_UI=1`）与 `run.mjs --validate-only`。真机发现的既有缺陷记录在 [metrics-baseline.md](../../../mcp/computer_use/benchmarks/macos/metrics-baseline.md)，本批不修。
 
 `browser_batch` 的回归覆盖唯一选择器、跨页等待、结果校验与中途失败回执。普通配对 `browser_task` 复用同一个批量执行器，检查中途中断的副作用记录以及只读、导览和受保护任务的适用边界。与其他浏览器工具竞速时使用同一配对 Profile 和独立测试页，计入开页、动作、验证及关页。并发截图对照同时核对保存产物的尺寸、PNG 格式和完成状态。
 

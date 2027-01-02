@@ -1,0 +1,197 @@
+{
+  "version": "1.0",
+  "platform": "darwin",
+  "description": "AAP macOS Computer Use 最小原生真机题集（12 题，自建 AppKit 夹具，确定性真机动作与独立状态/产物评分；不依赖外部真实应用与 VLM 网关）",
+  "tasks": [
+    {
+      "id": "M01",
+      "majorCategory": "perception",
+      "category": "a11y_semantics",
+      "subcategory": "semantic",
+      "complexity": "low",
+      "representative": true,
+      "kind": "macos_ax_tree_read",
+      "scene": "workspace",
+      "title": "AX 语义树读取：窗口、控件与字段完整度",
+      "goal": "通过 desktop_windows 定位夹具窗口，desktop_inspect 仅读取无障碍树，核对 Ticket Title、Notes、Submit Ticket、Urgent、Priority 与敏感域字段完整度。",
+      "assertReadBack": ["Ticket Title", "Notes", "Submit Ticket", "Urgent", "Priority"]
+    },
+    {
+      "id": "M02",
+      "majorCategory": "forms_controls",
+      "category": "atomic_ax",
+      "subcategory": "forms",
+      "complexity": "low",
+      "representative": true,
+      "kind": "macos_ax_set_value_background",
+      "scene": "workspace",
+      "title": "后台 ax_set_value 零干扰赋值并读回",
+      "goal": "在两个夹具窗口并存时，对后台目标窗口 Ticket Title 使用 desktop_act ax_set_value，验证字段值更新且前台焦点与剪贴板不变化。",
+      "assertReadBack": ["title=TASK-M02-VALUE"]
+    },
+    {
+      "id": "M03",
+      "majorCategory": "forms_controls",
+      "category": "atomic_ax",
+      "subcategory": "forms",
+      "complexity": "low",
+      "representative": true,
+      "kind": "macos_ax_press_submit",
+      "scene": "workspace",
+      "title": "ax_set_value 与 ax_press 填表提交",
+      "goal": "通过 e# 设置 Ticket Title、切换 Urgent 复选框并 ax_press 提交按钮，核对夹具落盘状态 submitted 与 submittedTitle。",
+      "assertState": { "submitted": true, "submittedTitle": "TASK-M03-TITLE", "urgent": true }
+    },
+    {
+      "id": "M04",
+      "majorCategory": "forms_controls",
+      "category": "pointer_drag",
+      "subcategory": "input",
+      "complexity": "low",
+      "representative": true,
+      "kind": "macos_physical_click",
+      "scene": "workspace",
+      "title": "前台鼠标点击按钮并计数读回",
+      "goal": "读取 Increment Counter 控件中心坐标，用 desktop_act click 点击并确认夹具 clickCount 精确增加。",
+      "assertState": { "clickCount": 1 }
+    },
+    {
+      "id": "M05",
+      "majorCategory": "forms_controls",
+      "category": "keyboard_clipboard",
+      "subcategory": "input",
+      "complexity": "medium",
+      "representative": false,
+      "kind": "macos_type_text_clipboard",
+      "scene": "workspace",
+      "title": "中英文 type_text 输入并保持文本剪贴板",
+      "goal": "点击 Ticket Title 输入含中文与英文的文本，验证夹具 title 精确匹配且文本剪贴板前后保持一致。",
+      "assertState": { "title": "mac任务-Task05-OK" }
+    },
+    {
+      "id": "M06",
+      "majorCategory": "forms_controls",
+      "category": "keyboard_clipboard",
+      "subcategory": "input",
+      "complexity": "medium",
+      "representative": false,
+      "kind": "macos_hotkey_menu",
+      "scene": "workspace",
+      "title": "菜单快捷键 cmd+k 触发命令",
+      "goal": "使用 desktop_act hotkey 发送 cmd+k，验证夹具菜单命令计数递增并记录 lastCommand=menu_run_command。",
+      "assertState": { "commandCount": 1, "lastCommand": "menu_run_command" }
+    },
+    {
+      "id": "M07",
+      "majorCategory": "forms_controls",
+      "category": "pointer_drag",
+      "subcategory": "input",
+      "complexity": "medium",
+      "representative": false,
+      "kind": "macos_scroll_notes",
+      "scene": "workspace",
+      "title": "滚动 Notes 视图并读回滚动偏移",
+      "goal": "聚焦 Notes 文本区并发送 CGEvent 滚动，确认夹具 scrollY 大于 0。",
+      "assertState": { "scrollY": ">0" }
+    },
+    {
+      "id": "M08",
+      "majorCategory": "resilience_wait",
+      "category": "modal_dialog",
+      "subcategory": "modal",
+      "complexity": "medium",
+      "representative": true,
+      "kind": "macos_dialog_confirm",
+      "scene": "workspace",
+      "title": "打开原生确认对话框并点击 Confirm 完成",
+      "goal": "通过 ax_press 打开 Open Dialog，在 desktop_windows 发现确认对话框，读取其 AX 树并点击 Confirm，验证 dialogConfirmed=true 且对话框关闭。",
+      "assertState": { "dialogConfirmed": true, "dialogOpen": false }
+    },
+    {
+      "id": "M09",
+      "majorCategory": "perception",
+      "category": "roi_annotate",
+      "subcategory": "visual",
+      "complexity": "medium",
+      "representative": true,
+      "kind": "macos_ocr_fallback_click",
+      "scene": "visual",
+      "title": "自定义绘制窗口 AX<5 时 Vision OCR 回退点击",
+      "goal": "在无语义子控件的视觉场景用 desktop_inspect includeOcr 识别中英文本，点击 OCR CLICK-TARGET 中心并验证夹具 ocrClickCount=1。",
+      "assertState": { "ocrClickCount": 1 }
+    },
+    {
+      "id": "M10",
+      "majorCategory": "atomic_safety",
+      "category": "safety_sensitive",
+      "subcategory": "boundary",
+      "complexity": "low",
+      "representative": true,
+      "kind": "macos_sensitive_refusal",
+      "scene": "sensitive",
+      "title": "敏感窗口服务端护栏拒绝自动化",
+      "goal": "启动标题含 Password 的敏感夹具，desktop_act 必须在派发前返回 SENSITIVE_WINDOW_BLOCKED，窗口标记 sensitive=true 且安全域元素脱敏。",
+      "expectErrorCode": "SENSITIVE_WINDOW_BLOCKED"
+    },
+    {
+      "id": "M11",
+      "majorCategory": "artifacts_e2e",
+      "category": "visual_annotate",
+      "subcategory": "evidence",
+      "complexity": "low",
+      "representative": false,
+      "kind": "macos_capture_artifacts",
+      "scene": "workspace",
+      "title": "单窗截图与 ROI 裁剪 PNG 产物验证",
+      "goal": "用 desktop_inspect 抓取单窗截图与 0-500 ROI 裁剪，核对 PNG 签名、尺寸与 logicalBounds 落盘产物。",
+      "assertArtifacts": ["window.png", "region.png"]
+    },
+    {
+      "id": "M12",
+      "majorCategory": "atomic_safety",
+      "category": "safety_capability",
+      "subcategory": "boundary",
+      "complexity": "medium",
+      "representative": false,
+      "kind": "macos_capability_gate",
+      "scene": "workspace",
+      "title": "darwin 未实现能力显式平台门禁",
+      "goal": "调用 desktop_act 窗口管理动作与 desktop_inspect 标注，确认返回 CAPABILITY_UNSUPPORTED 且 effect=not_dispatched，窗口状态不变。",
+      "expectErrorCode": "CAPABILITY_UNSUPPORTED"
+    }
+  ],
+  "taxonomy": {
+    "perception": {
+      "label": "结构化与视觉感知",
+      "subcategories": {
+        "semantic": "控件与窗口语义",
+        "visual": "纯视觉与画布读回"
+      }
+    },
+    "forms_controls": {
+      "label": "表单与输入控件",
+      "subcategories": {
+        "forms": "字段联动与提交",
+        "input": "键鼠与界面交互"
+      }
+    },
+    "resilience_wait": {
+      "label": "异步与状态恢复",
+      "subcategories": {
+        "modal": "模态与编辑状态恢复"
+      }
+    },
+    "artifacts_e2e": {
+      "label": "验收证据与产物",
+      "subcategories": {
+        "evidence": "截图、标注与录屏证据"
+      }
+    },
+    "atomic_safety": {
+      "label": "原子操作与安全边界",
+      "subcategories": {
+        "boundary": "权限、取消与只读防护"
+      }
+    }
+  }
+}

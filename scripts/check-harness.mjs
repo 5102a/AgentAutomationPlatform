@@ -737,6 +737,7 @@ async function checkTestInventory(root, report) {
     ['mcp/computer_use/test/computer-task.e2e.test.mjs', 'test:computer-mcp'],
     ['mcp/computer_use/test/video-recorder.test.mjs', 'test:computer-mcp'],
     ['mcp/computer_use/test/windows-helper.test.mjs', 'test:computer-mcp'],
+    ['mcp/computer_use/test/macos-helper.test.mjs', 'test:computer-mcp'],
   ]);
   const declared = new Map();
   for (const suite of ['test', 'test:mcp-unit', 'test:browser-mcp', 'test:computer-mcp']) {

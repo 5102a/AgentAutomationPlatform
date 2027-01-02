@@ -145,6 +145,27 @@ jobs:
           APP="mcp/computer_use/bin/darwin-app/AAP Desktop Helper.app"
           /usr/bin/codesign --verify --deep --strict "$APP"
           /usr/bin/codesign -dv --verbose=2 "$APP" 2>&1 | grep -E 'Identifier=com\.aap\.desktop-helper|Signature=adhoc'
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: pnpm
+      - name: Install Node dependencies for MCP tests
+        run: |
+          set -euo pipefail
+          pnpm install --frozen-lockfile --ignore-scripts
+          pnpm run setup:deps
+      - name: macOS node tests without TCC (darwin installer unit + macOS fixture/protocol)
+        env:
+          AAP_MACOS_SKIP_UI: '1'
+        run: |
+          set -euo pipefail
+          # 真正执行 background-zero-interference 中的 darwin-only installer 用例（ubuntu 上被 skip）
+          node --test mcp/computer_use/test/background-zero-interference.test.mjs
+          # 含 macos-helper.test.mjs：夹具 swiftc 编译、helper 无 TCC 协议与未授权显式拒绝；UI 用例因无 TCC 跳过
+          pnpm run test:computer-mcp
+          # macOS 最小题集注册表静态校验（真机 smoke/指标/题集需 TCC，仅手动运行）
+          node mcp/computer_use/benchmarks/macos/run.mjs --validate-only
 
   ci-complete:
     name: ${{ github.event_name == 'pull_request' && 'CI Complete' || 'CI summary (non-PR)' }}
