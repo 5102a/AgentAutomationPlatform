@@ -2,7 +2,7 @@
 
 [English](README.md) · **简体中文**
 
-AAP 是个人 AI 智能体的物理外骨骼，通过 MCP 操作浏览器和原生桌面应用。可以先离线试用 CLI，再决定接入哪些客户端、浏览器配置和系统权限。
+AAP 是个人 AI 智能体的物理外骨骼，通过 MCP 操作浏览器和原生桌面应用，Browser Use 与 Computer Use 并重。可以先离线试用 CLI，再决定接入哪些客户端、浏览器配置和系统权限。
 
 [安全说明](SECURITY.md) · [贡献指南](CONTRIBUTING.md) · [更新日志](CHANGELOG.md) · [行为准则](CODE_OF_CONDUCT.md)
 
@@ -14,6 +14,12 @@ AAP 是个人 AI 智能体的物理外骨骼，通过 MCP 操作浏览器和原�
 - 无需独立数据库服务或常驻系统服务，根包无运行时依赖。客户端按需启动 AAP，已连接的 MCP 会话可能保持进程运行。
 - 页面检查、确定性批处理和配方回放无需额外模型。自治任务可选用兼容 Anthropic Messages API 的服务。
 - 通过 MV3 扩展和 Native Messaging Host 配对 Chrome。AAP 将任务标签分组并清理临时标签，同一浏览器配置下的分组共享账号权限。
+
+## 能力面
+
+- **Browser Use**（`aap_browser_use`）：通过已配对 MV3 浏览器插件操作真实登录态 Chrome；未配对时使用隔离无头会话。
+- **Computer Use**（`aap_computer_use`）：原生桌面控制，与 Browser Use 同等重要。macOS 为第一优先平台；Windows 保持稳健可用的无黑框基线；Linux 桌面未实现。
+- **浏览器插件**（配合 Browser Use）：MV3 扩展 [`mcp/browser_task/stagehand-extension/`](mcp/browser_task/stagehand-extension/)（AAP Stagehand Runtime）经 Native Messaging Host 配对，把真实登录态 Chrome 标签页以 CDP 暴露给 `aap_browser_use`，同时提供配对面板、Header Profile 与接口 Mock 配置；未配对时 Browser Use 可走隔离无头路径。
 
 ## 快速安装
 
@@ -151,9 +157,9 @@ node ~/.local/share/aap/updates/current/mcp/browser_task/setup-stagehand-native.
 
 | 平台 | 桌面支持 |
 | --- | --- |
+| macOS（第一优先平台） | Rust 原生辅助程序支持无障碍检查和 OCR。按 macOS 提示为实际调用应用授予控制所需的辅助功能权限和截图所需的屏幕录制权限。 |
 | Windows | 使用 `csc.exe` 构建 C# Win32 UI 自动化与 OCR 辅助程序。后台无窗口启动需要包含 `pythonw.exe` 的 Python 3。 |
-| macOS | Rust 原生辅助程序支持无障碍检查和 OCR。按 macOS 提示为实际调用应用授予控制所需的辅助功能权限和截图所需的屏幕录制权限。 |
-| Linux | 支持浏览器任务，暂不提供原生桌面辅助程序。 |
+| Linux | 支持浏览器任务，Linux 桌面控制未实现。 |
 
 在 macOS 上，可从仓库根目录运行以下权限引导，再从实际 MCP 客户端复查。
 

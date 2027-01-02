@@ -4,14 +4,14 @@
 
 这里保存 AAP 外骨骼的现行架构、CLI/MCP 契约、能力规格与日常操作方法。
 
-**核心定位**：AAP 是跨宿主的 **Personal Agent 物理外骨骼（Exoskeleton）**——顶层 **0 运行时依赖**、空闲态 **0 常驻后台服务**，核心由 `mcp/`（统一 Hub + Browser Use + Computer Use + 零依赖共享可靠性与四原语存储底座）与极简本机 CLI（`mcp` / `doctor` / `update` / `recipe` / `trace` / `version`）组成。
+**核心定位**：AAP 是跨宿主的 **Personal Agent 物理外骨骼（Exoskeleton）**——顶层 **0 运行时依赖**、空闲态 **0 常驻后台服务**，核心由 `mcp/`（统一 Hub + Browser Use + Computer Use + 零依赖共享可靠性与四原语存储底座）与极简本机 CLI（`mcp` / `doctor` / `update` / `recipe` / `trace` / `version`）组成。Browser Use（`aap_browser_use`）与 Computer Use（`aap_computer_use`，macOS 第一优先平台）同等重要；浏览器插件（`mcp/browser_task/stagehand-extension/`，MV3 扩展）配合 Browser Use 经 Native Messaging Host 配对，把真实登录态 Chrome 标签页以 CDP 暴露给 `aap_browser_use`，未配对时可走隔离无头路径。
 
 | 想做什么 | 从哪里开始 | 接着核对 |
 | --- | --- | --- |
 | 快速安装、MCP 接入与 CLI 日常运维 | [使用指南](usage-guide.md) | [CLI 命令行手册](cli.md)、[操作手册](operations.md) |
 | 理解外骨骼分层、无状态/有状态边界与存储原语 | [现行架构](architecture.md) | [架构决策记录](decisions.md)、[当前路线](roadmap.md) |
 | 按任务类型查模块红线与验证命令 | [工程 Harness 与上下文地图](harness.md) | [控制分区与风险路由](control-partition.md)、[Agent 工作方法](agent-workflow.md)、[源代码入口](../AGENTS.md) |
-| 浏览器与桌面 MCP 能力规格与评测 | [Browser Use 能力规格](browser-use-spec.md)、[Browser Use 评测协议](browser-eval-protocol.md) | [Computer Use 能力规格](computer-use-spec.md)、[MCP 目录](../mcp/README.md) |
+| 浏览器与桌面 MCP 能力规格与评测（Browser Use 与 Computer Use 并重，浏览器插件配合 Browser Use） | [Browser Use 能力规格](browser-use-spec.md)、[Browser Use 评测协议](browser-eval-protocol.md) | [Computer Use 能力规格](computer-use-spec.md)、[MCP 目录](../mcp/README.md) |
 | 外部应用通过公共 SDK 查询能力、绑定目标、执行并读回、停止派发 | [公共 SDK](sdk.md) | 入口 [sdk/index.mjs](../sdk/index.mjs)、合成驱动 [sdk/synthetic-driver.mjs](../sdk/synthetic-driver.mjs)、回归 [tests/sdk.test.mjs](../tests/sdk.test.mjs) |
 | SDK 中断/重试与版本兼容离线基线（SDK-04 / SDK-05） | [SDK 兼容基线](okr/sdk-compat-baseline.md) | 冻结契约 [sdk/compat/contract-v1.json](../sdk/compat/contract-v1.json)、旧版样例 [sdk/compat/legacy-caller-v1.mjs](../sdk/compat/legacy-caller-v1.mjs) |
 | 独立项目离线安装 SDK、兼容升级、v2 提前检测与回滚样例（L12 / SDK-01、SDK-05） | [公共 SDK](sdk.md) | 调用样例 `examples/sdk-install/app.mjs`、基线工具 `scripts/okr-sdk-install-sample.mjs`、回归 `tests/okr-sdk-install-sample.test.mjs` |

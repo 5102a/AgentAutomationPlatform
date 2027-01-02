@@ -6,6 +6,12 @@
 
 AAP 是任意 Personal Agent（Claude Code、Codex、T3 Code、Pi、OMP、Antigravity 等）的**跨宿主物理外骨骼**：主 Agent 拥有唯一大脑、个人记忆与对话审批主权；AAP 专注**无状态执行放大**与**极小有状态信任根**，严守**空闲态常驻后台进程 = 0**。
 
+三能力面与平台优先级：
+
+- **Browser Use（`aap_browser_use`）**：真实登录态 Chrome 与隔离无头浏览器执行，配合浏览器插件使用。
+- **Computer Use（`aap_computer_use`）**：原生桌面控制，与 Browser Use 同等重要；macOS 为第一优先平台，Windows 保持稳健可用与无黑框基线，Linux 桌面显式声明未实现。
+- **浏览器插件（配合 Browser Use）**：MV3 扩展 `mcp/browser_task/stagehand-extension/`（AAP Stagehand Runtime）经 Native Messaging Host 配对，把真实登录态 Chrome 标签页以 CDP 暴露给 `aap_browser_use`；未配对时 Browser Use 可走隔离无头路径。
+
 1. **L0 永不断连边界层**：
    - [mcp/supervisor.mjs](../mcp/supervisor.mjs)：按需 stdio 监督器，监控 `.generation` 与 `mcp/shared/`，热切升级零断连，新版握手失败或 60s 内连续崩溃 3 次自动拉黑并回滚上一稳定版。
    - [mcp/hub.mjs](../mcp/hub.mjs)：统一精简外骨骼 MCP 入口（`aap`），纯 `node:*` 零第三方依赖，仅暴露 10 个核心工具（`<5KB` Schema，45ms 冷启动；浏览器统一暴露 L2 `browser_task`（Anthropic Messages 兼容，默认 `claude-sonnet-4-5`，可按需覆盖）并内嵌零 LLM 确定性配方快路径与漂移自动回退自愈，配合 `browser_headers` 管理每 Chrome Profile 独立 Header Profile，保留桌面外骨骼与 `aap_recipe`/`aap_trace`/`aap_guide`/`aap_resume`），支持纯 MCP 配方编译沉淀、progress/cancel 透明透传、动态超时与无状态 MCP Elicitation 人机确认。
@@ -28,8 +34,9 @@ AAP 是任意 Personal Agent（Claude Code、Codex、T3 Code、Pi、OMP、Antigr
 | [mcp/supervisor.mjs](../mcp/supervisor.mjs) | MCP 零断连热重载与自动回滚监督器 | 纯 `node:*` |
 | [mcp/catalog.mjs](../mcp/catalog.mjs)、[mcp/clients.mjs](../mcp/clients.mjs) | 本机 MCP 发现与 6 类宿主客户端配置注册 | 纯 `node:*` |
 | [mcp/shared/](../mcp/shared/) | `aap-paths`、`state-kernel`、`header-profiles`、`recipe-compiler`、`cross-process-lease`、`atomic-fs`、`artifact-gc`、`messages-client`、`gateway-auth`、`trace-engine`、`trace-index`、`video-encoder` | 纯 `node:*`（`check-harness` 强制） |
-| [mcp/browser_task/](../mcp/browser_task/) | Browser Use MCP、MV3 Chrome 扩展、Native Host 与含 9 项手机验收的 74 题[常规 Benchmark](browser-use-spec.md#常规-browser-use-benchmark) | 独立子目录按需安装 |
-| [mcp/computer_use/](../mcp/computer_use/) | Computer Use MCP、Win C# Helper / macOS Helper 与 65 题 Benchmark | 独立子目录按需安装 |
+| [mcp/browser_task/](../mcp/browser_task/) | Browser Use MCP、Native Host 与含 9 项手机验收的 74 题[常规 Benchmark](browser-use-spec.md#常规-browser-use-benchmark) | 独立子目录按需安装 |
+| [mcp/browser_task/stagehand-extension/](../mcp/browser_task/stagehand-extension/) | 浏览器插件（MV3 扩展，AAP Stagehand Runtime）：经 Native Messaging Host 配对，把真实登录态 Chrome 标签页以 CDP 暴露给 `aap_browser_use`，并提供配对面板、Header Profile 与接口 Mock 配置 | 独立子目录按需安装 |
+| [mcp/computer_use/](../mcp/computer_use/) | Computer Use MCP、macOS 第一优先 Rust Helper / Windows C# Helper、65 题 Benchmark；Linux 桌面显式声明未实现 | 独立子目录按需安装 |
 | [sdk/](../sdk/index.mjs) | 公共 SDK（能力发现、目标身份绑定、无害动作执行、账本/轨迹读回与停止；内置合成 fixture 驱动） | 纯 `node:*` + 仓内共享底座 |
 | [src/cli/](../src/cli/) | 极简本机 CLI、热更新引擎、体检自愈、配方与 Trace 分析 | 纯 `node:*` 且总行数 `<= 3,800` |
 | [scripts/aap-bundle.mjs](../scripts/aap-bundle.mjs) | 统一跨平台 Release 资产打包与 SHA-256 校验 | 纯 `node:*` |

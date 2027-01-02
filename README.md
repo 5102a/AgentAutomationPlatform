@@ -2,7 +2,7 @@
 
 **English** · [简体中文](README.zh-CN.md)
 
-AAP gives personal AI agents access to browsers and native desktop apps through MCP. Try the CLI offline first, then choose which clients, profiles and permissions to connect.
+AAP gives personal AI agents access to browsers and native desktop apps through MCP, with Browser Use and Computer Use equally weighted. Try the CLI offline first, then choose which clients, profiles and permissions to connect.
 
 [Security](SECURITY.md) · [Contributing](CONTRIBUTING.md) · [Changelog](CHANGELOG.md) · [Code of conduct](CODE_OF_CONDUCT.md)
 
@@ -14,6 +14,12 @@ Further reading in Chinese · [Architecture](docs/architecture.md) · [Usage gui
 - No separate database server, always-on system service or root runtime dependencies. Clients launch AAP on demand. An open MCP session can keep processes alive.
 - Inspect pages, run deterministic batches and replay recipes without a second model. Optional autonomous tasks can use a provider that supports the Anthropic Messages API.
 - Pair a Chrome profile through an MV3 extension and Native Messaging Host. AAP groups task tabs and cleans up temporary tabs. Tab groups share the profile's account permissions.
+
+## Capability surfaces
+
+- **Browser Use** (`aap_browser_use`): real authenticated Chrome sessions through a paired MV3 extension, or isolated headless sessions when unpaired.
+- **Computer Use** (`aap_computer_use`): native desktop control, equally weighted with Browser Use. macOS is the first-priority platform; Windows stays supported with the stable windowless baseline; Linux desktop is not implemented.
+- **Browser extension** (with Browser Use): the MV3 extension [`mcp/browser_task/stagehand-extension/`](mcp/browser_task/stagehand-extension/) (AAP Stagehand Runtime) pairs through the Native Messaging Host and exposes real signed-in Chrome tabs over CDP to `aap_browser_use`. It also provides the pairing panel, Header Profiles and mock routes. Without pairing, Browser Use falls back to isolated headless sessions.
 
 ## Quick Start
 
@@ -151,9 +157,9 @@ Chrome or Chromium is needed for browser tasks. Headless and paired profiles req
 
 | Platform | Desktop support |
 | --- | --- |
+| macOS (first priority) | Rust native helper for Accessibility and OCR. Grant Accessibility for control and Screen Recording for capture to the app identified by macOS. |
 | Windows | C# Win32 UI Automation and OCR helper, built with `csc.exe`. Install Python 3 with `pythonw.exe` for windowless launches. |
-| macOS | Rust native helper for Accessibility and OCR. Grant Accessibility for control and Screen Recording for capture to the app identified by macOS. |
-| Linux | Browser tasks are supported. The native desktop helper is unavailable. |
+| Linux | Browser tasks are supported. Desktop control is not implemented. |
 
 For macOS permission guidance, run this from the repository root and recheck from your MCP client.
 
