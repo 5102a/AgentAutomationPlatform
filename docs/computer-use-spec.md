@@ -84,7 +84,7 @@
 3. 由用户在「系统设置 → 隐私与安全性」开启 macOS 提示或对应列表中确认的应用。Orca Agents 桌面路径实测两项权限均归属 Orca 的 `com.stablyai.orca`，它与正式安装的 Orca 共用签名身份。其他宿主以各自的系统提示和列表为准。
 4. 每次修改后去掉 `promptPermissions`，在同一客户端回验。开关已开但结果仍为 `false` 时，重连原 MCP 客户端再验。macOS 如提示退出并重新打开应用，先按提示操作，再重连并回验。辅助功能可以用 AX-only 检查验证，录屏可以用一次截图验证。
 
-也可从目标启动环境运行 `node mcp/computer_use/setup-macos.mjs --wait`，等待辅助功能生效后继续引导缺失的录屏权限。终端和 MCP 客户端可能被系统归属为不同应用。
+也可从目标启动环境运行 `node mcp/computer_use/setup-macos.mjs --install --wait`：先用预编译二进制或本机 Cargo 构建 helper，封装安装为 `~/Applications/AAP Desktop Helper.app`（`com.aap.desktop-helper`），再等待辅助功能生效后继续引导缺失的录屏权限。终端和 MCP 客户端可能被系统归属为不同应用；`aap update` 与 `aap mcp install` 会自动执行同一安装步骤，`aap doctor` 报告 helper 路径、版本与签名。
 
 ## 3. 动态录屏（`recordVideo`）契约
 

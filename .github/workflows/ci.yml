@@ -123,10 +123,33 @@ jobs:
           node --test --test-timeout=120000 tests/update.test.ts
           exit $LASTEXITCODE
 
+  macos-helper:
+    name: macOS desktop helper build & cargo tests
+    # 公共仓库的 macos-15（arm64）池容量受限时排队会被取消；Intel runner 同样执行完整 cargo test/build 与 App Bundle 签名校验。
+    runs-on: macos-15-intel
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Cargo test and release build (Rust helper)
+        run: |
+          set -euo pipefail
+          cargo test --locked --manifest-path mcp/computer_use/helper/Cargo.toml
+          cargo build --release --locked --manifest-path mcp/computer_use/helper/Cargo.toml
+      - name: Bundle AAP Desktop Helper.app and verify ad-hoc signature
+        run: |
+          set -euo pipefail
+          node mcp/computer_use/scripts/bundle-macos-app.mjs
+          APP="mcp/computer_use/bin/darwin-app/AAP Desktop Helper.app"
+          /usr/bin/codesign --verify --deep --strict "$APP"
+          /usr/bin/codesign -dv --verbose=2 "$APP" 2>&1 | grep -E 'Identifier=com\.aap\.desktop-helper|Signature=adhoc'
+
   ci-complete:
     name: ${{ github.event_name == 'pull_request' && 'CI Complete' || 'CI summary (non-PR)' }}
     if: always() && github.event_name == 'pull_request'
-    needs: [verify, windows-update]
+    needs: [verify, windows-update, macos-helper]
     runs-on: ubuntu-24.04
     timeout-minutes: 2
     permissions:
@@ -146,13 +169,14 @@ jobs:
           from contextlib import closing
           from http.client import HTTPSConnection, HTTPException
 
-          if json.loads(os.environ["RESULTS"]) != ["success"] * 2:
+          if json.loads(os.environ["RESULTS"]) != ["success"] * 3:
               raise SystemExit("Every prerequisite must succeed. Use Re-run all jobs for a fresh attempt.")
 
           expected = {
               "Build, Harness & Tests (Node 22)",
               "Build, Harness & Tests (Node 24)",
               "Windows process tree and update regressions",
+              "macOS desktop helper build & cargo tests",
               "CI Complete",
           }
           run = int(os.environ["GITHUB_RUN_ID"])

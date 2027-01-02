@@ -10,6 +10,7 @@ import {
   resolveSharedGatewayAuthToken,
   resolveSharedGatewayConfig,
 } from '../shared/gateway-auth.mjs';
+import { DESKTOP_HELPER_BIN, desktopHelperCandidates } from '../shared/desktop-helper.mjs';
 
 export const DEFAULT_MODEL = DEFAULT_L2_MODEL;
 export const DEFAULT_GATEWAY_URL = DEFAULT_ANTHROPIC_GATEWAY_URL;
@@ -177,16 +178,7 @@ export function resolveHelperCommand(config, env = process.env, platform = proce
     throw createUnsupportedPlatformBackendError(platform);
   }
 
-  const ext = platform === 'win32' ? '.exe' : '';
-  const binName = `aap-desktop-helper${ext}`;
-  const candidates = platform === 'win32'
-    ? [path.join(MODULE_ROOT, 'bin', `win32-${process.arch}`, binName)]
-    : [
-        path.join(MODULE_ROOT, 'bin', `${platform}-${process.arch}`, binName),
-        path.join(MODULE_ROOT, 'helper', 'target', 'release', binName),
-        path.join(MODULE_ROOT, 'helper', 'target', 'debug', binName),
-        ...(platform === 'darwin' ? [path.join(homedir(), 'Applications', 'AAP Desktop Helper.app', 'Contents', 'MacOS', binName)] : []),
-      ];
+  const candidates = desktopHelperCandidates({ computerDirs: [MODULE_ROOT], platform, arch: process.arch, home: homedir() });
 
   for (const candidate of candidates) {
     if (exists(candidate)) {
@@ -196,9 +188,9 @@ export function resolveHelperCommand(config, env = process.env, platform = proce
 
   const buildHint = platform === 'win32'
     ? 'node mcp/computer_use/setup-windows.mjs (or "aap mcp install aap_computer_use")'
-    : 'cd mcp/computer_use/helper && cargo build --release';
+    : 'node mcp/computer_use/setup-macos.mjs --install --wait (or "aap mcp install aap_computer_use")';
   throw new Error(
-    `Desktop helper binary not found. Build it with "${buildHint}" or set AAP_COMPUTER_HELPER_BIN. Searched: ${candidates.join(', ')}`,
+    `Desktop helper binary not found (${DESKTOP_HELPER_BIN}). Install it with "${buildHint}" or set AAP_COMPUTER_HELPER_BIN. Searched: ${candidates.join(', ')}`,
   );
 }
 

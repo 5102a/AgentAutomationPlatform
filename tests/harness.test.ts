@@ -328,9 +328,10 @@ test('release preflight requires complete exact-commit CI and immutable assets',
   assert.throws(() => verifiedRun([{ ...run, event: 'pull_request' }], sha), /Missing/);
   assert.throws(() => verifiedRun([run, { ...run, run_number: 6, conclusion: 'failure' }], sha), /Missing/);
   const jobs = ['Build, Harness & Tests (Node 22)', 'Build, Harness & Tests (Node 24)',
-    'Windows process tree and update regressions'].map(name => ({ name, conclusion: 'success' }));
+    'macOS desktop helper build & cargo tests', 'Windows process tree and update regressions'].map(name => ({ name, conclusion: 'success' }));
   assert.doesNotThrow(() => requireJobs(jobs));
-  assert.throws(() => requireJobs(jobs.slice(0, 2)), /Windows/);
+  assert.throws(() => requireJobs(jobs.filter(job => !job.name.includes('macOS'))), /macOS/);
+  assert.throws(() => requireJobs(jobs.slice(0, 3)), /Windows/);
   assert.throws(() => requireJobs([{ ...jobs[0], conclusion: 'skipped' }, ...jobs.slice(1)]), /Node 22/);
   const local = new Map([['cli.tar.gz', 'a'.repeat(64)]]);
   const asset = { name: 'cli.tar.gz', digest: 'sha256:' + 'a'.repeat(64), state: 'uploaded' };

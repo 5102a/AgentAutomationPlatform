@@ -21,6 +21,7 @@ import {
 } from '../scripts/okr-sdk-install-sample.mjs';
 import {
   BUNDLE_COMPONENT_KEYS,
+  DARWIN_HELPER_PATHS,
   MCP_SHARED_FILES,
   PLATFORM_SOURCES,
   auditSdkDistribution,
@@ -322,7 +323,7 @@ test('CLI 参数 fail-closed：未知参数/缺少 --out 值/仓库内输出路�
   }
 });
 
-test('aap-bundle 白名单分类纯函数：排除 node_modules/bin/target/test/benchmarks 与测试文件', () => {
+test('aap-bundle 白名单分类纯函数：排除 node_modules/bin/target/test/benchmarks 与测试文件，仅放行预编译 macOS helper', () => {
   const include = rel => shouldIncludeMcpPath(path.join(REPO_ROOT, rel), REPO_ROOT);
   assert.equal(include('mcp/shared/state-kernel.mjs'), true);
   assert.equal(include('mcp/hub.mjs'), true);
@@ -336,8 +337,19 @@ test('aap-bundle 白名单分类纯函数：排除 node_modules/bin/target/test/
     'mcp/shared/foo.test.mjs',
     'mcp/shared/foo.test.js',
     'mcp/shared/foo.test.cjs',
+    'mcp/computer_use/bin/win32-x64/aap-desktop-helper.exe',
+    'mcp/computer_use/bin/darwin-arm64/extra.bin',
+    'mcp/computer_use/bin/darwin-app/AAP Desktop Helper.app/Contents/Info.plist',
+    'mcp/computer_use/helper/target/release/aap-desktop-helper',
   ]) {
     assert.equal(include(rel), false, rel);
+  }
+  assert.deepEqual([...DARWIN_HELPER_PATHS], [
+    'mcp/computer_use/bin/darwin-arm64/aap-desktop-helper',
+    'mcp/computer_use/bin/darwin-x64/aap-desktop-helper',
+  ]);
+  for (const rel of ['mcp/computer_use/bin', ...DARWIN_HELPER_PATHS]) {
+    assert.equal(include(rel), true, rel);
   }
   // Windows 反斜杠路径同样拒绝
   assert.equal(

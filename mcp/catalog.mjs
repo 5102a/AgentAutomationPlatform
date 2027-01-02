@@ -171,26 +171,16 @@ async function installDependencies(server, env) {
       }
     }
   } else if (process.platform === 'darwin') {
-    const cargoManifest = join(server.location, 'helper', 'Cargo.toml');
-    const releaseBin = join(server.location, 'helper', 'target', 'release', 'aap-desktop-helper');
-    const prebuiltBin = join(server.location, 'bin', `darwin-${process.arch}`, 'aap-desktop-helper');
-    if (await isFile(cargoManifest) && !await isFile(releaseBin) && !await isFile(prebuiltBin)) {
-      const cargoDirs = (env.PATH ?? '').split(delimiter).map(cleanPathEntry).filter(Boolean);
-      const cargoHomeBin = join(homedir(), '.cargo', 'bin');
-      let cargoBin = null;
-      for (const dir of [...cargoDirs, cargoHomeBin]) {
-        const cand = join(dir, 'cargo');
-        if (isAbsolute(cand) && await isFile(cand)) { cargoBin = cand; break; }
+    const installer = join(server.location, 'scripts', 'install-macos-helper.mjs');
+    if (await isFile(installer)) {
+      const { installMacosHelper } = await import(pathToFileURL(installer).href);
+      try {
+        await installMacosHelper({ computerDir: server.location, env });
+      } catch (error) {
+        throw new Error(`MCP ${server.name} 的 macOS 原生助手安装失败：${error instanceof Error ? error.message : String(error)}`);
       }
-      if (cargoBin) {
-        await run(cargoBin, ['build', '--release', '--manifest-path', cargoManifest], {
-          cwd: join(server.location, 'helper'),
-          env,
-          windowsHide: true,
-          timeout: 300000,
-          maxBuffer: 2 * 1024 * 1024,
-        }).catch(() => {});
-      }
+    } else if (await isFile(join(server.location, 'helper', 'Cargo.toml'))) {
+      throw new Error(`MCP ${server.name} 缺少 macOS 助手安装脚本：${installer}（请执行 aap update --client all 重新安装）`);
     }
   }
 }

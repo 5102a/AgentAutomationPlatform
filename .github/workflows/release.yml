@@ -23,7 +23,46 @@ env:
   TAG: ${{ inputs.tag || github.ref_name }}
 
 jobs:
+  darwin-helper:
+    name: Build macOS desktop helper (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: arm64
+          - runner: macos-15-intel
+            arch: x64
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ inputs.tag || github.ref_name }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Cargo test and release build
+        run: |
+          set -euo pipefail
+          case "$(uname -m)" in
+            arm64) actual=arm64 ;;
+            x86_64) actual=x64 ;;
+            *) echo "Unsupported macOS architecture: $(uname -m)"; exit 1 ;;
+          esac
+          test "$actual" = "${{ matrix.arch }}"
+          cargo test --locked --manifest-path mcp/computer_use/helper/Cargo.toml
+          cargo build --release --locked --manifest-path mcp/computer_use/helper/Cargo.toml
+          mkdir -p "dist-helper/darwin-${{ matrix.arch }}"
+          cp mcp/computer_use/helper/target/release/aap-desktop-helper "dist-helper/darwin-${{ matrix.arch }}/aap-desktop-helper"
+          chmod +x "dist-helper/darwin-${{ matrix.arch }}/aap-desktop-helper"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: darwin-helper-${{ matrix.arch }}
+          path: dist-helper/darwin-${{ matrix.arch }}/aap-desktop-helper
+          if-no-files-found: error
+
   verify:
+    needs: [darwin-helper]
     runs-on: ubuntu-latest
     outputs:
       commit: ${{ steps.identity.outputs.commit }}
@@ -68,12 +107,22 @@ jobs:
           pnpm run setup:deps
           pnpm run verify
           node --test mcp/catalog.test.mjs mcp/browser_task/stagehand-extension/worker.test.mjs tests/update.test.ts
+      - uses: actions/download-artifact@v4
+        with:
+          name: darwin-helper-arm64
+          path: mcp/computer_use/bin/darwin-arm64
+      - uses: actions/download-artifact@v4
+        with:
+          name: darwin-helper-x64
+          path: mcp/computer_use/bin/darwin-x64
+      - name: Make prebuilt macOS helpers executable for packaging
+        run: chmod +x mcp/computer_use/bin/darwin-arm64/aap-desktop-helper mcp/computer_use/bin/darwin-x64/aap-desktop-helper
       - name: Pack and verify tag contents
         env:
           COMMIT: ${{ steps.identity.outputs.commit }}
         run: |
           export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
-          node scripts/aap-bundle.mjs --release "$TAG" --sha "$COMMIT" --out dist-release
+          node scripts/aap-bundle.mjs --release "$TAG" --sha "$COMMIT" --out dist-release --require-darwin-helper
           node scripts/aap-bundle.mjs --verify dist-release --release "$TAG" --sha "$COMMIT"
       - uses: actions/upload-artifact@v4
         with:

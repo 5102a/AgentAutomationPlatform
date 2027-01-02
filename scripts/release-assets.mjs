@@ -14,7 +14,7 @@ export function verifiedRun(runs, sha) {
 
 export function requireJobs(jobs) {
   for (const name of ['Build, Harness & Tests (Node 22)', 'Build, Harness & Tests (Node 24)',
-    'Windows process tree and update regressions']) {
+    'macOS desktop helper build & cargo tests', 'Windows process tree and update regressions']) {
     const job = jobs.find(item => item.name === name);
     if (job?.conclusion !== 'success') throw new Error('Missing successful job: ' + name);
   }
