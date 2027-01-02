@@ -106,7 +106,7 @@ macOS 的窗口定向 AX 读取和动作覆盖同一遍历深度。显式窗口�
 | 平台 | Helper 实现 | 前置条件 | 当前验收状态 |
 | --- | --- | --- | --- |
 | Windows（保持稳健可用与无黑框基线） | `helper-win/DesktopHelper.cs`（内置 `.NET 4.x csc.exe` 零依赖编译） | 已解锁的交互式桌面会话；操作提权窗口需匹配权限 | Helper 编译、NDJSON 协议、离线全工具 E2E（含录屏/标注/剪贴板/窗口管理/Trace 索引）与 65 条原生 WinForms 真机基准已实机验收 |
-| macOS（第一优先平台） | `helper/` Rust 二进制（CoreGraphics / AXUIElement / Vision OCR） | 系统「辅助功能」与「屏幕录制」授权 | 基础协议、A11y 统一错误码与剪贴板已实现；窗口管理/标注叠加待 macOS 实机补齐与验收 |
+| macOS（第一优先平台） | `helper/` Rust 二进制（CoreGraphics / AXUIElement / Vision OCR） | 系统「辅助功能」与「屏幕录制」授权 | 基础协议、A11y 统一错误码与剪贴板已实现；第 2 批真机验收基线、指标基线与 12 题最小原生题集已实机跑通（见 [macOS 真机验收基线](#macos-真机验收基线)）；窗口管理/标注叠加/AX 语义字段/region+OCR/非文本剪贴板保护待第 3–5 批补齐 |
 | Linux（桌面显式声明未实现） | 预留同协议 `DesktopBackend` | X11 / Wayland 桌面会话与 AT-SPI | 未实现；待实现与实机验收 |
 
 ## 5. 分层端到端基准套件（`mcp/computer_use/benchmarks/`）
@@ -146,3 +146,33 @@ node mcp/computer_use/benchmarks/run.mjs --validate-only
 # 2. 在已解锁的 Windows 交互式桌面运行真机端到端基准并检查已登记用例
 node mcp/computer_use/benchmarks/run.mjs --pass-k 1 --check-baseline
 ```
+
+### macOS 真机验收基线
+
+第 2 批建立 macOS 真机验收基线与最小原生题集，仅使用自建 AppKit 夹具与合成数据，不依赖外部真实应用、账号或用户数据；运行期间通过夹具二进制快照备份并在结束时恢复用户剪贴板，临时窗口/文件全部清理。
+
+产物入口：
+- [FixtureApp.swift](../mcp/computer_use/benchmarks/macos/FixtureApp.swift)：自建原生夹具（`workspace` / `visual` / `sensitive` 场景与无 GUI 剪贴板快照工具）。
+- [fixtures.mjs](../mcp/computer_use/benchmarks/macos/fixtures.mjs)：`swiftc` 编译缓存、启动/窗口/状态读回、剪贴板备份恢复与 helper 解析。
+- [smoke.mjs](../mcp/computer_use/benchmarks/macos/smoke.mjs)：真机 smoke，覆盖 TCC 两权限检测、AX 读取与 `ax_press`/`ax_set_value`、单窗 `-l`/全屏/composite/region/网格截图、Vision OCR 中英文本与坐标、CGEvent `click`/`type_text`/`hotkey`/`scroll`/`wait_for_settle`、敏感窗口与敏感 AX 元素拦截、后台零干扰；`--json <path>` 输出报告。缺 TCC 时显式 `skip` 并给出原因，退出码 2；失败退出码 1；已知缺陷以 `known-gap` 与 findings 记录。
+- [metrics.mjs](../mcp/computer_use/benchmarks/macos/metrics.mjs)：可复跑指标采集（JSON + 可读摘要），`--update-baseline` / `--write-summary` / `--check-baseline`。
+- [tasks.json](../mcp/computer_use/benchmarks/macos/tasks.json) 与 [run.mjs](../mcp/computer_use/benchmarks/macos/run.mjs)：12 题最小原生真机题集与评分器（`--validate-only` / `--pass-k` / `--update-baseline` / `--check-baseline`），经真实 Computer Use MCP 工具调用执行并由夹具状态与落盘产物独立评分，不依赖模型自报或 VLM 网关。
+- 基线记录：[metrics-baseline.json](../mcp/computer_use/benchmarks/macos/metrics-baseline.json)、[metrics-baseline.md](../mcp/computer_use/benchmarks/macos/metrics-baseline.md)、[tasks-baseline.json](../mcp/computer_use/benchmarks/macos/tasks-baseline.json)。Windows 的 [baseline.json](../mcp/computer_use/benchmarks/baseline.json) 保持不变。
+
+复跑命令（需在已授权辅助功能 + 屏幕录制的 macOS 桌面）：
+```text
+node mcp/computer_use/benchmarks/macos/smoke.mjs --json /tmp/aap-macos-smoke.json
+node mcp/computer_use/benchmarks/macos/metrics.mjs --check-baseline
+node mcp/computer_use/benchmarks/macos/run.mjs --pass-k 1 --check-baseline
+node mcp/computer_use/benchmarks/macos/metrics.mjs --update-baseline --write-summary mcp/computer_use/benchmarks/macos/metrics-baseline.md
+```
+
+2027-01-02 本机（darwin/arm64，Node 26.15.1）真实基线：
+- Smoke：10 PASS + 1 `known-gap`（`type_text` 后非文本剪贴板未保持），退出码 0。
+- 指标：AX 命中率 `1.00`（15/15）；动作成功率 `1.00`（50/50，retries=0）；零干扰前台焦点不变化率 `1.00`（5/5，剪贴板不变 5/5、后台动作生效 5/5、前景副作用 0）；OCR 回退率 `1.00`（3/3）、OCR 文本匹配率 `1.00`、OCR 点击成功率 `1.00`（3/3）；`region+includeOcr` 支持率 `0`；剪贴板一致性 `0.50`（文本 `1.00`，非文本 `0.00`）；隔离安装/首次启动/签名验证/当前宿主授权比例均 `1`（干净 Mac 首次 TCC 授权流程未自动验证）。
+- 单步延迟 p50/p95（ms）：`observe_ax` 18.38/30.71；`observe_screenshot` 119.94/136.63；`observe_ocr` 291.36/390.52；`ax_press` 172.82/177.91；`ax_set_value` 58.95/64.56；`click` 66/67.99；`type_text` 184.42/196；`wait_for_settle` 1542.71/1996.96。口径：单次 helper 调用墙钟毫秒，p50/p95 为线性插值百分位；`observe_*` 使用单窗读取；外部焦点干扰尝试回滚重测并计入 `environment.focusDisturbances`。
+- 题集：12 题（读取/后台 ax/表单提交/点击/输入/快捷键菜单/滚动/对话框/OCR 回退/敏感拒绝/截图证据/能力门禁）pass@1 与 pass@1Rate 均为 `1`（12/12，`model=deterministic-oracle`）。
+
+CI 分工：macOS job 执行 `cargo test`/`cargo build --release`/App Bundle 签名、`node --test mcp/computer_use/test/background-zero-interference.test.mjs`（darwin installer 用例不再被 ubuntu skip）、`pnpm run test:computer-mcp`（设 `AAP_MACOS_SKIP_UI=1`，含 `macos-helper.test.mjs` 的 Swift 夹具编译、helper 健康/协议、未授权时显式 `ACCESSIBILITY_NOT_TRUSTED`/`CAPTURE_FAILED` 拒绝、题集注册表与指标聚合纯函数；不启动 AppKit UI 夹具）以及 `run.mjs --validate-only`。需要 TCC 的真机 smoke、指标采集与题集执行只在已授权 macOS 桌面手动运行；本地不带 `AAP_MACOS_SKIP_UI=1` 运行 `test:computer-mcp` 时会额外执行 AppKit 夹具 UI 集成用例。
+
+真机发现（本批不修，详见指标基线）：`region+includeOcr` 不返回 OCR 元素（第 4 批）；`type_text` 仅恢复文本剪贴板，非文本被覆盖（第 4 批）；AX 元素缺 `toggleState`/`rangeValue`/`isSelected`/`expandCollapseState`/`automationId`/`windowId`/`generation` 且 `ownerWindowId` 恒缺省（第 3 批）；同可执行多实例的 `focus_pid`/`focus_app` 真机未切换前台（记录待复核）；`scroll deltaY` 正值使内容向下滚动（调用方按平台适配，未改契约）；单显示器主机上 helper 不向 `screencapture` 传 `-D`，多屏选择路径未验证。未验证项：干净 Mac 首次 TCC 授权交互、人工接管 `safetyMonitor`、`desktop_task background:true` 真机 VLM 循环（无网关，策略由离线单测覆盖）、系统级 `CGEventPost` 拦截探针（由零副作用推断）、按应用名匹配的敏感窗口名单（由 Rust 单测覆盖）。

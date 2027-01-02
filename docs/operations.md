@@ -62,5 +62,5 @@ aap mcp install aap --client all --json
 | 平台 | 运行前置 | 隐藏执行与隔离方式 | 当前验证状态 |
 | --- | --- | --- | --- |
 | Windows | Node `>=22.18.0`、Chrome、`pythonw.exe`、`.NET`（按需编译 `aap-desktop-helper.exe`） | [scripts/windows.pyw](../scripts/windows.pyw) + [mcp/stdio.pyw](../mcp/stdio.pyw) + `windowsHide: true` + Win32 Job Object | 实机验证（全量单测、Browser Benchmark、热切重载与 `windows-tree.test.ts` 通过） |
-| macOS | Node `>=22.18.0`、Chrome、辅助功能与录屏权限；正式发布包自带预编译 `aap-desktop-helper`（`darwin-arm64` / `darwin-x64`），无需 Rust 工具链 | 原生 POSIX 进程组隔离 + `~/Applications/AAP Desktop Helper.app` 内的 `aap-desktop-helper` | 协议层单测与真实 Chrome 实机验证通过；CI macOS job 执行 `cargo test` / `cargo build --release` 与 App Bundle 签名校验 |
+| macOS | Node `>=22.18.0`、Chrome、辅助功能与录屏权限；正式发布包自带预编译 `aap-desktop-helper`（`darwin-arm64` / `darwin-x64`），无需 Rust 工具链 | 原生 POSIX 进程组隔离 + `~/Applications/AAP Desktop Helper.app` 内的 `aap-desktop-helper` | 协议层单测、CI macOS job（`cargo test` / `cargo build --release` / App Bundle 签名 / `test:computer-mcp` 无 TCC 路径 / darwin installer 用例）与真机验收基线（smoke、指标、12 题最小题集，需 TCC 手动）通过，见 [macOS 真机验收基线](computer-use-spec.md#macos-真机验收基线) |
 | Linux | Node `>=22.18.0`、Chrome / 隔离无头浏览器、X11/Wayland 桌面工具 | 原生 POSIX 进程组隔离 | 协议层与无头路径单测已覆盖，桌面真机按需补验 |
