@@ -1,18 +1,41 @@
 #!/usr/bin/env node
+// 用法：node mcp/computer_use/setup-macos.mjs [--install] [--wait] [--no-open]
+// --install 先安装/更新 ~/Applications/AAP Desktop Helper.app（预编译二进制优先，其次本机 cargo 构建），再进入 TCC 权限引导。
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { HelperClient } from './helper-client.mjs';
 import { loadComputerConfig, resolveHelperCommand } from './platform.mjs';
+import { installMacosHelper } from './scripts/install-macos-helper.mjs';
 
 const args = new Set(process.argv.slice(2));
 const wait = args.has('--wait');
 const openSettings = !args.has('--no-open');
+const install = args.has('--install');
+const MODULE_ROOT = path.dirname(fileURLToPath(import.meta.url));
 
 if (process.platform !== 'darwin') {
   console.log(`当前平台为 ${process.platform}，无需 macOS TCC 权限引导。`);
   process.exit(0);
 }
 
+if (install) {
+  try {
+    const result = await installMacosHelper({ computerDir: MODULE_ROOT, env: process.env });
+    console.log(`${result.changed ? '已安装' : '已就绪'} ${result.appPath}（来源：${result.source}${result.version ? ` · 版本 ${result.version}` : ''}）`);
+  } catch (error) {
+    console.error(`macOS 原生助手安装失败：${error instanceof Error ? error.message : String(error)}`);
+    process.exit(1);
+  }
+}
+
 const config = await loadComputerConfig(process.env);
-const helperSpec = resolveHelperCommand(config, process.env);
+let helperSpec;
+try {
+  helperSpec = resolveHelperCommand(config, process.env);
+} catch (error) {
+  console.error(error instanceof Error ? error.message : String(error));
+  process.exit(1);
+}
 const helper = new HelperClient(helperSpec);
 
 function printStatus(health) {

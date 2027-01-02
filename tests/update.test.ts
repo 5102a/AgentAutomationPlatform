@@ -77,9 +77,15 @@ test('packBundle + verifyBundle：打包、校验并拦截篡改资产', async (
   const bundleDir = await mkdtemp(join(tmpdir(), 'aap-bundle-verify-'));
   try {
     const { packBundle, verifyBundle } = await import('../scripts/aap-bundle.mjs') as {
-      packBundle(opts: { root: string; outDir: string; releaseTag: string }): Promise<{ manifest: ReleaseManifest }>;
+      packBundle(opts: { root: string; outDir: string; releaseTag: string; requireDarwinHelper?: boolean }): Promise<{ manifest: ReleaseManifest }>;
       verifyBundle(dir: string, expected?: { release?: string; gitSha?: string }): Promise<{ ok: boolean; verifiedAssets: number }>;
     };
+    const emptyRoot = join(bundleDir, 'empty-root');
+    await mkdir(emptyRoot, { recursive: true });
+    await assert.rejects(
+      () => packBundle({ root: emptyRoot, outDir: join(bundleDir, 'empty-out'), releaseTag: 'v9.9.9-test', requireDarwinHelper: true }),
+      /缺少预编译 macOS helper：mcp\/computer_use\/bin\/darwin-arm64\/aap-desktop-helper/,
+    );
     const { manifest } = await packBundle({ root: REPO_ROOT, outDir: bundleDir, releaseTag: 'v9.9.9-test' });
     assert.equal(manifest.release, 'v9.9.9-test');
     assert.ok(manifest.components.cli.sha256.length === 64);
@@ -105,10 +111,10 @@ test('packBundle + verifyBundle：打包、校验并拦截篡改资产', async (
   }
 });
 
-test('Mac Doctor finds the active release and debug helpers before source fallbacks', { skip: process.platform !== 'darwin' }, async t => {
+test('Mac Doctor prefers the installed App Bundle, then release and debug helpers, and reports version/signature', { skip: process.platform !== 'darwin' }, async t => {
   const dir = await mkdtemp(join(tmpdir(), 'aap-doctor-helper-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
-  const env = { ...process.env, AAP_DATA_DIR: dir, AAP_UPDATE_HOME: dir, AAP_REPO_ROOT: REPO_ROOT };
+  const env = { ...process.env, AAP_DATA_DIR: dir, AAP_UPDATE_HOME: dir, AAP_REPO_ROOT: REPO_ROOT, HOME: dir };
   const target = join(dir, 'current', 'mcp', 'computer_use', 'helper', 'target');
   const helper = (kind: string) => join(target, kind, 'aap-desktop-helper');
   for (const kind of ['release', 'debug']) {
@@ -121,9 +127,21 @@ test('Mac Doctor finds the active release and debug helpers before source fallba
     const check = JSON.parse(io.out).checks.find((item: { id: string }) => item.id === 'desktop-helper');
     assert.equal(check.detail, helper(kind));
     assert.equal(check.status, 'ok');
+    assert.match(check.summary, /已就绪/);
     await rm(helper(kind));
     if (kind === 'release') await mkdir(helper(kind));
   }
+  const appDir = join(dir, 'Applications', 'AAP Desktop Helper.app');
+  const appBin = join(appDir, 'Contents', 'MacOS', 'aap-desktop-helper');
+  await mkdir(join(appDir, 'Contents', 'MacOS'), { recursive: true });
+  await writeFile(appBin, '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+  await writeFile(join(appDir, 'Contents', 'Info.plist'), '<plist><dict><key>CFBundleShortVersionString</key><string>9.9.9</string></dict></plist>');
+  const io = capture();
+  assert.equal(await runCli(['doctor', '--json'], { env, stdout: io.stdout, stderr: io.stderr }), 0, io.err);
+  const check = JSON.parse(io.out).checks.find((item: { id: string }) => item.id === 'desktop-helper');
+  assert.equal(check.detail, appBin);
+  assert.equal(check.status, 'ok');
+  assert.match(check.summary, /v9\.9\.9/);
 });
 
 test('aap doctor 巡检外骨骼状态内核、僵死锁与磁盘配额（无已退役 t3-providers 检查）', async () => {

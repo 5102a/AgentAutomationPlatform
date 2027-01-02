@@ -1,4 +1,4 @@
-import { access, constants, readFile, stat } from 'node:fs/promises';
+import { access, readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -176,37 +176,17 @@ export async function runDoctorChecks(
     detail: local.extension.stagehand.currentDir,
   });
 
-  // 6. 原生 Desktop Helper 可用性（Windows / macOS）
+  // 6. 原生 Desktop Helper 可用性（Windows / macOS）：路径、版本与签名诊断统一由 mcp/shared/desktop-helper.mjs 提供
   if (process.platform === 'win32' || process.platform === 'darwin') {
-    const binName = process.platform === 'win32' ? 'aap-desktop-helper.exe' : 'aap-desktop-helper';
-    const helperRel = join('bin', `${process.platform}-${process.arch}`, binName);
-    const candidates = [currentMcpDir, join(local.repoRoot, 'mcp')].flatMap(root => {
-      const dir = join(root, 'computer_use');
-      const paths = [join(dir, helperRel)];
-      if (process.platform === 'darwin') {
-        for (const mode of ['release', 'debug']) paths.push(join(dir, 'helper', 'target', mode, binName));
-      }
-      return paths;
-    });
-    if (process.platform === 'darwin') candidates.push(join(homedir(), 'Applications', 'AAP Desktop Helper.app', 'Contents', 'MacOS', binName));
-    let foundHelper: string | undefined;
-    for (const file of candidates) {
-      if (!(await stat(file).catch(() => null))?.isFile()) continue;
-      if (!await access(file, constants.X_OK).then(() => true, () => false)) continue;
-      foundHelper = file;
-      break;
-    }
-    checks.push({
-      id: 'desktop-helper',
-      status: foundHelper ? 'ok' : 'warn',
-      summary: foundHelper ? `${binName} 已就绪` : `未找到已编译的 ${binName}`,
-      detail: foundHelper ?? candidates[0],
-      ...(foundHelper ? {} : {
-        fixHint: process.platform === 'win32'
-          ? '运行 aap mcp install aap_computer_use 构建原生助手'
-          : '运行 cd mcp/computer_use/helper && cargo build --release 构建 macOS 原生助手',
-      }),
-    });
+    const helperMod = await loadSharedModule<{
+      collectDesktopHelperCheck(opts: Record<string, unknown>): Promise<DoctorCheckItem>;
+    }>('desktop-helper.mjs', env).catch(() => null);
+    checks.push(helperMod
+      ? await helperMod.collectDesktopHelperCheck({
+          computerDirs: [join(currentMcpDir, 'computer_use'), join(local.repoRoot, 'mcp', 'computer_use')],
+          platform: process.platform, arch: process.arch, home: env.HOME?.trim() || env.USERPROFILE?.trim() || homedir(),
+        })
+      : { id: 'desktop-helper', status: 'warn', summary: '缺少共享模块 mcp/shared/desktop-helper.mjs', fixHint: '运行 aap update --client all 同步共享层' });
   }
 
   // 7. GitHub Releases 凭据链可用性

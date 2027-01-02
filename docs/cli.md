@@ -26,7 +26,7 @@ aap mcp serve <名称>
 - 扩展新建 Header Profile 时首个键默认为 `x-tt-env`。「导入 / 导出」支持粘贴或读取文本文件。导入自动识别 K-V、cURL、普通 JSON 对象、Profile JSON 和 `lanePresets`。单个配置可勾选后追加或新建，多套可合并或覆盖。导出默认 K-V，可切换 cURL 或 JSON 后复制或下载。只有 JSON 可保留名称、停用项及多套配置。
 - Hub 使用 `browser_headers(op="import", name="demo", params={input: text})`。普通请求头按名称追加或新建，未指定名称时新建。多套配置省略 `name`，默认按 Profile 名合并，显式传 `params={input: text, strategy: "replace"}` 才覆盖全部。导出用 `browser_headers(op="export", name="demo", params={format: "kv"})`，返回 `text`。支持 `kv|curl|json`，默认仅当前 Profile，全部配置使用 `params={format: "json", scope: "all"}`。独立 MCP 将 `params` 内字段直接传给工具。旧版 JSON、cURL 操作继续支持，所有导出默认脱敏，包括 `export_curl`。导入时跳过敏感头的 `<REDACTED>` 占位符，同名配置保留原有敏感值。通过单个 Profile 或包含敏感头的请求头列表新建配置时，扩展保留当前选择。
 - 所有注册默认经 [mcp/supervisor.mjs](../mcp/supervisor.mjs) 挂载，支持零断连热重载与坏版本自动回滚。
-- macOS 桌面权限从实际使用的 MCP 客户端发起引导并回验。操作步骤见 [macOS 桌面权限](computer-use-spec.md#macos-桌面权限)。
+- macOS 桌面权限从实际使用的 MCP 客户端发起引导并回验。`node mcp/computer_use/setup-macos.mjs --install --wait` 会先安装 `~/Applications/AAP Desktop Helper.app`（预编译二进制优先，其次本机 Cargo 构建），再引导 TCC 权限；`aap mcp install` 与 `aap update` 自动执行同一安装步骤。操作步骤见 [macOS 桌面权限](computer-use-spec.md#macos-桌面权限)。
 
 - `aap mcp serve aap` 直接通过标准输入输出运行 Hub，客户端关闭输入流后退出。需要跨版本热重载时使用 `aap mcp config aap` 返回的 Supervisor 配置。
 - 通过 Hub 的 `aap_discover` 查询 `browser.review`，在 `browser_task` 使用 `advanced.review`。手机验收传 `advanced.viewport.mobile=true`，核对 `review.context.mobileVerified`。详见[网页走查与接管](web-review.md)。
@@ -41,7 +41,7 @@ aap doctor [--fix] [--gc] [--dry-run] [--json]
 1. Node 版本（`>=22.18.0`）与独立 CLI 垫片状态；
 2. `updates/current/mcp` 固定热重载指针与 `.generation`；
 3. Chrome Native Host 固定路径与在线扩展 `/ready` 探活；
-4. Windows 和 macOS 桌面助手可用性与 GitHub Releases 凭据链。macOS 优先检查当前安装的 Computer MCP 下的 bin、Rust release 和 debug 可执行文件，再检查源码目录与应用包；
+4. Windows 和 macOS 桌面助手可用性与 GitHub Releases 凭据链。macOS 优先检查 `~/Applications/AAP Desktop Helper.app`，再检查当前安装的 Computer MCP 与源码目录下的 bin、Rust release 和 debug 可执行文件；就绪时报告路径、bundle 版本与签名（ad-hoc / 签名身份），缺失时给出 `setup-macos.mjs --install --wait` 等下一步；
 5. 状态内核 `~/.local/share/aap/state/aap.db` 健康、表数红线（≤5 表）、Recipe JIT 生命周期新陈代谢与陈旧账本清理（`--gc` / `--fix` 自动归档沉睡配方、清理超期僵尸配方、将超时 `pending` 审批标为 `expired`，保留未决隐式和显式操作供对账，存在未决操作时体检报告警告）；
 6. 跨进程僵死锁扫描与自动回收（`--fix`）；
 7. 托管截图、成品录屏、MCP Trace 与 `index.jsonl` 配额滚动清理（`--gc` 或 `--fix`，支持 `--dry-run`）；

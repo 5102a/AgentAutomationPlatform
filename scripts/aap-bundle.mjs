@@ -24,6 +24,12 @@ export const PLATFORM_SOURCES = Object.freeze([
   'package.json',
 ]);
 
+/** 正式发布必须随包分发的预编译 macOS 原生助手（仅这两个架构，不含整个 bin/ 或 target/）。 */
+export const DARWIN_HELPER_PATHS = Object.freeze([
+  'mcp/computer_use/bin/darwin-arm64/aap-desktop-helper',
+  'mcp/computer_use/bin/darwin-x64/aap-desktop-helper',
+]);
+
 export const MCP_SHARED_FILES = Object.freeze([
   'mcp/catalog.mjs',
   'mcp/clients.mjs',
@@ -123,7 +129,12 @@ async function createTarGz(sourceDir, outFile) {
   const tarBin = await resolveTarBinary();
   const stable = process.platform === 'linux' && process.env.SOURCE_DATE_EPOCH
     ? ['--sort=name', '--mtime=@' + process.env.SOURCE_DATE_EPOCH, '--owner=0', '--group=0', '--numeric-owner'] : [];
-  await exec(tarBin, [...stable, '-czf', outFile, '-C', sourceDir, '.'], { windowsHide: true, timeout: 120000 });
+  // COPYFILE_DISABLE 阻止 macOS bsdtar 写入 ._ AppleDouble 附属文件，保证 tar 只包含白名单产物。
+  await exec(tarBin, [...stable, '-czf', outFile, '-C', sourceDir, '.'], {
+    windowsHide: true,
+    timeout: 120000,
+    env: { ...process.env, COPYFILE_DISABLE: '1' },
+  });
   const info = await stat(outFile);
   return {
     bytes: info.size,
@@ -152,6 +163,8 @@ export function shouldIncludeMcpPath(src, rootDir = DEFAULT_ROOT) {
   const rel = relative(rootDir, src).replaceAll('\\', '/');
   if (!rel || rel === '.') return true;
   if (/(?:^|\/)node_modules(?:\/|$)/.test(rel)) return false;
+  // 仅放行 computer_use 预编译 macOS helper 及其父目录，其余 bin/ 与全部 target/ 继续排除。
+  if (rel === 'mcp/computer_use/bin' || /^mcp\/computer_use\/bin\/darwin-(?:arm64|x64)(?:\/aap-desktop-helper)?$/.test(rel)) return true;
   if (/(?:^|\/)bin(?:\/|$)/.test(rel)) return false;
   if (/(?:^|\/)target(?:\/|$)/.test(rel)) return false;
   if (/(?:^|\/)test(?:\/|$)/.test(rel)) return false;
@@ -170,10 +183,18 @@ export function shouldIncludeExtensionPath(src, rootDir = DEFAULT_ROOT) {
 /**
  * 将当前仓库构建产物、MCP 与 Chrome 扩展打包为统一 Release 资产目录。
  */
-export async function packBundle({ root = DEFAULT_ROOT, outDir, releaseTag, gitSha, only } = {}) {
+export async function packBundle({ root = DEFAULT_ROOT, outDir, releaseTag, gitSha, only, requireDarwinHelper = false } = {}) {
   if (!outDir) throw new Error('必须指定 --out 输出目录。');
   const resolvedRoot = resolve(root);
   const resolvedOut = resolve(outDir);
+  if (requireDarwinHelper) {
+    for (const rel of DARWIN_HELPER_PATHS) {
+      const info = await stat(join(resolvedRoot, rel)).catch(() => null);
+      if (!info?.isFile() || info.size === 0) {
+        throw new Error(`缺少预编译 macOS helper：${rel}（正式发布需先在 macOS runner 执行 cargo build --release 并放置该产物）`);
+      }
+    }
+  }
   const selected = Array.isArray(only) && only.length > 0 ? new Set(only) : null;
   const includeCli = !selected || selected.has('cli');
   const pkg = JSON.parse(await readFile(join(resolvedRoot, 'package.json'), 'utf8'));
@@ -382,6 +403,8 @@ function parseCliArgs(argv) {
       if (!value) throw new Error(`${arg} 需要参数值。`);
       parsed[arg.slice(2)] = value;
       i += 1;
+    } else if (arg === '--require-darwin-helper') {
+      parsed.requireDarwinHelper = true;
     } else if (arg.startsWith('--')) {
       const [key, value] = arg.slice(2).split('=', 2);
       if (value === undefined) throw new Error(`未知参数：${arg}`);
@@ -405,6 +428,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
         outDir: args.out ?? join(DEFAULT_ROOT, '.local', 'dist-release', args.release ?? 'latest'),
         releaseTag: args.release,
         gitSha: args.sha,
+        requireDarwinHelper: args.requireDarwinHelper === true,
       });
       console.log(JSON.stringify({ ok: true, manifestPath, release: manifest.release, gitSha: manifest.gitSha }, null, 2));
     }

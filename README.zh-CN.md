@@ -161,10 +161,10 @@ node ~/.local/share/aap/updates/current/mcp/browser_task/setup-stagehand-native.
 | Windows | 使用 `csc.exe` 构建 C# Win32 UI 自动化与 OCR 辅助程序。后台无窗口启动需要包含 `pythonw.exe` 的 Python 3。 |
 | Linux | 支持浏览器任务，Linux 桌面控制未实现。 |
 
-在 macOS 上，可从仓库根目录运行以下权限引导，再从实际 MCP 客户端复查。
+在 macOS 上，下面一条命令会把原生 helper 安装为 `~/Applications/AAP Desktop Helper.app` 并进入权限引导：优先使用发布包内的预编译 helper，缺失时用本机 Cargo 构建，失败会给出修复提示。正式安装可在 `~/.local/share/aap/updates/current/mcp/computer_use/` 下运行同一脚本；源码检出从仓库根目录运行，再从实际 MCP 客户端复查。
 
 ```bash
-node mcp/computer_use/setup-macos.mjs --wait
+node mcp/computer_use/setup-macos.mjs --install --wait
 ```
 
 ## 安全与本地数据

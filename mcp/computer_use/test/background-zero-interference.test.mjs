@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
-import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { registerHooks } from 'node:module';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -10,6 +10,7 @@ import { test } from 'node:test';
 import { createDesktopHelperFacade, runDesktopAgentTask } from '../agent-loop.mjs';
 import * as helperClientModule from '../helper-client.mjs';
 import * as setupWindowsModule from '../setup-windows.mjs';
+import { installMacosHelper } from '../scripts/install-macos-helper.mjs';
 import * as safetyGuard from '../safety-guard.mjs';
 import { buildDesktopSystemPrompt } from '../tools-schema.mjs';
 import { createDesktopTrace } from '../trace.mjs';
@@ -725,6 +726,58 @@ test('W1-06 Linux 原生后端显式返回 UNSUPPORTED_PLATFORM_BACKEND，且绝
   assert.equal(injected.backend, 'explicit-override');
   assert.equal(injected.nativeBackendImplemented, false);
   assert.equal(injected.platform, 'linux');
+});
+
+test('macOS helper installer：优先预编译二进制并幂等安装 App Bundle，缺工具链或构建失败时显式报错', { skip: process.platform !== 'darwin' ? 'macOS-only helper installer test' : false }, async t => {
+  const root = await mkdtemp(path.join(tmpdir(), 'aap-macos-helper-install-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const computerDir = path.join(root, 'computer_use');
+  const home = path.join(root, 'home');
+  const prebuilt = path.join(computerDir, 'bin', `darwin-${process.arch}`, 'aap-desktop-helper');
+  await mkdir(path.dirname(prebuilt), { recursive: true });
+  await mkdir(path.join(computerDir, 'scripts'), { recursive: true });
+  await writeFile(path.join(computerDir, 'mcp.json'), JSON.stringify({ name: 'aap_computer_use', version: '9.8.7' }));
+  await writeFile(prebuilt, '#!/bin/sh\necho prebuilt\n', { mode: 0o755 });
+  await writeFile(path.join(computerDir, 'scripts', 'bundle-macos-app.mjs'), `
+import { chmod, copyFile, mkdir, readFile, writeFile } from 'node:fs/promises';
+import path from 'node:path';
+const app = path.join(process.env.AAP_MACOS_APP_OUT_DIR, 'AAP Desktop Helper.app');
+const version = JSON.parse(await readFile(path.join(process.cwd(), 'mcp.json'), 'utf8')).version;
+await mkdir(path.join(app, 'Contents', 'MacOS'), { recursive: true });
+await copyFile(process.env.AAP_COMPUTER_HELPER_BIN, path.join(app, 'Contents', 'MacOS', 'aap-desktop-helper'));
+await chmod(path.join(app, 'Contents', 'MacOS', 'aap-desktop-helper'), 0o755);
+await writeFile(path.join(app, 'Contents', 'Info.plist'), '<key>CFBundleShortVersionString</key><string>' + version + '</string>');
+`);
+  const appDir = path.join(home, 'Applications', 'AAP Desktop Helper.app');
+  const appBin = path.join(appDir, 'Contents', 'MacOS', 'aap-desktop-helper');
+  const first = await installMacosHelper({ computerDir, home, env: { PATH: '' } });
+  assert.equal(first.changed, true);
+  assert.equal(first.source, 'prebuilt');
+  assert.equal(first.appPath, appDir);
+  assert.equal(first.binaryPath, appBin);
+  assert.equal(first.version, '9.8.7');
+  assert.equal(await readFile(appBin, 'utf8'), '#!/bin/sh\necho prebuilt\n');
+  const second = await installMacosHelper({ computerDir, home, env: { PATH: '' } });
+  assert.equal(second.changed, false);
+  assert.equal(second.source, 'existing');
+  const forced = await installMacosHelper({ computerDir, home, env: { PATH: '' }, force: true });
+  assert.equal(forced.changed, true);
+  assert.equal(forced.source, 'prebuilt');
+
+  const missingDir = path.join(root, 'missing');
+  await mkdir(missingDir, { recursive: true });
+  await writeFile(path.join(missingDir, 'mcp.json'), JSON.stringify({ name: 'aap_computer_use', version: '9.8.7' }));
+  await assert.rejects(() => installMacosHelper({ computerDir: missingDir, home, env: { PATH: '' } }), /未找到 cargo.*预编译/);
+
+  await mkdir(path.join(missingDir, 'helper'), { recursive: true });
+  await writeFile(path.join(missingDir, 'helper', 'Cargo.toml'), '[package]\nname = "x"\nversion = "0.1.0"\n');
+  const fakeCargoDir = path.join(root, 'fake-cargo');
+  await mkdir(fakeCargoDir, { recursive: true });
+  await writeFile(path.join(fakeCargoDir, 'cargo'), '#!/bin/sh\necho "error: linker not found" >&2\nexit 1\n', { mode: 0o755 });
+  await assert.rejects(
+    () => installMacosHelper({ computerDir: missingDir, home, env: { PATH: fakeCargoDir } }),
+    /cargo build --release 构建 macOS helper 失败[\s\S]*linker not found/,
+  );
 });
 
 test('W1-06 能力矩阵：macOS 浮层/窗管/视觉等待与 Linux 全能力显式 UNSUPPORTED_PLATFORM_CAPABILITY', () => {

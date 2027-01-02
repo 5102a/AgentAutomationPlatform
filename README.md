@@ -161,10 +161,10 @@ Chrome or Chromium is needed for browser tasks. Headless and paired profiles req
 | Windows | C# Win32 UI Automation and OCR helper, built with `csc.exe`. Install Python 3 with `pythonw.exe` for windowless launches. |
 | Linux | Browser tasks are supported. Desktop control is not implemented. |
 
-For macOS permission guidance, run this from the repository root and recheck from your MCP client.
+For macOS desktop control, one command installs the native helper as `~/Applications/AAP Desktop Helper.app` and starts permission guidance. It uses the prebuilt helper shipped in releases or builds it locally with Cargo when missing; failures list the fix. From a release install run the same script under `~/.local/share/aap/updates/current/mcp/computer_use/`; from a repository checkout run this and recheck from your MCP client.
 
 ```bash
-node mcp/computer_use/setup-macos.mjs --wait
+node mcp/computer_use/setup-macos.mjs --install --wait
 ```
 
 ## Safety and local data
