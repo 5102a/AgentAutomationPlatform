@@ -527,7 +527,7 @@ test('collectBaseline computes workflow/job percentiles, outcome denominators, r
   assert.match(result.unavailableMetricReasons.cacheHitRate, /cache hit/i);
 
   assert.equal(result.definitions.workflowCount, 4);
-  assert.equal(result.definitions.jobCount, 10);
+  assert.equal(result.definitions.jobCount, 12);
   const ciDefinition = result.definitions.workflows.find(item => item.file === '.github/workflows/ci.yml');
   assert.ok(ciDefinition);
   assert.equal(ciDefinition.observed.sampledRunCount, 2);
